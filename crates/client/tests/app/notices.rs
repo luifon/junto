@@ -1070,7 +1070,10 @@ fn the_zone_of_the_newest_reading_is_shown_when_readings_end_in_another_order(
     // The person comes back to the window 40 times, and the zone of the system is another
     // one each time. The readings run in parallel on the background threads; in a test
     // they end in a random order. The zone of the last return is shown.
-    let zones: Vec<chrono_tz::Tz> = chrono_tz::TZ_VARIANTS.iter().copied().take(40).collect();
+    let zones: Vec<junto_client::zones::Tz> = junto_client::zones::names()
+        .take(40)
+        .map(|name| junto_client::zones::Tz::named(name).unwrap())
+        .collect();
     let newest = *zones.last().unwrap();
     window.state.update(&mut window.cx, |state, cx| {
         for zone in zones {
@@ -1084,58 +1087,6 @@ fn the_zone_of_the_newest_reading_is_shown_when_readings_end_in_another_order(
         .state
         .read_with(&window.cx, |state, _| state.system_zone_name());
     assert_eq!(shown, newest.name());
-}
-
-/// Clippy refuses `chrono::Local` in a type position and in `use`, but not as a value
-/// (`chrono::Local.timestamp_opt(..)`, `with_timezone(&chrono::Local)`), and each of these
-/// reads `/etc/localtime` on the thread that asks (ADR 0730, ADR 0798). No file of the code
-/// of the crate has the identifier `Local`.
-#[test]
-fn no_code_of_the_application_names_the_local_zone_of_chrono() {
-    fn files(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files(&path, found);
-            } else if path.extension().is_some_and(|ending| ending == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    // The directory of this package in the checkout that runs the test, which `cargo test`
-    // sets at run time; a path compiled into the binary can name another checkout whose build
-    // the shared target directory reused.
-    let package = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            panic!("CARGO_MANIFEST_DIR is not set: run the test through cargo test")
-        });
-    let mut found = Vec::new();
-    files(&package.join("src"), &mut found);
-    assert!(found.len() > 50, "{found:?}");
-    // The identifiers of the code: a text or a comment that contains the word does not count.
-    fn names_local(tokens: proc_macro2::TokenStream) -> bool {
-        tokens.into_iter().any(|token| match token {
-            proc_macro2::TokenTree::Ident(ident) => ident == "Local",
-            proc_macro2::TokenTree::Group(group) => names_local(group.stream()),
-            _ => false,
-        })
-    }
-    let named: Vec<String> = found
-        .iter()
-        .filter(|path| {
-            let text = std::fs::read_to_string(path).unwrap();
-            let tokens: proc_macro2::TokenStream = text
-                .parse()
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            names_local(tokens)
-        })
-        .map(|path| path.display().to_string())
-        .collect();
-    assert!(
-        named.is_empty(),
-        "the zone of the system is the zone that the state read, not chrono::Local: {named:#?}"
-    );
 }
 
 #[gpui::test]

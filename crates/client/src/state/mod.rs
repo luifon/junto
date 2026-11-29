@@ -554,7 +554,7 @@ pub struct AppState {
     selection: Selection,
     known: Known,
     /// The time zone of the system as it was read last.
-    system_zone: chrono_tz::Tz,
+    system_zone: crate::zones::Tz,
     system_hour_cycle: junto_client_core::clock::HourCycle,
     clock_reader:
         Option<std::sync::Arc<dyn Fn() -> junto_client_core::clock::HourCycle + Send + Sync>>,
@@ -562,7 +562,7 @@ pub struct AppState {
     /// newest one is applied, because they run in parallel.
     zone_readings: u64,
     /// What a test reads in place of the zone of the system.
-    zone_reader: Option<std::sync::Arc<dyn Fn() -> chrono_tz::Tz + Send + Sync>>,
+    zone_reader: Option<std::sync::Arc<dyn Fn() -> crate::zones::Tz + Send + Sync>>,
     pending: Pending,
     /// What the administration holds: the open page and its requests (ADR 0761).
     admin: admin::AdminState,

@@ -31,14 +31,14 @@ pub enum Zone {
     /// A zone of the database of this build, with its rule for each date: the zone of the
     /// system as the state read it last (ADR 0798). The rules are in the binary, so a time
     /// is shown without a file of the system.
-    Named(chrono_tz::Tz),
+    Named(crate::zones::Tz),
     /// One offset for every date. The tests and the screen tool use it.
     Fixed(UtcOffset),
 }
 
 impl Default for Zone {
     fn default() -> Self {
-        Self::Named(chrono_tz::Tz::UTC)
+        Self::Named(crate::zones::Tz::UTC)
     }
 }
 
@@ -48,14 +48,10 @@ impl Zone {
     pub fn local(self, at: OffsetDateTime) -> OffsetDateTime {
         let offset = match self {
             Self::Fixed(offset) => offset,
-            Self::Named(zone) => {
-                use chrono::{Offset as _, TimeZone as _};
-                let seconds = zone
-                    .timestamp_opt(at.unix_timestamp(), 0)
-                    .single()
-                    .map_or(0, |local| local.offset().fix().local_minus_utc());
-                UtcOffset::from_whole_seconds(seconds).unwrap_or(UtcOffset::UTC)
-            }
+            Self::Named(zone) => zone
+                .offset_at(at)
+                .and_then(|seconds| UtcOffset::from_whole_seconds(seconds).ok())
+                .unwrap_or(UtcOffset::UTC),
         };
         crate::moment::in_offset(at, offset)
     }
@@ -63,23 +59,13 @@ impl Zone {
     /// The moment that the clock of the zone shows as `minute` of `date`. Absent for a time
     /// that the clock skips; the earlier of two moments for a time that it shows twice.
     pub fn at(self, date: Date, minute: u16) -> Option<OffsetDateTime> {
-        let (hour, minute) = (
-            u8::try_from(minute / 60).ok()?,
-            u8::try_from(minute % 60).ok()?,
-        );
         match self {
-            Self::Fixed(offset) => Some(date.with_hms(hour, minute, 0).ok()?.assume_offset(offset)),
-            Self::Named(zone) => {
-                use chrono::TimeZone as _;
-                let local = chrono::NaiveDate::from_ymd_opt(
-                    date.year(),
-                    u32::from(u8::from(date.month())),
-                    u32::from(date.day()),
-                )?
-                .and_hms_opt(u32::from(hour), u32::from(minute), 0)?;
-                let first = zone.from_local_datetime(&local).earliest()?;
-                OffsetDateTime::from_unix_timestamp(first.timestamp()).ok()
+            Self::Fixed(offset) => {
+                let hour = u8::try_from(minute / 60).ok()?;
+                let minute = u8::try_from(minute % 60).ok()?;
+                Some(date.with_hms(hour, minute, 0).ok()?.assume_offset(offset))
             }
+            Self::Named(zone) => zone.earliest(date, minute),
         }
     }
 
@@ -88,21 +74,9 @@ impl Zone {
     pub fn start_of(self, date: Date) -> OffsetDateTime {
         match self {
             Self::Fixed(offset) => date.midnight().assume_offset(offset),
-            Self::Named(zone) => {
-                use chrono::TimeZone as _;
-                let day = chrono::NaiveDate::from_ymd_opt(
-                    date.year(),
-                    u32::from(u8::from(date.month())),
-                    u32::from(date.day()),
-                );
-                (0..24)
-                    .find_map(|hour| {
-                        let local = day?.and_hms_opt(hour, 0, 0)?;
-                        let first = zone.from_local_datetime(&local).earliest()?;
-                        OffsetDateTime::from_unix_timestamp(first.timestamp()).ok()
-                    })
-                    .unwrap_or_else(|| date.midnight().assume_utc())
-            }
+            Self::Named(zone) => (0..24)
+                .find_map(|hour| zone.earliest(date, hour * 60))
+                .unwrap_or_else(|| date.midnight().assume_utc()),
         }
     }
 }

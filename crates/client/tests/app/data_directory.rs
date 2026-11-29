@@ -103,8 +103,9 @@ fn the_tests_give_input_and_run_tasks_only_through_the_harness() {
             }
         }
     }
-    // The directory of this package in the checkout that runs the test, as in the check of
-    // `chrono::Local` in `notices.rs`.
+    // The directory of this package in the checkout that runs the test, which `cargo test`
+    // sets at run time; a path compiled into the binary can name another checkout whose build
+    // the shared target directory reused.
     let package = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

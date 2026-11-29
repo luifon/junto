@@ -1281,7 +1281,7 @@ mod tests {
         let west = Zone::Fixed(time::UtcOffset::from_hms(-3, 0, 0).unwrap());
         assert_eq!(period.interval(now, west), (Some(at(1, 3)), Some(at(4, 3))));
         // A zone with a change of its clock: each date follows its own offset.
-        let berlin = Zone::Named(chrono_tz::Europe::Berlin);
+        let berlin = Zone::Named(crate::zones::Tz::named("Europe/Berlin").unwrap());
         let around = AuditPeriod::Dates {
             from: date(24),
             to: date(25),
