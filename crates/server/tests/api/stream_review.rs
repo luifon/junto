@@ -333,7 +333,13 @@ async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_respons
     let world = private_channel(|_| {}).await;
     let server = &world.server;
     let mut stream = server.subscribed(&world.insider, Level::Full).await;
-    server.tighten_streams(|limits| limits.read_deadline = milliseconds(300));
+    // The deadline of the server applies to every read of the connection, also to the check
+    // of the session and to the read of the answer, which a shorter deadline in this test let
+    // fail on a loaded machine. A message of the client does not interrupt a read, so the
+    // answer comes after the blocked read is given up: within one deadline for that read,
+    // the delay before the next attempt, and one deadline each for the check and the answer.
+    let limits = server.state.streams.limits();
+    let answered_within = (limits.read_deadline * 3_i32 + limits.retry_delay).unsigned_abs();
 
     let lock = queue_an_event_and_block_its_read(&world).await;
 
@@ -345,7 +351,7 @@ async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_respons
             cursor: None,
         })
         .await;
-    let answer = stream.within(Duration::from_millis(4_000)).await;
+    let answer = stream.within(answered_within).await;
     assert!(
         matches!(
             answer,
