@@ -24,7 +24,7 @@ fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 exec tools/linux-container.sh sh -c '
     set -eu
-    cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-recover \
+    cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-recover --bin junto-browser-host \
         -p junto-icon --bin junto-icon
     python3 packaging/linux.py /target/release/junto /target/release/junto-recover "$1" "$2" \
         --icon-tool /target/release/junto-icon

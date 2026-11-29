@@ -97,7 +97,8 @@ class Check:
             installed = self.root / "installed"
             # The filter of extraction exists from Python 3.11.4; the build image has 3.11.2.
             archive.extractall(installed, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
-        expected = {"junto", "junto/junto", "junto/junto-recover", "junto/junto-package.json", "junto/install-menu-entry",
+        expected = {"junto", "junto/junto", "junto/junto-recover", "junto/junto-browser-host",
+                    "junto/junto-package.json", "junto/install-menu-entry",
                     "junto/lib", f"junto/share/applications/{linux.APPLICATION_ID}.desktop"}
         expect(expected <= names, f"missing entries: {sorted(expected - names)}")
         libraries = {name.split("/")[-1] for name in names if name.startswith("junto/lib/")}
@@ -221,7 +222,7 @@ class Check:
         squashfs = extracted / "squashfs-root"
         expect(os.readlink(squashfs / "AppRun") == "junto", "AppRun does not start the program")
         for name in [f"{linux.APPLICATION_ID}.desktop", f"{linux.APPLICATION_ID}.svg", ".DirIcon", "junto-recover",
-                     "licences/Junto-LICENSE.txt"]:
+                     "junto-browser-host", "licences/Junto-LICENSE.txt"]:
             expect((squashfs / name).is_file(), f"the AppImage has no {name}")
         self.licence_file(squashfs, appimage=True)
         carried = squashfs / "licences/appimage-runtime"

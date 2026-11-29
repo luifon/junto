@@ -13,14 +13,21 @@ import licences
 from configuration import architecture
 
 
+HOST_PROGRAM = "junto-browser-host"
+
+
 def assemble(binary, destination, version, recovery=None, *, icon_tool, build):
     """Writes `destination`; `icon_tool` is the program `junto-icon` that writes the icon file, and
-    `build` the directory of the programs of the build, whose licences the bundle carries."""
+    `build` the directory of the programs of the build, whose licences the bundle carries and whose
+    native messaging host of the browser extension (`junto-browser-host`, ADR 0738) it holds."""
     binary, destination = pathlib.Path(binary), pathlib.Path(destination)
     if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("a release version has three decimal numbers")
     if not binary.is_file() or binary.is_symlink():
         raise ValueError("the binary must be a regular file")
+    host = pathlib.Path(build) / HOST_PROGRAM
+    if not host.is_file():
+        raise ValueError(f"{host}: the build has no host of the browser extension")
     destination.mkdir(parents=True, exist_ok=False)
     try:
         contents = destination / "Contents"
@@ -31,6 +38,8 @@ def assemble(binary, destination, version, recovery=None, *, icon_tool, build):
         if recovery is not None:
             shutil.copyfile(recovery, contents / "MacOS/junto-recover")
             (contents / "MacOS/junto-recover").chmod(0o755)
+        shutil.copyfile(host, contents / "MacOS" / HOST_PROGRAM)
+        (contents / "MacOS" / HOST_PROGRAM).chmod(0o755)
         info = {
             "CFBundleIdentifier": "org.junto.app",
             "CFBundleName": "Junto",

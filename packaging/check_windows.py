@@ -89,7 +89,8 @@ class Check:
             names = sorted(archive.namelist())
         expect(not any(name.endswith(".pdb") for name in names), f"the ZIP holds symbols: {names}")
         expect((self.packages / "Junto-1.0.0-windows-x86_64.pdb").is_file(), "no file of the symbols")
-        expect({"Junto/junto.exe", "Junto/junto-recover.exe", "Junto/uninstall.exe", "Junto/junto-package.json",
+        expect({"Junto/junto.exe", "Junto/junto-recover.exe", "Junto/junto-browser-host.exe", "Junto/uninstall.exe",
+                "Junto/junto-package.json",
                 "Junto/licences/Junto-LICENSE.txt", f"Junto/licences/{licences.NAME}"} <= set(names),
                f"ZIP entries: {names}")
         with zipfile.ZipFile(self.zip) as archive:
@@ -112,11 +113,12 @@ class Check:
                 expect(picture == icons.png(icons.rendering(TARGET / "junto-icon.exe", size)),
                        f"the icon of {size} pixels of {program} is not the rendering of the source")
 
-    @step("the client is a program of the Windows subsystem and the recovery program a console program")
+    @step("the client is a program of the Windows subsystem, the recovery program and the host console programs")
     def subsystems(self):
         # Windows opens a console beside a program of the console subsystem that Explorer starts.
         for program, expected in [("junto.exe", windows.WINDOWS_SUBSYSTEM),
                                   ("junto-recover.exe", windows.CONSOLE_SUBSYSTEM),
+                                  ("junto-browser-host.exe", windows.CONSOLE_SUBSYSTEM),
                                   ("uninstall.exe", windows.WINDOWS_SUBSYSTEM)]:
             with zipfile.ZipFile(self.zip) as archive:
                 found = windows.subsystem(archive.read(f"Junto/{program}"))

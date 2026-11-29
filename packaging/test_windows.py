@@ -67,6 +67,8 @@ class WindowsPackageTests(unittest.TestCase):
                 self.assertEqual(archive.read("Junto/uninstall.exe"), b"MZ installer")
                 self.assertTrue(all(name.startswith("Junto/") for name in names), names)
                 self.assertEqual(archive.read("Junto/junto.exe"), b"MZ client")
+                # The native messaging host of the browser extension (ADR 0738).
+                self.assertEqual(archive.read("Junto/junto-browser-host.exe"), b"MZ host")
                 self.assertEqual(json.loads(archive.read("Junto/junto-package.json")),
                                  {"format": 1, "version": "1.2.3", "system": "windows", "package": "directory",
                                   "architecture": "x86_64"})

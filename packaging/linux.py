@@ -256,10 +256,15 @@ def icon_theme(directory, icon_tool):
         picture.chmod(0o644)
 
 
-def tree(directory, client, recover, version, architecture, licence_texts, icon_tool):
-    """The directory of the program: the AppDir of the AppImage has the same files."""
+HOST_PROGRAM = "junto-browser-host"
+
+
+def tree(directory, client, recover, host, version, architecture, licence_texts, icon_tool):
+    """The directory of the program: the AppDir of the AppImage has the same files. `host` is the
+    native messaging host of the browser extension (ADR 0738)."""
     copy(client, directory / "junto", 0o755)
     copy(recover, directory / "junto-recover", 0o755)
+    copy(host, directory / HOST_PROGRAM, 0o755)
     for name, path in sorted(classify(libraries(client)).items()):
         copy(path, directory / "lib" / name, 0o644)
     write(directory / f"share/applications/{APPLICATION_ID}.desktop", DESKTOP)
@@ -360,8 +365,10 @@ def assemble(client, recover, version, output, runtime=RUNTIME, epoch=None, *, i
     """Writes the packages into the new directory `output`; `icon_tool` is the program
     `junto-icon` that renders the icons, `build` the directory of the programs of the build,
     whose licences the packages carry, and `runtime_source` the source of `runtime`, which the
-    AppImage carries."""
+    AppImage carries. The packages hold the native messaging host of the browser extension of
+    `build` (ADR 0738)."""
     client, recover, output = pathlib.Path(client), pathlib.Path(recover), pathlib.Path(output)
+    host = pathlib.Path(build) / HOST_PROGRAM
     runtime, runtime_source = pathlib.Path(runtime), pathlib.Path(runtime_source)
     if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("a release version has three decimal numbers")
@@ -371,7 +378,8 @@ def assemble(client, recover, version, output, runtime=RUNTIME, epoch=None, *, i
     output.mkdir(exist_ok=False)
     try:
         directory = output / "package-directory/junto"
-        tree(directory, client, recover, version, architecture, licence_texts(version, architecture, build), icon_tool)
+        tree(directory, client, recover, host, version, architecture, licence_texts(version, architecture, build),
+             icon_tool)
         write(directory / "junto-package.json", description(version, "directory", architecture))
         write(directory / "install-menu-entry", INSTALL_ENTRY, 0o755)
         tarball(directory, output / f"junto-{version}-linux-{architecture}.tar.gz", epoch)
@@ -379,7 +387,7 @@ def assemble(client, recover, version, output, runtime=RUNTIME, epoch=None, *, i
         image = output / "package-appimage"
         image.mkdir()
         appimage_tree = output / ".appimage-tree"
-        tree(appimage_tree, client, recover, version, architecture,
+        tree(appimage_tree, client, recover, host, version, architecture,
              licence_texts(version, architecture, build, appimage=True, runtime_source=runtime_source), icon_tool)
         shutil.copytree(runtime_source, appimage_tree / "licences/appimage-runtime")
         appimage(appimage_tree, image / "Junto.AppImage", runtime, epoch)

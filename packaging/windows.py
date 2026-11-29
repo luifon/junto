@@ -50,12 +50,14 @@ def assemble(client, recover, version, output, architecture="x86_64", epoch=None
     (ADR 0755, ADR 0757); `build` is the directory of the programs of the build, whose licences
     the package carries. The folder holds `installer` as `uninstall.exe`; with `release_tool`
     the output also holds the setup program `Junto-<version>-windows-<architecture>-setup.exe`,
-    which the release tool writes from the installer and the folder (ADR 0728)."""
+    which the release tool writes from the installer and the folder (ADR 0728). The folder holds the
+    native messaging host of the browser extension of `build`, `junto-browser-host.exe` (ADR 0738)."""
     client, recover, output = pathlib.Path(client), pathlib.Path(recover), pathlib.Path(output)
     installer = pathlib.Path(installer)
+    host = pathlib.Path(build) / "junto-browser-host.exe"
     if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("a release version has three decimal numbers")
-    for program in [client, recover, installer]:
+    for program in [client, recover, installer, host]:
         if not program.is_file() or program.read_bytes()[:2] != b"MZ":
             raise ValueError(f"{program} is not a Windows program")
     symbols = client.with_suffix(".pdb")
@@ -69,6 +71,7 @@ def assemble(client, recover, version, output, architecture="x86_64", epoch=None
         shutil.copyfile(client, folder / "junto.exe")
         shutil.copyfile(symbols, output / f"Junto-{version}-windows-{architecture}.pdb")
         shutil.copyfile(recover, folder / "junto-recover.exe")
+        shutil.copyfile(host, folder / "junto-browser-host.exe")
         shutil.copyfile(installer, folder / "uninstall.exe")
         (folder / "junto-package.json").write_text(description(version, architecture), newline="\n")
         for name, text in licences.package_files(version, licences.target("windows", architecture), build).items():

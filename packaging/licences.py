@@ -40,7 +40,8 @@ class Product:
     fonts: bool = False
 
 
-CLIENT = Product(["junto-client", "junto-client-core"], "the programs junto and junto-recover", "this package",
+CLIENT = Product(["junto-client", "junto-client-core"], "the programs junto, junto-recover and junto-browser-host",
+                 "this package",
                  fonts=True)
 SERVER = Product(["junto-server"], "the program junto-server", "this image")
 

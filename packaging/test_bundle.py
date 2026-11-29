@@ -46,6 +46,8 @@ class BundleTests(unittest.TestCase):
                 self.assertTrue(info[item])
             self.assertTrue((bundle / "Contents/Resources/Junto.icns").is_file())
             self.assertEqual((bundle / "Contents/MacOS/junto").read_bytes(), binary.read_bytes())
+            # The native messaging host of the browser extension (ADR 0738).
+            self.assertEqual((bundle / "Contents/MacOS/junto-browser-host").read_bytes(), b"host")
             with self.assertRaises(FileExistsError):
                 module.assemble(binary, bundle, "0.2.4", icon_tool=icons.TOOL, build=root / "build")
 

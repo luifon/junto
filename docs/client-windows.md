@@ -58,8 +58,13 @@ It does not run the current program. It verifies the kept release signatures and
 
 Junto registers the name and the picture of its notifications for your account at each start (ADR 0742): the key `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\chat.junto.Junto` and the file `notification-icon.png` in its data directory. Windows shows the notifications of Junto with that name and picture.
 
+
+## The Chrome tab share
+
+The Browser tab of the share dialog shares one Chrome tab through the Junto extension for Chrome. The package holds its native messaging host, `junto-browser-host.exe`, beside `junto.exe`. At each start Junto writes the file `%LOCALAPPDATA%\Junto\junto.browser.json`, which names that host to Chrome, when the data folder of Chrome exists; a profile chosen with `JUNTO_DATA_DIR` or `--data-dir` writes nothing. The registry value `HKCU\Software\Google\Chrome\NativeMessagingHosts\junto.browser` names the file for Chrome; Uninstall removes both when the file names the host of the copy being removed.
+
 ## Remove
 
 Quit Junto and unpin it from the taskbar (right-click the pin, "Unpin from taskbar"). Then choose Uninstall for Junto in Settings, Apps, Installed apps, or start `uninstall.exe --uninstall` in the folder `Junto` (also for a copy from the ZIP file). It asks whether to remove Junto, then whether to remove your data as well; the default keeps `%LOCALAPPDATA%\Junto` with the server book and the device keys. It removes the registration of the notifications, the Start menu entry, the entry in Settings, Apps, the folder `Junto` and the folder `.Junto.junto-update` beside it. `uninstall.exe --uninstall --quiet` asks nothing and keeps the data; `--uninstall --quiet --remove-data` also removes it.
 
-If the folder is already deleted, remove the key of the notifications with `reg delete "HKCU\Software\Classes\AppUserModelId\chat.junto.Junto" /f`, and the entry of the installed programs with `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Junto" /f`.
+If the folder is already deleted, remove the value of the browser host with `reg delete "HKCU\Software\Google\Chrome\NativeMessagingHosts\junto.browser" /f`, the key of the notifications with `reg delete "HKCU\Software\Classes\AppUserModelId\chat.junto.Junto" /f`, and the entry of the installed programs with `reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Junto" /f`.
