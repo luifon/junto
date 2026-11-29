@@ -32,6 +32,7 @@ mod admin_pages;
 mod attachment_menus;
 mod badges;
 mod book;
+mod browser_share;
 mod call_column;
 mod call_notices;
 mod call_settings;

@@ -24736,7 +24736,8 @@
         "enum": [
           "screen",
           "window",
-          "application"
+          "application",
+          "tab"
         ]
       },
       "Signature": {

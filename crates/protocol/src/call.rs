@@ -83,6 +83,8 @@ pub enum ShareShows {
     Window,
     /// Every window of one application.
     Application,
+    /// One tab of a browser, through the browser extension of Junto (ADR 0737).
+    Tab,
     /// A value that this build does not know. It is read and never written.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -94,7 +96,7 @@ impl ShareShows {
     pub const fn kind(self) -> Option<ShareKind> {
         match self {
             Self::Screen => Some(ShareKind::Screen),
-            Self::Window | Self::Application => Some(ShareKind::Window),
+            Self::Window | Self::Application | Self::Tab => Some(ShareKind::Window),
             Self::Unknown => None,
         }
     }
@@ -766,6 +768,49 @@ mod tests {
             (&"window".into(), &"application".into())
         );
         assert_eq!(ShareShows::Unknown.kind(), None);
+    }
+
+    /// A share of one tab of a browser is a window for the readers before it: `kind` states
+    /// a window, and a reader of 0.2.0 to 0.3.0 reads the unknown `shows` through it
+    /// (ADR 0737).
+    #[test]
+    fn a_share_of_a_tab_is_a_window_for_the_readers_before_it() {
+        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let share = ScreenShare {
+            slot: 2,
+            kind: ShareShows::Tab.kind(),
+            shows: Some(ShareShows::Tab),
+            audio: ShareAudio::Application,
+            started_at: at,
+        };
+        let json = serde_json::to_value(&share).unwrap();
+        assert_eq!(
+            (&json["kind"], &json["shows"]),
+            (&"window".into(), &"tab".into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ScreenShare>(json.clone()).unwrap(),
+            share
+        );
+
+        // A reader of 0.2.0 to 0.3.0 knows `shows` without its value `tab`.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        enum EarlierShows {
+            Screen,
+            Window,
+            Application,
+            #[serde(other)]
+            Unknown,
+        }
+        #[derive(Deserialize)]
+        struct EarlierShare {
+            kind: Option<ShareKind>,
+            shows: Option<EarlierShows>,
+        }
+        let earlier: EarlierShare = serde_json::from_value(json).unwrap();
+        assert_eq!(earlier.shows, Some(EarlierShows::Unknown));
+        assert_eq!(earlier.kind, Some(ShareKind::Window));
     }
 
     /// A client of v0.1.0-test.1 or test.2 reads one share per person from `screen_share`

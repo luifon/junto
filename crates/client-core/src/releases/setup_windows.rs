@@ -75,6 +75,14 @@ impl SetupSystem for WindowsSetup {
     fn unregister_startup(&self, program: &Path) -> std::io::Result<()> {
         crate::startup::remove_windows_entry(program)
     }
+    fn unregister_browser_host(&self, manifest: &Path) -> std::io::Result<()> {
+        use crate::browser::install::{Registration, WindowsRegistration};
+        if WindowsRegistration.registered()?.as_deref() == Some(manifest.to_string_lossy().as_ref())
+        {
+            WindowsRegistration.unregister()?;
+        }
+        Ok(())
+    }
 }
 
 /// Writes a shortcut that starts `target` from its folder and names the application

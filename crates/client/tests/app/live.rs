@@ -1442,6 +1442,153 @@ fn a_person_shares_an_application_and_each_side_names_it_an_application(cx: &mut
     window.until("no share is left", |window| stage(window).is_none());
 }
 
+/// A person shares one tab of Chrome from the Browser tab of the dialog, through a stand-in
+/// of the browser extension on the link of the window (ADR 0737, ADR 0738). A window chosen
+/// in the picker of Chrome is stated in the dialog; the tab chosen next is published as the
+/// share of the person: its track has the name of a window share, the server states a tab,
+/// the other person hears its sound, and a stop in Junto stops it in the extension.
+#[gpui::test]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+fn a_person_shares_a_chrome_tab_from_the_dialog_and_the_server_states_a_tab(
+    cx: &mut TestAppContext,
+) {
+    use junto_client_core::browser::messages::{Refusal, ToExtension};
+    use junto_client_core::protocol::call::{ShareKind as ReportedKind, ShareShows};
+    use junto_media::share::tab::stand_in::{Answer, Played};
+    const TAB_TONE_HZ: f32 = 660.0;
+    let world = World::new();
+    let server = world.server_with_media("Acme Studio");
+    let admin = world.owner(&server);
+    let caller = admin.caller(&world);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    voice_channel(&world, &admin, &mut window, ROOM);
+    let workspace_id = window.view().workspace().unwrap().id;
+    let voice = room(&mut window);
+    let target = CallTarget {
+        server_id: admin.handle.id(),
+        place: CallPlace::Channel {
+            workspace_id,
+            channel_id: voice.id,
+        },
+    };
+    enter(&world, &caller, target);
+    window.click_channel(ROOM);
+    window.click("join-call");
+    window.until("the call is connected", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Connected)
+    });
+    turn_processing_off(&mut window);
+    let own_id = window.own_account();
+    let reported = |account_id| -> Vec<(u8, Option<ReportedKind>, Option<ShareShows>)> {
+        caller
+            .handle
+            .live()
+            .view()
+            .model
+            .and_then(|model| {
+                model.call_at(&target.place).and_then(|call| {
+                    call.participant(account_id).map(|participant| {
+                        participant
+                            .shares()
+                            .iter()
+                            .map(|share| (share.slot, share.kind, share.shows))
+                            .collect()
+                    })
+                })
+            })
+            .unwrap_or_default()
+    };
+    let root = window.state.read_with(&window.cx, |state, _| {
+        state.client().data_dir().root().to_path_buf()
+    });
+    let extension = Played::start(
+        root,
+        vec![
+            Answer::Refuse(Refusal::NotATab),
+            Answer::Offer {
+                tone: Some(TAB_TONE_HZ),
+            },
+        ],
+    );
+    let browser = |window: &mut Window| {
+        window
+            .in_shell(|shell, _, _| shell.share_picker_browser())
+            .unwrap()
+    };
+
+    window.click("call-share");
+    window.until("the sources are listed", |window| {
+        window.shows("share-sources")
+    });
+    window.click("share-tab-browser");
+    window.until("Chrome is ready", |window| {
+        browser(window).link == junto_client_core::browser::link::LinkState::Ready
+    });
+    window.click("start-share");
+    window.until("the dialog states the window", |window| {
+        browser(window).error.is_some()
+    });
+    assert_eq!(
+        browser(&mut window).error.as_deref(),
+        Some(junto_client::text::NOT_A_TAB)
+    );
+    assert!(window.shows("share-picker"));
+    assert!(!window.shows("share-notice"));
+
+    window.click("start-share");
+    window.until("the share of the tab runs", |window| {
+        own_share(window) == OwnShare::Running
+    });
+    assert!(!window.shows("share-picker"));
+    assert!(window.capture.started().is_empty());
+    assert!(window.view().call.is_some_and(|call| {
+        call.own_shares
+            .iter()
+            .map(|share| (share.slot, share.kind))
+            .eq([(0, Some(ShareKind::Tab))])
+    }));
+    window.until(
+        "the administrator receives the share as a window track",
+        |_| {
+            caller.calls.view().call.is_some_and(|call| {
+                call.shares
+                    .iter()
+                    .map(|share| (share.account_id, share.slot, share.kind))
+                    .eq([(own_id, 0, Some(ShareKind::Window))])
+            })
+        },
+    );
+    window.until("the server states a tab", |_| {
+        reported(own_id) == [(0, Some(ReportedKind::Window), Some(ShareShows::Tab))]
+    });
+    window.until("the administrator hears the tab", |_| {
+        heard(&caller.sound, TAB_TONE_HZ) > SHARE_HEARD_DBFS
+    });
+
+    window.click("call-share");
+    stop_the_one_share(&mut window);
+    window.until("no own share is left", |window| {
+        own_share(window) == OwnShare::Off
+    });
+    let received = extension
+        .finish()
+        .unwrap_or_else(|error| panic!("the extension: {error}"));
+    assert!(
+        matches!(
+            received.as_slice(),
+            [
+                ToExtension::Choose { frame_rate: 30, .. },
+                ToExtension::Choose { frame_rate: 30, .. },
+                ToExtension::Stop { share },
+            ] if share == "share-1"
+        ),
+        "{received:?}"
+    );
+}
+
 /// One of two shares of the person ends by itself, as when the shared screen is gone: the
 /// window tells it, and the close of that notice leaves the other share running, with its
 /// capture, its tracks, its picture and sound at the other person, and its record at the

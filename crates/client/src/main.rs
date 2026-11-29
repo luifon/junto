@@ -467,6 +467,24 @@ fn main() -> ExitCode {
     {
         tracing::warn!(%error, "the app link was not registered");
     }
+    // The client of the normal profile names the host of the browser extension to Chrome of
+    // the user; a test configuration and a check of the start write nothing (ADR 0738).
+    if !junto_client_core::releases::TEST_CONFIGURATION && !arguments.check_startup {
+        let data_dir = client.data_dir().root().to_path_buf();
+        let named = std::thread::Builder::new()
+            .name("browser-host".into())
+            .spawn(move || {
+                match junto_client_core::browser::install::install_for_this_user(&data_dir) {
+                    Ok(installed) => tracing::info!(?installed, "the host of the browser extension"),
+                    Err(error) => {
+                        tracing::warn!(%error, "the host of the browser extension was not named to Chrome");
+                    }
+                }
+            });
+        if let Err(error) = named {
+            tracing::warn!(%error, "the host of the browser extension was not named to Chrome");
+        }
+    }
     // The client made the data directory. The log of the directory is written by one
     // instance only: the one that holds `logs/lock` (ADR 0757).
     junto_client::panics::record_into(client.data_dir().root());

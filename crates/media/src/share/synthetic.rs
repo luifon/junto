@@ -97,6 +97,7 @@ impl State {
             PictureSource::Portal(kind) => {
                 self.sources.portal.contains(&kind).then_some((1280, 720))
             }
+            PictureSource::Tab => None,
             PictureSource::Display(id) => self
                 .sources
                 .displays
@@ -301,7 +302,7 @@ impl SyntheticCapture {
                     (listed.width, listed.height) = (width, height);
                 }
             }
-            PictureSource::Portal(_) => {}
+            PictureSource::Portal(_) | PictureSource::Tab => {}
         }
     }
 
@@ -476,7 +477,9 @@ impl ScreenCapture for SyntheticCapture {
             let id = match source {
                 PictureSource::Display(id) | PictureSource::Window(id) => id,
                 PictureSource::Application(process_id) => process_id as u32,
-                PictureSource::Portal(_) => return Err(CaptureError::Unsupported),
+                PictureSource::Portal(_) | PictureSource::Tab => {
+                    return Err(CaptureError::Unsupported);
+                }
             };
             let (width, height) = state.size_of(source).ok_or(CaptureError::SourceGone)?;
             let (left, right) = state.colours;
@@ -516,7 +519,7 @@ impl ScreenCapture for SyntheticCapture {
                 .ok_or(CaptureError::SourceGone)?;
             let shows_the_client = state.sources.shows_the_client(request.picture);
             let tones = match &request.sound {
-                SoundChoice::None => None,
+                SoundChoice::None | SoundChoice::Tab => None,
                 SoundChoice::System => Some(state.system_tones),
                 // The sound of the client is never captured, as on the systems (ADR 0502).
                 SoundChoice::Application(application)

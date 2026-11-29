@@ -521,6 +521,11 @@ pub struct AppState {
     for_person: u64,
     client: Client,
     calls: Calls,
+    /// The link to the browser extension, absent when its port did not open (ADR 0738).
+    browser: Option<junto_client_core::browser::link::BrowserLink>,
+    /// The data folder of Chrome of the user, in which the dialog of a share looks for the
+    /// extension.
+    chrome_data: Option<std::path::PathBuf>,
     /// Why the sound settings are not in their file.
     voice_failed: Option<String>,
     /// The release notes of the versions (ADR 0727), and those that the window shows once
@@ -537,6 +542,10 @@ pub struct AppState {
     /// The media snapshot that the view is derived from in place of the calls.
     #[cfg(feature = "test-support")]
     media_fixture: Option<MediaSnapshot>,
+    /// The state of the browser extension and whether it is installed, which the screen
+    /// tool draws in place of the link.
+    #[cfg(feature = "test-support")]
+    browser_fixture: Option<(junto_client_core::browser::link::LinkState, bool)>,
     timing: Timing,
     settings: InterfaceSettings,
     drafts: drafts::Drafts,
@@ -766,7 +775,7 @@ pub struct AppState {
     panic_notice: Option<PanicNotice>,
     _changes: Task<()>,
     _retry: Task<()>,
-    _media: [Task<()>; 4],
+    _media: [Task<()>; 5],
     _panics: Task<()>,
 }
 
@@ -874,6 +883,21 @@ impl AppState {
         };
         let ringer = junto_media::audio::ring::RingPlayer::new(media.host.clone());
         let sounds = junto_media::audio::sounds::SoundPlayer::new(media.host.clone());
+        // The share of a Chrome tab goes through the browser extension; every other share
+        // through the capture of the system (ADR 0737).
+        let browser = junto_client_core::browser::link::BrowserLink::start(
+            client.data_dir(),
+            client.runtime().handle(),
+        )
+        .inspect_err(
+            |error| tracing::warn!(%error, "the link of the browser extension was not opened"),
+        )
+        .ok();
+        let mut media = media;
+        media.capture = std::sync::Arc::new(junto_media::share::tab::WithTabs::new(
+            media.capture,
+            browser.clone(),
+        ));
         let calls = Calls::new(client.clone(), media);
         if voice_failed.is_some() {
             // The settings of the person were not read, and the defaults send an open
@@ -902,6 +926,17 @@ impl AppState {
                         calls_watch.mark_changed();
                         cx.background_executor().timer(PAUSE_AFTER_A_PANIC).await;
                     }
+                }
+            }
+        });
+        let mut browser_states = browser.as_ref().map(|link| link.state());
+        let follow_browser = cx.spawn(async move |this, cx| {
+            let Some(states) = browser_states.as_mut() else {
+                return;
+            };
+            while states.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
                 }
             }
         });
@@ -1094,6 +1129,11 @@ impl AppState {
             for_person: 0,
             client,
             calls,
+            browser,
+            chrome_data: junto_client_core::browser::install::chrome_data(
+                junto_client_core::paths::System::current(),
+                |name| std::env::var_os(name),
+            ),
             voice_failed,
             release_notes: Default::default(),
             release_notes_due: Vec::new(),
@@ -1105,6 +1145,8 @@ impl AppState {
             recording: recording::RecordingTold::default(),
             #[cfg(feature = "test-support")]
             media_fixture: None,
+            #[cfg(feature = "test-support")]
+            browser_fixture: None,
             timing,
             settings,
             drafts,
@@ -1217,7 +1259,13 @@ impl AppState {
             panic_notice: None,
             _changes: follow,
             _retry: retry,
-            _media: [follow_calls, follow_levels, clock, follow_checks],
+            _media: [
+                follow_calls,
+                follow_levels,
+                clock,
+                follow_checks,
+                follow_browser,
+            ],
             _panics: panics,
         };
         if state.voice_failed.is_some() {
@@ -1404,6 +1452,53 @@ impl AppState {
             dialog_parent,
         };
         self.calls.start_share_in(seat, request);
+    }
+
+    /// What the client knows of the browser extension; no host without a link.
+    pub fn browser_state(&self) -> junto_client_core::browser::link::LinkState {
+        #[cfg(feature = "test-support")]
+        if let Some((link, _)) = self.browser_fixture {
+            return link;
+        }
+        self.browser.as_ref().map_or(
+            junto_client_core::browser::link::LinkState::NoHost,
+            junto_client_core::browser::link::BrowserLink::current,
+        )
+    }
+
+    /// Whether a profile of Chrome holds the folder of the extension.
+    pub fn browser_extension_installed(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some((_, installed)) = self.browser_fixture {
+            return installed;
+        }
+        self.chrome_data
+            .as_deref()
+            .is_some_and(junto_client_core::browser::install::extension_installed)
+    }
+
+    /// The link to the browser extension, for a test that plays the extension.
+    pub fn browser_link(&self) -> Option<&junto_client_core::browser::link::BrowserLink> {
+        self.browser.as_ref()
+    }
+
+    /// Draws this state of the browser extension in place of the link. The screen tool uses
+    /// it.
+    #[cfg(feature = "test-support")]
+    pub fn show_browser_fixture(
+        &mut self,
+        link: junto_client_core::browser::link::LinkState,
+        installed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_fixture = Some((link, installed));
+        self.changed(cx);
+    }
+
+    /// Looks for the extension in another data folder of Chrome: a test and the screen tool
+    /// leave the folder of the person alone.
+    pub fn set_chrome_data(&mut self, chrome_data: Option<std::path::PathBuf>) {
+        self.chrome_data = chrome_data;
     }
 
     /// Ends the share of this device in `slot`, or every share without a slot, and puts

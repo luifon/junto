@@ -657,6 +657,50 @@ async fn a_share_of_an_application_is_kept_and_stated_as_a_window_for_readers_of
     }
 }
 
+/// A share of one tab of a browser is kept as a tab and stated as a window in `kind`
+/// (ADR 0737).
+#[tokio::test]
+async fn a_share_of_a_tab_is_kept_and_stated_as_a_window_for_earlier_readers() {
+    let scene = Scene::start().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    let seat = server.enter_call(ann, voice).await;
+    server
+        .put(
+            ann,
+            "/api/v1/call/screen-share",
+            &json!({ "audio": "application", "slot": 2, "kind": "window", "shows": "tab" }),
+        )
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert!(server.fake().publish_named(
+        &seat.room,
+        &seat.identity,
+        TrackKind::Video,
+        TrackSource::ScreenShare,
+        &share_track(2, "window"),
+    ));
+    server.check().await;
+    let shown = participant(server, ben, voice, ann.account_id).await;
+    let [share] = shown.screen_shares.as_slice() else {
+        panic!("one share: {:?}", shown.screen_shares);
+    };
+    assert_eq!(
+        (share.slot, share.kind, share.shows, share.audio),
+        (
+            2,
+            Some(ShareKind::Window),
+            Some(ShareShows::Tab),
+            ShareAudio::Application
+        )
+    );
+    let stored: Option<String> = sqlx::query_scalar("select kind from call_shares")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("tab"));
+}
+
 /// Each answer that gives a place states the number of shares of one person, and a client
 /// that shows several shares has its number in the attribute of its token (ADR 0510).
 #[tokio::test]

@@ -260,6 +260,32 @@ pub trait SetupSystem {
     fn unregister_startup(&self, program: &Path) -> std::io::Result<()>;
     fn register_scheme(&self, program: &Path) -> std::io::Result<()>;
     fn unregister_scheme(&self, program: &Path) -> std::io::Result<()>;
+    /// Removes the registry value that names `manifest`, the manifest of the host of the
+    /// browser extension (ADR 0738). A value that names another file is kept.
+    fn unregister_browser_host(&self, manifest: &Path) -> std::io::Result<()>;
+}
+
+/// Whether the manifest of the host of the browser extension at `manifest` names a host in
+/// `folder`.
+fn names_a_host_in(manifest: &Path, folder: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Some(host) = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .and_then(|path| path.as_str())
+                .map(PathBuf::from)
+        })
+    else {
+        return false;
+    };
+    host.parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(folder.canonicalize().ok())
+        .is_some_and(|(parent, folder)| parent == folder)
 }
 
 /// What an installation did.
@@ -408,8 +434,9 @@ pub fn validate_removal(places: &Places) -> std::io::Result<()> {
 /// the directory of its updates, and with `remove_data` the data directory. The Start menu
 /// entry and the entry of the list of installed programs are removed when the entry names
 /// this folder: a copy that a person extracted elsewhere does not remove those of an
-/// installation of the setup program. Each part is tried; the first failure is returned
-/// after the others.
+/// installation of the setup program. The manifest of the host of the browser extension and
+/// its registry value are removed when the manifest names the host of this folder. Each part
+/// is tried; the first failure is returned after the others.
 pub fn uninstall(
     places: &Places,
     remove_data: bool,
@@ -435,6 +462,11 @@ pub fn uninstall(
         system.unregister_startup(&places.program()),
         system.unregister_scheme(&places.program()),
     ];
+    let manifest = places.data.join(crate::browser::install::MANIFEST_FILE);
+    if names_a_host_in(&manifest, &places.folder()) {
+        results.push(system.unregister_browser_host(&manifest));
+        results.push(absent(fs::remove_file(&manifest)));
+    }
     match owned {
         Ok(true) => {
             results.push(absent(fs::remove_file(places.shortcut())));
@@ -479,6 +511,9 @@ mod tests {
             Ok(())
         }
         fn unregister_startup(&self, _: &Path) -> std::io::Result<()> {
+            panic!("unexpected registration")
+        }
+        fn unregister_browser_host(&self, _: &Path) -> std::io::Result<()> {
             panic!("unexpected registration")
         }
     }

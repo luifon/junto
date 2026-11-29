@@ -559,6 +559,39 @@ pub const SHARE_TABS: &str = "What kind of thing to share";
 pub const SHARE_TAB_SCREEN: &str = "Screen";
 pub const SHARE_TAB_WINDOW: &str = "Window";
 pub const SHARE_TAB_APPLICATION: &str = "Application";
+pub const SHARE_TAB_BROWSER: &str = "Browser tab";
+/// The Browser tab of the dialog of a share: the state of the Junto extension of Chrome
+/// (ADR 0738).
+pub const BROWSER_READY_TITLE: &str = "Chrome is ready";
+pub const BROWSER_READY_HELP: &str = "When you press Share, Chrome shows its open tabs. \
+     Choose one there. The people in the call see that tab, also while you use other tabs.";
+pub const BROWSER_NOT_INSTALLED_TITLE: &str = "Add the Junto extension to Chrome";
+pub const BROWSER_NOT_INSTALLED_HELP: &str = "With the extension, Junto shares one Chrome \
+     tab with the sound of that tab only. After you add it, restart Chrome.";
+pub const GET_THE_EXTENSION: &str = "Get the extension";
+pub const BROWSER_NOT_CONNECTED_TITLE: &str = "The Junto extension is not connected";
+pub const BROWSER_NOT_CONNECTED_HELP: &str = "Open Chrome. If Chrome is open, restart it, so \
+     that the extension connects to Junto.";
+pub const BROWSER_CONNECTING: &str = "Connecting to Chrome…";
+pub const BROWSER_OTHER_VERSION_TITLE: &str = "The Junto extension needs an update";
+/// The extension and the client speak other versions of their messages.
+pub fn browser_other_version(theirs: u32, ours: u32) -> String {
+    let newer = if theirs < ours {
+        "the extension"
+    } else {
+        "Junto"
+    };
+    format!(
+        "The extension speaks version {theirs} of its messages and Junto speaks version \
+         {ours}. Update {newer}."
+    )
+}
+pub const BROWSER_CHOOSING_TITLE: &str = "Choose a tab in Chrome";
+pub const BROWSER_CHOOSING_HELP: &str = "Chrome shows its open tabs in its own window. Choose \
+     one there, and whether its sound is shared.";
+pub const BROWSER_TAB_NOT_CHOSEN: &str = "No tab was chosen in Chrome.";
+pub const BROWSER_SOUND_HELP: &str = "Chrome asks whether the sound of the tab is shared. \
+     Only the sound of that tab is shared.";
 pub const NO_WINDOWS: &str = "No window is open on a screen.";
 pub const NO_APPLICATION_WINDOWS: &str = "No application has a window on a screen.";
 /// The line under a window or the application of Junto itself in the dialog of a share: its
@@ -660,6 +693,10 @@ pub fn sound_includes_junto(application: &str) -> String {
 }
 
 /// Why a share did not start, or ended by itself.
+/// A window or a screen chosen in the picker of Chrome from the Browser tab (ADR 0738).
+pub const NOT_A_TAB: &str =
+    "Only a tab can be shared from the Browser tab. Share a window from the Window tab.";
+
 pub fn capture_error(error: &CaptureError) -> String {
     match error {
         CaptureError::Cancelled => "Screen sharing was cancelled.".to_owned(),
@@ -686,6 +723,8 @@ pub fn capture_error(error: &CaptureError) -> String {
             format!("The system reported: {}", sentence(reason))
         }
         CaptureError::StopFailed(_) => "Junto stopped sending a screen share, but could not confirm that its capture stopped. If you are still in the call, you can leave it. Restart Junto before sharing again.".to_owned(),
+        CaptureError::NotATab => NOT_A_TAB.to_owned(),
+        CaptureError::BrowserUnavailable => "The Junto extension of Chrome is not connected.".to_owned(),
     }
 }
 
@@ -716,6 +755,7 @@ pub const WATCH: &str = "Watch";
 pub const ENTIRE_SCREEN: &str = "Entire screen";
 pub const ONE_WINDOW: &str = "Window";
 pub const ONE_APPLICATION: &str = "Application";
+pub const ONE_TAB: &str = "Browser tab";
 pub const PICTURE_ARRIVES: &str = "Waiting for the picture…";
 pub const SHARE_SOUND_HELD: &str = "Its sound is not sent while your microphone is blocked";
 pub const SHARE_SOUND_OFF_FOR_YOU: &str = "You set its volume to 0 %";
@@ -755,6 +795,7 @@ fn share_what(kind: Option<ShareKind>, number: Option<usize>) -> String {
         Some(ShareKind::Screen) => "screen",
         Some(ShareKind::Window) => "window",
         Some(ShareKind::Application) => "application",
+        Some(ShareKind::Tab) => "browser tab",
         None => "share",
     };
     match number {
@@ -778,6 +819,7 @@ pub fn share_kind(kind: Option<ShareKind>) -> &'static str {
         Some(ShareKind::Screen) => ENTIRE_SCREEN,
         Some(ShareKind::Window) => ONE_WINDOW,
         Some(ShareKind::Application) => ONE_APPLICATION,
+        Some(ShareKind::Tab) => ONE_TAB,
         None => "",
     }
 }

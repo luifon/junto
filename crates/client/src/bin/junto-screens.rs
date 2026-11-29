@@ -1759,6 +1759,86 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
         }),
         Shell::share_picker_is_listed,
     )?;
+    // The Browser tab of the dialog: the state of the extension of Chrome (ADR 0738).
+    let browser = |name: &'static str,
+                   link: junto_client_core::browser::link::LinkState,
+                   installed: bool,
+                   waiting: bool,
+                   error: Option<&'static str>|
+     -> (Screen, Prepare) {
+        (
+            Screen::call(name, in_call(Phase::Connected)),
+            Box::new(move |shell, window, cx| {
+                select_channel(shell, "Daily", cx);
+                shell.state().clone().update(cx, |state, cx| {
+                    state.show_browser_fixture(link, installed, cx)
+                });
+                shell.open(Open::SharePicker, window, cx);
+                cx.spawn(async move |shell, cx| {
+                    loop {
+                        let listed = shell.update(cx, |shell, cx| {
+                            let listed = shell.share_picker_is_listed();
+                            if listed {
+                                shell.pick_share_tab(ShareTab::Browser, cx);
+                                shell.show_browser_tab_fixture(waiting, error.map(Into::into), cx);
+                            }
+                            listed
+                        });
+                        if !matches!(listed, Ok(false)) {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(5))
+                            .await;
+                    }
+                })
+                .detach();
+            }),
+        )
+    };
+    {
+        use junto_client_core::browser::link::LinkState;
+        for (name, link, installed, waiting, error) in [
+            (
+                "share-dialog-browser-not-installed",
+                LinkState::NoHost,
+                false,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-not-connected",
+                LinkState::NoHost,
+                true,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-ready",
+                LinkState::Ready,
+                true,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-choosing",
+                LinkState::Ready,
+                true,
+                true,
+                None,
+            ),
+            (
+                "share-dialog-browser-not-a-tab",
+                LinkState::Ready,
+                true,
+                false,
+                Some(junto_client::text::NOT_A_TAB),
+            ),
+        ] {
+            let (screen, prepare) = browser(name, link, installed, waiting, error);
+            studio.draw_after(screen, prepare, Shell::share_picker_is_listed)?;
+        }
+    }
     let refused = capture();
     refused.set_access(ScreenAccess::NotAllowed);
     studio.draw(
