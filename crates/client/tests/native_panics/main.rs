@@ -141,6 +141,24 @@ async fn stages(
             state.panic_notice().map(|notice| notice.count)
         })
     };
+    // On macOS a window that the window of another application covers gets no frames, and
+    // the test starts without activation, as a start from a terminal does. It brings its
+    // window to the front first.
+    #[cfg(target_os = "macos")]
+    {
+        cx.update(|cx| junto_client::notify::bring_to_front(None, cx));
+        until(
+            "the window of the test is the active window: another application keeps the \
+             activation and can cover the window, which then gets no frames",
+            cx,
+            |cx| {
+                window
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .unwrap_or(false)
+            },
+        )
+        .await?;
+    }
     wait_for_a_frame(window, cx).await?;
 
     println!("native_panics: a task on the thread of the windows panics");
