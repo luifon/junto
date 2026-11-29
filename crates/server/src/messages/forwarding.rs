@@ -1,6 +1,8 @@
 use junto_protocol::{
+    error::ErrorCode,
     ids::MessageId,
     message::{Block, Document, Inline, Message},
+    origin::Origin,
 };
 use sqlx::PgConnection;
 
@@ -65,77 +67,89 @@ pub async fn prepare(
     access: &Access,
     document: &Document,
 ) -> ApiResult<(Document, Option<Message>)> {
-    let origin = document.blocks.iter().find_map(|block| match block {
-        Block::Forward {
-            server, message_id, ..
-        } => Some((server.clone(), *message_id)),
-        _ => None,
-    });
-    let Some((server, id)) = origin else {
+    let Some((server, id)) = origin(document).map(|(server, id)| (server.clone(), id)) else {
         return Ok((document.clone(), None));
     };
-    let source = if app.config.public_origins.contains(&server) {
-        let (_, message) = super::get(
-            connection,
-            access,
-            id,
-            Purpose::Live(app.streams.live_since(
-                access.account_id,
-                access.device_id,
-                access.session_id,
-            )),
-        )
-        .await?;
-        if message.deleted || message.document.is_none() {
-            return Err(ApiError::not_found());
-        }
-        Some(message)
-    } else {
-        None
-    };
-    let mut copied = if let Some(source) = &source {
-        let mut blocks = vec![Block::Forward {
-            server,
-            message_id: id,
-            verified: true,
-        }];
-        // The comment of a forward that is forwarded again stays above its content: it is
-        // part of that message (ADR 0408). Its references are frozen with the rest.
-        blocks.extend(
-            source
-                .comment
-                .iter()
-                .chain(source.document.iter())
-                .flat_map(Document::content_blocks)
-                .cloned(),
-        );
-        if source.files_removed_by_retention && blocks.len() <= 100 {
-            blocks.push(Block::Paragraph { content: vec![Inline::Text { text: "Files of this message were removed after the retention time of this workspace.".into(), marks: vec![] }] });
-        }
-        Document { blocks }
-    } else {
-        document.clone()
-    };
-    if source.is_none() {
-        for block in &mut copied.blocks {
-            if let Block::Forward { verified, .. } = block {
-                *verified = false;
-            }
-        }
+    if !app.config.public_origins.contains(&server) {
+        return Err(other_server());
     }
+    let (_, source) = super::get(
+        connection,
+        access,
+        id,
+        Purpose::Live(app.streams.live_since(
+            access.account_id,
+            access.device_id,
+            access.session_id,
+        )),
+    )
+    .await?;
+    if source.deleted || source.document.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let mut blocks = vec![Block::Forward {
+        server,
+        message_id: id,
+        verified: true,
+    }];
+    // The comment of a forward that is forwarded again stays above its content: it is
+    // part of that message (ADR 0408). Its references are frozen with the rest.
+    blocks.extend(
+        source
+            .comment
+            .iter()
+            .chain(source.document.iter())
+            .flat_map(Document::content_blocks)
+            .cloned(),
+    );
+    if source.files_removed_by_retention && blocks.len() <= 100 {
+        blocks.push(Block::Paragraph {
+            content: vec![Inline::Text {
+                text:
+                    "Files of this message were removed after the retention time of this workspace."
+                        .into(),
+                marks: vec![],
+            }],
+        });
+    }
+    let copied = Document { blocks };
     Ok((
-        frozen(connection, access, copied, source.as_ref()).await?,
-        source,
+        frozen(connection, access, copied, Some(&source)).await?,
+        Some(source),
     ))
 }
 
+fn other_server() -> ApiError {
+    ApiError::new(
+        ErrorCode::ForwardFromOtherServer,
+        "a message is forwarded only to a place on its own server",
+    )
+}
+
+fn origin(document: &Document) -> Option<(&Origin, MessageId)> {
+    document.blocks.iter().find_map(|block| match block {
+        Block::Forward {
+            server, message_id, ..
+        } => Some((server, *message_id)),
+        _ => None,
+    })
+}
+
+/// The document of an edit. An edit keeps the forward origin of another server that the
+/// stored message holds, and cannot add one (ADR 0408).
 pub async fn edited(
     connection: &mut PgConnection,
+    app: &AppState,
     access: &Access,
+    stored: Option<&Document>,
     document: &Document,
 ) -> ApiResult<Document> {
-    if document.forward_origins() == 0 {
+    let Some((server, id)) = origin(document) else {
         return Ok(document.clone());
+    };
+    if !app.config.public_origins.contains(server) && stored.and_then(origin) != Some((server, id))
+    {
+        return Err(other_server());
     }
     let mut document = document.clone();
     for block in &mut document.blocks {

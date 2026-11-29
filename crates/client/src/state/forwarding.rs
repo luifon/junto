@@ -49,156 +49,160 @@ pub(crate) enum Preview {
 }
 
 impl AppState {
-    pub(crate) fn forward_destinations(&self) -> Vec<Destination> {
+    /// The places of the server of the message that a forward can go to: a message is
+    /// forwarded only on its own server (ADR 0408).
+    pub(crate) fn forward_destinations(&self, owner: Owner) -> Vec<Destination> {
         let mut rows = Vec::new();
-        for server in self.client.servers() {
-            let Some(owner) = server.owner() else {
-                continue;
-            };
-            let Some(model) = server
-                .live()
-                .view()
-                .model
-                .filter(|model| model.account.id == owner.account_id)
-            else {
-                continue;
-            };
-            let server_id = server.id();
-            let name = server.entry().name;
-            for workspace in &model.workspaces {
-                for channel in &workspace.channels {
-                    let channel = &channel.channel;
-                    if model.holds_in(channel.id, WorkspacePermission::SendMessages) {
-                        rows.push(Destination {
-                            server_id,
-                            owner,
-                            workspace_id: Some(workspace.workspace.id),
-                            place: PlaceId::Channel(channel.id),
-                            label: format!(
-                                "{name} · {} · #{}",
-                                workspace.workspace.name, channel.name
-                            ),
-                        });
-                    }
-                }
-            }
-            for conversation in &model.conversations {
-                let other = if conversation.low_account_id == model.account.id {
-                    conversation.high_account_id
-                } else {
-                    conversation.low_account_id
-                };
-                if self.known.people.departures(server_id).contains_key(&other) {
-                    continue;
-                }
-                let other = self
-                    .known
-                    .people
-                    .name(server_id, other)
-                    .unwrap_or_else(|| text::UNKNOWN_PERSON.to_owned());
-                rows.push(Destination {
-                    server_id,
-                    owner,
-                    workspace_id: None,
-                    place: PlaceId::Direct(conversation.id),
-                    label: format!("{name} · {other}"),
-                });
-            }
-            for group in &model.group_conversations {
-                rows.push(Destination {
-                    server_id,
-                    owner,
-                    workspace_id: None,
-                    place: PlaceId::Direct(group.id),
-                    label: format!(
-                        "{name} · {}",
-                        super::view::group_title(server_id, group, None, &model, &self.known)
-                    ),
-                });
-            }
-            // The open threads, the unread threads, the followed threads of the shown
-            // channel and of its workspace (ADR 0740).
-            let followed = self
-                .known
-                .followed
-                .list
-                .held()
-                .filter(|((held, _), _)| *held == server_id)
-                .map(|(_, threads)| threads)
-                .unwrap_or_default();
-            // The followed threads of the workspaces of the server of the dialog, of every
-            // channel, as far as their pages were read (ADR 0740).
-            let of_workspaces: Vec<MessageId> = self
-                .known
-                .followed
-                .forward
-                .values()
-                .filter_map(|list| list.held())
-                .filter(|((held, _), _)| *held == server_id)
-                .flat_map(|(_, threads)| threads.iter().map(|thread| thread.root_id))
-                .collect();
-            let roots = model
-                .timelines
-                .iter()
-                .filter_map(|timeline| match timeline.place {
-                    PlaceId::Thread { root_id, .. } => Some(root_id),
-                    _ => None,
-                })
-                .chain(model.threads.iter().map(|thread| thread.root_id))
-                .chain(followed.iter().map(|thread| thread.root_id))
-                .chain(of_workspaces.iter().copied());
-            for root_id in roots {
-                let root: Option<&Message> = model
-                    .timelines
-                    .iter()
-                    .flat_map(|timeline| timeline.messages.iter().chain(timeline.root.iter()))
-                    .find(|message| message.id == root_id)
-                    .map(|message| &**message)
-                    .or_else(|| match model.named(root_id) {
-                        Some(Named::Read(message)) => Some(&**message),
-                        _ => None,
-                    })
-                    .or_else(|| self.known.followed.roots.get(server_id, root_id));
-                let Some(root) = root else {
-                    continue;
-                };
-                if let MessagePlace::Channel {
-                    workspace_id,
-                    channel_id,
-                } = root.place
-                    && model.holds_in(channel_id, WorkspacePermission::SendMessagesInThreads)
-                {
-                    let place = PlaceId::Thread {
-                        channel_id,
-                        root_id,
-                    };
-                    if rows
-                        .iter()
-                        .any(|row| row.server_id == server_id && row.place == place)
-                    {
-                        continue;
-                    }
-                    let channel = model
-                        .channel(channel_id)
-                        .map(|channel| channel.channel.name.as_str())
-                        .unwrap_or(text::MESSAGES);
-                    let title = root
-                        .document
-                        .as_ref()
-                        .map(|document| super::feed::plain_text(document, &Names::default(), 72))
-                        .unwrap_or_else(|| text::FORWARDED_MESSAGE.to_owned());
+        let server_id = owner.entry.server_id;
+        let Some(model) = self
+            .drawn_model(server_id)
+            .filter(|model| model.account.id == owner.account_id)
+        else {
+            return rows;
+        };
+        for workspace in &model.workspaces {
+            for channel in &workspace.channels {
+                let channel = &channel.channel;
+                if model.holds_in(channel.id, WorkspacePermission::SendMessages) {
                     rows.push(Destination {
                         server_id,
                         owner,
-                        workspace_id: Some(workspace_id),
-                        place,
-                        label: format!("{name} · #{channel} · {title}"),
+                        workspace_id: Some(workspace.workspace.id),
+                        place: PlaceId::Channel(channel.id),
+                        label: format!("{} · #{}", workspace.workspace.name, channel.name),
                     });
                 }
             }
         }
+        for conversation in &model.conversations {
+            let other = if conversation.low_account_id == model.account.id {
+                conversation.high_account_id
+            } else {
+                conversation.low_account_id
+            };
+            if self.known.people.departures(server_id).contains_key(&other) {
+                continue;
+            }
+            let other = self
+                .known
+                .people
+                .name(server_id, other)
+                .unwrap_or_else(|| text::UNKNOWN_PERSON.to_owned());
+            rows.push(Destination {
+                server_id,
+                owner,
+                workspace_id: None,
+                place: PlaceId::Direct(conversation.id),
+                label: other,
+            });
+        }
+        for group in &model.group_conversations {
+            rows.push(Destination {
+                server_id,
+                owner,
+                workspace_id: None,
+                place: PlaceId::Direct(group.id),
+                label: super::view::group_title(server_id, group, None, &model, &self.known),
+            });
+        }
+        // The open threads, the unread threads, the followed threads of the shown
+        // channel and of its workspace (ADR 0740).
+        let followed = self
+            .known
+            .followed
+            .list
+            .held()
+            .filter(|((held, _), _)| *held == server_id)
+            .map(|(_, threads)| threads)
+            .unwrap_or_default();
+        // The followed threads of the workspaces of the server of the dialog, of every
+        // channel, as far as their pages were read (ADR 0740).
+        let of_workspaces: Vec<MessageId> = self
+            .known
+            .followed
+            .forward
+            .values()
+            .filter_map(|list| list.held())
+            .filter(|((held, _), _)| *held == server_id)
+            .flat_map(|(_, threads)| threads.iter().map(|thread| thread.root_id))
+            .collect();
+        let roots = model
+            .timelines
+            .iter()
+            .filter_map(|timeline| match timeline.place {
+                PlaceId::Thread { root_id, .. } => Some(root_id),
+                _ => None,
+            })
+            .chain(model.threads.iter().map(|thread| thread.root_id))
+            .chain(followed.iter().map(|thread| thread.root_id))
+            .chain(of_workspaces.iter().copied());
+        for root_id in roots {
+            let root: Option<&Message> = model
+                .timelines
+                .iter()
+                .flat_map(|timeline| timeline.messages.iter().chain(timeline.root.iter()))
+                .find(|message| message.id == root_id)
+                .map(|message| &**message)
+                .or_else(|| match model.named(root_id) {
+                    Some(Named::Read(message)) => Some(&**message),
+                    _ => None,
+                })
+                .or_else(|| self.known.followed.roots.get(server_id, root_id));
+            let Some(root) = root else {
+                continue;
+            };
+            if let MessagePlace::Channel {
+                workspace_id,
+                channel_id,
+            } = root.place
+                && model.holds_in(channel_id, WorkspacePermission::SendMessagesInThreads)
+            {
+                let place = PlaceId::Thread {
+                    channel_id,
+                    root_id,
+                };
+                if rows
+                    .iter()
+                    .any(|row| row.server_id == server_id && row.place == place)
+                {
+                    continue;
+                }
+                let channel = model
+                    .channel(channel_id)
+                    .map(|channel| channel.channel.name.as_str())
+                    .unwrap_or(text::MESSAGES);
+                let title = root
+                    .document
+                    .as_ref()
+                    .map(|document| super::feed::plain_text(document, &Names::default(), 72))
+                    .unwrap_or_else(|| text::FORWARDED_MESSAGE.to_owned());
+                rows.push(Destination {
+                    server_id,
+                    owner,
+                    workspace_id: Some(workspace_id),
+                    place,
+                    label: format!("#{channel} · {title}"),
+                });
+            }
+        }
         rows.sort_by_key(|row| row.label.to_lowercase());
         rows
+    }
+
+    /// The state of a server from which the window draws, which the screen tool can give in
+    /// place of the state of the client core.
+    fn drawn_model(
+        &self,
+        server_id: ServerId,
+    ) -> Option<Arc<junto_client_core::model::ServerModel>> {
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.fixture {
+            return fixture
+                .iter()
+                .find(|server| server.id == server_id)
+                .and_then(|server| server.model.clone());
+        }
+        self.client.server(server_id)?.live().view().model
     }
 
     pub(crate) fn forward_preview(&self, origin: &Origin, id: MessageId) -> Preview {
@@ -305,6 +309,9 @@ impl AppState {
                     let (source, source_owner, message) = prepared?;
                     let (target, target_owner) =
                         target.ok_or_else(|| text::FORWARD_UNAVAILABLE.to_owned())?;
+                    if target.id() != source.id() {
+                        return Err(text::FORWARD_OTHER_SERVER.to_owned());
+                    }
                     if answer.is_canceled()
                         || this.owner(source.id()) != Some(source_owner)
                         || this.owner(target.id()) != Some(target_owner)
@@ -467,8 +474,12 @@ impl AppState {
         }
     }
 
+    /// The thread of the message of a pasted link, as the destination of a forward of a
+    /// message of `server_id`. A link of another server is refused: a message is forwarded
+    /// only on its own server (ADR 0408).
     pub(crate) fn resolve_forward_thread(
         &mut self,
+        server_id: ServerId,
         address: junto_client_core::address::ServerAddress,
         id: MessageId,
         cx: &mut Context<Self>,
@@ -476,12 +487,11 @@ impl AppState {
         let (answer, receive) = oneshot::channel();
         let server = self
             .client
-            .servers()
-            .into_iter()
-            .find(|server| server.entry().address == address);
+            .server(server_id)
+            .filter(|server| server.entry().address.origin() == address.origin());
         cx.spawn(async move |this, cx| {
             let Some(server) = server else {
-                let _ = answer.send(Err(text::FORWARD_UNAVAILABLE.to_owned()));
+                let _ = answer.send(Err(text::FORWARD_OTHER_SERVER.to_owned()));
                 return;
             };
             let Some(owner) = server.owner() else {
@@ -514,7 +524,7 @@ impl AppState {
                             channel_id,
                             root_id: message.thread_root.unwrap_or(message.id),
                         },
-                        label: format!("{} · {}", server.entry().name, text::REPLY_IN_THREAD),
+                        label: text::REPLY_IN_THREAD.to_owned(),
                     };
                     if !this.forward_destination_allowed(&destination) {
                         return Err(text::FORWARD_UNAVAILABLE.to_owned());

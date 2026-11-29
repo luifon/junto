@@ -77,6 +77,9 @@ pub enum ErrorCode {
     /// The route was retired: the server answers every request of it with this code, and the
     /// message names the change (ADR 0201).
     Retired,
+    /// The forward names a message of another server as its origin. A message is forwarded
+    /// only to a place on its own server (ADR 0408).
+    ForwardFromOtherServer,
     Timeout,
     Busy,
     Unavailable,
@@ -137,6 +140,7 @@ impl ErrorCode {
         Self::RangeNotSatisfiable,
         Self::MethodNotAllowed,
         Self::Retired,
+        Self::ForwardFromOtherServer,
         Self::Timeout,
         Self::Busy,
         Self::Unavailable,
@@ -147,7 +151,7 @@ impl ErrorCode {
     /// status of such an error from the response.
     pub const fn http_status(self) -> u16 {
         match self {
-            Self::InvalidRequest => 400,
+            Self::InvalidRequest | Self::ForwardFromOtherServer => 400,
             Self::Unauthenticated
             | Self::ChallengeInvalid
             | Self::ChallengeExpired

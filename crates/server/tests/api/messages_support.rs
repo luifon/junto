@@ -35,6 +35,27 @@ pub async fn send(server: &TestServer, author: &Member, channel: &Channel, words
         .await
         .ok(StatusCode::CREATED)
 }
+/// A forward whose origin is a message of another server, as a server stored it before it
+/// refused such a forward (ADR 0408): a message of `author` whose stored document is
+/// `document`, written into the database because the API takes no such forward.
+pub async fn stored_forward(
+    server: &TestServer,
+    author: &Member,
+    channel: &Channel,
+    document: Value,
+) -> Message {
+    let placeholder = send(server, author, channel, "placeholder").await;
+    sqlx::query("update messages set document=$1 where id=$2")
+        .bind(sqlx::types::Json(&document))
+        .bind(placeholder.id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    server
+        .get(author, &message(placeholder.id))
+        .await
+        .ok(StatusCode::OK)
+}
 pub async fn upload(server: &TestServer, author: &Member, place: Value, bytes: &[u8]) -> Upload {
     let mut body = place;
     body["name"] = json!("file.bin");

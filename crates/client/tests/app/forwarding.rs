@@ -128,62 +128,60 @@ fn forwarding_to_a_conversation_keeps_its_existing_draft(cx: &mut TestAppContext
     assert!(drawn(&mut window).contains("shared work"));
 }
 
-#[gpui::test]
-fn a_forward_between_servers_copies_body_for_a_reader_without_source_access(
-    cx: &mut TestAppContext,
+/// The channel `general` of a server, read from its database.
+fn general(
+    world: &World,
+    server: &crate::support::TestServer,
+) -> junto_client_core::protocol::ids::ChannelId {
+    use sqlx::ConnectOptions;
+    world.run(async {
+        let options: sqlx::postgres::PgConnectOptions = server.database_url().parse().unwrap();
+        let mut database = options.connect().await.unwrap();
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "select id from channels where name = 'general' and deleted_at is null",
+        )
+        .fetch_one(&mut database)
+        .await
+        .unwrap();
+        junto_client_core::protocol::ids::ChannelId::from_uuid(id)
+    })
+}
+
+/// Writes the stored document of a message, as a server stored a forward of another server
+/// before it refused one (ADR 0408).
+fn store_document(
+    world: &World,
+    server: &crate::support::TestServer,
+    id: junto_client_core::protocol::ids::MessageId,
+    document: &junto_client_core::protocol::message::Document,
 ) {
+    use sqlx::ConnectOptions;
+    world.run(async {
+        let options: sqlx::postgres::PgConnectOptions = server.database_url().parse().unwrap();
+        let mut database = options.connect().await.unwrap();
+        sqlx::query("update messages set document = $1 where id = $2")
+            .bind(sqlx::types::Json(document))
+            .bind(id.as_uuid())
+            .execute(&mut database)
+            .await
+            .unwrap();
+    });
+}
+
+#[gpui::test]
+fn the_forward_dialog_offers_only_the_places_of_the_server_of_the_message(cx: &mut TestAppContext) {
     let world = World::new();
     let source_server = world.server("Source Studio");
     let source_admin = world.owner(&source_server);
     let target_server = world.server("Delivery Studio");
     let target_admin = world.owner(&target_server);
+    let target_channel = general(&world, &target_server);
+    let elsewhere = target_admin.send(&world, target_channel, document("a thread elsewhere"));
     let (_directory, mut window) =
         member(cx, &world, &source_server.address(), &source_admin, "Luca");
     let source_id = window.view().selected.unwrap().id;
-    let mut source_body = document("a protected source for ");
-    if let junto_client_core::protocol::message::Block::Paragraph { content } =
-        &mut source_body.blocks[0]
-    {
-        content.push(junto_client_core::protocol::message::Inline::Account {
-            account_id: source_admin.handle.account().unwrap(),
-        });
-    }
-    let content = std::sync::Arc::new(vec![b'x'; 2 * 1024 * 1024 + 17]);
-    let source = world.run(async {
-        let attachment = source_admin
-            .handle
-            .transfers()
-            .upload(
-                PlaceId::Channel(window.selected_channel()),
-                junto_client_core::transfers::UploadSource::Bytes {
-                    name: "shared-plan.txt".to_owned(),
-                    bytes: content.clone(),
-                },
-            )
-            .finished()
-            .await
-            .unwrap();
-        source_admin
-            .handle
-            .api()
-            .send_message(
-                PlaceId::Channel(window.selected_channel()),
-                &junto_client_core::protocol::message::SendMessage {
-                    document: source_body,
-                    reply_to: None,
-                    attachments: vec![attachment],
-                    comment: None,
-                },
-            )
-            .await
-            .unwrap()
-    });
-    window.until("the protected source is visible", |window| {
-        window
-            .messages()
-            .iter()
-            .any(|row| row.message.id == source.id)
-    });
+    let source_channel = window.selected_channel();
+    let source = source_admin.send(&world, source_channel, document("stay on this server"));
     let invite = target_admin.invite(&world, 1);
     window.find_server(&target_server.address());
     window.join_with_code(invite.expose());
@@ -196,63 +194,152 @@ fn a_forward_between_servers_copies_body_for_a_reader_without_source_access(
             && window.shows_channel("general")
     });
     window.click_channel("general");
-    let channel = window.selected_channel();
+    window.until_message("a thread elsewhere");
+    let link = window
+        .state
+        .read_with(&window.cx, |state, _| {
+            state.message_link(target_id, elsewhere.id)
+        })
+        .unwrap();
     window.state.update(&mut window.cx, |state, cx| {
         state.select_server(source_id, cx)
     });
-    window.until("the source server lists its channels", |window| {
+    window.until("the source server shows the message", |window| {
         window
             .view()
             .selected
             .is_some_and(|server| server.id == source_id)
-            && window.shows_channel("general")
-    });
-    window.click_channel("general");
-    window.until("the protected source is visible", |window| {
-        window
-            .messages()
-            .iter()
-            .any(|row| row.message.id == source.id)
+            && window
+                .messages()
+                .iter()
+                .any(|row| row.message.id == source.id)
     });
     window.right_click_message(source.id);
     window.click("message-forward");
-    window.click_named(format!("forward-destination:{target_id}:channel:{channel}"));
-    window.click("forward-send");
-    window.until("the cross-server forward is shown", |window| {
+    window.until(
+        "the chooser lists the channel of the server of the message",
+        |window| {
+            window.shows_named(format!(
+                "forward-destination:{source_id}:channel:{source_channel}"
+            ))
+        },
+    );
+    assert!(!window.shows_named(format!(
+        "forward-destination:{target_id}:channel:{target_channel}"
+    )));
+    let shown = drawn(&mut window);
+    assert!(!shown.contains("Delivery Studio"), "{shown}");
+    window.type_into("forward-find", &link);
+    window.until("the pasted link of another server is refused", |window| {
+        window.shows("forward-error")
+    });
+    assert!(
+        drawn(&mut window)
+            .contains("A message can be forwarded only to a place on its own server.")
+    );
+    assert!(!window.shows_named(format!(
+        "forward-destination:{target_id}:thread:{}",
+        elsewhere.id
+    )));
+    let history = world
+        .run(
+            target_admin
+                .handle
+                .api()
+                .messages(PlaceId::Channel(target_channel), &PageQuery::default()),
+        )
+        .unwrap();
+    assert_eq!(history.messages.len(), 1);
+}
+
+#[gpui::test]
+fn a_stored_forward_from_another_server_keeps_its_copied_body_for_a_reader_without_source_access(
+    cx: &mut TestAppContext,
+) {
+    use junto_client_core::protocol::message::{Block, Document, Inline, SendMessage};
+    let world = World::new();
+    let source_server = world.server("Source Studio");
+    let source_admin = world.owner(&source_server);
+    let target_server = world.server("Delivery Studio");
+    let target_admin = world.owner(&target_server);
+    let channel = general(&world, &target_server);
+    let source_channel = general(&world, &source_server);
+    let source = source_admin.send(&world, source_channel, document("a protected source"));
+    let content = std::sync::Arc::new(vec![b'x'; 2 * 1024 * 1024 + 17]);
+    let stored = world.run(async {
+        let attachment = target_admin
+            .handle
+            .transfers()
+            .upload(
+                PlaceId::Channel(channel),
+                junto_client_core::transfers::UploadSource::Bytes {
+                    name: "shared-plan.txt".to_owned(),
+                    bytes: content.clone(),
+                },
+            )
+            .finished()
+            .await
+            .unwrap();
+        target_admin
+            .handle
+            .api()
+            .send_message(
+                PlaceId::Channel(channel),
+                &SendMessage {
+                    document: document("placeholder"),
+                    reply_to: None,
+                    attachments: vec![attachment],
+                    comment: None,
+                },
+            )
+            .await
+            .unwrap()
+    });
+    let copy = Document {
+        blocks: vec![
+            Block::Forward {
+                server: junto_client_core::protocol::origin::Origin::parse(
+                    &source_server.address(),
+                )
+                .unwrap(),
+                message_id: source.id,
+                verified: false,
+            },
+            Block::Paragraph {
+                content: vec![Inline::Text {
+                    text: "a protected source for @Ada".to_owned(),
+                    marks: Vec::new(),
+                }],
+            },
+        ],
+    };
+    store_document(&world, &target_server, stored.id, &copy);
+    let (_directory, mut window) =
+        member(cx, &world, &source_server.address(), &source_admin, "Luca");
+    window.until_message("a protected source");
+    let invite = target_admin.invite(&world, 1);
+    window.find_server(&target_server.address());
+    window.join_with_code(invite.expose());
+    let target_id = target_admin.handle.id();
+    window.until("the target server lists its channels", |window| {
         window
             .view()
             .selected
             .is_some_and(|server| server.id == target_id)
-            && !window.shows("forward-dialog")
-            && window.shows_named(format!("forward-message:{}", source.id))
+            && window.shows_channel("general")
     });
-    assert!(drawn(&mut window).contains("a protected source"));
+    window.click_channel("general");
+    window.until("the stored cross-server forward is shown", |window| {
+        window.shows_named(format!("forward-message:{}", source.id))
+    });
     let shown = drawn(&mut window);
+    assert!(shown.contains("a protected source for @Ada"), "{shown}");
     // The caption names the other server; the information mark states that this server does
     // not confirm the copy.
     assert!(shown.contains("Forwarded from "), "{shown}");
     assert!(!shown.contains("· Ada"), "{shown}");
     assert!(window.shows_named(format!("forward-about:{}", source.id)));
     assert!(!window.shows_named(format!("forward-author-profile:{}", source.id)));
-    window.until("the server stored the copied body", |window| {
-        window.messages().iter().any(|row| {
-            serde_json::to_string(&row.message.document)
-                .unwrap()
-                .contains("a protected source")
-        })
-    });
-    let history = world
-        .run(
-            target_admin
-                .handle
-                .api()
-                .messages(PlaceId::Channel(channel), &PageQuery::default()),
-        )
-        .unwrap();
-    let stored = serde_json::to_string(&history.messages).unwrap();
-    assert!(stored.contains("forward"));
-    assert!(stored.contains("a protected source"));
-    assert!(!stored.contains(&source_admin.handle.account().unwrap().to_string()));
     let (_reader_directory, mut reader) =
         member(cx, &world, &target_server.address(), &target_admin, "Mara");
     reader.until(
@@ -261,40 +348,24 @@ fn a_forward_between_servers_copies_body_for_a_reader_without_source_access(
     );
     assert!(drawn(&mut reader).contains("a protected source"));
     assert!(!reader.shows_named(format!("forward-origin:{}", source.id)));
-    let forwarded = history
-        .messages
-        .iter()
-        .find(|message| {
-            message.document.as_ref().is_some_and(|document| {
-                document.blocks.iter().any(|block| {
-                    matches!(
-                        block,
-                        junto_client_core::protocol::message::Block::Forward { .. }
-                    )
-                })
-            })
-        })
-        .unwrap();
-    reader.right_click_message(forwarded.id);
+    reader.right_click_message(stored.id);
     reader.click("message-copy-text");
     let copied_text = reader.cx.read_from_clipboard().unwrap().text().unwrap();
     assert!(copied_text.contains("a protected source"));
     assert!(!copied_text.contains(&source_server.address()));
-    assert_eq!(forwarded.attachments.len(), 1);
-    assert_ne!(forwarded.attachments[0].id, source.attachments[0].id);
     let downloads = tempfile::tempdir().unwrap();
     let folder = downloads.path().to_path_buf();
     reader.state.update(&mut reader.cx, |state, _| {
         state.set_download_directory(folder)
     });
-    reader.click_named(format!("download:{}", forwarded.attachments[0].id));
+    reader.click_named(format!("download:{}", stored.attachments[0].id));
     reader.until(
-        "the copied cross-server file downloads without a source account",
+        "the file of the stored copy downloads without a source account",
         |window| {
             window
                 .view()
                 .downloads
-                .get(&(target_id, forwarded.attachments[0].id))
+                .get(&(target_id, stored.attachments[0].id))
                 .is_some_and(|download| {
                     matches!(
                         download.stage,
@@ -314,9 +385,9 @@ fn a_forward_between_servers_copies_body_for_a_reader_without_source_access(
         window
             .messages()
             .iter()
-            .any(|row| row.message.id == forwarded.id)
+            .any(|row| row.message.id == stored.id)
     });
-    reader.right_click_message(forwarded.id);
+    reader.right_click_message(stored.id);
     reader.click("message-forward");
     let PlaceId::Direct(conversation) = direct else {
         panic!("not a direct conversation")
@@ -326,7 +397,7 @@ fn a_forward_between_servers_copies_body_for_a_reader_without_source_access(
     ));
     reader.click("forward-send");
     reader.until(
-        "the reader can pass on the copy without reading its earlier origin",
+        "the reader can pass on the copy on its own server",
         |window| {
             window.feed().is_some_and(|feed| feed.place == direct)
                 && drawn(window).contains("a protected source")
