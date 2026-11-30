@@ -7,7 +7,11 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::browser::HOST_PROGRAM;
 
 use super::setup::{SetupSystem, UNINSTALL_KEY, UninstallEntry};
 
@@ -82,6 +86,38 @@ impl SetupSystem for WindowsSetup {
             WindowsRegistration.unregister()?;
         }
         Ok(())
+    }
+    fn wait_for_browser_hosts(&self, folders: &[PathBuf], limit: Duration) -> bool {
+        let folders: Vec<PathBuf> = folders
+            .iter()
+            .filter_map(|folder| folder.canonicalize().ok())
+            .collect();
+        let is_host = |path: &Path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(HOST_PROGRAM))
+                && path
+                    .canonicalize()
+                    .is_ok_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
+        };
+        let until = Instant::now() + limit;
+        let mut ended = BTreeSet::new();
+        // A host that Chrome started meanwhile is in the next list.
+        loop {
+            let running: Vec<u32> = processes()
+                .into_iter()
+                .filter(|(process, path)| !ended.contains(process) && is_host(path))
+                .map(|(process, _)| process)
+                .collect();
+            if running.is_empty() {
+                return true;
+            }
+            for process in running {
+                if !wait_for_end(process, until.saturating_duration_since(Instant::now())) {
+                    return false;
+                }
+                ended.insert(process);
+            }
+        }
     }
 }
 
@@ -176,11 +212,11 @@ pub fn runs(program: &Path) -> bool {
     };
     processes()
         .into_iter()
-        .any(|path| path.canonicalize().is_ok_and(|running| running == program))
+        .any(|(_, path)| path.canonicalize().is_ok_and(|running| running == program))
 }
 
-/// The program files of the processes that the account can read.
-fn processes() -> Vec<PathBuf> {
+/// The numbers and the program files of the processes that the account can read.
+fn processes() -> Vec<(u32, PathBuf)> {
     use std::os::windows::ffi::OsStringExt as _;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -219,9 +255,8 @@ fn processes() -> Vec<PathBuf> {
                 )
                 .is_ok()
                 {
-                    found.push(PathBuf::from(std::ffi::OsString::from_wide(
-                        &name[..length as usize],
-                    )));
+                    let path = std::ffi::OsString::from_wide(&name[..length as usize]);
+                    found.push((entry.th32ProcessID, PathBuf::from(path)));
                 }
                 let _ = CloseHandle(process);
             }
@@ -249,7 +284,7 @@ pub fn start(program: &Path, arguments: &[&std::ffi::OsStr]) -> std::io::Result<
 
 /// Waits until the process with this number has ended, at most `limit`. True when it ended
 /// or does not exist.
-pub fn wait_for_end(process: u32, limit: std::time::Duration) -> bool {
+pub fn wait_for_end(process: u32, limit: Duration) -> bool {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,

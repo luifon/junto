@@ -411,6 +411,7 @@ fn the_host_relays_both_ways_waits_for_a_client_and_tells_the_extension_when_it_
             written,
             root,
             Duration::from_millis(50),
+            None,
         )
     });
     // No client yet: a message of the extension has nobody to go to.
@@ -479,6 +480,7 @@ fn run_against(impostor: Impostor) -> (Vec<u8>, Vec<serde_json::Value>, String) 
             written,
             root,
             Duration::from_secs(60),
+            None,
         )
     });
     let (mut stream, _) = listener.accept().unwrap();
@@ -541,6 +543,46 @@ fn a_listener_on_the_port_of_a_client_that_crashed_gets_neither_the_token_nor_a_
         assert!(!received.contains(&token), "{impostor:?}: {received}");
         assert!(!received.contains("offer"), "{impostor:?}: {received}");
         assert!(to_chrome.is_empty(), "{impostor:?}: {to_chrome:?}");
+    }
+}
+
+#[test]
+fn the_host_ends_at_the_mark_of_the_removal_with_and_without_a_client() {
+    let runtime = runtime();
+    for with_client in [false, true] {
+        let (root, directory) = directory();
+        let mark = root.path().join(super::STOP_MARK);
+        let (send, input) = mpsc::channel();
+        let (data, output, stop) = (directory.root().to_owned(), Output::default(), mark.clone());
+        let host = std::thread::spawn(move || {
+            run(
+                Input(input, Vec::new()),
+                output,
+                data,
+                Duration::from_millis(50),
+                Some(stop),
+            )
+        });
+        let link = with_client.then(|| BrowserLink::start(&directory, runtime.handle()).unwrap());
+        let mut state = link.as_ref().map(BrowserLink::state);
+        if let Some(state) = &mut state {
+            wait_for(state, &runtime, LinkState::Waiting);
+        }
+        assert!(!host.is_finished());
+        std::fs::write(&mark, b"").unwrap();
+        let until = std::time::Instant::now() + WAIT;
+        while !host.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the host did not end, with a client: {with_client}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.join().unwrap().unwrap();
+        if let Some(state) = &mut state {
+            wait_for(state, &runtime, LinkState::NoHost);
+        }
+        drop(send);
     }
 }
 
@@ -676,6 +718,18 @@ fn walk(root: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[test]
+fn a_start_of_the_client_removes_the_mark_of_a_removal_that_did_not_end() {
+    let root = tempfile::tempdir().unwrap();
+    let placement = placement(root.path(), System::Windows);
+    std::fs::create_dir_all(placement.chrome_data.as_ref().unwrap()).unwrap();
+    let mark = placement.host.with_file_name(super::STOP_MARK);
+    std::fs::write(&mark, b"").unwrap();
+    install(&placement, &FakeRegistration::default()).unwrap();
+    assert!(!mark.exists());
+    install(&placement, &FakeRegistration::default()).unwrap();
 }
 
 #[test]

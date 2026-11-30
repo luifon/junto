@@ -4,7 +4,8 @@
 //! client's proof of the token of the link, gives its own (`greeting`), and relays the frames
 //! in both directions unchanged. While no client runs it tries again every second; when the
 //! client goes away it tells the extension (`client-ended`) and waits for the next client. It
-//! ends when Chrome closes its standard input.
+//! ends when Chrome closes its standard input, and when the removal of the installation has
+//! written its mark (`STOP_MARK`).
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -130,13 +131,16 @@ fn greet(stream: &TcpStream, endpoint: &Endpoint) -> Result<(), ReachError> {
     }
 }
 
-/// Runs the host on the given standard input and output until the input ends.
+/// Runs the host on the given standard input and output until the input ends, or until the
+/// file `stop` exists, which it looks for at each `interval`.
 pub fn run(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     root: PathBuf,
     interval: Duration,
+    stop: Option<PathBuf>,
 ) -> io::Result<()> {
+    let stopped = || stop.as_deref().is_some_and(Path::exists);
     let output = Arc::new(Mutex::new(output));
     let (events, received) = mpsc::channel();
     let from_chrome = events.clone();
@@ -163,6 +167,9 @@ pub fn run(
     let mut generation = 0u64;
     let mut last_problem: Option<String> = None;
     loop {
+        if stopped() {
+            return Ok(());
+        }
         let mut client = match reach(&root) {
             Ok(client) => {
                 last_problem = None;
@@ -197,8 +204,16 @@ pub fn run(
                 }
                 let _ = ended.send(Event::ClientEnded(this));
             })?;
+        let mut look = Instant::now() + interval;
         loop {
-            match received.recv() {
+            match received.recv_timeout(look.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if stopped() {
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        return Ok(());
+                    }
+                    look = Instant::now() + interval;
+                }
                 Ok(Event::FromChrome(frame)) => {
                     if write_frame(&mut client, &frame).is_err() {
                         let _ = client.shutdown(std::net::Shutdown::Both);
@@ -211,7 +226,7 @@ pub fn run(
                     break;
                 }
                 Ok(Event::ClientEnded(_)) => {}
-                Ok(Event::ChromeEnded) | Err(_) => {
+                Ok(Event::ChromeEnded) | Err(RecvTimeoutError::Disconnected) => {
                     let _ = client.shutdown(std::net::Shutdown::Both);
                     return Ok(());
                 }

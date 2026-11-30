@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{EXTENSION_IDS, HOST_NAME, HOST_PROGRAM};
+use super::{EXTENSION_IDS, HOST_NAME, HOST_PROGRAM, STOP_MARK};
 use crate::paths::System;
 
 pub const MANIFEST_FILE: &str = "junto.browser.json";
@@ -194,6 +194,13 @@ pub fn install(placement: &Placement, registration: &dyn Registration) -> io::Re
     };
     if !placement.host.is_file() {
         return Ok(Installed::NoHost);
+    }
+    // A removal of Windows that did not end left its mark.
+    if placement.system == System::Windows {
+        match std::fs::remove_file(placement.host.with_file_name(STOP_MARK)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
     let file = manifest_file(placement.system, chrome_data, &placement.data_dir);
     let text = manifest(&placement.host);

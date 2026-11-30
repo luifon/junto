@@ -27,5 +27,9 @@ pub const HOST_PROGRAM: &str = if cfg!(windows) {
     "junto-browser-host"
 };
 
+/// The file beside the host program that makes each host of that program end and not start
+/// again: the removal of Windows writes it, because Windows does not delete a running program.
+pub const STOP_MARK: &str = "junto-browser-host.stop";
+
 #[cfg(test)]
 mod tests;

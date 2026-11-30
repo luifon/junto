@@ -175,6 +175,33 @@ mod windows_main {
         Ok(())
     }
 
+    /// The hosts of the browser extension have this time to end; each looks once a second.
+    const HOST_END: Duration = Duration::from_secs(15);
+
+    /// Makes the hosts of the browser extension, which Chrome keeps running, end.
+    fn stop_browser_hosts(options: &Options, places: &Places) -> Result<(), String> {
+        loop {
+            match setup::stop_browser_hosts(places, &WindowsSetup, HOST_END) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => return Err(format!("Junto was not removed: {error}.")),
+            }
+            if options.quiet {
+                return Err(
+                    "Junto was not removed: Chrome keeps its browser host (junto-browser-host.exe) running; quit Chrome before the removal."
+                        .to_owned(),
+                );
+            }
+            let text = "Chrome keeps the browser host of Junto (junto-browser-host.exe) running. Quit Chrome, then choose Retry to continue the removal.";
+            if ask(TITLE, text, Buttons::RetryCancel, true) != Answer::Yes {
+                return Err(
+                    "Junto was not removed: the removal was cancelled. The next start of Junto connects it to Chrome again."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
     fn uninstall(options: &Options, program: &Path) -> Result<(), String> {
         let folder = program
             .parent()
@@ -196,8 +223,22 @@ mod windows_main {
             remove_data = ask(TITLE, &text, Buttons::YesNo, true) == Answer::Yes;
         }
         wait_for_quit(options, &places.program(), "the removal")?;
-        // The folder holds this program, which Windows does not let a running process
-        // delete: a copy outside the folder removes it after this process ended.
+        let removing = stop_browser_hosts(options, &places)
+            .and_then(|()| start_copy(options, program, &folder, remove_data));
+        if removing.is_err() {
+            let _ = setup::keep_browser_hosts(&places);
+        }
+        removing
+    }
+
+    /// The folder holds this program, which Windows does not let a running process delete: a
+    /// copy outside the folder removes it after this process ended.
+    fn start_copy(
+        options: &Options,
+        program: &Path,
+        folder: &Path,
+        remove_data: bool,
+    ) -> Result<(), String> {
         let copy = std::env::temp_dir().join(format!("junto-uninstall-{}.exe", std::process::id()));
         std::fs::copy(program, &copy)
             .map_err(|error| format!("Junto was not removed: {error}."))?;

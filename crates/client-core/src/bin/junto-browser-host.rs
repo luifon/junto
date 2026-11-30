@@ -16,6 +16,9 @@ fn main() -> ExitCode {
         std::io::stdout(),
         root,
         junto_client_core::browser::host::ATTEMPT_INTERVAL,
+        std::env::current_exe()
+            .ok()
+            .map(|program| program.with_file_name(junto_client_core::browser::STOP_MARK)),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

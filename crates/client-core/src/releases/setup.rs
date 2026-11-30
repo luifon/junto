@@ -6,10 +6,12 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::{Error, archive, install};
+use crate::browser::STOP_MARK;
 use crate::updates::Version;
 
 /// The end of a setup program: the length of the archive (eight bytes, big-endian), its
@@ -263,6 +265,9 @@ pub trait SetupSystem {
     /// Removes the registry value that names `manifest`, the manifest of the host of the
     /// browser extension (ADR 0738). A value that names another file is kept.
     fn unregister_browser_host(&self, manifest: &Path) -> std::io::Result<()>;
+    /// Waits, at most `limit`, until no host of the browser extension runs from a program file
+    /// below one of `folders`. False when one still runs.
+    fn wait_for_browser_hosts(&self, folders: &[PathBuf], limit: Duration) -> bool;
 }
 
 /// Whether the manifest of the host of the browser extension at `manifest` names a host in
@@ -430,23 +435,61 @@ pub fn validate_removal(places: &Places) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Makes the hosts of the browser extension of this installation end before its removal, at
+/// most in `limit` (ADR 0738): Chrome keeps a host running after Junto quit, and Windows does
+/// not delete a running program. The manifest and its registry value are removed first, so
+/// that Chrome starts no further host, then the mark makes each host end, also one of a
+/// replaced version, which runs from the update directory. False when a host still runs; no
+/// file of the installation is removed.
+pub fn stop_browser_hosts(
+    places: &Places,
+    system: &impl SetupSystem,
+    limit: Duration,
+) -> std::io::Result<bool> {
+    validate_removal(places)?;
+    unregister_browser_host(places, system)?;
+    fs::write(places.folder.join(STOP_MARK), b"")?;
+    Ok(system.wait_for_browser_hosts(&[places.folder(), places.updates()], limit))
+}
+
+/// The removal does not take place: a host of this installation can start again. The next
+/// start of Junto names it to Chrome again.
+pub fn keep_browser_hosts(places: &Places) -> std::io::Result<()> {
+    absent(fs::remove_file(places.folder.join(STOP_MARK)))
+}
+
+fn absent(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Removes the manifest of the host of the browser extension and its registry value when the
+/// manifest names the host of this folder.
+fn unregister_browser_host(places: &Places, system: &impl SetupSystem) -> std::io::Result<()> {
+    let manifest = places.data.join(crate::browser::install::MANIFEST_FILE);
+    if !names_a_host_in(&manifest, &places.folder()) {
+        return Ok(());
+    }
+    let unregistered = system.unregister_browser_host(&manifest);
+    absent(fs::remove_file(&manifest)).and(unregistered)
+}
+
 /// Removes Junto from the account: the registration of its notifications, the folder and
 /// the directory of its updates, and with `remove_data` the data directory. The Start menu
 /// entry and the entry of the list of installed programs are removed when the entry names
 /// this folder: a copy that a person extracted elsewhere does not remove those of an
 /// installation of the setup program. The manifest of the host of the browser extension and
-/// its registry value are removed when the manifest names the host of this folder. Each part
-/// is tried; the first failure is returned after the others.
+/// its registry value are removed when the manifest names the host of this folder; the caller
+/// has made its hosts end ([`stop_browser_hosts`]). Each part is tried; the first failure is
+/// returned after the others.
 pub fn uninstall(
     places: &Places,
     remove_data: bool,
     system: &impl SetupSystem,
 ) -> std::io::Result<()> {
     validate_removal(places)?;
-    let absent = |result: std::io::Result<()>| match result {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
     let same = |named: &Path| {
         named
             .canonicalize()
@@ -462,11 +505,7 @@ pub fn uninstall(
         system.unregister_startup(&places.program()),
         system.unregister_scheme(&places.program()),
     ];
-    let manifest = places.data.join(crate::browser::install::MANIFEST_FILE);
-    if names_a_host_in(&manifest, &places.folder()) {
-        results.push(system.unregister_browser_host(&manifest));
-        results.push(absent(fs::remove_file(&manifest)));
-    }
+    results.push(unregister_browser_host(places, system));
     match owned {
         Ok(true) => {
             results.push(absent(fs::remove_file(places.shortcut())));
@@ -515,6 +554,9 @@ mod tests {
         }
         fn unregister_browser_host(&self, _: &Path) -> std::io::Result<()> {
             panic!("unexpected registration")
+        }
+        fn wait_for_browser_hosts(&self, _: &[PathBuf], _: Duration) -> bool {
+            panic!("unexpected wait")
         }
     }
 
