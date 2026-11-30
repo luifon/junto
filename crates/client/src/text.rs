@@ -1106,8 +1106,18 @@ pub const ECHO_CANCELLATION: &str = "Echo cancellation";
 pub const ECHO_CANCELLATION_HELP: &str =
     "Removes the sound of the call that your microphone picks up from your loudspeakers.";
 pub const NOISE_SUPPRESSION: &str = "Noise suppression";
-pub const NOISE_SUPPRESSION_HELP: &str =
-    "Removes steady background noise, such as a fan, and lowers typing and clicks a little.";
+pub const NOISE_SUPPRESSION_HELP: &str = "Removes background noise from your microphone.";
+/// The choice of the noise suppressor (ADR 0733).
+pub const NOISE_SUPPRESSION_STRENGTH: &str = "Strength";
+pub const NOISE_SUPPRESSION_STANDARD: &str = "Standard";
+pub const NOISE_SUPPRESSION_STRONG: &str = "Strong";
+pub const NOISE_SUPPRESSION_STANDARD_HELP: &str =
+    "Standard removes steady noise, such as a fan, and lowers typing and clicks a little.";
+pub const NOISE_SUPPRESSION_STRONG_HELP: &str =
+    "Strong also removes typing, clicks and street noise.";
+pub const NOISE_SUPPRESSION_STRONG_COST: &str = "Strong uses more memory and processor time.";
+pub const NOISE_SUPPRESSION_STRONG_MISSING: &str = "This installation has no model for strong \
+     noise suppression, so standard noise suppression is used.";
 pub const AUTOMATIC_GAIN: &str = "Automatic gain";
 pub const AUTOMATIC_GAIN_HELP: &str = "Keeps your voice at an even level.";
 /// The section of the settings with the switches of the sounds (ADR 0707).

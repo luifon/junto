@@ -18,6 +18,12 @@ name = "close"
 path = "tests/close/main.rs"
 required-features = ["test-support"]
 
+# The memory of strong noise suppression over its changes on and off (ADR 0733).
+[[test]]
+name = "strong_memory"
+path = "tests/strong_memory.rs"
+required-features = ["test-support"]
+
 [[test]]
 name = "windows_capture"
 path = "tests/windows_capture/main.rs"
@@ -71,6 +77,10 @@ cpal = "0.18.2"
 rtrb = "0.3.5"
 # The noise suppressor of the microphone, RNNoise in Rust (ADR 0733).
 nnnoiseless = { version = "=0.5.2", default-features = false }
+# Strong noise suppression: DeepFilterNet 3 on tract, a corrected copy (ADR 0733,
+# vendor/README.md), and the check of its model file.
+deep_filter = { path = "../../vendor/deep_filter-0.5.7-pre" }
+sha2 = { workspace = true }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
@@ -80,6 +90,8 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# `malloc_trim` of glibc after strong noise suppression (ADR 0733).
+libc = "0.2"
 # Call sound is played through a PipeWire connection of the client itself (ADR 0502).
 cpal = { version = "0.18.2", features = ["pipewire"] }
 # Portal authorisation, native capture and a bounded real-time hand-over (ADR 0751).
@@ -143,8 +155,10 @@ uuid = { workspace = true }
 
 # The workspace forbids unsafe code. This crate denies it and allows it only in modules
 # that call the platform APIs: macOS permissions and capture, the Windows capture, and
-# Linux audio initialisation and camera capture; and in the scale of received planes
-# through the vendored webrtc-sys (share::picture::scale).
+# Linux audio initialisation and camera capture; in the scale of received planes
+# through the vendored webrtc-sys (share::picture::scale); and in the return of freed memory
+# to the system after strong noise suppression, on Linux with glibc
+# (audio::denoise::release, ADR 0733).
 [lints.rust]
 unsafe_code = "deny"
 

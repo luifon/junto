@@ -963,6 +963,83 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The choice of the noise suppressor under its switch, the cost of the strong one, what the
+    /// chosen one does, and a notice when the strong one has no model file in this installation
+    /// (ADR 0733).
+    fn render_noise_strength(
+        &mut self,
+        strong: bool,
+        model: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = vec![
+            div()
+                .flex()
+                .items_center()
+                .gap(u(10.0))
+                .mt(u(8.0))
+                .child(row_label(text::NOISE_SUPPRESSION_STRENGTH, theme))
+                .child(
+                    Segmented::new(
+                        "noise-strength",
+                        text::NOISE_SUPPRESSION_STRENGTH,
+                        [
+                            text::NOISE_SUPPRESSION_STANDARD.into(),
+                            text::NOISE_SUPPRESSION_STRONG.into(),
+                        ],
+                    )
+                    .selected(Some(usize::from(strong)))
+                    .selector("noise-strength")
+                    .on_select({
+                        let select = cx.listener(move |this, index: &usize, _, cx| {
+                            let strong = *index == 1;
+                            this.state.update(cx, |state, cx| {
+                                state.set_strong_noise_suppression(strong, cx)
+                            });
+                        });
+                        move |index, window, cx| select(&index, window, cx)
+                    }),
+                )
+                .into_any_element(),
+            div()
+                .debug_selector(|| "noise-strong-cost".to_owned())
+                .flex()
+                .items_center()
+                .gap(u(6.0))
+                .mt(u(5.0))
+                .child(crate::ui::icon(Icon::Warning, 14.0, theme.colors.bronze))
+                .child(
+                    div()
+                        .typeface(theme.types.small, theme)
+                        .ink(theme.colors.ink_2)
+                        .child(text::NOISE_SUPPRESSION_STRONG_COST),
+                )
+                .into_any_element(),
+            help(
+                if strong {
+                    text::NOISE_SUPPRESSION_STRONG_HELP
+                } else {
+                    text::NOISE_SUPPRESSION_STANDARD_HELP
+                },
+                theme,
+            )
+            .into_any_element(),
+        ];
+        if strong && !model {
+            rows.push(
+                div()
+                    .mt(u(8.0))
+                    .child(
+                        Notice::new(text::NOISE_SUPPRESSION_STRONG_MISSING)
+                            .selector("noise-strong-missing"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     /// "Your screen share", the quality of the next share of this device, and "Your view",
     /// what the window of this device leaves out of a call (ADR 0735, ADR 0738). They are
     /// settings of the person and hold in every call.
@@ -1222,11 +1299,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let (voice, error) = {
+        let (voice, error, strong_noise_model) = {
             let state = self.state.read(cx);
             (
                 state.voice().clone(),
                 state.voice_error().map(str::to_owned),
+                state.strong_noise_model(),
             )
         };
         let colors = theme.colors;
@@ -1510,6 +1588,18 @@ impl Shell {
                     )
                     .into_any_element(),
             );
+            if matches!(
+                part,
+                VoiceSwitch::Processing(ProcessingPart::NoiseSuppression)
+            ) && on
+            {
+                rows.extend(self.render_noise_strength(
+                    voice.strong_noise_suppression,
+                    strong_noise_model,
+                    theme,
+                    cx,
+                ));
+            }
         }
         rows.push(
             crate::ui::notice_slot("voice-settings-error-slot")

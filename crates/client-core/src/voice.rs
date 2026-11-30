@@ -349,6 +349,9 @@ pub struct VoiceSettings {
     pub output_device: Option<String>,
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
+    /// While noise suppression is on, the strong suppressor runs in the place of the standard
+    /// one (ADR 0733).
+    pub strong_noise_suppression: bool,
     pub automatic_gain: bool,
     pub input_mode: InputMode,
     pub talk_key: TalkKey,
@@ -391,6 +394,7 @@ impl Default for VoiceSettings {
             output_device: None,
             echo_cancellation: true,
             noise_suppression: true,
+            strong_noise_suppression: false,
             automatic_gain: true,
             input_mode: InputMode::default(),
             talk_key: TalkKey::default(),
@@ -528,6 +532,9 @@ struct VoiceFile {
     /// Absent from the files of 0.2 and earlier, which ignore it.
     #[serde(default = "turned_on")]
     muted_speech_notice: bool,
+    /// Absent from the files of 0.3 and earlier, which ignore it.
+    #[serde(default)]
+    strong_noise_suppression: bool,
 }
 
 fn turned_on() -> bool {
@@ -555,6 +562,7 @@ impl VoiceStore {
             output_device: file.output_device,
             echo_cancellation: file.echo_cancellation,
             noise_suppression: file.noise_suppression,
+            strong_noise_suppression: file.strong_noise_suppression,
             automatic_gain: file.automatic_gain,
             input_mode: file.input_mode,
             talk_key: file.talk_key,
@@ -613,6 +621,7 @@ impl VoiceStore {
                 voice_threshold: settings.voice_threshold,
                 sound_off_mutes: settings.sound_off_mutes,
                 muted_speech_notice: settings.muted_speech_notice,
+                strong_noise_suppression: settings.strong_noise_suppression,
             },
         )?;
         Ok(settings)
@@ -663,7 +672,14 @@ mod tests {
             .filter(|key| !known_to_0_1_0.contains(&key.as_str()))
             .collect();
         new.sort();
-        assert_eq!(new, ["muted_speech_notice", "sound_off_mutes"]);
+        assert_eq!(
+            new,
+            [
+                "muted_speech_notice",
+                "sound_off_mutes",
+                "strong_noise_suppression"
+            ]
+        );
         // A file of 0.1.0 has no such field: the setting is on.
         let mut older = value.clone();
         older.as_object_mut().unwrap().remove("sound_off_mutes");
@@ -686,6 +702,26 @@ mod tests {
         value.as_object_mut().unwrap().remove("muted_speech_notice");
         fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(store.load().unwrap().muted_speech_notice);
+    }
+
+    #[test]
+    fn strong_noise_suppression_is_off_by_default_and_in_files_without_the_setting() {
+        let (_directory, data, store) = store();
+        assert!(!store.load().unwrap().strong_noise_suppression);
+        store
+            .update(|voice| voice.strong_noise_suppression = true)
+            .unwrap();
+        assert!(store.load().unwrap().strong_noise_suppression);
+        let file = data.root().join(VOICE_FILE);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(value["format_version"], 8);
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("strong_noise_suppression");
+        fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(!store.load().unwrap().strong_noise_suppression);
     }
 
     #[test]

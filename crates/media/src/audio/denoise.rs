@@ -1,15 +1,79 @@
-//! The noise suppressor of the microphone (ADR 0733): RNNoise, a recurrent network, through
-//! its Rust port `nnnoiseless`. The network removes steady noise and lowers short noises a
-//! little. The client runs it without a gate on its probability of voice: such a gate takes
-//! more typing and clicks out of the pauses, but keeps the starts of words only when the sound
-//! waits 50 ms for it (`gate`, which only the tests and the measurement run).
+//! The noise suppressors of the microphone (ADR 0733). Standard: RNNoise, a recurrent
+//! network, through its Rust port `nnnoiseless`. It removes steady noise and lowers short
+//! noises a little. The client runs it without a gate on its probability of voice: such a
+//! gate takes more typing and clicks out of the pauses, but keeps the starts of words only
+//! when the sound waits 50 ms for it (`gate`, which only the tests and the measurement run).
+//! Strong: DeepFilterNet 3 with its low-latency model, which removes typing, clicks and street
+//! noise as well. Its model is a file of the installation that is read only while the
+//! setting is on.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use nnnoiseless::DenoiseState;
+use sha2::{Digest, Sha256};
 
 use super::FRAME_SAMPLES;
+use super::processing::NoiseSuppression;
 
 #[cfg(test)]
 mod gate;
+
+/// Returns the memory that the allocator keeps after a free to the system. The allocator of
+/// glibc raises its thresholds for that when the large buffers of a load of the model are
+/// freed, and then keeps the memory of a dropped network in the process (ADR 0733).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+mod release {
+    pub(super) fn freed_memory() {
+        // SAFETY: `malloc_trim` takes no pointer; it returns free memory of every arena of the
+        // allocator to the system under the locks of the allocator.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+mod release {
+    pub(super) fn freed_memory() {}
+}
+
+/// The model file of strong noise suppression, under the name of its source.
+pub const MODEL_FILE: &str = "DeepFilterNet3_ll_onnx.tar.gz";
+
+/// The SHA-256 of that file: the client reads only the model of its own build.
+const MODEL_SHA256: &str = "5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a";
+
+/// Names the model file in the place of the file of the installation, for a client that runs
+/// from its build directory.
+pub const MODEL_VARIABLE: &str = "JUNTO_NOISE_MODEL";
+
+/// The model file: the one that `JUNTO_NOISE_MODEL` names, or `models/` beside the program
+/// (`Contents/Resources/models/` of the bundle on macOS). Absent when there is no such file.
+pub fn model_file() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(MODEL_VARIABLE) {
+        return Some(PathBuf::from(path)).filter(|path| path.is_file());
+    }
+    let program = std::env::current_exe().ok()?;
+    let folder = program.parent()?;
+    #[cfg(target_os = "macos")]
+    let folder = folder.parent()?.join("Resources");
+    Some(folder.join("models").join(MODEL_FILE)).filter(|path| path.is_file())
+}
+
+/// Reads the model file, checks that it is the model of this build, and makes the network.
+pub fn load_model(path: &Path) -> Result<DeepFilter, String> {
+    let archive = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let digest: String = Sha256::digest(&archive)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != MODEL_SHA256 {
+        return Err(format!("{} is not the model of this build", path.display()));
+    }
+    DeepFilter::with_model(&archive)
+}
 
 pub struct Denoiser {
     network: Box<DenoiseState<'static>>,
@@ -44,6 +108,194 @@ impl Denoiser {
             *to = from.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
         }
         voice
+    }
+}
+
+/// DeepFilterNet 3, a network that estimates gains for 32 bands and a deep filter for the
+/// bins below 4.8 kHz, through the copy in `vendor/deep_filter-0.5.7-pre` on tract.
+pub struct DeepFilter {
+    network: deep_filter::tract::DfTract,
+    input: [f32; FRAME_SAMPLES],
+    output: [f32; FRAME_SAMPLES],
+    failed: bool,
+}
+
+impl DeepFilter {
+    /// The network of a model archive of DeepFilterNet. It reads and optimises the model,
+    /// which takes as long as tens of frames.
+    pub fn with_model(archive: &[u8]) -> Result<Self, String> {
+        let model =
+            deep_filter::tract::DfParams::from_bytes(archive).map_err(|error| error.to_string())?;
+        let network = deep_filter::tract::DfTract::new(
+            model,
+            &deep_filter::tract::RuntimeParams::default_with_ch(1),
+        )
+        .map_err(|error| error.to_string())?;
+        if network.hop_size != FRAME_SAMPLES {
+            return Err(format!(
+                "the model works in steps of {} samples",
+                network.hop_size
+            ));
+        }
+        Ok(Self {
+            network,
+            input: [0.0; FRAME_SAMPLES],
+            output: [0.0; FRAME_SAMPLES],
+            failed: false,
+        })
+    }
+
+    /// The delay of the sound in samples: the window of the transform beyond one step, and the
+    /// steps that the network looks ahead.
+    pub fn delay(&self) -> usize {
+        self.network.fft_size - self.network.hop_size
+            + self.network.lookahead * self.network.hop_size
+    }
+
+    /// Processes one mono frame of 10 ms at 48 kHz in place and returns the local ratio of
+    /// speech to noise that the network estimated, in dB. A frame that the network fails on
+    /// passes unchanged.
+    pub fn process(&mut self, frame: &mut [i16; FRAME_SAMPLES]) -> f32 {
+        for (to, from) in self.input.iter_mut().zip(frame.iter()) {
+            *to = f32::from(*from) / 32768.0;
+        }
+        match self.network.process_mono(&self.input, &mut self.output) {
+            Ok(ratio) => {
+                for (to, from) in frame.iter_mut().zip(self.output.iter()) {
+                    *to = (from * 32768.0)
+                        .round()
+                        .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                        as i16;
+                }
+                ratio
+            }
+            Err(error) => {
+                if !self.failed {
+                    self.failed = true;
+                    tracing::warn!(%error, "the noise suppressor failed on a frame");
+                }
+                0.0
+            }
+        }
+    }
+}
+
+/// The suppressor of a processing module. Strong runs RNNoise until its network is loaded on
+/// a thread of its own, and then the network; both delay the sound by one frame, so the change
+/// keeps the time of the sound. Without a model file, or when the load fails, it stays with
+/// RNNoise. The network and its model are dropped with the module, when the setting changes.
+pub(super) enum Suppressor {
+    Standard(Box<Denoiser>),
+    Strong {
+        standard: Option<Box<Denoiser>>,
+        network: Option<Box<DeepFilter>>,
+        loading: Option<mpsc::Receiver<Result<DeepFilter, String>>>,
+    },
+}
+
+impl Drop for Suppressor {
+    fn drop(&mut self) {
+        if let Self::Strong { network, .. } = self
+            && let Some(network) = network.take()
+        {
+            drop(network);
+            release::freed_memory();
+        }
+    }
+}
+
+impl Suppressor {
+    pub(super) fn new(setting: NoiseSuppression, model: Option<&Path>) -> Option<Self> {
+        match model {
+            Some(path) => Self::with_model(setting, || Some(path.to_owned())),
+            None => Self::with_model(setting, model_file),
+        }
+    }
+
+    pub(super) fn with_model(
+        setting: NoiseSuppression,
+        model: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Self> {
+        match setting {
+            NoiseSuppression::Off => None,
+            NoiseSuppression::Standard => Some(Self::Standard(Box::default())),
+            NoiseSuppression::Strong => Some(Self::Strong {
+                standard: Some(Box::default()),
+                network: None,
+                loading: Self::load(model()),
+            }),
+        }
+    }
+
+    fn load(model: Option<PathBuf>) -> Option<mpsc::Receiver<Result<DeepFilter, String>>> {
+        let Some(path) = model else {
+            tracing::warn!("strong noise suppression has no model file; RNNoise is used");
+            return None;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("junto-noise-model".to_owned())
+            .spawn(move || {
+                let loaded = load_model(&path);
+                // The buffers of the file and of the parse are freed.
+                release::freed_memory();
+                // The module that asked may be gone; then the network is dropped here.
+                if let Err(mpsc::SendError(Ok(network))) = sender.send(loaded) {
+                    drop(network);
+                    release::freed_memory();
+                }
+            })
+            .inspect_err(|error| {
+                tracing::warn!(%error, "the model of strong noise suppression was not loaded");
+            })
+            .ok()
+            .map(|_| receiver)
+    }
+
+    /// Whether the network of strong noise suppression processes the frames.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn strong(&self) -> bool {
+        matches!(
+            self,
+            Self::Strong {
+                network: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(super) fn process(&mut self, frame: &mut [i16; FRAME_SAMPLES]) {
+        match self {
+            Self::Standard(denoiser) => {
+                denoiser.process(frame);
+            }
+            Self::Strong {
+                standard,
+                network,
+                loading,
+            } => {
+                if let Some(receiver) = loading {
+                    match receiver.try_recv() {
+                        Ok(Ok(loaded)) => {
+                            *network = Some(Box::new(loaded));
+                            *standard = None;
+                            *loading = None;
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "the model of strong noise suppression was not loaded; RNNoise is used");
+                            *loading = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => *loading = None,
+                    }
+                }
+                if let Some(network) = network {
+                    network.process(frame);
+                } else if let Some(standard) = standard {
+                    standard.process(frame);
+                }
+            }
+        }
     }
 }
 
@@ -245,20 +497,46 @@ mod tests {
         let mut denoiser = Denoiser::default();
         let mut gated = gate.map(Gated::new);
         let delay = denoiser.delay() + gated.as_ref().map_or(0, Gated::delay);
+        through(clip, delay, &mut |frame| {
+            let voice = denoiser.process(frame);
+            if let Some(gated) = &mut gated {
+                gated.process(frame, voice);
+            }
+        })
+    }
+
+    /// The clip through a suppressor of `delay` samples, aligned with the clip.
+    fn through(
+        clip: &[f64],
+        delay: usize,
+        process: &mut dyn FnMut(&mut [i16; FRAME_SAMPLES]),
+    ) -> Vec<f64> {
         let mut output = Vec::with_capacity(clip.len());
         for chunk in clip.as_chunks::<FRAME_SAMPLES>().0.iter() {
             let mut frame = [0i16; FRAME_SAMPLES];
             for (to, from) in frame.iter_mut().zip(chunk) {
                 *to = (from * 32768.0).clamp(-32768.0, 32767.0) as i16;
             }
-            let voice = denoiser.process(&mut frame);
-            if let Some(gated) = &mut gated {
-                gated.process(&mut frame, voice);
-            }
+            process(&mut frame);
             output.extend(frame.iter().map(|sample| f64::from(*sample) / 32768.0));
         }
         output.drain(..delay);
         output
+    }
+
+    /// The model file of strong noise suppression in the source tree.
+    fn model_in_tree() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/deep_filter-0.5.7-pre/models")
+            .join(MODEL_FILE)
+    }
+
+    fn strongly_suppressed(clip: &[f64]) -> Vec<f64> {
+        let mut network = load_model(&model_in_tree()).unwrap();
+        let delay = network.delay();
+        through(clip, delay, &mut |frame| {
+            network.process(frame);
+        })
     }
 
     /// The level of each frame of 10 ms in dBFS.
@@ -275,7 +553,12 @@ mod tests {
     /// relative to the input there; the level of the voice frames relative to the clean
     /// voice, in dB; and the correlation of the output with the clean voice there.
     fn scores(voice: &[f64], mix: &[f64]) -> (f64, f64, f64) {
-        let output = suppressed(mix);
+        scores_of(&suppressed(mix), voice, mix)
+    }
+
+    /// What is left of the noise in the pauses, the change of the level of the voice, both in
+    /// dB, and the correlation of the output with the voice where it speaks.
+    fn scores_of(output: &[f64], voice: &[f64], mix: &[f64]) -> (f64, f64, f64) {
         let frames = levels(voice);
         let pick = |signal: &[f64], keep: &dyn Fn(f64) -> bool| -> Vec<f64> {
             signal
@@ -289,8 +572,8 @@ mod tests {
         };
         let silent = |level: f64| level < -60.0;
         let active = |level: f64| level > -45.0;
-        let left = 20.0 * (rms(&pick(&output, &silent)) / rms(&pick(mix, &silent))).log10();
-        let (out_voice, clean) = (pick(&output, &active), pick(voice, &active));
+        let left = 20.0 * (rms(&pick(output, &silent)) / rms(&pick(mix, &silent))).log10();
+        let (out_voice, clean) = (pick(output, &active), pick(voice, &active));
         let level = 20.0 * (rms(&out_voice) / rms(&clean)).log10();
         let dot: f64 = out_voice.iter().zip(&clean).map(|(a, b)| a * b).sum();
         let correlation = dot / (rms(&out_voice) * rms(&clean) * clean.len() as f64);
@@ -350,6 +633,125 @@ mod tests {
     /// which it comes out of the network alone (ADR 0733). The network itself lowers the
     /// unvoiced sound of this voice, which is noise to it; the speech of a person loses at most
     /// 3 dB there (the measurement of ADR 0733).
+    #[test]
+    fn the_strong_suppressor_removes_typing_and_clicks_and_keeps_the_voice() {
+        let mut random = Random(0x5eed_1234_abcd_0001);
+        let (voice, _) = voice(&mut random, 3);
+        let length = voice.len();
+        let clips = [
+            (
+                "typing",
+                bursts(&mut random, length, 7.0, 4.0, 800.0),
+                10.0,
+                -15.0,
+            ),
+            (
+                "clicks",
+                bursts(&mut random, length, 1.5, 1.5, 200.0),
+                15.0,
+                -10.0,
+            ),
+            ("fan", fan(&mut random, length), 10.0, -15.0),
+        ];
+        for (name, noise, snr_db, at_most) in clips {
+            let (clean, mix) = mixed(&voice, &noise, snr_db);
+            let (left, level, correlation) = scores_of(&strongly_suppressed(&mix), &clean, &mix);
+            assert!(
+                left <= at_most,
+                "{name}: the noise fell by {left:.1} dB only"
+            );
+            assert!(
+                level.abs() <= 3.0,
+                "{name}: the voice changed by {level:.1} dB"
+            );
+            assert!(
+                correlation >= 0.8,
+                "{name}: the voice kept a correlation of {correlation:.2}"
+            );
+        }
+    }
+
+    /// The first 30 ms of the vowel of each phrase, after its unvoiced sound. The network
+    /// removes the unvoiced sound of this voice, high-passed noise, at the start of a phrase as
+    /// noise; it keeps the starts of the phrases of recorded speech (ADR 0733).
+    #[test]
+    fn the_strong_suppressor_keeps_the_first_30_ms_of_the_vowel_of_each_phrase() {
+        let mut random = Random(0x5eed_1234_abcd_0002);
+        let (voice, starts) = voice(&mut random, 6);
+        for (name, scale_db) in [("speech", 0.0), ("speech 20 dB lower", -20.0)] {
+            let (clean, _) = mixed(&voice, &vec![1e-9; voice.len()], 60.0);
+            let clean: Vec<f64> = clean
+                .iter()
+                .map(|x| x * 10f64.powf(scale_db / 20.0))
+                .collect();
+            let output = strongly_suppressed(&clean);
+            for first in &starts {
+                let vowel = first + (0.05 * RATE) as usize;
+                let span = vowel..vowel + 3 * FRAME_SAMPLES;
+                let change = 20.0 * (rms(&output[span.clone()]) / rms(&clean[span])).log10();
+                assert!(
+                    change >= -3.0,
+                    "{name}: the first 30 ms of the vowel at {:.2} s changed by {change:.1} dB",
+                    vowel as f64 / RATE
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strong_suppression_runs_rnnoise_until_its_model_is_loaded_and_then_the_network() {
+        let mut suppressor =
+            Suppressor::with_model(NoiseSuppression::Strong, || Some(model_in_tree())).unwrap();
+        let mut random = Random(0x5eed_1234_abcd_0003);
+        let started = std::time::Instant::now();
+        let mut frames = 0;
+        while !suppressor.strong() {
+            let mut frame = [0i16; FRAME_SAMPLES];
+            for sample in &mut frame {
+                *sample = (random.normal() * 1000.0) as i16;
+            }
+            let noise = frame;
+            suppressor.process(&mut frame);
+            if frames == 0 {
+                assert_ne!(frame, noise, "the first frame passed without RNNoise");
+            }
+            frames += 1;
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the model was not loaded after {frames} frames"
+            );
+        }
+    }
+
+    #[test]
+    fn strong_suppression_without_its_model_file_runs_rnnoise() {
+        let mut suppressor = Suppressor::with_model(NoiseSuppression::Strong, || None).unwrap();
+        let mut random = Random(0x5eed_1234_abcd_0004);
+        for _ in 0..50 {
+            let mut frame = [0i16; FRAME_SAMPLES];
+            for sample in &mut frame {
+                *sample = (random.normal() * 1000.0) as i16;
+            }
+            let noise = frame;
+            suppressor.process(&mut frame);
+            assert_ne!(frame, noise, "a frame passed without RNNoise");
+        }
+        assert!(!suppressor.strong());
+    }
+
+    #[test]
+    fn a_model_file_of_another_content_is_not_loaded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(MODEL_FILE);
+        let mut archive = std::fs::read(model_in_tree()).unwrap();
+        archive[100] ^= 1;
+        std::fs::write(&path, &archive).unwrap();
+        let Err(error) = load_model(&path) else {
+            panic!("a changed model file was loaded");
+        };
+        assert!(error.contains("is not the model of this build"), "{error}");
+    }
+
     #[test]
     fn the_gate_keeps_the_first_30_ms_of_each_phrase() {
         let gated = |clip: &[f64]| suppressed_by(Some(GATE), clip);

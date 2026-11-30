@@ -190,6 +190,13 @@ Two instances on one machine share one microphone and one output:
 
 Echo cancellation, noise suppression, automatic gain and push-to-talk are in the app settings (the gear beside the name). Push-to-talk sends the microphone while the Option or the Control key is held and the window has the focus.
 
+Strong noise suppression reads its model file from `models/` beside the program of a package, which a build directory does not have. Name the file of the source tree for an instance that runs from `cargo run` (ADR 0733):
+
+```sh
+JUNTO_NOISE_MODEL=vendor/deep_filter-0.5.7-pre/models/DeepFilterNet3_ll_onnx.tar.gz \
+    cargo run -p junto-client -- --data-dir /tmp/junto-first
+```
+
 ## Cameras and the detached window
 
 The camera button starts and stops the chosen camera. The settings of the application at "Voice and video" choose the camera and store the choice for calls. Permission is requested only after the person starts a camera. Refused permission, a restricted system, a disconnected device and interrupted capture have separate notices. The local preview is mirrored; pictures sent to other people are not. Clicking a camera tile focuses it, and the view setting can hide people without video.

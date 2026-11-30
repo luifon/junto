@@ -18,7 +18,7 @@ import tarfile
 
 import icons
 import licences
-from configuration import architecture as machine_architecture
+from configuration import NOISE_MODEL, architecture as machine_architecture
 
 APPLICATION_ID = "chat.junto.Junto"
 # The paths of the build image are POSIX paths on every system: the Dockerfile names them, and
@@ -163,7 +163,7 @@ def debian(directory, version, architecture, output, epoch):
     try:
         program = root / DEB_PROGRAM
         program.mkdir(parents=True)
-        for name in ["junto", "lib", "licences"]:
+        for name in ["junto", "lib", "licences", "models"]:
             if (directory / name).is_dir():
                 shutil.copytree(directory / name, program / name)
             else:
@@ -262,6 +262,7 @@ def tree(directory, client, recover, version, architecture, licence_texts, icon_
     copy(recover, directory / "junto-recover", 0o755)
     for name, path in sorted(classify(libraries(client)).items()):
         copy(path, directory / "lib" / name, 0o644)
+    copy(NOISE_MODEL, directory / "models" / NOISE_MODEL.name, 0o644)
     write(directory / f"share/applications/{APPLICATION_ID}.desktop", DESKTOP)
     icon_theme(directory, icon_tool)
     for name, text in licence_texts.items():

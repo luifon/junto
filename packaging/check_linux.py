@@ -19,7 +19,7 @@ import licences
 import linux
 import release_tools
 import check_lifecycle
-from configuration import architecture as machine_architecture
+from configuration import NOISE_MODEL, architecture as machine_architecture
 from programs import outcome
 
 DISPLAY = release_tools.REPOSITORY / "tools/linux/display.sh"
@@ -98,7 +98,8 @@ class Check:
             # The filter of extraction exists from Python 3.11.4; the build image has 3.11.2.
             archive.extractall(installed, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         expected = {"junto", "junto/junto", "junto/junto-recover", "junto/junto-package.json", "junto/install-menu-entry",
-                    "junto/lib", f"junto/share/applications/{linux.APPLICATION_ID}.desktop"}
+                    "junto/lib", f"junto/share/applications/{linux.APPLICATION_ID}.desktop",
+                    f"junto/models/{NOISE_MODEL.name}"}
         expect(expected <= names, f"missing entries: {sorted(expected - names)}")
         libraries = {name.split("/")[-1] for name in names if name.startswith("junto/lib/")}
         expect(libraries == linux.BUNDLED, f"bundled libraries: {sorted(libraries)}")
@@ -205,6 +206,8 @@ class Check:
         expect("Exec=junto" in entry, entry)
         self.icon_theme(extracted / "usr")
         expect((extracted / "usr/share/doc/junto/copyright").is_file(), "the copyright file is missing")
+        expect((program / "models" / NOISE_MODEL.name).read_bytes() == NOISE_MODEL.read_bytes(),
+               "the Debian package does not hold the model of strong noise suppression")
         expect(not (program / "junto-recover").exists() and not (program / "install-menu-entry").exists(),
                "the Debian package holds the update tools of the directory package")
         for backend in ["x11", "wayland"]:
@@ -221,7 +224,7 @@ class Check:
         squashfs = extracted / "squashfs-root"
         expect(os.readlink(squashfs / "AppRun") == "junto", "AppRun does not start the program")
         for name in [f"{linux.APPLICATION_ID}.desktop", f"{linux.APPLICATION_ID}.svg", ".DirIcon", "junto-recover",
-                     "licences/Junto-LICENSE.txt"]:
+                     "licences/Junto-LICENSE.txt", f"models/{NOISE_MODEL.name}"]:
             expect((squashfs / name).is_file(), f"the AppImage has no {name}")
         self.licence_file(squashfs, appimage=True)
         carried = squashfs / "licences/appimage-runtime"

@@ -10,13 +10,19 @@
 //! Without JUNTO_NOISE_CLIPS it prints that it was skipped and passes, so that the run of every
 //! ignored test of the crate, which has no clips, does not fail.
 //!
+//! JUNTO_NOISE_DEEP_FILTER_MODEL can name another model archive of DeepFilterNet, which is
+//! measured as one more variant.
+//!
 //! Each figure compares the output of a variant with the output of the same chain without a
 //! suppressor, so the gain control, which runs before the suppressor, acts on the same sound
 //! in both:
 //! - noise: the energy left in the frames where the speech is silent, in dB;
 //! - speech: the energy of the frames where the speech is active, in dB;
 //! - start: the energy of the first 30 ms and of the first 50 ms of each phrase that follows
-//!   at least 150 ms of silence, in dB: the median and the worst phrase.
+//!   at least 150 ms of silence, in dB: the median and the worst phrase;
+//! - SI-SDR: the scale-invariant ratio of signal to distortion of the output against the clean
+//!   speech through the same chain, over the frames where the speech is active;
+//! - ms/s: the processor time of the suppressor per second of sound.
 //!
 //! The inputs: the speech at its level (-26 dBFS) and 20 dB lower, with the gain control on and
 //! off, and the speech of a microphone at 16 kHz and at 8 kHz, converted to 48 kHz by the
@@ -25,10 +31,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use junto_media::audio::FRAME_SAMPLES;
-use junto_media::audio::denoise::Denoiser;
-use junto_media::audio::processing::{Processing, Processor};
+use junto_media::audio::denoise::{DeepFilter, Denoiser, MODEL_FILE, load_model};
+use junto_media::audio::processing::{NoiseSuppression, Processing, Processor};
 use livekit::webrtc::native::audio_resampler::AudioResampler;
 
 /// The gate that the client does not run, which the unit tests of the media crate run as well.
@@ -97,37 +104,119 @@ fn scaled(samples: &[i16], db: f64) -> Vec<i16> {
         .collect()
 }
 
+/// The model file of strong noise suppression in the source tree.
+const MODEL: &str = "../../vendor/deep_filter-0.5.7-pre/models";
+
+/// A suppressor of the measurement: RNNoise with or without a gate, or DeepFilterNet with the
+/// model file of the client or with another model archive.
+#[derive(Clone, Copy)]
+enum Suppressor<'a> {
+    Rnnoise(Option<GateSettings>),
+    DeepFilter(Option<&'a [u8]>),
+}
+
+enum Running {
+    Rnnoise(Box<Denoiser>, Option<Gated>),
+    DeepFilter(Box<DeepFilter>),
+}
+
+impl Running {
+    fn new(suppressor: Suppressor<'_>) -> Self {
+        match suppressor {
+            Suppressor::Rnnoise(gate) => Self::Rnnoise(Box::default(), gate.map(Gated::new)),
+            Suppressor::DeepFilter(model) => Self::DeepFilter(Box::new(
+                model
+                    .map_or_else(
+                        || {
+                            load_model(
+                                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                                    .join(MODEL)
+                                    .join(MODEL_FILE),
+                            )
+                        },
+                        DeepFilter::with_model,
+                    )
+                    .unwrap(),
+            )),
+        }
+    }
+
+    fn delay(&self) -> usize {
+        match self {
+            Self::Rnnoise(network, gated) => {
+                network.delay() + gated.as_ref().map_or(0, Gated::delay)
+            }
+            Self::DeepFilter(network) => network.delay(),
+        }
+    }
+
+    fn process(&mut self, frame: &mut [i16; FRAME_SAMPLES]) {
+        match self {
+            Self::Rnnoise(network, gated) => {
+                let voice = network.process(frame);
+                if let Some(gated) = gated {
+                    gated.process(frame, voice);
+                }
+            }
+            Self::DeepFilter(network) => {
+                network.process(frame);
+            }
+        }
+    }
+}
+
 /// The chain of the client over a clip: the processing module, then the suppressor when one is
-/// given. The output is aligned with the input.
+/// given. The output is aligned with the input. Also the processor time of the suppressor.
 fn chain(
     samples: &[i16],
     automatic_gain: bool,
-    suppressor: Option<Option<GateSettings>>,
-) -> Vec<f64> {
+    suppressor: Option<Suppressor<'_>>,
+) -> (Vec<f64>, Duration) {
     let processor = Processor::new(Processing {
         echo_cancellation: true,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         automatic_gain,
     });
-    let mut denoiser = suppressor.map(|gate| (Denoiser::default(), gate.map(Gated::new)));
-    let delay = denoiser.as_ref().map_or(0, |(network, gated)| {
-        network.delay() + gated.as_ref().map_or(0, Gated::delay)
-    });
+    let mut running = suppressor.map(Running::new);
+    let delay = running.as_ref().map_or(0, Running::delay);
     let mut output = Vec::with_capacity(samples.len() + delay);
+    let mut spent = Duration::ZERO;
     for chunk in samples.as_chunks::<FRAME_SAMPLES>().0 {
         let mut frame = *chunk;
         processor.capture(&mut frame);
-        if let Some((network, gated)) = &mut denoiser {
-            let voice = network.process(&mut frame);
-            if let Some(gated) = gated {
-                gated.process(&mut frame, voice);
-            }
+        if let Some(running) = &mut running {
+            let start = Instant::now();
+            running.process(&mut frame);
+            spent += start.elapsed();
         }
         output.extend(frame.iter().map(|sample| f64::from(*sample) / 32768.0));
     }
     output.drain(..delay.min(output.len()));
     output.resize(samples.len() / FRAME_SAMPLES * FRAME_SAMPLES, 0.0);
-    output
+    (output, spent)
+}
+
+/// The scale-invariant ratio of signal to distortion of `output` against `clean` over the
+/// frames where the speech is active, in dB.
+fn si_sdr(output: &[f64], clean: &[f64], marks: &Marks) -> f64 {
+    let (mut dot, mut power) = (0.0, 0.0);
+    for frame in &marks.active {
+        let range = frame * FRAME_SAMPLES..(frame + 1) * FRAME_SAMPLES;
+        for (o, c) in output[range.clone()].iter().zip(&clean[range]) {
+            dot += o * c;
+            power += c * c;
+        }
+    }
+    let scale = dot / power.max(1e-20);
+    let (mut target, mut error) = (0.0, 0.0);
+    for frame in &marks.active {
+        let range = frame * FRAME_SAMPLES..(frame + 1) * FRAME_SAMPLES;
+        for (o, c) in output[range.clone()].iter().zip(&clean[range]) {
+            target += (scale * c).powi(2);
+            error += (o - scale * c).powi(2);
+        }
+    }
+    db(target / error.max(1e-20))
 }
 
 fn energy(frames: &[&[f64]]) -> f64 {
@@ -225,9 +314,12 @@ fn figures(output: &[f64], reference: &[f64], marks: &Marks) -> (f64, f64, [f64;
 
 /// The variants that the measurement compares: the suppressor of the client, which is the
 /// network alone; the first gate of the client (a threshold of 0.8, 80 ms of hangover, -25 dB);
-/// a gate with a lower threshold, a longer hangover and a smaller attenuation; and the gate
-/// with 50 ms of lookahead that keeps the starts of words.
-fn variants() -> Vec<(String, Option<GateSettings>)> {
+/// a gate with a lower threshold, a longer hangover and a smaller attenuation; the gate with
+/// 50 ms of lookahead that keeps the starts of words; DeepFilterNet 3 with its low-latency
+/// model, the strong suppressor of the client; and DeepFilterNet with the model archive that
+/// JUNTO_NOISE_DEEP_FILTER_MODEL names, when it names one (the standard model of DeepFilterNet 3
+/// was measured in this way).
+fn variants(model: Option<&[u8]>) -> Vec<(String, Suppressor<'_>)> {
     let gate = |voice: f32, hangover: usize, closed_db: f32, lookahead: usize| GateSettings {
         voice,
         hangover_frames: hangover,
@@ -235,24 +327,35 @@ fn variants() -> Vec<(String, Option<GateSettings>)> {
         closing: 0.05,
         lookahead_frames: lookahead,
     };
-    vec![
+    let mut variants = vec![
         (
-            "the network alone, the suppressor of the client".to_owned(),
-            None,
+            "RNNoise alone, the suppressor of the client".to_owned(),
+            Suppressor::Rnnoise(None),
         ),
         (
-            "the first gate: 0.8, 80 ms, -25 dB".to_owned(),
-            Some(gate(0.8, 8, -25.0, 0)),
+            "RNNoise, the first gate: 0.8, 80 ms, -25 dB".to_owned(),
+            Suppressor::Rnnoise(Some(gate(0.8, 8, -25.0, 0))),
         ),
         (
-            "a gate of 0.3, 200 ms, -12 dB".to_owned(),
-            Some(gate(0.3, 20, -12.0, 0)),
+            "RNNoise, a gate of 0.3, 200 ms, -12 dB".to_owned(),
+            Suppressor::Rnnoise(Some(gate(0.3, 20, -12.0, 0))),
         ),
         (
-            "the gate of `GATE`: 0.6, 80 ms, -25 dB, 50 ms lookahead".to_owned(),
-            Some(GATE),
+            "RNNoise, the gate of `GATE`: 0.6, 80 ms, -25 dB, 50 ms lookahead".to_owned(),
+            Suppressor::Rnnoise(Some(GATE)),
         ),
-    ]
+        (
+            "DeepFilterNet 3 low latency, the strong suppressor of the client".to_owned(),
+            Suppressor::DeepFilter(None),
+        ),
+    ];
+    if let Some(model) = model {
+        variants.push((
+            "DeepFilterNet with the model of JUNTO_NOISE_DEEP_FILTER_MODEL".to_owned(),
+            Suppressor::DeepFilter(Some(model)),
+        ));
+    }
+    variants
 }
 
 #[test]
@@ -297,7 +400,7 @@ fn the_suppressor_through_the_capture_chain() {
             true,
         ),
     ];
-    let noises: Vec<(String, Vec<i16>)> = ["typing", "clicks", "fan", "voice"]
+    let noises: Vec<(String, Vec<i16>)> = ["typing", "clicks", "fan", "street", "voice"]
         .iter()
         .map(|name| {
             (
@@ -306,24 +409,47 @@ fn the_suppressor_through_the_capture_chain() {
             )
         })
         .collect();
-    for (name, settings) in variants() {
-        println!("\n{name}");
+    let model =
+        std::env::var_os("JUNTO_NOISE_DEEP_FILTER_MODEL").map(|path| std::fs::read(&path).unwrap());
+    let seconds = (speech.len() / FRAME_SAMPLES) as f64 / 100.0;
+    for (name, suppressor) in variants(model.as_deref()) {
+        let start = Instant::now();
+        let delay = Running::new(suppressor).delay();
+        println!(
+            "\n{name}: {} ms of delay, {:.0} ms to start",
+            delay / (FRAME_SAMPLES / 10),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        let (clean, _) = chain(&speech, true, None);
         for (input, samples, gain) in &inputs {
-            let reference = chain(samples, *gain, None);
-            let output = chain(samples, *gain, Some(settings));
+            let (reference, _) = chain(samples, *gain, None);
+            let (output, spent) = chain(samples, *gain, Some(suppressor));
             let (_, level, start) = figures(&output, &reference, &marks);
             println!(
-                "  {input:<34} speech {level:>5.1} dB  phrases 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  words 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}",
-                start[0], start[1], start[2], start[3], start[4], start[5], start[6], start[7]
+                "  {input:<34} speech {level:>5.1} dB  SI-SDR {:>5.1} dB  phrases 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  words 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  {:>5.1} ms/s",
+                si_sdr(&output, &reference, &marks),
+                start[0],
+                start[1],
+                start[2],
+                start[3],
+                start[4],
+                start[5],
+                start[6],
+                start[7],
+                spent.as_secs_f64() * 1000.0 / seconds
             );
         }
         for (noise, samples) in &noises {
-            let reference = chain(samples, true, None);
-            let output = chain(samples, true, Some(settings));
+            let (reference, _) = chain(samples, true, None);
+            let (output, spent) = chain(samples, true, Some(suppressor));
             let (left, level, start) = figures(&output, &reference, &marks);
             println!(
-                "  {noise:<34} noise {left:>5.1} dB  speech {level:>5.1} dB  words 50 ms {:>5.1} / {:>5.1}",
-                start[6], start[7]
+                "  {noise:<34} noise {left:>5.1} dB  speech {level:>5.1} dB  SI-SDR {:>5.1} dB (without {:>5.1})  words 50 ms {:>5.1} / {:>5.1}  {:>5.1} ms/s",
+                si_sdr(&output, &clean, &marks),
+                si_sdr(&reference, &clean, &marks),
+                start[6],
+                start[7],
+                spent.as_secs_f64() * 1000.0 / seconds
             );
         }
     }

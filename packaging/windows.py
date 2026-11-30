@@ -14,6 +14,7 @@ import time
 import zipfile
 
 import licences
+from configuration import NOISE_MODEL
 
 
 # The subsystems of a program in its optional header (ADR 0755): Windows opens a console for a
@@ -70,6 +71,8 @@ def assemble(client, recover, version, output, architecture="x86_64", epoch=None
         shutil.copyfile(symbols, output / f"Junto-{version}-windows-{architecture}.pdb")
         shutil.copyfile(recover, folder / "junto-recover.exe")
         shutil.copyfile(installer, folder / "uninstall.exe")
+        (folder / "models").mkdir()
+        shutil.copyfile(NOISE_MODEL, folder / "models" / NOISE_MODEL.name)
         (folder / "junto-package.json").write_text(description(version, architecture), newline="\n")
         for name, text in licences.package_files(version, licences.target("windows", architecture), build).items():
             (folder / "licences" / name).write_bytes(text)

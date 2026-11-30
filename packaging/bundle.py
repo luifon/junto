@@ -10,7 +10,7 @@ import tomllib
 
 import icons
 import licences
-from configuration import architecture
+from configuration import NOISE_MODEL, architecture
 
 
 def assemble(binary, destination, version, recovery=None, *, icon_tool, build):
@@ -50,6 +50,8 @@ def assemble(binary, destination, version, recovery=None, *, icon_tool, build):
         }
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         icons.run(icon_tool, "icns", contents / "Resources/Junto.icns")
+        (contents / "Resources/models").mkdir()
+        shutil.copyfile(NOISE_MODEL, contents / "Resources/models" / NOISE_MODEL.name)
         (contents / "Resources/licences").mkdir()
         for name, text in licences.package_files(version, licences.target("macos", architecture()), build).items():
             (contents / "Resources/licences" / name).write_bytes(text)

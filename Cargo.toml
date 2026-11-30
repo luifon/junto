@@ -4,6 +4,7 @@ members = ["crates/*"]
 exclude = [
     "spikes",
     "vendor/cpal-0.18.2",
+    "vendor/deep_filter-0.5.7-pre",
     "vendor/gpui-pre-0.3.8",
     "vendor/gpui-pre-linux-0.3.8",
     "vendor/gpui-pre-macos-0.3.8",
@@ -88,3 +89,54 @@ debug = false
 # stack, because every value of the expression gets a place of its own (ADR 0906).
 [profile.dev.package.junto-protocol]
 opt-level = 1
+
+# Strong noise suppression runs DeepFilterNet in frames of 10 ms (ADR 0733). Without
+# optimization its network and transforms take longer than a frame, so a development build
+# and the tests of the media crate compile its inference optimized.
+[profile.dev.package.deep_filter]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.matrixmultiply]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.tract-hir]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-nnef]
+opt-level = 3
+
+[profile.dev.package.tract-onnx]
+opt-level = 3
+
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
+[profile.dev.package.tract-pulse]
+opt-level = 3
+
+[profile.dev.package.tract-pulse-opl]
+opt-level = 3

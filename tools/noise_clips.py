@@ -10,7 +10,9 @@ workers/transcription/tests/speech/fetch-voices.sh downloads:
 The speech is six sentences of en.txt in the voice of the English model tests, with 1 s of
 silence before and 1.5 s between them, at -26 dBFS over its active samples. The noises:
 typing (keys pressed and released, 10 dB below the speech), clicks of a mouse (15 dB), a fan
-with a hum of 100 Hz (10 dB), and a second voice reading mix.txt (10 dB). The random numbers
+with a hum of 100 Hz (10 dB), a second voice reading mix.txt (10 dB), and a street with
+passing cars and horns (10 dB). The street is made last, so the other clips stay as they
+were. The random numbers
 have a fixed seed, and the seed of ONNX Runtime is set for each sentence, so the clips are
 the same at each run.
 """
@@ -109,6 +111,36 @@ def fan() -> np.ndarray:
     return noise
 
 
+def street() -> np.ndarray:
+    """A street: a steady rumble of traffic, cars that pass every few seconds (noise below
+    3 kHz that rises and falls over 3 to 6 s, with the hiss of tyres), and two horns."""
+    t = np.arange(length) / RATE
+    freqs = np.fft.rfftfreq(length, 1 / RATE)
+
+    def shaped(cut_off: float, slope: float) -> np.ndarray:
+        spectrum = np.fft.rfft(rng.standard_normal(length))
+        spectrum[1:] /= freqs[1:] ** slope
+        spectrum[freqs > cut_off] *= 0.05
+        signal = np.fft.irfft(spectrum, length)
+        return signal / rms(signal)
+
+    rumble = shaped(600, 1.0)
+    tyres = shaped(3000, 0.5)
+    cars = np.zeros(length)
+    time = rng.uniform(0.5, 2.0)
+    while time < length / RATE:
+        duration = rng.uniform(3.0, 6.0)
+        envelope = np.exp(-(((t - time - duration / 2) / (duration / 5)) ** 2)) * rng.uniform(0.5, 1.0)
+        cars += envelope
+        time += rng.uniform(2.0, 5.0)
+    signal = 0.4 * rumble + (rumble + 0.6 * tyres) * cars
+    for at in rng.uniform(3.0, length / RATE - 3.0, 2):
+        mask = (t >= at) & (t < at + 0.5)
+        horn = sum(np.sin(2 * np.pi * f * t) / k for k, f in enumerate((420.0, 840.0, 1260.0), start=1))
+        signal += np.where(mask, 1.5 * horn, 0.0)
+    return signal
+
+
 def second_voice() -> np.ndarray:
     parts = []
     index = 0
@@ -124,6 +156,7 @@ noises = {
     "clicks": (keystrokes(1.5, 0.2, 1.5, (200, 12000)), 15),
     "fan": (fan(), 10),
     "voice": (second_voice(), 10),
+    "street": (street(), 10),
 }
 
 

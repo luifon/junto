@@ -180,6 +180,8 @@ pub struct MediaSnapshot {
     pub now: Option<OffsetDateTime>,
     /// This build can capture a screen on the system that it runs on.
     pub can_share: bool,
+    /// This installation has the model file of strong noise suppression (ADR 0733).
+    pub strong_noise_model: bool,
     /// What the notice of speech while muted shows ([`super::muted_speech::MutedSpeech`]).
     pub muted_speech: MutedSpeechShown,
 }

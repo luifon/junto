@@ -3,18 +3,30 @@
 //! suppression by the suppressor of `denoise` after it. Sending follows the voice settings.
 //! A separate echo filter receives copies of both sides for the muted-speech notice.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use livekit::webrtc::native::apm::AudioProcessingModule;
 
-use super::denoise::Denoiser;
+use super::denoise::Suppressor;
 use super::{FRAME_SAMPLES, PLAYOUT_CHANNELS, SAMPLE_RATE};
+
+/// The noise suppressor of the microphone (ADR 0733).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoiseSuppression {
+    Off,
+    /// RNNoise.
+    #[default]
+    Standard,
+    /// DeepFilterNet, from the model file of the installation; RNNoise while it loads.
+    Strong,
+}
 
 /// The processing of the microphone that a person can turn off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Processing {
     pub echo_cancellation: bool,
-    pub noise_suppression: bool,
+    pub noise_suppression: NoiseSuppression,
     pub automatic_gain: bool,
 }
 
@@ -22,7 +34,7 @@ impl Default for Processing {
     fn default() -> Self {
         Self {
             echo_cancellation: true,
-            noise_suppression: true,
+            noise_suppression: NoiseSuppression::Standard,
             automatic_gain: true,
         }
     }
@@ -31,12 +43,14 @@ impl Default for Processing {
 impl Processing {
     pub const OFF: Self = Self {
         echo_cancellation: false,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         automatic_gain: false,
     };
 
-    const fn any(self) -> bool {
-        self.echo_cancellation || self.noise_suppression || self.automatic_gain
+    fn any(self) -> bool {
+        self.echo_cancellation
+            || self.noise_suppression != NoiseSuppression::Off
+            || self.automatic_gain
     }
 }
 
@@ -45,13 +59,13 @@ struct Module {
     /// Absent while every part is off: the frames pass unchanged.
     apm: Option<AudioProcessingModule>,
     /// The noise suppressor, while noise suppression is on.
-    denoiser: Option<Box<Denoiser>>,
+    denoiser: Option<Suppressor>,
     /// A failure of the module is logged once per module.
     failed: bool,
 }
 
 impl Module {
-    fn new(settings: Processing) -> Self {
+    fn new(settings: Processing, model: Option<&Path>) -> Self {
         let apm = settings.any().then(|| {
             AudioProcessingModule::new(
                 settings.echo_cancellation,
@@ -66,7 +80,7 @@ impl Module {
         Self {
             settings,
             apm,
-            denoiser: settings.noise_suppression.then(Box::default),
+            denoiser: Suppressor::new(settings.noise_suppression, model),
             failed: false,
         }
     }
@@ -75,18 +89,43 @@ impl Module {
 pub struct Processor {
     module: Mutex<Module>,
     speech: Mutex<Module>,
+    /// The model file of strong noise suppression in the place of the one of the installation.
+    model: Option<PathBuf>,
 }
 
 impl Processor {
     pub fn new(settings: Processing) -> Self {
+        Self::with_model(settings, None)
+    }
+
+    fn with_model(settings: Processing, model: Option<PathBuf>) -> Self {
         Self {
-            module: Mutex::new(Module::new(settings)),
-            speech: Mutex::new(Module::new(Processing {
-                echo_cancellation: true,
-                noise_suppression: false,
-                automatic_gain: false,
-            })),
+            module: Mutex::new(Module::new(settings, model.as_deref())),
+            speech: Mutex::new(Module::new(
+                Processing {
+                    echo_cancellation: true,
+                    noise_suppression: NoiseSuppression::Off,
+                    automatic_gain: false,
+                },
+                None,
+            )),
+            model,
         }
+    }
+
+    /// A processor whose strong noise suppression reads this model file.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_model_file(settings: Processing, model: PathBuf) -> Self {
+        Self::with_model(settings, Some(model))
+    }
+
+    /// Whether the network of strong noise suppression processes the frames of the microphone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn strong_noise_suppression_runs(&self) -> bool {
+        self.lock()
+            .denoiser
+            .as_ref()
+            .is_some_and(Suppressor::strong)
     }
 
     pub fn settings(&self) -> Processing {
@@ -94,12 +133,18 @@ impl Processor {
     }
 
     /// Replaces the module when a setting changed. The echo canceller starts again without
-    /// its history.
+    /// its history. The replaced module is dropped after the lock is released, so that the
+    /// frames of the microphone do not wait while the network of strong noise suppression is
+    /// freed.
     pub fn set(&self, settings: Processing) {
-        let mut module = self.lock();
-        if module.settings != settings {
-            *module = Module::new(settings);
-        }
+        let replaced = {
+            let mut module = self.lock();
+            if module.settings == settings {
+                return;
+            }
+            std::mem::replace(&mut *module, Module::new(settings, self.model.as_deref()))
+        };
+        drop(replaced);
     }
 
     /// Processes one mono frame of 10 ms of the microphone in place: the echo canceller, the
@@ -235,7 +280,7 @@ mod tests {
         for enabled in [false, true] {
             let processor = Processor::new(Processing {
                 echo_cancellation: enabled,
-                noise_suppression: false,
+                noise_suppression: NoiseSuppression::Off,
                 automatic_gain: false,
             });
             let mut delayed = std::collections::VecDeque::from(vec![[0i16; FRAME_SAMPLES]; 5]);
@@ -302,7 +347,7 @@ mod tests {
     fn the_module_takes_frames_of_both_sides_and_keeps_a_voice_band_tone() {
         // A steady tone is noise for the noise suppressor (`denoise`), so it is off here.
         let settings = Processing {
-            noise_suppression: false,
+            noise_suppression: NoiseSuppression::Off,
             ..Processing::default()
         };
         let processor = Processor::new(settings);
@@ -344,7 +389,7 @@ mod tests {
     fn the_module_keeps_the_microphone_above_16_khz() {
         let processor = Processor::new(Processing {
             echo_cancellation: true,
-            noise_suppression: false,
+            noise_suppression: NoiseSuppression::Off,
             automatic_gain: false,
         });
         let (mut sent, mut kept) = (0.0, 0.0);
