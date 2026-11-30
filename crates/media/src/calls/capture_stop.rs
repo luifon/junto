@@ -45,6 +45,10 @@ impl ScreenCapture for Reporting {
         self.capture.sources()
     }
 
+    fn system_sound(&self) -> Pending<bool> {
+        self.capture.system_sound()
+    }
+
     fn preview(
         &self,
         source: PictureSource,

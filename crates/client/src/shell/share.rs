@@ -14,6 +14,9 @@ use gpui::{
 };
 use gpui_base::slider::{SliderEvent, SliderState};
 use junto_client_core::protocol::call::ShareAudio;
+use junto_client_core::voice::{
+    ChosenShareSound, ShareStartSound, SharedApplication, VoiceSettings,
+};
 use junto_media::calls::{ActiveCall, CallsView, Seat};
 use junto_media::engine::{Person, ShareId};
 use junto_media::share::picture::PictureFrame;
@@ -98,9 +101,85 @@ pub(crate) enum Listed {
     Failed(CaptureError),
 }
 
-/// The dialog in which a person chooses what to share. "No sound" is chosen at its start,
-/// and the screen when the system lists one screen, so that one screen is shared with two
-/// clicks; a sound that can hold something private is chosen by the person (ADR 0502).
+/// The sound that the settings of the person give a new share, before the system has listed
+/// what it offers (ADR 0502).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WantedStart {
+    sound: ChosenShareSound,
+    /// The setting is "No sound".
+    always_none: bool,
+}
+
+impl WantedStart {
+    pub(crate) fn of(voice: &VoiceSettings) -> Self {
+        Self {
+            sound: match voice.share_start_sound {
+                ShareStartSound::LastChoice => voice
+                    .last_share_sound
+                    .clone()
+                    .unwrap_or(ChosenShareSound::None),
+                ShareStartSound::NoSound => ChosenShareSound::None,
+                ShareStartSound::SystemSound => ChosenShareSound::System,
+            },
+            always_none: voice.share_start_sound == ShareStartSound::NoSound,
+        }
+    }
+
+    /// The start sound with what the system offers now: a sound that it does not offer, and
+    /// the sound of an application that is not listed, become no sound.
+    fn offered(&self, sources: &ShareSources) -> StartSound {
+        let none = StartSound::None {
+            holds: self.always_none,
+        };
+        match &self.sound {
+            ChosenShareSound::None => none,
+            ChosenShareSound::System if sources.system_sound => StartSound::System,
+            ChosenShareSound::System => none,
+            ChosenShareSound::Application(stored) => {
+                listed_application(stored, sources).map_or(none, StartSound::Application)
+            }
+        }
+    }
+}
+
+/// The sound that the dialog has while the person has not chosen one in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartSound {
+    /// `holds`: also for a shared application, which has its own sound otherwise.
+    None {
+        holds: bool,
+    },
+    System,
+    Application(ApplicationId),
+}
+
+/// The listed application that a stored choice names: the same process, or else the only one
+/// with the identity and the name. Of several the client does not choose one, and the sound
+/// of an application that holds the sound of the call is not offered (ADR 0502, ADR 0706).
+fn listed_application(stored: &SharedApplication, sources: &ShareSources) -> Option<ApplicationId> {
+    if sources.creators_unknown {
+        return None;
+    }
+    let mut same = sources
+        .applications
+        .iter()
+        .filter(|listed| {
+            listed.id.bundle_id == stored.identity
+                && listed.name == stored.name
+                && !sources.clients.contains(&listed.id)
+                && !sources.started_the_client.contains(&listed.id)
+        })
+        .map(|listed| &listed.id);
+    if let Some(id) = same.clone().find(|id| id.process_id == stored.process_id) {
+        return Some(id.clone());
+    }
+    let only = same.next()?;
+    same.next().is_none().then(|| only.clone())
+}
+
+/// The dialog in which a person chooses what to share. It starts with the sound that the
+/// settings give a new share, and with the screen when the system lists one screen, so that
+/// one screen is shared with two clicks (ADR 0502).
 pub(crate) struct SharePicker {
     pub access: ScreenAccess,
     pub listed: Listed,
@@ -108,9 +187,11 @@ pub(crate) struct SharePicker {
     pub tab: ShareTab,
     pub picture: Option<PictureSource>,
     pub sound: SoundKind,
-    /// The person chose the sound. A sound that the dialog chose follows the picture: the
-    /// sound of a shared application, and "No sound" for every other picture.
+    /// The person chose the sound. Until then the sound follows the start sound and the
+    /// picture (`follow_start`).
     pub sound_chosen: bool,
+    wanted: WantedStart,
+    start: StartSound,
     /// The application whose sound is shared with a screen.
     pub application: Option<ApplicationId>,
     scroll: ScrollHandle,
@@ -125,7 +206,13 @@ pub(crate) struct SharePicker {
 }
 
 impl SharePicker {
-    fn new(access: ScreenAccess, listed: Listed, read: u64, seat: Seat) -> Self {
+    fn new(
+        access: ScreenAccess,
+        listed: Listed,
+        read: u64,
+        seat: Seat,
+        wanted: WantedStart,
+    ) -> Self {
         Self {
             access,
             listed,
@@ -133,6 +220,10 @@ impl SharePicker {
             picture: None,
             sound: SoundKind::None,
             sound_chosen: false,
+            start: StartSound::None {
+                holds: wanted.always_none,
+            },
+            wanted,
             application: None,
             scroll: ScrollHandle::new(),
             read,
@@ -164,26 +255,88 @@ impl SharePicker {
     /// (ADR 0502). An application that is shared has the sound of that application when the
     /// person has chosen no sound yet.
     pub(crate) fn pick_picture(&mut self, picture: PictureSource) {
-        if self.picture != Some(picture) && self.sound == SoundKind::Application {
+        if self.picture != Some(picture) {
             self.forget_application_sound();
         }
         self.tab = ShareTab::of(picture);
         self.picture = Some(picture);
-        // Junto itself has no sound to share, so its application gets none by default.
-        if matches!(picture, PictureSource::Application(_))
-            && !self.sound_chosen
-            && !self.shows_the_client()
-        {
-            self.sound = SoundKind::Application;
+        self.follow_start();
+    }
+
+    /// The sound of one application that the person chose named the application of the
+    /// picture that ends: the dialog returns to "No sound" until the person chooses again. It
+    /// does not return to a start sound that holds more than the person chose.
+    fn forget_application_sound(&mut self) {
+        if self.sound_chosen && self.sound == SoundKind::Application {
+            self.sound = SoundKind::None;
+            self.sound_chosen = false;
+            self.application = None;
+            self.start = StartSound::None {
+                holds: self.wanted.always_none,
+            };
         }
     }
 
-    /// The sound of one application named the application of the picture that ends: the
-    /// dialog returns to "No sound" until the person chooses again.
-    fn forget_application_sound(&mut self) {
-        self.sound = SoundKind::None;
-        self.sound_chosen = false;
-        self.application = None;
+    /// Gives the chosen picture the start sound while the person has chosen no sound. The
+    /// start sound of one application holds for a screen and for the pictures of that
+    /// application. A shared application has its own sound in the place of no sound and of
+    /// the sound of another application; Junto itself has none to share.
+    fn follow_start(&mut self) {
+        if self.sound_chosen {
+            return;
+        }
+        let shown = self.picture.and_then(|picture| {
+            let (application, _) = self.sources()?.application_of(picture)?;
+            Some(application.clone())
+        });
+        let own_sound =
+            matches!(self.picture, Some(PictureSource::Application(_))) && !self.shows_the_client();
+        (self.sound, self.application) = match &self.start {
+            StartSound::System => (SoundKind::System, None),
+            StartSound::Application(named)
+                if shown.as_ref().is_none_or(|shown| shown == named)
+                    && (shown.is_some() || !own_sound) =>
+            {
+                (SoundKind::Application, Some(named.clone()))
+            }
+            StartSound::None { holds: true } => (SoundKind::None, None),
+            StartSound::Application(_) | StartSound::None { .. } if own_sound => {
+                (SoundKind::Application, None)
+            }
+            StartSound::Application(_) | StartSound::None { .. } => (SoundKind::None, None),
+        };
+    }
+
+    /// The person chose the application whose sound goes with a screen.
+    pub(crate) fn pick_application(&mut self, application: ApplicationId) {
+        self.application = Some(application);
+        self.sound_chosen = true;
+    }
+
+    /// The sound that the person chose in the dialog, as it is kept for the next share. A
+    /// sound that the dialog gave is not a choice of the person.
+    fn sound_to_keep(&self) -> Option<ChosenShareSound> {
+        if !self.sound_chosen {
+            return None;
+        }
+        Some(match self.chosen()?.1 {
+            SoundChoice::None => ChosenShareSound::None,
+            SoundChoice::System => ChosenShareSound::System,
+            SoundChoice::Application(id) => {
+                let sources = self.sources()?;
+                let name = sources
+                    .applications
+                    .iter()
+                    .find(|listed| listed.id == id)
+                    .map(|listed| listed.name.as_str())
+                    .or_else(|| Some(self.picture_application(sources)?.1))?;
+                ChosenShareSound::Application(SharedApplication {
+                    process_id: id.process_id,
+                    name: name.to_owned(),
+                    identity: id.bundle_id,
+                })
+            }
+        })
     }
 
     /// The person chose a sound.
@@ -196,6 +349,10 @@ impl SharePicker {
     /// nothing else of the tab of the screens.
     pub(crate) fn take_listed(&mut self, listed: Listed) {
         self.listed = listed;
+        if let Some(start) = self.sources().map(|sources| self.wanted.offered(sources)) {
+            self.start = start;
+        }
+        self.follow_start();
         let only = self
             .sources()
             .and_then(|sources| match sources.displays.as_slice() {
@@ -226,10 +383,9 @@ impl SharePicker {
             .picture
             .is_some_and(|picture| ShareTab::of(picture) != tab)
         {
-            if self.sound == SoundKind::Application {
-                self.forget_application_sound();
-            }
+            self.forget_application_sound();
             self.picture = None;
+            self.follow_start();
         }
     }
 
@@ -773,17 +929,18 @@ impl Shell {
             }
             return;
         }
+        let wanted = WantedStart::of(self.state.read(cx).voice());
         let calls = self.state.read(cx).calls().clone();
         self.share_reads += 1;
         let read = self.share_reads;
         if !calls.can_share() {
             let listed = Listed::Failed(CaptureError::Unsupported);
-            let picker = SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat);
+            let picker = SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat, wanted);
             self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
             return;
         }
         let access = calls.screen_access();
-        let picker = SharePicker::new(access, Listed::Reading, read, seat);
+        let picker = SharePicker::new(access, Listed::Reading, read, seat, wanted);
         self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
         if access == ScreenAccess::NotAllowed {
             return;
@@ -1004,7 +1161,7 @@ impl Shell {
     /// Chooses the application whose sound is shared with a screen.
     pub fn pick_share_application(&mut self, application: ApplicationId, cx: &mut Context<Self>) {
         if let Some(picker) = self.picker() {
-            picker.application = Some(application);
+            picker.pick_application(application);
             cx.notify();
         }
     }
@@ -1109,6 +1266,10 @@ impl Shell {
             return;
         };
         let seat = picker.seat.clone();
+        if let Some(kept) = picker.sound_to_keep() {
+            self.state
+                .update(cx, |state, cx| state.keep_share_sound(kept, cx));
+        }
         // The portal of Linux shows its own dialog, over the window that asked for it.
         let parent = match picture {
             PictureSource::Portal(_) => crate::dialog_parent::DialogParent::of(window),
@@ -1637,7 +1798,7 @@ impl Shell {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(picker) = this.picker() {
-                                picker.application = Some(id.clone());
+                                picker.pick_application(id.clone());
                                 cx.notify();
                             }
                         }))
@@ -1722,6 +1883,15 @@ impl Shell {
                     .mt(u(5.0))
                     .child(note(sound_help)),
             )
+            .when(!sources.system_sound, |dialog| {
+                dialog.child(
+                    div()
+                        .id("share-system-sound-missing")
+                        .debug_selector(|| "share-system-sound-missing".to_owned())
+                        .mt(u(5.0))
+                        .child(note(text::SOUND_SYSTEM_MISSING.into())),
+                )
+            })
             .when(!applications.is_empty(), |dialog| {
                 dialog.child(div().mt(u(8.0)).child(list_frame(applications)))
             })
@@ -2603,7 +2773,13 @@ mod tests {
                 name: "Player".to_owned(),
             }],
         };
-        SharePicker::new(ScreenAccess::Allowed, Listed::Sources(sources), 1, seat())
+        SharePicker::new(
+            ScreenAccess::Allowed,
+            Listed::Sources(sources),
+            1,
+            seat(),
+            WantedStart::of(&VoiceSettings::default()),
+        )
     }
 
     fn seat() -> Seat {
@@ -2922,6 +3098,144 @@ mod tests {
         assert_eq!(picker.chosen(), None);
     }
 
+    fn starting(start: ShareStartSound, last: Option<ChosenShareSound>) -> SharePicker {
+        let mut picker = picker();
+        picker.wanted = WantedStart::of(&VoiceSettings {
+            share_start_sound: start,
+            last_share_sound: last,
+            ..VoiceSettings::default()
+        });
+        let listed = std::mem::replace(&mut picker.listed, Listed::Reading);
+        picker.take_listed(listed);
+        picker
+    }
+
+    fn stored(process_id: i32) -> ChosenShareSound {
+        ChosenShareSound::Application(SharedApplication {
+            process_id,
+            identity: "example.player".to_owned(),
+            name: "Player".to_owned(),
+        })
+    }
+
+    /// A start of system sound and the setting "No sound" hold for a shared application; the
+    /// other starts give it its own sound.
+    #[test]
+    fn the_start_sound_of_a_shared_application_follows_the_setting() {
+        use ShareStartSound::{LastChoice, NoSound, SystemSound};
+        let own = || SoundChoice::Application(player());
+        for (start, last, expected) in [
+            (LastChoice, None, own()),
+            (LastChoice, Some(ChosenShareSound::None), own()),
+            (
+                LastChoice,
+                Some(ChosenShareSound::System),
+                SoundChoice::System,
+            ),
+            (LastChoice, Some(stored(7)), own()),
+            (NoSound, Some(stored(7)), SoundChoice::None),
+            (SystemSound, None, SoundChoice::System),
+        ] {
+            let mut picker = starting(start, last.clone());
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(
+                picker.chosen(),
+                Some((PictureSource::Application(7), expected)),
+                "{start:?} {last:?}"
+            );
+            assert_eq!(picker.sound_to_keep(), None);
+        }
+    }
+
+    /// The start sound of one application holds for a screen and for a window of that
+    /// application, and not for a window of another one (ADR 0738).
+    #[test]
+    fn the_start_sound_of_an_application_ends_with_a_picture_of_another_application() {
+        let other = ApplicationId {
+            process_id: 9,
+            bundle_id: "example.other".to_owned(),
+        };
+        let mut picker = starting(ShareStartSound::LastChoice, Some(stored(7)));
+        if let Listed::Sources(sources) = &mut picker.listed {
+            sources.windows.push(WindowSource {
+                id: 12,
+                title: "Notes".to_owned(),
+                application: other,
+                application_name: "Other".to_owned(),
+                width: 800,
+                height: 600,
+            });
+        }
+        let own = || SoundChoice::Application(player());
+        for (picture, expected) in [
+            (PictureSource::Display(1), own()),
+            (PictureSource::Window(11), own()),
+            (PictureSource::Window(12), SoundChoice::None),
+            (PictureSource::Display(1), own()),
+        ] {
+            picker.pick_picture(picture);
+            assert_eq!(picker.chosen(), Some((picture, expected)));
+        }
+    }
+
+    /// A person who chose one application does not get all system sound with another
+    /// picture, also when the share started with it.
+    #[test]
+    fn a_choice_of_one_application_does_not_return_to_system_sound() {
+        let mut picker = starting(ShareStartSound::SystemSound, None);
+        picker.pick_picture(PictureSource::Window(11));
+        picker.pick_sound(SoundKind::Application);
+        assert_eq!(picker.sound_to_keep(), Some(stored(7)));
+        picker.pick_picture(PictureSource::Display(1));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Display(1), SoundChoice::None))
+        );
+        picker.pick_tab(ShareTab::Window);
+        picker.pick_picture(PictureSource::Window(11));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Window(11), SoundChoice::None))
+        );
+    }
+
+    /// A stored application is the same process, or the only one with its identity and its
+    /// name; never Junto, and not an application that started Junto (ADR 0502, ADR 0706).
+    #[test]
+    fn a_stored_application_is_found_among_the_offered_ones() {
+        let found = |process_id: i32, change: fn(&mut ShareSources)| {
+            let mut picker = picker();
+            if let Listed::Sources(sources) = &mut picker.listed {
+                change(sources);
+            }
+            let ChosenShareSound::Application(stored) = stored(process_id) else {
+                unreachable!()
+            };
+            listed_application(&stored, picker.sources().unwrap()).map(|id| id.process_id)
+        };
+        let second = |sources: &mut ShareSources| {
+            let mut second = sources.applications[0].clone();
+            second.id.process_id = 8;
+            sources.applications.push(second);
+        };
+        assert_eq!(found(7, |_| {}), Some(7));
+        assert_eq!(found(3, |_| {}), Some(7));
+        assert_eq!(found(8, second), Some(8));
+        assert_eq!(found(3, second), None);
+        assert_eq!(
+            found(7, |sources| sources.applications[0].name = "Other".into()),
+            None
+        );
+        assert_eq!(found(7, |sources| sources.applications.clear()), None);
+        assert_eq!(found(7, |sources| sources.clients.push(player())), None);
+        assert_eq!(
+            found(7, |sources| sources.started_the_client.push(player())),
+            None
+        );
+        assert_eq!(found(7, |sources| sources.creators_unknown = true), None);
+    }
+
     /// A window and the application of Junto itself, this start or another one, are offered
     /// for their picture without their sound: "This application" is not offered, a shared
     /// application of Junto gets no sound by default, and the dialog states why (ADR 0502).
@@ -3037,6 +3351,7 @@ mod tests {
             Listed::Sources(sources),
             1,
             seat(),
+            WantedStart::of(&VoiceSettings::default()),
         );
         picker.pick_picture(PictureSource::Portal(ShareKind::Window));
         assert_eq!(

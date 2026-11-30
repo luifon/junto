@@ -119,6 +119,11 @@ impl ScreenCapture for SystemCapture {
         })
     }
 
+    fn system_sound(&self) -> Pending<bool> {
+        let supported = self.supported;
+        Box::pin(async move { supported })
+    }
+
     /// A screen picture from GDI or a bounded window capture from the compositor (ADR 0736).
     fn preview(
         &self,

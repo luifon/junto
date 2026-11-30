@@ -11,7 +11,8 @@ use gpui_base::slider::{SliderEvent, SliderState};
 use junto_client_core::protocol::WorkspacePermission;
 use junto_client_core::settings::ThemeChoice;
 use junto_client_core::voice::{
-    InputMode, SHARE_FRAME_RATES, ShareResolution, THRESHOLD_DEFAULT, THRESHOLD_RANGE,
+    InputMode, SHARE_FRAME_RATES, ShareResolution, ShareStartSound, THRESHOLD_DEFAULT,
+    THRESHOLD_RANGE,
 };
 
 use super::account::Surface;
@@ -325,6 +326,9 @@ impl Shell {
             if section == SettingsSection::Appearance {
                 state.refresh_startup(cx);
             }
+            if section == SettingsSection::VoiceAndVideo {
+                state.read_system_sound(cx);
+            }
             if matches!(
                 section,
                 SettingsSection::Permissions | SettingsSection::Notifications
@@ -411,6 +415,12 @@ impl Shell {
             move |index, window, cx| select(&index, window, cx)
         });
         (resolution, frame_rate)
+    }
+
+    /// Whether the setting of the sound of a new share knows what the system can capture.
+    #[cfg(feature = "test-support")]
+    pub fn system_sound_is_read(&self, cx: &gpui::App) -> bool {
+        self.state.read(cx).system_sound().is_some()
     }
 
     /// Whether this shell draws the call window (ADR 0772).
@@ -971,7 +981,10 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let voice = self.state.read(cx).voice().clone();
+        let (voice, system_sound) = {
+            let state = self.state.read(cx);
+            (state.voice().clone(), state.system_sound())
+        };
         let choice_row = |label: &'static str, control: Segmented| {
             div()
                 .flex()
@@ -983,6 +996,38 @@ impl Shell {
                 .into_any_element()
         };
         let (resolution, frame_rate) = self.share_quality_controls("share", cx);
+        // System sound is offered when the system can capture it.
+        let start_sounds: Vec<ShareStartSound> = [
+            ShareStartSound::LastChoice,
+            ShareStartSound::NoSound,
+            ShareStartSound::SystemSound,
+        ]
+        .into_iter()
+        .filter(|sound| *sound != ShareStartSound::SystemSound || system_sound == Some(true))
+        .collect();
+        let start_sound = Segmented::new(
+            "share-start-sound",
+            text::SHARE_START_SOUND,
+            start_sounds
+                .iter()
+                .map(|sound| SharedString::from(text::share_start_sound(*sound)))
+                .collect::<Vec<_>>(),
+        )
+        .selected(
+            start_sounds
+                .iter()
+                .position(|sound| *sound == voice.share_start_sound),
+        )
+        .selector("share-start-sound")
+        .on_select({
+            let select = cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(sound) = start_sounds.get(*index).copied() {
+                    this.state
+                        .update(cx, |state, cx| state.set_share_start_sound(sound, cx));
+                }
+            });
+            move |index, window, cx| select(&index, window, cx)
+        });
         let hide_without_video = voice.hide_people_without_video;
         let hide_own_camera = voice.hide_own_camera;
         vec![
@@ -993,6 +1038,15 @@ impl Shell {
             choice_row(text::RESOLUTION, resolution),
             choice_row(text::FRAME_RATE, frame_rate),
             help(text::SHARE_SETTINGS_HELP, theme).into_any_element(),
+            choice_row(text::SHARE_START_SOUND, start_sound),
+            div()
+                .child(help(text::SHARE_START_SOUND_HELP, theme))
+                .children((system_sound == Some(false)).then(|| {
+                    div()
+                        .debug_selector(|| "share-start-sound-missing".to_owned())
+                        .child(help(text::SOUND_SYSTEM_MISSING, theme))
+                }))
+                .into_any_element(),
             div()
                 .mt(u(20.0))
                 .child(group_label(text::YOUR_VIEW, theme))

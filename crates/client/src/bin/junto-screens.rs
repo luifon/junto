@@ -72,7 +72,7 @@ use junto_client_core::protocol::transcript::TranscriptState;
 use junto_client_core::secret::SecretBytes;
 use junto_client_core::settings::ThemeChoice;
 use junto_client_core::version::{Incompatibility, ServerVersion, SupportedVersions};
-use junto_client_core::voice::{InputMode, VoiceSettings};
+use junto_client_core::voice::{ChosenShareSound, InputMode, SharedApplication, VoiceSettings};
 use junto_client_core::{Client, ClientOptions, Reach};
 use junto_media::audio::synthetic::SyntheticHost;
 use junto_media::audio::{AudioError, DeviceId, DeviceInfo, Devices};
@@ -1759,6 +1759,66 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
         }),
         Shell::share_picker_is_listed,
     )?;
+    // The dialog starts with the sound of the last share (ADR 0502).
+    let started_with = |last: ChosenShareSound| {
+        let mut media = in_call(Phase::Connected);
+        media.voice.last_share_sound = Some(last);
+        media
+    };
+    let editor_sound = || {
+        ChosenShareSound::Application(SharedApplication {
+            process_id: 1,
+            identity: "example.editor".to_owned(),
+            name: "Editor".to_owned(),
+        })
+    };
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-starts-with-system-sound",
+            started_with(ChosenShareSound::System),
+        ),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-starts-with-one-application",
+            started_with(editor_sound()),
+        ),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    let closed = capture();
+    let mut listed = closed.listed();
+    listed
+        .applications
+        .retain(|application| application.name != "Editor");
+    closed.set_sources(listed);
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-last-application-has-no-window",
+            started_with(editor_sound()),
+        )
+        .capture(Arc::new(closed)),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    let without_system_sound = || {
+        let silent = capture();
+        let mut listed = silent.listed();
+        listed.system_sound = false;
+        silent.set_sources(listed);
+        Arc::new(silent)
+    };
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-no-system-sound",
+            started_with(ChosenShareSound::System),
+        )
+        .capture(without_system_sound()),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
     let refused = capture();
     refused.set_access(ScreenAccess::NotAllowed);
     studio.draw(
@@ -1777,13 +1837,35 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
     )?;
 
     // The settings of a share and of the view.
-    studio.draw(
+    for screen in [
         Screen::call("call-settings-share-and-view", in_call(Phase::Connected)),
-        |shell, window, cx| {
-            show_daily_voice_settings(shell, window, cx);
-            shell.settings_scroll_handle().scroll_to_bottom();
-        },
-    )?;
+        Screen::call("call-settings-no-system-sound", in_call(Phase::Connected))
+            .capture(without_system_sound()),
+    ] {
+        // Whether system sound is offered arrives after the section is open.
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let arrived = read.clone();
+        studio.draw_after(
+            screen,
+            Box::new(move |shell, window, cx| {
+                show_daily_voice_settings(shell, window, cx);
+                shell.settings_scroll_handle().scroll_to_bottom();
+                cx.spawn(async move |shell, cx| {
+                    while matches!(
+                        shell.read_with(cx, |shell, cx| shell.system_sound_is_read(cx)),
+                        Ok(false)
+                    ) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(5))
+                            .await;
+                    }
+                    arrived.set(true);
+                })
+                .detach();
+            }),
+            move |_| read.get(),
+        )?;
+    }
 
     // The recording of the call (views B and F).
     let recording_screen = |name: &'static str, may_record: bool, change: fn(&mut Call)| {

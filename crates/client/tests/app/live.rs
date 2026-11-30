@@ -1035,11 +1035,15 @@ fn a_person_shares_a_screen_in_the_window_watches_a_share_and_asks_for_a_recordi
     window.until("one share is left", |window| {
         stage(window).is_some_and(|stage| stage.shares.len() == 1) && !window.shows("shares-bar")
     });
-    // The next share uses the stored quality.
+    // The next share starts with the sound of the last one and uses the stored quality.
     window.click("call-share");
     window.until("the screens and windows are listed", |window| {
         window.shows("share-sources")
     });
+    assert_eq!(
+        window.in_shell(|shell, _, _| shell.share_picker_choice()),
+        Some((PictureSource::Display(1), SoundChoice::System))
+    );
     window.click("share-tab-window");
     window.click("share-window:11");
     window.click("share-sound-0");

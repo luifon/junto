@@ -13,7 +13,7 @@ use junto_client_core::protocol::account::Departure;
 use junto_client_core::protocol::call::{BlockReason, LeaveReason, ShareAudio};
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::version::Incompatibility;
-use junto_client_core::voice::ShareResolution;
+use junto_client_core::voice::{ShareResolution, ShareStartSound};
 use junto_media::calls::{EndReason, MicrophoneClosed, Unused};
 use junto_media::permission::MicrophoneAccess;
 use junto_media::share::{CaptureError, ShareKind};
@@ -597,6 +597,8 @@ pub const SOUND_ONE_APPLICATION: &str = "One application";
 pub const SOUND_THIS_APPLICATION: &str = "This application";
 pub const SOUND_SYSTEM_HELP: &str = "The people in the call hear all sound of this computer. \
      Sound from another running copy of Junto may include the call.";
+pub const SOUND_SYSTEM_MISSING: &str =
+    "All system sound is not offered, because Junto cannot capture it on this system now.";
 pub const SOUND_NONE_HELP: &str = "The people in the call see the share without sound.";
 pub const SOUND_APPLICATION_HELP: &str = "The people in the call hear the chosen application. Its sound may include the sound of \
      this call.";
@@ -834,6 +836,18 @@ pub fn people_hidden(count: usize) -> (String, &'static str) {
 pub const YOUR_SCREEN_SHARE: &str = "Your screen share";
 pub const RESOLUTION: &str = "Resolution";
 pub const FRAME_RATE: &str = "Frame rate";
+pub const SHARE_START_SOUND: &str = "Sound";
+pub const SHARE_START_SOUND_HELP: &str = "The sound that the share dialog starts with. You can \
+     change it there for each share.";
+
+pub fn share_start_sound(sound: ShareStartSound) -> &'static str {
+    match sound {
+        ShareStartSound::LastChoice => "The last choice",
+        ShareStartSound::NoSound => SOUND_NONE,
+        ShareStartSound::SystemSound => "System sound",
+    }
+}
+
 pub const SHARE_SETTINGS_HELP: &str = "Used the next time you start sharing. A share that is \
      running keeps its settings.";
 pub const YOUR_VIEW: &str = "Your view";
