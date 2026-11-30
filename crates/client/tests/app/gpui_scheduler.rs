@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt as _;
+use futures_util::task::AtomicWaker;
 use gpui::TestAppContext;
 
 /// The waits of the test thread.
@@ -45,17 +46,22 @@ fn a_wait_with_a_time_limit_and_a_wake_from_another_thread_do_not_stop_each_othe
             }
         })
     };
-    // A background task runs in the steps of each wait; each message wakes it from the
-    // sending thread.
-    let (send, mut received) = futures_channel::mpsc::unbounded::<()>();
-    let receiver = cx
-        .executor()
-        .spawn(async move { while received.next().await.is_some() {} });
-    let sending = Arc::new(AtomicBool::new(true));
-    let sender = {
-        let sending = sending.clone();
+    // A background task runs in the steps of each wait, one short poll at a time; the waking
+    // thread wakes it after each poll.
+    let parked = Arc::new(AtomicWaker::new());
+    let woken = cx.executor().spawn({
+        let parked = parked.clone();
+        std::future::poll_fn(move |cx| -> Poll<()> {
+            parked.register(cx.waker());
+            Poll::Pending
+        })
+    });
+    let waking = Arc::new(AtomicBool::new(true));
+    let waker = {
+        let waking = waking.clone();
         std::thread::spawn(move || {
-            while sending.load(Ordering::SeqCst) && send.unbounded_send(()).is_ok() {
+            while waking.load(Ordering::SeqCst) {
+                parked.wake();
                 std::thread::yield_now();
             }
         })
@@ -67,9 +73,9 @@ fn a_wait_with_a_time_limit_and_a_wake_from_another_thread_do_not_stop_each_othe
         assert!(waited.is_err());
         waits.fetch_add(1, Ordering::SeqCst);
     }
-    sending.store(false, Ordering::SeqCst);
-    sender.join().unwrap();
+    waking.store(false, Ordering::SeqCst);
+    waker.join().unwrap();
     ended.store(true, Ordering::SeqCst);
     watch.join().unwrap();
-    drop(receiver);
+    drop(woken);
 }
