@@ -20,7 +20,7 @@ Thread roots and pinned message copies use the same context-menu trigger and
 menu component as timeline messages. They offer copy text, copy message link,
 forward and mark unread, plus applicable read controls. Their menu state names
 the presentation so an original row and its copy cannot draw duplicate menus.
-Message mutation controls and the hover action bar remain on timeline rows.
+Message mutation controls and the hover action bar remain on timeline rows. The bar of a message is over its first line, at the right; the bar of a reply starts under the line of the quoted message, because that line takes a press (the window opens the original) and the bar, which appears under the pointer, would cover it there. Test: `reply_quotes::the_action_bar_of_a_reply_leaves_the_line_of_the_quoted_message_free`.
 
 The composer keeps unsupported formatted text when the event hello identifies
 an older server and states that the server needs an update. The API repeats the
