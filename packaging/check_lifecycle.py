@@ -415,7 +415,8 @@ def check(parent, system, files, *, signing=None):
     if system == "linux":
         # The program of a development build holds its debug information there, 80 MB with the
         # inference of strong noise suppression, and its package would be larger than the bound of
-        # an archive (ADR 0724).
+        # an archive (ADR 0724). A release program holds no debug information either: Cargo strips
+        # it from a profile without debug information (ADR 0754).
         environment["CARGO_PROFILE_DEV_STRIP"] = "debuginfo"
     if signing:
         environment.update(signing)

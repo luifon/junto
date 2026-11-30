@@ -8,7 +8,8 @@ use std::sync::{Mutex, PoisonError};
 
 use livekit::webrtc::native::apm::AudioProcessingModule;
 
-use super::denoise::{ModelLoad, Suppressor, model_load};
+use super::denoise::{Bandwidth, ModelLoad, Suppressor, model_load};
+use super::level::dbfs;
 use super::{FRAME_SAMPLES, PLAYOUT_CHANNELS, SAMPLE_RATE};
 
 /// The noise suppressor of the microphone (ADR 0733).
@@ -60,12 +61,24 @@ impl Processing {
     }
 }
 
+/// The level of the playout from which the far end speaks for the guard of strong noise
+/// suppression, in dBFS.
+const FAR_END_DBFS: f32 = -60.0;
+
+/// How long the guard counts the far end as speaking after its sound, in frames: the echo
+/// canceller still lowers the near voice after it (ADR 0733).
+const FAR_END_FRAMES: usize = 30;
+
 struct Module {
     settings: Processing,
     /// Absent while every part is off: the frames pass unchanged.
     apm: Option<AudioProcessingModule>,
     /// The noise suppressor, while noise suppression is on.
     denoiser: Option<Suppressor>,
+    /// The bandwidth of the microphone, for the guard of strong noise suppression.
+    bandwidth: Bandwidth,
+    /// The frames for which the guard still counts the far end as speaking.
+    far_end: usize,
     /// A failure of the module is logged once per module.
     failed: bool,
 }
@@ -76,6 +89,8 @@ impl Module {
             settings,
             apm: apm(settings),
             denoiser: None,
+            bandwidth: Bandwidth::default(),
+            far_end: 0,
             failed: false,
         }
     }
@@ -210,9 +225,14 @@ impl Processor {
         let Module {
             apm,
             denoiser,
+            bandwidth,
+            far_end,
             failed,
             ..
         } = &mut *module;
+        // The guard of strong noise suppression follows the microphone while it runs.
+        let guarded = denoiser.is_some() && (bandwidth.narrow(frame) | (*far_end > 0));
+        *far_end = far_end.saturating_sub(1);
         if let Some(apm) = apm
             && let Err(error) = apm.process_stream(frame, SAMPLE_RATE as i32, 1)
             && !*failed
@@ -223,7 +243,7 @@ impl Processor {
         if let (Some(denoiser), Ok(frame)) =
             (denoiser, <&mut [i16; FRAME_SAMPLES]>::try_from(frame))
         {
-            denoiser.process(frame);
+            denoiser.process(frame, guarded);
         }
     }
 
@@ -267,11 +287,16 @@ impl Processor {
         let Module {
             apm,
             failed,
+            far_end,
             settings,
             ..
         } = &mut *module;
+        // Without the echo canceller the far end does not reach the microphone of the guard.
         if !settings.echo_cancellation {
             return;
+        }
+        if dbfs(frame) > FAR_END_DBFS {
+            *far_end = FAR_END_FRAMES;
         }
         if let Some(apm) = apm
             && let Err(error) =

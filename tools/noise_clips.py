@@ -12,7 +12,9 @@ silence before and 1.5 s between them, at -26 dBFS over its active samples. The 
 typing (keys pressed and released, 10 dB below the speech), clicks of a mouse (15 dB), a fan
 with a hum of 100 Hz (10 dB), a second voice reading mix.txt (10 dB), and a street with
 passing cars and horns (10 dB). The street is made last, so the other clips stay as they
-were. The random numbers
+were. Then the voices of the test of the guard: `voice-<name>.wav`, three sentences in each voice of the
+speech tests and, when `fetch-voices.sh` downloaded it with `speakers`, in 17 speakers of one voice of
+904. The random numbers
 have a fixed seed, and the seed of ONNX Runtime is set for each sentence, so the clips are
 the same at each run.
 """
@@ -178,3 +180,29 @@ for name, (noise, snr_db) in noises.items():
     write(f"noise-{name}", noise)
     write(f"mix-{name}", speech + noise)
 print(f"{length / RATE:.1f} s, speech active {active.mean():.2f}")
+
+
+def voice_clip(name: str, lines: list, seed: int, speaker=None) -> None:
+    """Three sentences of a voice at -26 dBFS over its active samples, 1 s of silence around each."""
+    onnxruntime.set_seed(seed)
+    model = PiperVoice.load(str(voices / f"{name}.onnx"))
+    parts = [np.zeros(RATE)]
+    for line in lines:
+        raw = out / "tmp.wav"
+        with wave.open(str(raw), "wb") as handle:
+            model.synthesize(line, handle, **({} if speaker is None else {"speaker_id": speaker}))
+        data, rate = soundfile.read(str(raw), dtype="float64")
+        raw.unlink()
+        parts += [resample(data, rate), np.zeros(RATE)]
+    signal = np.concatenate(parts)
+    signal *= 10 ** (-26 / 20) / rms(signal, np.abs(signal) > 1e-4)
+    write(f"voice-{name}" + ("" if speaker is None else f"-{speaker:03d}"), signal)
+
+
+portuguese = [line.strip() for line in (texts / "pt.txt").read_text().splitlines() if line.strip()]
+for name in ("en_US-kristin-medium", "en_US-norman-medium", "en_GB-cori-medium"):
+    voice_clip(name, sentences[:3], 300)
+voice_clip("pt_BR-faber-medium", portuguese[:3], 300)
+if (voices / "en_US-libritts_r-medium.onnx").exists():
+    for speaker in range(0, 904, 56):
+        voice_clip("en_US-libritts_r-medium", [sentences[(speaker + i) % len(sentences)] for i in range(3)], 400 + speaker, speaker)

@@ -15,8 +15,11 @@ use super::FRAME_SAMPLES;
 
 #[cfg(test)]
 mod gate;
+mod guard;
 mod load;
 
+pub(super) use guard::Bandwidth;
+use guard::Guard;
 pub(super) use load::{ModelLoad, Network};
 
 /// Returns the memory that the allocator keeps after a free to the system. The allocator of
@@ -225,6 +228,7 @@ pub(super) struct Suppressor {
     strong: Option<Strong>,
     /// The last sound of a network that was turned off, until the next frame fades it out.
     tail: Option<[i16; FRAME_SAMPLES]>,
+    guard: Guard,
     load: ModelLoad,
 }
 
@@ -237,6 +241,7 @@ impl Suppressor {
             standard: Box::default(),
             strong: None,
             tail: None,
+            guard: Guard::default(),
             load,
         }
     }
@@ -266,7 +271,9 @@ impl Suppressor {
         self.strong.as_ref().is_some_and(Strong::heard)
     }
 
-    pub(super) fn process(&mut self, frame: &mut [i16; FRAME_SAMPLES]) {
+    /// Processes one frame. While `guarded`, the network may not lower a voice far below the one
+    /// of RNNoise (`Guard`).
+    pub(super) fn process(&mut self, frame: &mut [i16; FRAME_SAMPLES], guarded: bool) {
         if self.strong.is_none() {
             self.strong = self.load.take().map(|network| Strong {
                 network,
@@ -275,7 +282,7 @@ impl Suppressor {
             });
         }
         let given = *frame;
-        self.standard.process(frame);
+        let voice = self.standard.process(frame);
         if let Some(tail) = self.tail.take() {
             fade(&tail, frame);
         }
@@ -288,8 +295,10 @@ impl Suppressor {
         let fades = strong.frames == WARM_UP;
         strong.frames = (strong.frames + 1).min(WARM_UP + 1);
         if !processed || !strong.heard() {
+            self.guard.pass(voice);
             return;
         }
+        self.guard.process(&mut output, frame, voice, guarded);
         if fades {
             let standard = *frame;
             *frame = output;
@@ -718,7 +727,7 @@ mod tests {
                 *sample = (random.normal() * 1000.0) as i16;
             }
             let noise = frame;
-            suppressor.process(&mut frame);
+            suppressor.process(&mut frame, false);
             if frames == 0 {
                 assert_ne!(frame, noise, "the first frame passed without RNNoise");
             }
@@ -741,7 +750,7 @@ mod tests {
                 *sample = (random.normal() * 1000.0) as i16;
             }
             let noise = frame;
-            suppressor.process(&mut frame);
+            suppressor.process(&mut frame, false);
             assert_ne!(frame, noise, "a frame passed without RNNoise");
         }
         assert!(!suppressor.strong());
@@ -1043,5 +1052,145 @@ mod tests {
             gate.next(0.1).1 < 1.0,
             "the gate stays open after the hangover"
         );
+    }
+
+    /// The voice of the tests as a microphone at `rate` gives it, through the resampler of the
+    /// call library as the client uses it.
+    fn at_rate(frames: &[[i16; FRAME_SAMPLES]], rate: u32) -> Vec<[i16; FRAME_SAMPLES]> {
+        use livekit::webrtc::native::audio_resampler::AudioResampler;
+        let (mut down, mut up) = (AudioResampler::default(), AudioResampler::default());
+        frames
+            .iter()
+            .map(|frame| {
+                let low = down
+                    .remix_and_resample(frame, FRAME_SAMPLES as u32, 1, 48_000, 1, rate)
+                    .to_vec();
+                let mut high = [0; FRAME_SAMPLES];
+                let given = up.remix_and_resample(&low, rate / 100, 1, rate, 1, 48_000);
+                for (to, from) in high.iter_mut().zip(given) {
+                    *to = *from;
+                }
+                high
+            })
+            .collect()
+    }
+
+    /// Plays a far end of one voice to the processor, frame by frame.
+    fn far_end(frames: usize) -> Vec<Vec<i16>> {
+        let (sound, _) = voice_frames(0x5eed_1234_abcd_0009);
+        (0..frames)
+            .map(|index| {
+                sound[index % sound.len()]
+                    .iter()
+                    .flat_map(|x| [*x, *x])
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The share of the frames of the voice, in percent, that RNNoise keeps and that are lowered
+    /// by more than 15 dB against RNNoise: by the network alone, and by the processor.
+    fn muted(
+        microphone: &[[i16; FRAME_SAMPLES]],
+        spoken: &[f64],
+        far: Option<&[Vec<i16>]>,
+    ) -> (f64, f64) {
+        let settings = |noise_suppression| Processing {
+            echo_cancellation: true,
+            noise_suppression,
+            automatic_gain: true,
+        };
+        let load = ModelLoad::new(|_| load_model(&model_in_tree()).map(Some));
+        let guarded = Processor::with_load(settings(NoiseSuppression::Strong), load);
+        let started = std::time::Instant::now();
+        while !guarded.strong_noise_suppression_waits() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        let module = Processor::new(settings(NoiseSuppression::Off));
+        let mut network = load_model(&model_in_tree()).unwrap();
+        let mut rnnoise = Denoiser::default();
+        let level = |frame: &[i16; FRAME_SAMPLES]| {
+            20.0 * (rms(&frame.map(f64::from)).max(1e-3) / 32768.0).log10()
+        };
+        let (mut kept, mut alone, mut processed) = (0.0, 0.0, 0.0);
+        for (index, frame) in microphone.iter().enumerate() {
+            if let Some(far) = far {
+                guarded.render(&mut far[index].clone());
+                module.render(&mut far[index].clone());
+            }
+            let (mut output, mut strong) = (*frame, *frame);
+            guarded.capture(&mut output);
+            module.capture(&mut strong);
+            let mut standard = strong;
+            network.process(&mut strong).unwrap();
+            rnnoise.process(&mut standard);
+            // The outputs are one frame behind the voice.
+            if index <= WARM_UP || spoken[index - 1] < -45.0 || level(&standard) < -45.0 {
+                continue;
+            }
+            let lowered = |out: &[i16; FRAME_SAMPLES]| {
+                f64::from(u8::from(level(&standard) - level(out) > 15.0))
+            };
+            kept += 1.0;
+            alone += lowered(&strong);
+            processed += lowered(&output);
+        }
+        (100.0 * alone / kept, 100.0 * processed / kept)
+    }
+
+    /// The cases in which the network alone mutes speech (ADR 0733): a narrow microphone, and a
+    /// far end that speaks.
+    #[test]
+    fn the_guard_keeps_the_voice_that_rnnoise_keeps() {
+        let (frames, spoken) = voice_frames(0x5eed_1234_abcd_0007);
+        let far = far_end(frames.len());
+        let narrow = at_rate(&frames, 8_000);
+        for (name, microphone, far) in [
+            ("narrow microphone", &narrow, None),
+            ("far end", &frames, Some(&far[..])),
+            ("narrow microphone and far end", &narrow, Some(&far[..])),
+        ] {
+            let (alone, processed) = muted(microphone, &spoken, far);
+            println!("{name}: muted by the network {alone:.1}%, by the processor {processed:.1}%");
+            // The network alone lowers these frames, so the test is one of the guard.
+            assert!(
+                alone > 10.0,
+                "{name}: the network lowered {alone:.1}% of the voice"
+            );
+            assert!(
+                processed < 5.0,
+                "{name}: {processed:.1}% of the voice was lowered by more than 15 dB"
+            );
+        }
+    }
+
+    /// A microphone counts as narrow until it has shown sound above the 8 kHz of a telephone
+    /// headset, and again when none came for 5 s.
+    #[test]
+    fn the_bandwidth_of_the_microphone_is_known_from_its_sound() {
+        let (frames, _) = voice_frames(0x5eed_1234_abcd_0007);
+        let narrow = |frames: &[[i16; FRAME_SAMPLES]], bandwidth: &mut Bandwidth| -> Vec<bool> {
+            frames.iter().map(|frame| bandwidth.narrow(frame)).collect()
+        };
+        for rate in [48_000, 16_000] {
+            let sound = at_rate(&frames, rate);
+            let found = narrow(&sound, &mut Bandwidth::default());
+            assert!(
+                found.iter().skip(100).all(|narrow| !narrow),
+                "a microphone at {rate} Hz counts as narrow"
+            );
+        }
+        let telephone = at_rate(&frames, 8_000);
+        assert!(
+            narrow(&telephone, &mut Bandwidth::default())
+                .iter()
+                .all(|narrow| *narrow),
+            "a microphone at 8000 Hz counts as wide"
+        );
+        let mut bandwidth = Bandwidth::default();
+        narrow(&frames[..200], &mut bandwidth);
+        let after = narrow(&telephone[..600], &mut bandwidth);
+        assert!(!after[300] && after[599]);
     }
 }

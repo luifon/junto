@@ -29,6 +29,11 @@
 //!   not run: the median, the 99th of 100 and the longest one, and the frames that took longer
 //!   than 10 ms, which is the time that the device gives.
 //!
+//! `strong_keeps_the_generated_voices` checks the guard of strong noise suppression on the voices
+//! of those clips (`voice-*.wav`): the voice in fan, typing and street noise, with a far end that
+//! speaks and no echo of it, and with a microphone at 8 kHz. It needs the voice of 904 speakers
+//! as well (`fetch-voices.sh <voices> speakers`) for its seventeen further voices.
+//!
 //! The inputs: the speech at its level (-26 dBFS) and 20 dB lower, with the gain control on and
 //! off, and the speech of a microphone at 16 kHz and at 8 kHz, converted to 48 kHz by the
 //! resampler of the call library as the client converts it.
@@ -495,5 +500,183 @@ fn the_suppressor_through_the_capture_chain() {
                 start[7]
             );
         }
+    }
+}
+
+/// The share of the frames of the voice, in percent, that are lowered by more than 15 dB against
+/// RNNoise, which keeps them, of the frames that the processing module kept: by the network alone
+/// and by the processor of the client. Also the energy of the pauses without a suppressor, with
+/// the network alone and with the processor.
+#[derive(Default)]
+struct Muted {
+    kept: usize,
+    alone: usize,
+    processed: usize,
+    pauses: [f64; 3],
+}
+
+impl Muted {
+    fn percent(&self, count: usize) -> f64 {
+        100.0 * count as f64 / self.kept.max(1) as f64
+    }
+}
+
+fn muted(clean: &[i16], microphone: &[i16], far: Option<&[i16]>) -> Muted {
+    let settings = |noise_suppression| Processing {
+        echo_cancellation: true,
+        noise_suppression,
+        automatic_gain: true,
+    };
+    let guarded = Processor::with_model_file(
+        settings(NoiseSuppression::Strong),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(MODEL)
+            .join(MODEL_FILE),
+    );
+    let started = Instant::now();
+    while !guarded.strong_noise_suppression_waits() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::yield_now();
+    }
+    let module = Processor::new(settings(NoiseSuppression::Off));
+    let mut network = load_model(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(MODEL)
+            .join(MODEL_FILE),
+    )
+    .unwrap();
+    let mut rnnoise = Denoiser::default();
+    let level = |frame: &[i16]| {
+        10.0 * (frame.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+            / frame.len() as f64
+            / 32768f64.powi(2))
+        .max(1e-12)
+        .log10()
+    };
+    let mut result = Muted::default();
+    let mut before = [0i16; FRAME_SAMPLES];
+    for (index, (frame, clean)) in microphone
+        .as_chunks::<FRAME_SAMPLES>()
+        .0
+        .iter()
+        .zip(clean.as_chunks::<FRAME_SAMPLES>().0)
+        .enumerate()
+    {
+        if let Some(far) = far {
+            let at = index * FRAME_SAMPLES % (far.len() - FRAME_SAMPLES);
+            let mut played: Vec<i16> = far[at..at + FRAME_SAMPLES]
+                .iter()
+                .flat_map(|x| [*x, *x])
+                .collect();
+            guarded.render(&mut played.clone());
+            module.render(&mut played);
+        }
+        let (mut output, mut strong) = (*frame, *frame);
+        guarded.capture(&mut output);
+        module.capture(&mut strong);
+        let mut standard = strong;
+        let given = strong;
+        network.process(&mut strong).unwrap();
+        rnnoise.process(&mut standard);
+        // The outputs are one frame behind the voice, which has to be heard in the frame before
+        // and kept by RNNoise.
+        let spoken = level(&before) > -40.0;
+        let silent = level(&before) < -60.0 && level(clean) < -60.0;
+        before = *clean;
+        if index > 200 && silent {
+            let energy = |frame: &[i16]| frame.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+            for (sum, frame) in result.pauses.iter_mut().zip([&given, &strong, &output]) {
+                *sum += energy(frame);
+            }
+        }
+        if index <= 200 || !spoken || level(&standard) < -45.0 {
+            continue;
+        }
+        result.kept += 1;
+        result.alone += usize::from(level(&standard) - level(&strong) > 15.0);
+        result.processed += usize::from(level(&standard) - level(&output) > 15.0);
+    }
+    result
+}
+
+/// Speech of the voices in the cases in which the network mutes a voice that RNNoise keeps
+/// (ADR 0733). The bounds are above what the guard leaves and below what the network takes.
+#[test]
+#[ignore = "a measurement: run it by name with JUNTO_NOISE_CLIPS"]
+fn strong_keeps_the_generated_voices() {
+    let Some(folder) = std::env::var_os("JUNTO_NOISE_CLIPS") else {
+        println!("skipped: JUNTO_NOISE_CLIPS names no folder of the clips of tools/noise_clips.py");
+        return;
+    };
+    let folder = Path::new(&folder);
+    let noise = |name: &str| read(&folder.join(format!("noise-{name}.wav")));
+    let far = noise("voice");
+    let mut voices: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with("voice-") && name.ends_with(".wav")
+        })
+        .collect();
+    voices.sort();
+    assert_eq!(
+        voices.len(),
+        21,
+        "the clips are those of the voice of 904 speakers as well"
+    );
+    // The noise, its level against the one of the clip (10 dB below the voice), the rate of the
+    // microphone, whether a far end speaks, and the largest share that the processor may mute.
+    let cases: [(&str, f64, u32, bool, f64); 7] = [
+        ("fan", -10.0, 8_000, false, 0.8),
+        ("fan", 0.0, 8_000, false, 1.0),
+        ("typing", 0.0, 8_000, false, 3.0),
+        ("fan", 0.0, 48_000, true, 3.5),
+        ("typing", 0.0, 48_000, true, 3.0),
+        ("street", 0.0, 48_000, true, 2.5),
+        ("fan", -10.0, 8_000, true, 2.2),
+    ];
+    for (name, relative, rate, speaks, bound) in cases {
+        let noise = scaled(&noise(name), relative);
+        let (mut total, mut worst) = (Muted::default(), 0.0_f64);
+        for path in &voices {
+            let clean = read(path);
+            let mix: Vec<i16> = clean
+                .iter()
+                .zip(noise.iter().cycle())
+                .map(|(a, b)| a.saturating_add(*b))
+                .collect();
+            let mix = if rate == 48_000 {
+                mix
+            } else {
+                through_rate(&mix, rate)
+            };
+            let muted = muted(&clean, &mix, speaks.then_some(&far[..]));
+            worst = worst.max(muted.percent(muted.processed));
+            total.kept += muted.kept;
+            total.alone += muted.alone;
+            total.processed += muted.processed;
+            for (sum, pauses) in total.pauses.iter_mut().zip(muted.pauses) {
+                *sum += pauses;
+            }
+        }
+        let far = if speaks {
+            "far end speaks"
+        } else {
+            "far end silent"
+        };
+        println!(
+            "{name:<7} {relative:>5.1} dB, {rate:>5} Hz, {far}: by the network {:.2}%, by the processor {:.2}% (worst voice {worst:.1}%) of {} frames; pauses {:.1} and {:.1} dB",
+            total.percent(total.alone),
+            total.percent(total.processed),
+            total.kept,
+            db(total.pauses[1] / total.pauses[0].max(1e-9)),
+            db(total.pauses[2] / total.pauses[0].max(1e-9))
+        );
+        let share = total.percent(total.processed);
+        assert!(
+            share < bound,
+            "{name} at {rate} Hz, {far}: {share:.2}% of the voice was lowered by more than 15 dB"
+        );
     }
 }

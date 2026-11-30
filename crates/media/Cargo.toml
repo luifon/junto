@@ -18,6 +18,12 @@ name = "close"
 path = "tests/close/main.rs"
 required-features = ["test-support"]
 
+# The measurement of noise suppression and the voices of its guard (ADR 0733).
+[[test]]
+name = "noise_quality"
+path = "tests/noise_quality.rs"
+required-features = ["test-support"]
+
 # The memory of strong noise suppression over its changes on and off (ADR 0733).
 [[test]]
 name = "strong_memory"
