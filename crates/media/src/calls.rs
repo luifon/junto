@@ -591,7 +591,7 @@ impl Inner {
             self.view.send_modify(|view| view.deafened = deafened);
         }
         let stepped = shared.step(event);
-        self.show_microphone(stepped);
+        self.show_microphone(stepped, None);
         if let Some(active) = &shared.active {
             let command = if stepped.after.muted != stepped.before.muted {
                 Some(SessionCommand::Muted(stepped.after.muted))
@@ -606,15 +606,20 @@ impl Inner {
         stepped
     }
 
-    /// Shows the setting after a step of the microphone, and the notice of a changed device
-    /// when the step tells it.
-    fn show_microphone(&self, stepped: Stepped) {
+    /// Shows the setting after a step of the microphone, and why the calls closed it, in one
+    /// change of the view: a reader of a closed setting also reads the reason.
+    fn show_microphone(&self, stepped: Stepped, why: Option<MicrophoneClosed>) {
         let muted = stepped.after.muted;
+        let why = if stepped.device_changed {
+            Some(MicrophoneClosed::DeviceChanged)
+        } else {
+            why
+        };
         self.view.send_if_modified(|view| {
-            let changed = view.muted != muted || stepped.device_changed;
+            let changed = view.muted != muted || why.is_some();
             view.muted = muted;
-            if stepped.device_changed {
-                view.closed = Some(MicrophoneClosed::DeviceChanged);
+            if why.is_some() {
+                view.closed = why;
             }
             changed
         });
@@ -3634,6 +3639,15 @@ impl Session {
     /// Returns whether the setting was closed for this grant: a grant at or before the
     /// last handled position was answered already.
     fn close_for_grant(&mut self, position: u64, hand_raised: bool) -> bool {
+        self.close_for_grant_told(position, hand_raised, None)
+    }
+
+    fn close_for_grant_told(
+        &mut self,
+        position: u64,
+        hand_raised: bool,
+        why: Option<MicrophoneClosed>,
+    ) -> bool {
         if self
             .grants
             .handled
@@ -3642,7 +3656,9 @@ impl Session {
             return false;
         }
         self.grants.handled = Some(position);
-        self.microphone(MicrophoneEvent::RuleClose);
+        self.microphone_told(MicrophoneEvent::RuleClose, |stepped| {
+            why.filter(|_| stepped.closed())
+        });
         if hand_raised && self.admitted {
             let api = self.server.api();
             self.inner.runtime.spawn(async move {
@@ -3682,18 +3698,16 @@ impl Session {
     /// A block ended, and the session cannot read how. The end is taken as a grant: the
     /// setting is closed, and the person is told why (ADR 0785).
     fn close_for_unread_end(&mut self, position: u64, hand_raised: bool) {
-        let open = !self.inner.shared().microphone.muted;
-        if self.close_for_grant(position, hand_raised) && open {
-            self.inner
-                .view
-                .send_modify(|view| view.closed = Some(MicrophoneClosed::EndOfBlockNotRead));
-        }
+        self.close_for_grant_told(
+            position,
+            hand_raised,
+            Some(MicrophoneClosed::EndOfBlockNotRead),
+        );
     }
 
     /// Closes the person's own setting by a rule of the calls, and tells the person why.
     fn close_setting(&mut self, why: MicrophoneClosed) {
-        self.microphone(MicrophoneEvent::RuleClose);
-        self.inner.view.send_modify(|view| view.closed = Some(why));
+        self.microphone_told(MicrophoneEvent::RuleClose, |_| Some(why));
         self.apply_controls();
         self.show();
     }
@@ -3701,9 +3715,19 @@ impl Session {
     /// Takes one event of the microphone in the session, and shows what it changed in the
     /// same lock.
     fn microphone(&mut self, event: MicrophoneEvent) -> Stepped {
+        self.microphone_told(event, |_| None)
+    }
+
+    /// As [`Session::microphone`], and tells the person why the calls closed the setting.
+    fn microphone_told(
+        &mut self,
+        event: MicrophoneEvent,
+        why: impl FnOnce(&Stepped) -> Option<MicrophoneClosed>,
+    ) -> Stepped {
         let mut shared = self.inner.shared();
         let stepped = shared.step(event);
-        self.inner.show_microphone(stepped);
+        let why = why(&stepped);
+        self.inner.show_microphone(stepped, why);
         stepped
     }
 

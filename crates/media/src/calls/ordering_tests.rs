@@ -1520,6 +1520,62 @@ async fn a_microphone_on_another_device_closes_the_setting_and_is_told() {
     f.session.engine.close().await;
 }
 
+/// Keeps the view at each wake: the wake of a watch runs in the change that caused it.
+struct FirstView {
+    view: watch::Receiver<CallsView>,
+    seen: Mutex<Option<CallsView>>,
+}
+
+impl std::task::Wake for FirstView {
+    fn wake(self: Arc<Self>) {
+        let view = self.view.borrow().clone();
+        self.seen.lock().unwrap().get_or_insert(view);
+    }
+}
+
+/// The view as the first change that `work` makes left it.
+fn first_view(f: &mut Fixture, work: impl FnOnce(&mut Session)) -> CallsView {
+    let mut view = f.session.inner.view.subscribe();
+    let first = Arc::new(FirstView {
+        view: view.clone(),
+        seen: Mutex::new(None),
+    });
+    let waker = std::task::Waker::from(first.clone());
+    let mut changed = Box::pin(view.changed());
+    assert!(
+        changed
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+    work(&mut f.session);
+    let seen = first.seen.lock().unwrap().take();
+    seen.expect("the view did not change")
+}
+
+#[tokio::test]
+async fn a_closed_setting_is_shown_together_with_its_reason() {
+    for why in [
+        MicrophoneClosed::DeviceChanged,
+        MicrophoneClosed::EndOfBlockNotRead,
+    ] {
+        let mut f = fixture();
+        f.session.rejoining = false;
+        f.session.apply_controls();
+        let view = first_view(&mut f, |session| match why {
+            MicrophoneClosed::DeviceChanged => {
+                let mut state = session.engine.state().borrow().clone();
+                state.input_replaced = true;
+                session.engine_changed(&state);
+            }
+            MicrophoneClosed::EndOfBlockNotRead => session.close_for_unread_end(46, false),
+        });
+        assert!(view.muted, "{why:?}");
+        assert_eq!(view.closed, Some(why));
+        f.session.engine.close().await;
+    }
+}
+
 #[test]
 fn a_close_from_outside_the_engine_task_stops_the_frames_until_the_engine_has_taken_it() {
     let link = CaptureLink::default();
