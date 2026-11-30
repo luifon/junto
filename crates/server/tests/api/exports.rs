@@ -20,7 +20,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use time::Duration;
 
-use crate::messages_support::{send, text};
+use crate::messages_support::{send, stored_forward, text};
 use crate::recordings_support::{FakeWorker, Said, Studio, transcript_of};
 use crate::support::{FREE_DISK, Member, Reply, Scratch, TestServer};
 
@@ -196,15 +196,7 @@ async fn large_forwarded_documents_are_exported_without_skipping_byte_limited_pa
             {"kind":"forward", "server":"https://source.example.test", "message_id":"0198f1c2-7d3a-7b1e-9c55-0a1b2c3d4e5f"},
             {"kind":"paragraph", "content":[{"kind":"text", "text":format!("entry {index} {}", "界".repeat(70_000))}]}
         ]});
-        let sent: Message = server
-            .post(
-                &desk.owner,
-                &format!("/api/v1/channels/{}/messages", desk.channel.id),
-                &json!({"document":document}),
-            )
-            .await
-            .ok(StatusCode::CREATED);
-        expected.push(sent);
+        expected.push(stored_forward(server, &desk.owner, &desk.channel, document).await);
     }
     let export = requested(server, &desk.owner, desk.channel.id).await;
     build(server).await;

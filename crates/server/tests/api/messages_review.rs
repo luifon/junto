@@ -1,7 +1,7 @@
-use crate::messages_support::channel;
+use crate::messages_support::{channel, stored_forward};
 use crate::support::TestServer;
 use junto_protocol::discovery::SearchPage;
-use junto_protocol::message::{Document, Message, MessagePage};
+use junto_protocol::message::{Document, MessagePage};
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -22,10 +22,7 @@ async fn large_forwarded_documents_round_trip_through_postgres_and_bounded_pages
     assert!(!initial.has_more);
     let mut ids: Vec<_> = initial.messages.iter().map(|message| message.id).collect();
     for _ in 0..20 {
-        let sent: Message = server
-            .post(&owner, &path, &json!({"document":document}))
-            .await
-            .ok(StatusCode::CREATED);
+        let sent = stored_forward(&server, &owner, &channel, document.clone()).await;
         assert_eq!(sent.document.as_ref(), Some(&expected));
         ids.push(sent.id);
     }

@@ -1,4 +1,4 @@
-use crate::messages_support::{channel, send};
+use crate::messages_support::{channel, send, stored_forward};
 use crate::support::TestServer;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::ids::{AccountId, MessageId, WorkspaceRoleId};
@@ -215,10 +215,16 @@ async fn old_v1_decoders_read_new_documents_and_surrounding_history() {
             {"kind":"spoiler", "content":[{"kind":"text", "text":"hidden secret"}]}
         ]}
     ]}})).await.ok(StatusCode::CREATED);
-    let forwarded: Message = server.post(&owner, &path, &json!({"document":{"blocks":[
-        {"kind":"forward", "server":"https://source.example.test", "message_id":formatted.id},
-        {"kind":"paragraph", "content":[{"kind":"text", "text":"visible copied body"}]}
-    ]}})).await.ok(StatusCode::CREATED);
+    let forwarded = stored_forward(
+        &server,
+        &owner,
+        &channel,
+        json!({"blocks":[
+            {"kind":"forward", "server":"https://source.example.test", "message_id":formatted.id},
+            {"kind":"paragraph", "content":[{"kind":"text", "text":"visible copied body"}]}
+        ]}),
+    )
+    .await;
     let after = send(&server, &owner, &channel, "ordinary after").await;
     for revision in [None, Some(2), Some(3), Some(8)] {
         let mut request = reqwest::Client::new()

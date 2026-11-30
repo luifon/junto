@@ -329,6 +329,27 @@ pub(crate) fn acme_with(change: impl FnOnce(&mut ServerModel)) -> ServerSnapshot
     server
 }
 
+/// Opens the forward dialog of a message of Acme Studio, whose account is Luca's.
+fn open_forward(
+    shell: &mut Shell,
+    message: MessageId,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<Shell>,
+) {
+    let owner = junto_client_core::Owner {
+        entry: junto_client_core::EntryKey {
+            server_id: id(1),
+            generation: 1,
+        },
+        account_id: person("Luca"),
+    };
+    if let Ok(origin) =
+        junto_client_core::protocol::origin::Origin::parse("https://acme.example:7443")
+    {
+        shell.open_forward_fixture(owner, origin, message, window, cx);
+    }
+}
+
 fn with_timeline(timeline: Timeline) -> Vec<ServerSnapshot> {
     vec![
         acme_with(|model| model.timelines = vec![Arc::new(timeline)]),
@@ -1038,7 +1059,22 @@ The answer is ||a **spoiler** with `code` and [a guide](https://example.test)||.
         ),
         move |shell, window, cx| {
             prepare(shell, none(), cx);
-            shell.open_forward_of(own, window, cx);
+            open_forward(shell, own, window, cx);
+        },
+    )?;
+    studio.draw(
+        Screen::new(
+            "messages-forward-other-server",
+            with_timeline(general().timeline()),
+        ),
+        move |shell, window, cx| {
+            prepare(shell, none(), cx);
+            open_forward(shell, own, window, cx);
+            shell.forward_link_refused_fixture(
+                "junto://message?server=https%3A%2F%2Fharbor.example%3A7443&id=0198f1c2-7d3a-7b1e-9c55-0a1b2c3d4e5f",
+                window,
+                cx,
+            );
         },
     )?;
 

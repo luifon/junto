@@ -2539,9 +2539,7 @@ impl Shell {
                         !lists.directs.iter().any(|row| row.id == *conversation_id)
                     })
             }
-            Layer::Forward(dialog) => {
-                self.state.read(cx).owner(dialog.server_id) != Some(dialog.owner)
-            }
+            Layer::Forward(dialog) => !dialog.is_current(self.state.read(cx)),
             Layer::ReactionPeople(dialog) => !self
                 .state
                 .read(cx)

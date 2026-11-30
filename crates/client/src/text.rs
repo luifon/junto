@@ -2621,6 +2621,7 @@ pub fn send_failure(failure: junto_client_core::model::SendFailure) -> String {
                      is not one that it takes."
                         .to_owned()
                 }
+                ErrorCode::ForwardFromOtherServer => FORWARD_OTHER_SERVER.to_owned(),
                 ErrorCode::Unknown => format!(
                     "The server refused with an error that this version of Junto does not \
                      know (status {status})."
@@ -3624,6 +3625,8 @@ pub const FORWARD_LOADING: &str = "Loading original message…";
 pub const FORWARD_FIND: &str =
     "Find a channel, a conversation or a thread, or paste a message link";
 pub const FORWARD_NONE: &str = "No writable destinations match.";
+pub const FORWARD_OTHER_SERVER: &str =
+    "A message can be forwarded only to a place on its own server.";
 
 pub const VIEW_ORIGINAL: &str = "Go to message";
 

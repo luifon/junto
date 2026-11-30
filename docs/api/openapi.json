@@ -21200,6 +21200,7 @@
           "range_not_satisfiable",
           "method_not_allowed",
           "retired",
+          "forward_from_other_server",
           "timeout",
           "busy",
           "unavailable",
