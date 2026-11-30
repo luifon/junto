@@ -218,7 +218,9 @@ pub(crate) fn sync_shortcuts(bindings: &junto_client_core::keybinds::Keybinds, c
         let Some(keys) = bindings.get(action).keys else {
             continue;
         };
-        if bindings.action_for(&keys) != Some(action) {
+        // A menu of the system has keys as its equivalents; the window does a binding with a
+        // button of the mouse.
+        if bindings.action_for(&keys) != Some(action) || keys.has_mouse() {
             continue;
         }
         let stroke = keys

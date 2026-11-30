@@ -21,6 +21,8 @@ pub(crate) struct WindowKeys {
     pub modifiers: Modifiers,
     /// The last key other than a modifier that went down and not up yet.
     pub down: Option<Key>,
+    /// The buttons of the mouse of a binding that went down and not up yet.
+    pub buttons: std::collections::BTreeSet<Key>,
     /// The window holds the keys of push to talk, and of push to mute.
     pub talks: bool,
     pub mutes: bool,
@@ -302,6 +304,19 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the wait for the keys of an action, with why the last ones were refused, for the
+    /// screens.
+    #[cfg(feature = "test-support")]
+    pub fn show_keybind_recording(
+        &mut self,
+        action: KeyAction,
+        refusal: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_keybind_recording(action, cx);
+        self.keys.refusal = refusal.map(str::to_owned);
+    }
+
     pub(super) fn render_keybinds_section(
         &mut self,
         theme: &Theme,
@@ -402,7 +417,7 @@ impl Shell {
                         colors.ink
                     })
                     .debug_selector(move || format!("keybind-keys-{}", action.name()))
-                    .child(shown),
+                    .child(crate::ui::paint_text(shown.into(), None)),
             );
         if !recording {
             line = line.child(
@@ -562,6 +577,7 @@ fn keys_reach(state: KeysState, permission: Permission, macos: bool) -> (String,
     match state {
         KeysState::Reading if macos => (text::KEYS_ALLOWED.to_owned(), false),
         KeysState::Reading => (text::KEYS_EVERYWHERE.to_owned(), false),
+        KeysState::ReadingKeysOnly => (text::KEYS_WITHOUT_MOUSE.to_owned(), false),
         KeysState::Failed(ReadError::NotAllowed) => (text::KEYS_NEED_PERMISSION.to_owned(), macos),
         KeysState::Failed(ReadError::Failed(reason)) => (text::keys_portal_failed(&reason), false),
         KeysState::Portal => (text::KEYS_PORTAL.to_owned(), false),
@@ -595,6 +611,10 @@ mod tests {
         assert_eq!(
             keys_reach(KeysState::Reading, Permission::Granted, false),
             (text::KEYS_EVERYWHERE.to_owned(), false)
+        );
+        assert_eq!(
+            keys_reach(KeysState::ReadingKeysOnly, Permission::Granted, false),
+            (text::KEYS_WITHOUT_MOUSE.to_owned(), false)
         );
         assert_eq!(
             keys_reach(KeysState::WindowOnly, Permission::Granted, true),

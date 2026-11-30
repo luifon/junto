@@ -31,8 +31,97 @@ fn a_combination_is_written_in_one_order_and_read_back() {
     );
     assert_eq!(combo("meta+,").to_string(), "meta+comma");
     assert_eq!(combo("shift+pagedown").keys(), [Key::Shift, Key::PageDown]);
-    assert_eq!(Key::all().count(), 4 + 26 + 10 + 24 + 15);
+    assert_eq!(Key::all().count(), 4 + 26 + 10 + 24 + 15 + 3);
     assert_eq!(combo("meta+[").keys(), [Key::Meta, Key::BracketLeft]);
+}
+
+/// The middle and the side buttons of the mouse are keys of a binding, alone or with
+/// modifiers (ADR 0777); the left and the right buttons are not.
+#[test]
+fn a_button_of_the_mouse_is_written_and_read_back_alone_or_with_modifiers() {
+    let back = combo("mouse4");
+    assert_eq!(back.keys(), [Key::Mouse(MouseButton::Back)]);
+    assert!(back.has_mouse());
+    // Typing does not press a button, so the button alone may do an action.
+    assert!(back.is_shortcut());
+    let forward = combo("shift+Mouse5+control");
+    assert_eq!(forward.to_string(), "control+shift+mouse5");
+    assert_eq!(
+        forward.keys(),
+        [Key::Control, Key::Shift, Key::Mouse(MouseButton::Forward)]
+    );
+    assert_eq!(combo(&forward.to_string()), forward);
+    assert_eq!(combo("mouse3").keys(), [Key::Mouse(MouseButton::Middle)]);
+    assert_eq!(
+        serde_json::to_string(&combo("alt+mouse3")).unwrap(),
+        "\"alt+mouse3\""
+    );
+    assert!(!combo("control+m").has_mouse());
+    for text in [
+        "mouse1",
+        "mouse2",
+        "mouse6",
+        "mouse",
+        "mouse4+mouse5",
+        "a+mouse4",
+        "mouse4+mouse4",
+    ] {
+        assert!(text.parse::<KeyCombo>().is_err(), "{text}");
+    }
+}
+
+/// A button of push to talk holds as a key does, and a button of an action that happens once
+/// is one press per hold; the larger combination with a modifier goes before the button alone.
+#[test]
+fn a_held_button_of_the_mouse_gives_its_edges() {
+    let (back, forward) = (
+        Key::Mouse(MouseButton::Back),
+        Key::Mouse(MouseButton::Forward),
+    );
+    let keys = CallKeys {
+        bindings: vec![
+            (PushToTalk, combo("mouse4")),
+            (ToggleMute, combo("mouse5")),
+            (ToggleCamera, combo("control+mouse5")),
+        ],
+    };
+    let mut edges = Edges::default();
+    assert_eq!(edges.read(&keys, &[]), []);
+    assert_eq!(
+        edges.read(&keys, &[back]),
+        [KeyEvent::Held(PushToTalk, true)]
+    );
+    assert_eq!(edges.read(&keys, &[back, Key::Letter('K')]), []);
+    assert_eq!(
+        edges.read(&keys, &[back, forward]),
+        [KeyEvent::Pressed(ToggleMute)]
+    );
+    assert_eq!(edges.read(&keys, &[back, forward]), []);
+    assert_eq!(
+        edges.read(&keys, &[forward]),
+        [KeyEvent::Held(PushToTalk, false)]
+    );
+    assert_eq!(edges.read(&keys, &[]), []);
+    assert_eq!(
+        edges.read(&keys, &[Key::Control, forward]),
+        [KeyEvent::Pressed(ToggleCamera)]
+    );
+    assert_eq!(edges.read(&keys, &[]), []);
+    assert_eq!(
+        edges.read(&keys, &[back]),
+        [KeyEvent::Held(PushToTalk, true)]
+    );
+    assert_eq!(edges.end(), [KeyEvent::Held(PushToTalk, false)]);
+    assert_eq!(
+        keys.keys(),
+        [Key::Control, back, forward],
+        "the readers read the buttons beside the keys"
+    );
+    assert_eq!(
+        keys.clone().without_mouse().bindings,
+        [],
+        "the shortcuts of a desktop portal are keys only"
+    );
 }
 
 /// When the held keys hold two bound combinations and one holds the other, only the larger
@@ -191,6 +280,48 @@ fn the_poller_reads_only_while_a_call_needs_the_keys_and_tells_a_refusal() {
     let readings = reader.readings();
     std::thread::sleep(INTERVAL * 6);
     assert_eq!(reader.readings(), readings);
+}
+
+/// A reader that cannot read the buttons of the mouse leaves the keys of the keyboard: their
+/// presses are events, a button that was held ends its hold, and the source does not give the
+/// bindings with a button until the buttons are read again.
+#[test]
+fn a_reader_without_the_buttons_of_the_mouse_still_gives_the_keys() {
+    let reader = HeldKeys::default();
+    let events: std::sync::Arc<std::sync::Mutex<Vec<KeyEvent>>> = std::sync::Arc::default();
+    let told = events.clone();
+    let source = GlobalKeys::with_reader(Box::new(reader.clone()), move |event| {
+        told.lock().unwrap().push(event);
+    });
+    assert!(source.gives_mouse());
+    source.set(Some(CallKeys {
+        bindings: vec![
+            (PushToTalk, combo("mouse4")),
+            (ToggleMute, combo("control+m")),
+        ],
+    }));
+    reader.hold(Ok(vec![Key::Mouse(MouseButton::Back)]));
+    assert_eq!(until_events(&events, 1), [KeyEvent::Held(PushToTalk, true)]);
+    reader.lose_mouse(true);
+    assert_eq!(
+        until_events(&events, 2)[1],
+        KeyEvent::Held(PushToTalk, false)
+    );
+    assert_eq!(source.state(), KeysState::ReadingKeysOnly);
+    assert!(!source.gives_mouse());
+    reader.hold(Ok(vec![
+        Key::Control,
+        Key::Letter('M'),
+        Key::Mouse(MouseButton::Back),
+    ]));
+    assert_eq!(until_events(&events, 3)[2], KeyEvent::Pressed(ToggleMute));
+    reader.lose_mouse(false);
+    assert_eq!(
+        until_events(&events, 4)[3],
+        KeyEvent::Held(PushToTalk, true)
+    );
+    assert_eq!(source.state(), KeysState::Reading);
+    assert!(source.gives_mouse());
 }
 
 #[test]

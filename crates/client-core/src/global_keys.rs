@@ -50,6 +50,31 @@ pub enum Key {
     Minus,
     BracketLeft,
     BracketRight,
+    /// A button of the mouse other than the left and the right one, which a normal click
+    /// uses.
+    Mouse(MouseButton),
+}
+
+/// The buttons of the mouse that a key binding can use (ADR 0777), with the numbers by which
+/// they are named: 3 the middle button, 4 and 5 the side buttons back and forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MouseButton {
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseButton {
+    pub const ALL: [MouseButton; 3] =
+        [MouseButton::Middle, MouseButton::Back, MouseButton::Forward];
+
+    pub fn number(self) -> u8 {
+        match self {
+            MouseButton::Middle => 3,
+            MouseButton::Back => 4,
+            MouseButton::Forward => 5,
+        }
+    }
 }
 
 /// The keys that are neither modifiers nor letters, digits or function keys.
@@ -76,8 +101,12 @@ impl Key {
         matches!(self, Key::Control | Key::Alt | Key::Shift | Key::Meta)
     }
 
+    pub fn is_mouse(self) -> bool {
+        matches!(self, Key::Mouse(_))
+    }
+
     /// The keys that a reader reads: the modifiers, the letters, the digits, the function
-    /// keys and the named keys.
+    /// keys, the named keys and the buttons of the mouse.
     pub fn all() -> impl Iterator<Item = Key> {
         [Key::Control, Key::Alt, Key::Shift, Key::Meta]
             .into_iter()
@@ -85,6 +114,7 @@ impl Key {
             .chain((0..=9).map(Key::Digit))
             .chain((1..=24).map(Key::Function))
             .chain(NAMED.iter().map(|(key, _)| *key))
+            .chain(MouseButton::ALL.map(Key::Mouse))
     }
 
     fn name(self) -> String {
@@ -96,6 +126,7 @@ impl Key {
             Key::Letter(letter) => letter.to_ascii_lowercase().to_string(),
             Key::Digit(digit) => digit.to_string(),
             Key::Function(number) => format!("f{number}"),
+            Key::Mouse(button) => format!("mouse{}", button.number()),
             named => NAMED
                 .iter()
                 .find(|(key, _)| *key == named)
@@ -127,6 +158,11 @@ impl FromStr for Key {
                 .iter()
                 .find(|(_, name)| *name == named)
                 .map_or(Key::Escape, |(key, _)| *key),
+            button if button.starts_with("mouse") => MouseButton::ALL
+                .into_iter()
+                .find(|candidate| button[5..] == candidate.number().to_string())
+                .map(Key::Mouse)
+                .ok_or_else(|| KeyError(text.clone()))?,
             _ => {
                 let mut chars = text.chars();
                 match (chars.next(), chars.next()) {
@@ -193,10 +229,15 @@ impl KeyCombo {
     }
 
     /// True when the key fires only while the person types it on purpose: one modifier or
-    /// more with one other key.
+    /// more with one other key, or a button of the mouse, which typing does not press.
     pub fn is_shortcut(&self) -> bool {
-        self.keys.iter().any(|key| key.is_modifier())
-            && self.keys.iter().any(|key| !key.is_modifier())
+        self.has_mouse()
+            || (self.keys.iter().any(|key| key.is_modifier())
+                && self.keys.iter().any(|key| !key.is_modifier()))
+    }
+
+    pub fn has_mouse(&self) -> bool {
+        self.keys.iter().any(|key| key.is_mouse())
     }
 
     /// True when every key of the combination is held.
@@ -272,6 +313,12 @@ impl CallKeys {
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
+
+    /// The bindings without a button of the mouse, for a source that gives keys only.
+    pub fn without_mouse(mut self) -> Self {
+        self.bindings.retain(|(_, combo)| !combo.has_mouse());
+        self
+    }
 }
 
 /// An event of the keys of a call.
@@ -345,6 +392,12 @@ impl Edges {
 /// is in front.
 pub trait KeyReader: Send {
     fn held(&mut self, keys: &[Key]) -> Result<Vec<Key>, ReadError>;
+
+    /// False while the reader cannot read the buttons of the mouse: its readings then hold
+    /// keys only.
+    fn reads_mouse(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -469,6 +522,7 @@ pub const INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
 pub struct Poller {
     keys: std::sync::mpsc::Sender<(Option<CallKeys>, Option<u64>)>,
     failure: std::sync::Arc<std::sync::Mutex<Option<ReadError>>>,
+    reads_mouse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Poller {
@@ -485,6 +539,9 @@ impl Poller {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
         };
+        let reads_mouse =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(reader.reads_mouse()));
+        let told_mouse = reads_mouse.clone();
         let started = std::thread::Builder::new()
             .name("junto-call-keys".to_owned())
             .spawn(move || {
@@ -525,7 +582,9 @@ impl Poller {
                     } else {
                         wanted.as_ref().map_or_else(Vec::new, CallKeys::keys)
                     };
-                    match reader.held(&read) {
+                    let reading = reader.held(&read);
+                    told_mouse.store(reader.reads_mouse(), std::sync::atomic::Ordering::Release);
+                    match reading {
                         Ok(held) => {
                             tell(None);
                             if let Some(boundary) = resume {
@@ -553,12 +612,21 @@ impl Poller {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(ReadError::Failed(error.to_string()));
         }
-        Self { keys, failure }
+        Self {
+            keys,
+            failure,
+            reads_mouse,
+        }
     }
 
     /// The keys that the call needs now; absent without a call, which stops the readings.
     pub fn set(&self, keys: Option<CallKeys>) {
         let _ = self.keys.send((keys.map(CallKeys::resolved), None));
+    }
+
+    /// False while the reader cannot read the buttons of the mouse.
+    pub fn reads_mouse(&self) -> bool {
+        self.reads_mouse.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Why the last reading failed, while it fails.
@@ -575,6 +643,9 @@ impl Poller {
 pub enum KeysState {
     /// The keyboard of the system is read while a call needs it.
     Reading,
+    /// The keys of the keyboard of the system are read, and the buttons of the mouse are not:
+    /// an X server without XInput 2.
+    ReadingKeysOnly,
     /// The last reading failed: on macOS without the permission Input Monitoring.
     Failed(ReadError),
     /// The desktop gives the presses of the shortcuts that Junto bound through its portal.
@@ -694,11 +765,18 @@ impl GlobalKeys {
         }
     }
 
+    /// True when the source gives the buttons of the mouse now: a reader of the system does
+    /// where it can read them, the global shortcuts portal binds keys only.
+    pub fn gives_mouse(&self) -> bool {
+        matches!(self.state(), KeysState::Reading)
+    }
+
     pub fn state(&self) -> KeysState {
         match &self.source {
             Source::Poller(poller) => match poller.failure() {
                 Some(error) => KeysState::Failed(error),
-                None => KeysState::Reading,
+                None if poller.reads_mouse() => KeysState::Reading,
+                None => KeysState::ReadingKeysOnly,
             },
             #[cfg(target_os = "linux")]
             Source::Portal { failure, .. } => {
@@ -726,6 +804,7 @@ type Reading = Option<Result<Vec<Key>, ReadError>>;
 pub struct HeldKeys {
     held: std::sync::Arc<std::sync::Mutex<Reading>>,
     readings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    without_mouse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -736,6 +815,12 @@ impl HeldKeys {
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+    }
+
+    /// Whether the next readings cannot read the buttons of the mouse.
+    pub fn lose_mouse(&self, lost: bool) {
+        self.without_mouse
+            .store(lost, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn readings(&self) -> usize {
@@ -754,7 +839,17 @@ impl KeyReader for HeldKeys {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or(Ok(Vec::new()))?;
-        Ok(held.into_iter().filter(|key| keys.contains(key)).collect())
+        let mouse = self.reads_mouse();
+        Ok(held
+            .into_iter()
+            .filter(|key| keys.contains(key) && (mouse || !key.is_mouse()))
+            .collect())
+    }
+
+    fn reads_mouse(&self) -> bool {
+        !self
+            .without_mouse
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

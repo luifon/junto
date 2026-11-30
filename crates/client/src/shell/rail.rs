@@ -18,8 +18,8 @@ use crate::state::view::{BookPart, ServerRow, ServerStatus, ShellView};
 use crate::text;
 use crate::theme::{Theme, theme, u};
 use crate::ui::{
-    Avatar, Band, BandKind, Button, ButtonKind, CornerCount, Menu, ScrollArea, StatusLine,
-    StyleExt, WorkspaceRow, focus_ring, focus_ring_inside, menu_label, selection_mark,
+    Avatar, Band, BandKind, Button, ButtonKind, Corner, Menu, ScrollArea, StatusLine, StyleExt,
+    WorkspaceRow, focus_ring, focus_ring_inside, menu_label, place_count, selection_mark,
 };
 
 /// The line under the name of a server: an icon and a text for every state that is not
@@ -824,13 +824,18 @@ impl Shell {
                 // messages for the person alone at the upper corner of the avatar, as
                 // Discord counts mentions on a server, or the terracotta sign of the
                 // channel list without a count.
-                let sign = if row.for_person > 0 {
-                    div()
-                        .absolute()
-                        .right(u(4.0))
-                        .top(u(0.0))
-                        .child(CornerCount::new(text::unread_count(row.for_person)))
-                } else {
+                if row.for_person > 0 {
+                    return place_count(
+                        icon,
+                        text::unread_count(row.for_person),
+                        Corner::TopRight {
+                            top: 0.0,
+                            right: 4.0,
+                        },
+                        move || format!("server-unread-{index}"),
+                    );
+                }
+                icon.child(
                     div()
                         .absolute()
                         .right(u(10.0))
@@ -840,20 +845,21 @@ impl Shell {
                         .border_1()
                         .border_color(Hsla::from(colors.basalt))
                         .bg(Hsla::from(colors.terracotta))
-                };
-                icon.child(sign.debug_selector(move || format!("server-unread-{index}")))
+                        .debug_selector(move || format!("server-unread-{index}")),
+                )
             })
             .when(row.waiting_join_requests > 0, |icon| {
                 // The join requests that wait for the person: their count at the lower
                 // corner of the avatar.
                 let waiting = row.waiting_join_requests;
-                icon.child(
-                    div()
-                        .absolute()
-                        .right(u(4.0))
-                        .bottom(u(1.0))
-                        .debug_selector(move || format!("server-waiting-{index}"))
-                        .child(CornerCount::new(text::unread_count(waiting as u64))),
+                place_count(
+                    icon,
+                    text::unread_count(waiting as u64),
+                    Corner::BottomRight {
+                        bottom: 1.0,
+                        right: 4.0,
+                    },
+                    move || format!("server-waiting-{index}"),
                 )
             })
             .when(status_line(row).is_some(), |icon| {

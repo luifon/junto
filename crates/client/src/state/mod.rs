@@ -460,6 +460,9 @@ pub struct AppState {
     talking_globally: bool,
     /// The keys of a call in every application, and what they were told last.
     global_keys: junto_client_core::global_keys::GlobalKeys,
+    /// For the screens of the settings: the state that they show.
+    #[cfg(feature = "test-support")]
+    global_keys_shown: Option<junto_client_core::global_keys::KeysState>,
     call_keys_told: Option<junto_client_core::global_keys::CallKeys>,
     /// The key bindings of the person (ADR 0777), and why their last change was not written.
     keybinds: junto_client_core::keybinds::Keybinds,
@@ -1060,6 +1063,8 @@ impl AppState {
             talking_windows: HashSet::new(),
             talking_globally: false,
             global_keys: junto_client_core::global_keys::GlobalKeys::none(),
+            #[cfg(feature = "test-support")]
+            global_keys_shown: None,
             call_keys_told: None,
             keybinds,
             keybinds_error: None,

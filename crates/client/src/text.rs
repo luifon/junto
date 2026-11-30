@@ -1228,10 +1228,16 @@ pub fn push_to_talk_question(keys: &str) -> String {
 
 // The key bindings (ADR 0777) and how the keys of a call reach Junto (ADR 0776).
 pub const KEYBINDS: &str = "Keyboard shortcuts";
-pub const KEYBINDS_HELP: &str = "Each action can have a key combination. Set records the next keys \
-     that you press; Escape stops. Every binding works while Junto is in front.";
+pub const KEYBINDS_HELP: &str = "Each action can have a key combination, or the middle or a side \
+     button of the mouse, alone or with modifiers. Set records the next keys or button that you \
+     press; Escape stops. Every binding works while Junto is in front.";
 pub const RESET_ALL_KEYBINDS: &str = "Reset all";
-pub const PRESS_KEYS: &str = "Press the keys…";
+pub const PRESS_KEYS: &str = "Press the keys or a mouse button…";
+pub const PRIMARY_BUTTON_REFUSED: &str = "The left and right mouse buttons cannot be a binding, so \
+     that a click does not do an action. Use the middle button or a side button.";
+pub const SWIPE_REFUSED: &str = "A swipe cannot be held, so it cannot be the binding of an action \
+     that lasts while it is held. Press a key or a button of the mouse that the system reports as \
+     a button.";
 pub const NO_KEYS: &str = "None";
 pub const SET_KEYS: &str = "Set";
 pub const CHANGE_KEYS: &str = "Change";
@@ -1326,6 +1332,10 @@ pub fn keybind_refused(error: &junto_client_core::keybinds::KeybindError) -> Str
 }
 pub const KEYS_EVERYWHERE: &str =
     "The key of push to talk and the mute key work also while another application is in front.";
+pub const KEYS_WITHOUT_MOUSE: &str = "The key of push to talk and the mute key work also while \
+     another application is in front. A binding with a mouse button works only while a window of \
+     Junto is in front: the X server does not let Junto read the buttons, which needs its \
+     extension XInput 2.";
 pub const KEYS_NEED_PERMISSION: &str = "To use the key of push to talk and the mute key while \
      another application is in front, allow Junto under Input Monitoring in Privacy & Security of \
      the System Settings. Until then they work while Junto is in front.";
@@ -1335,7 +1345,8 @@ pub const ALLOW_INPUT_MONITORING: &str = "Allow";
 pub const OPEN_INPUT_MONITORING: &str = "Open System Settings";
 pub const KEYS_PORTAL: &str = "Your desktop gives Junto the key of push to talk and the mute key \
      while another application is in front. It asks you to confirm them the first time a call \
-     needs them, and you can change them in its settings.";
+     needs them, and you can change them in its settings. A binding with a mouse button works \
+     only while a window of Junto is in front: the desktop binds keys only.";
 pub const KEYS_WINDOW_ONLY: &str = "On this desktop the key of push to talk and the mute key work \
      only while a window of Junto is in front: it has no global shortcuts portal.";
 
@@ -1392,6 +1403,7 @@ pub fn key_combo(combo: &junto_client_core::global_keys::KeyCombo) -> String {
             Key::Minus => "-".to_owned(),
             Key::BracketLeft => "[".to_owned(),
             Key::BracketRight => "]".to_owned(),
+            Key::Mouse(button) => format!("Mouse {}", button.number()),
         })
         .collect::<Vec<_>>()
         .join("+")

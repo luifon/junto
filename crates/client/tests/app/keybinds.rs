@@ -10,6 +10,7 @@ use junto_client::shell::{Open, SettingsSection};
 use junto_client::state::KeybindChange;
 use junto_client_core::global_keys::{HeldKeys, Key, KeyCombo};
 use junto_client_core::keybinds::{KeyAction, Keybinds};
+use junto_client_core::voice::InputMode;
 
 use crate::calls::{connected_call, voice_channel};
 use crate::harness::{Window, World, member, open};
@@ -45,6 +46,7 @@ fn keystroke(keys: &KeyCombo) -> String {
             Key::Minus => "-".to_owned(),
             Key::BracketLeft => "[".to_owned(),
             Key::BracketRight => "]".to_owned(),
+            Key::Mouse(button) => panic!("a button of the mouse is no keystroke: {button:?}"),
         })
         .collect::<Vec<_>>()
         .join("-")
@@ -178,6 +180,473 @@ fn a_binding_is_recorded_its_conflict_shown_and_reset_and_a_second_start_keeps_i
     open_keybinds(&mut again);
     again.click_in_settings("reset-keybinds");
     assert_eq!(keybinds(&mut again), Keybinds::default());
+}
+
+/// Presses and releases a button of the mouse at a point of the window with modifiers held.
+fn press_button(
+    window: &mut Window,
+    position: gpui::Point<gpui::Pixels>,
+    button: gpui::MouseButton,
+    modifiers: gpui::Modifiers,
+) {
+    window.dispatch(gpui::MouseDownEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 1,
+        first_mouse: false,
+    });
+    window.dispatch(gpui::MouseUpEvent {
+        position,
+        modifiers,
+        button,
+        click_count: 1,
+    });
+}
+
+/// The text that is drawn inside the element with this name.
+fn drawn_in(window: &mut Window, selector: &'static str) -> Vec<String> {
+    let text = crate::admin_pages::drawn_text(window);
+    let bounds = window.cx.debug_bounds(selector).unwrap();
+    text.into_iter()
+        .filter(|drawn| bounds.contains(&drawn.bounds.center()))
+        .map(|drawn| drawn.text.to_string())
+        .collect()
+}
+
+/// The middle and side buttons of the mouse are recorded as a binding, alone or with
+/// modifiers, and shown by name; the left and right buttons are refused and the wait goes on
+/// (ADR 0777).
+#[gpui::test]
+fn a_button_of_the_mouse_is_recorded_and_the_left_and_right_buttons_are_refused(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, NavigationDirection};
+    let directory = tempfile::tempdir().unwrap();
+    let mut window = open(cx, directory.path());
+    open_keybinds(&mut window);
+    let mute = Keybinds::default_binding(KeyAction::ToggleMute).keys;
+    window.click_in_settings("keybind-set-toggle_mute");
+    let row = window
+        .cx
+        .debug_bounds("keybind-keys-toggle_mute")
+        .unwrap()
+        .center();
+    for button in [MouseButton::Left, MouseButton::Right] {
+        press_button(&mut window, row, button, Modifiers::none());
+        assert!(window.shows("keybind-refusal"), "{button:?}");
+        assert!(
+            !window.shows("keybind-set-toggle_mute"),
+            "the wait goes on after {button:?}"
+        );
+        assert_eq!(keybinds(&mut window).get(KeyAction::ToggleMute).keys, mute);
+    }
+    press_button(
+        &mut window,
+        row,
+        MouseButton::Navigate(NavigationDirection::Back),
+        Modifiers::control(),
+    );
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::ToggleMute).keys,
+        Some(combo("control+mouse4"))
+    );
+    assert!(!window.shows("keybind-refusal"));
+    assert_eq!(
+        drawn_in(&mut window, "keybind-keys-toggle_mute"),
+        ["Control+Mouse 4"]
+    );
+
+    // A button alone for an action that happens once, and for push to talk.
+    window.click_in_settings("keybind-set-search");
+    press_button(&mut window, row, MouseButton::Middle, Modifiers::none());
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::Search).keys,
+        Some(combo("mouse3"))
+    );
+    window.click_in_settings("keybind-set-push_to_talk");
+    press_button(
+        &mut window,
+        row,
+        MouseButton::Navigate(NavigationDirection::Forward),
+        Modifiers::none(),
+    );
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::PushToTalk).keys,
+        Some(combo("mouse5"))
+    );
+    assert_eq!(
+        drawn_in(&mut window, "keybind-keys-push_to_talk"),
+        ["Mouse 5"]
+    );
+
+    // A second start reads the bindings with a button from the settings file.
+    let store = window
+        .state
+        .read_with(&window.cx, |state, _| state.client().settings());
+    window.until("the bindings are written", |_| {
+        store
+            .load_keybinds()
+            .unwrap()
+            .get(KeyAction::PushToTalk)
+            .keys
+            == Some(combo("mouse5"))
+    });
+    window.close();
+    let mut again = open(cx, directory.path());
+    let read = keybinds(&mut again);
+    assert_eq!(
+        (
+            read.get(KeyAction::ToggleMute).keys,
+            read.get(KeyAction::Search).keys,
+            read.get(KeyAction::PushToTalk).keys
+        ),
+        (
+            Some(combo("control+mouse4")),
+            Some(combo("mouse3")),
+            Some(combo("mouse5"))
+        )
+    );
+}
+
+/// A binding with a button of the mouse does its action at a press in the window, before the
+/// element under the pointer, and push to mute on a button holds while the button is down,
+/// from the window and from the reader of the system (ADR 0777).
+#[gpui::test]
+fn a_button_of_the_mouse_does_its_action_in_the_window_and_from_the_system(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, NavigationDirection};
+    use junto_client_core::global_keys::MouseButton as Button;
+    use junto_media::calls::CallsView;
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    voice_channel(&world, &admin, &mut window, "Daily");
+    window.click_channel("general");
+    window.state.update(&mut window.cx, |state, cx| {
+        for (action, keys) in [
+            (KeyAction::MembersList, "mouse5"),
+            (KeyAction::ToggleServerBook, "control+mouse3"),
+            (KeyAction::PushToMute, "mouse4"),
+        ] {
+            state
+                .change_keybinds(KeybindChange::Set(action, Some(combo(keys))), cx)
+                .unwrap();
+        }
+    });
+    let feed = window.cx.update(|window, _| {
+        let size = window.viewport_size();
+        gpui::point(size.width / 2., size.height / 2.)
+    });
+    let forward = MouseButton::Navigate(NavigationDirection::Forward);
+    assert!(!window.in_shell(|shell, _, _| shell.members_are_open()));
+    press_button(&mut window, feed, forward, Modifiers::none());
+    assert!(window.in_shell(|shell, _, _| shell.members_are_open()));
+    press_button(&mut window, feed, forward, Modifiers::none());
+    assert!(!window.in_shell(|shell, _, _| shell.members_are_open()));
+    // The middle button alone is no binding; with Control it collapses the server book.
+    press_button(&mut window, feed, MouseButton::Middle, Modifiers::none());
+    assert!(!window.state.read_with(&window.cx, |state, _| {
+        state.settings().server_book_collapsed
+    }));
+    press_button(&mut window, feed, MouseButton::Middle, Modifiers::control());
+    assert!(window.state.read_with(&window.cx, |state, _| {
+        state.settings().server_book_collapsed
+    }));
+
+    // Push to mute in a call: held while the back button is down in the window.
+    window.click_channel("Daily");
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let call = connected_call(&mut window, "Daily");
+    calls.show_view_for_test(CallsView {
+        call: Some(call),
+        ..CallsView::default()
+    });
+    window.settle();
+    let holds = |window: &mut Window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.holds_mute())
+    };
+    let back = MouseButton::Navigate(NavigationDirection::Back);
+    window.press_down_at(feed, back);
+    assert!(holds(&mut window));
+    window.release_at(feed, back);
+    assert!(!holds(&mut window));
+
+    // The reader of the system gives the button while another application is in front.
+    let held = HeldKeys::default();
+    window.state.update(&mut window.cx, |state, cx| {
+        state.install_held_keys(held.clone(), cx);
+    });
+    window.settle();
+    assert!(window.state.read_with(&window.cx, |state, _| {
+        state.system_gives(KeyAction::PushToMute)
+    }));
+    held.hold(Ok(vec![Key::Mouse(Button::Back)]));
+    window.until("the held button of push to mute holds", |window| {
+        holds(window)
+    });
+    held.hold(Ok(Vec::new()));
+    window.until("the release of the button ended the hold", |window| {
+        !holds(window)
+    });
+}
+
+/// A window in the voice channel "Daily" with a call that has no media connection, in push to
+/// talk, without a source of the system.
+fn window_in_a_call(cx: &mut TestAppContext, world: &World) -> (tempfile::TempDir, Window) {
+    use junto_media::calls::CallsView;
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (directory, mut window) = member(cx, world, &server.address(), &admin, "Luca");
+    voice_channel(world, &admin, &mut window, "Daily");
+    window.click_channel("Daily");
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_input_mode(InputMode::PushToTalk, cx);
+    });
+    let call = connected_call(&mut window, "Daily");
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_view_for_test(CallsView {
+        call: Some(call),
+        ..CallsView::default()
+    });
+    window.settle();
+    (directory, window)
+}
+
+fn bind(window: &mut Window, bindings: &[(KeyAction, &str)]) {
+    window.state.update(&mut window.cx, |state, cx| {
+        for (action, keys) in bindings {
+            state
+                .change_keybinds(KeybindChange::Set(*action, Some(combo(keys))), cx)
+                .unwrap();
+        }
+    });
+    window.settle();
+}
+
+/// Whether the window sends the microphone, and whether it holds push to mute.
+fn holds(window: &mut Window) -> (bool, bool) {
+    window.state.read_with(&window.cx, |state, _| {
+        (state.calls().talking(), state.holds_mute())
+    })
+}
+
+fn middle_of(window: &mut Window) -> gpui::Point<gpui::Pixels> {
+    window.cx.update(|window, _| {
+        let size = window.viewport_size();
+        gpui::point(size.width / 2., size.height / 2.)
+    })
+}
+
+/// Each button that is down is held until its own release, whichever other button goes down or
+/// up in the meantime, with a binding or without one (ADR 0777).
+#[gpui::test]
+fn each_held_button_of_the_mouse_is_held_until_its_own_release(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, NavigationDirection};
+    let world = World::new();
+    let (_directory, mut window) = window_in_a_call(cx, &world);
+    bind(
+        &mut window,
+        &[
+            (KeyAction::PushToTalk, "mouse4"),
+            (KeyAction::PushToMute, "mouse5"),
+        ],
+    );
+    let at = middle_of(&mut window);
+    let back = MouseButton::Navigate(NavigationDirection::Back);
+    let forward = MouseButton::Navigate(NavigationDirection::Forward);
+    let middle = MouseButton::Middle;
+
+    // A button without a binding, released before and after the one that talks.
+    window.press_down_at(at, back);
+    window.press_down_at(at, middle);
+    assert_eq!(holds(&mut window), (true, false));
+    window.release_at(at, middle);
+    assert_eq!(holds(&mut window), (true, false));
+    window.press_down_at(at, middle);
+    window.release_at(at, back);
+    assert_eq!(holds(&mut window), (false, false));
+    window.release_at(at, middle);
+
+    // Two bindings at the same time, in both orders of the releases.
+    for (first, left) in [(back, (false, true)), (forward, (true, false))] {
+        window.press_down_at(at, back);
+        window.press_down_at(at, forward);
+        assert_eq!(holds(&mut window), (true, true));
+        window.release_at(at, first);
+        assert_eq!(holds(&mut window), left, "after the release of {first:?}");
+        window.release_at(at, if first == back { forward } else { back });
+        assert_eq!(holds(&mut window), (false, false));
+    }
+}
+
+/// A swipe that macOS reports for a trackpad or for the side button of some mice is a press
+/// without a hold: it does the action of a binding, holds no microphone, is refused for an
+/// action that lasts while it is held, and a recording ends with it (ADR 0777).
+#[gpui::test]
+fn a_swipe_of_macos_does_its_action_and_holds_nothing(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, NavigationDirection, NavigationSwipeEvent};
+    let world = World::new();
+    let (_directory, mut window) = window_in_a_call(cx, &world);
+    let held = HeldKeys::default();
+    window.state.update(&mut window.cx, |state, cx| {
+        state.install_held_keys(held.clone(), cx);
+    });
+    bind(
+        &mut window,
+        &[
+            (KeyAction::PushToTalk, "mouse4"),
+            (KeyAction::PushToMute, "mouse5"),
+            (KeyAction::ToggleSoundOff, "control+mouse4"),
+        ],
+    );
+    let at = middle_of(&mut window);
+    // The event that the macOS window makes of the report of AppKit.
+    let swipe = |window: &mut Window, delta: f64, modifiers: Modifiers| {
+        let event = NavigationSwipeEvent::from_report(true, delta, at, modifiers).unwrap();
+        window.dispatch(event);
+    };
+    for delta in [1.0, -1.0] {
+        swipe(&mut window, delta, Modifiers::none());
+        assert_eq!(holds(&mut window), (false, false), "{delta}");
+    }
+    // The reader of the system does not see a swipe, so the window does the action that the
+    // reader gives for a button.
+    window.until("the reader reads", |_| held.readings() > 0);
+    let sound_off = |window: &mut Window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().deafened)
+    };
+    assert!(window.state.read_with(&window.cx, |state, _| {
+        state.system_gives(KeyAction::ToggleSoundOff)
+    }));
+    let before = sound_off(&mut window);
+    swipe(&mut window, 1.0, Modifiers::control());
+    window.until("the swipe turned the sound off", |window| {
+        sound_off(window) != before
+    });
+
+    // The recording of an action that lasts refuses a swipe, and the wait goes on; a button
+    // that is down is recorded.
+    open_keybinds(&mut window);
+    window.click_in_settings("keybind-set-push_to_talk");
+    swipe(&mut window, -1.0, Modifiers::none());
+    assert!(window.shows("keybind-refusal"));
+    assert!(!window.shows("keybind-set-push_to_talk"));
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::PushToTalk).keys,
+        Some(combo("mouse4"))
+    );
+    press_button(&mut window, at, MouseButton::Middle, Modifiers::none());
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::PushToTalk).keys,
+        Some(combo("mouse3"))
+    );
+    // Another action records it, and the recording ends with the swipe itself: no release
+    // follows, and the bindings work again.
+    window.click_in_settings("keybind-set-search");
+    swipe(&mut window, 1.0, Modifiers::none());
+    assert_eq!(
+        keybinds(&mut window).get(KeyAction::Search).keys,
+        Some(combo("mouse4"))
+    );
+    assert!(
+        !window
+            .state
+            .read_with(&window.cx, |state, _| state.recording_keybind())
+    );
+    let back = MouseButton::Navigate(NavigationDirection::Back);
+    window.press_down_at(at, MouseButton::Middle);
+    assert_eq!(holds(&mut window), (true, false));
+    window.release_at(at, MouseButton::Middle);
+    window.press_down_at(at, back);
+    window.release_at(at, back);
+    assert_eq!(holds(&mut window), (false, false));
+}
+
+/// The report of a swipe of macOS: its direction when it ended, and nothing before that or for
+/// a vertical swipe.
+#[test]
+fn the_report_of_a_swipe_gives_its_direction_at_its_end() {
+    use gpui::{Modifiers, NavigationDirection, NavigationSwipeEvent, Pixels, Point};
+    let read = |ended, delta| {
+        NavigationSwipeEvent::from_report(
+            ended,
+            delta,
+            Point::<Pixels>::default(),
+            Modifiers::none(),
+        )
+        .map(|event| event.direction)
+    };
+    assert_eq!(read(true, 1.0), Some(NavigationDirection::Back));
+    assert_eq!(read(true, -1.0), Some(NavigationDirection::Forward));
+    assert_eq!(read(true, 0.0), None);
+    assert_eq!(read(false, 1.0), None);
+    assert_eq!(read(false, -1.0), None);
+}
+
+/// While the source reads the keys and not the buttons of the mouse, such as on an X server
+/// without XInput 2, the window does a binding with a button, and the source gives the keys
+/// (ADR 0776).
+#[gpui::test]
+fn a_source_without_the_buttons_of_the_mouse_leaves_them_to_the_window(cx: &mut TestAppContext) {
+    let world = World::new();
+    let (_directory, mut window) = window_in_a_call(cx, &world);
+    let held = HeldKeys::default();
+    held.lose_mouse(true);
+    window.state.update(&mut window.cx, |state, cx| {
+        state.install_held_keys(held.clone(), cx);
+    });
+    bind(
+        &mut window,
+        &[
+            (KeyAction::ToggleSoundOff, "mouse4"),
+            (KeyAction::PushToTalk, "mouse5"),
+        ],
+    );
+    let gives = |window: &mut Window, action| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.system_gives(action))
+    };
+    assert!(gives(&mut window, KeyAction::ToggleMute));
+    assert!(!gives(&mut window, KeyAction::ToggleSoundOff));
+    let view = |window: &mut Window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view())
+    };
+    // The mute key is still read while another application is in front.
+    assert!(!view(&mut window).muted);
+    let mute = Keybinds::default_binding(KeyAction::ToggleMute).keys;
+    held.hold(Ok(mute.unwrap().keys().to_vec()));
+    window.until("the mute key from the reader", |window| view(window).muted);
+    held.hold(Ok(Vec::new()));
+    let at = middle_of(&mut window);
+    let back = gpui::MouseButton::Navigate(gpui::NavigationDirection::Back);
+    let forward = gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward);
+    let before = view(&mut window).deafened;
+    press_button(&mut window, at, back, gpui::Modifiers::none());
+    window.until("the press in the window turned the sound off", |window| {
+        view(window).deafened != before
+    });
+    window.press_down_at(at, forward);
+    assert_eq!(holds(&mut window), (true, false));
+    window.release_at(at, forward);
+    assert_eq!(holds(&mut window), (false, false));
+    held.lose_mouse(false);
+    window.until("the buttons are read again", |window| {
+        gives(window, KeyAction::ToggleSoundOff)
+    });
 }
 
 #[gpui::test]

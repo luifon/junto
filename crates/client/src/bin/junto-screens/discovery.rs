@@ -244,6 +244,11 @@ pub(crate) fn draw(studio: &mut Studio) -> Result<(), String> {
         fixed(shell, |_| {}, cx);
         shell.toggle_notices(cx);
     };
+    // The count of the unread notices on the bell of the channel header, beside the borders
+    // of the header and of the buttons around it (ADR 0703).
+    studio.draw(Screen::new("counts-bell", acme(|_| {})), |shell, _, cx| {
+        fixed(shell, |_| {}, cx);
+    })?;
     studio.draw(Screen::new("notices-panel", acme(|_| {})), show_notices)?;
     studio.draw(
         Screen::new("notices-150", acme(|_| {})).scale(150),

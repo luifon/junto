@@ -190,6 +190,10 @@ struct SettingsFile {
     theme: ThemeChoice,
     #[serde(default)]
     keybinds: Keybinds,
+    /// The bindings with a button of the mouse, which a client of 0.3.0 does not read
+    /// (ADR 0777).
+    #[serde(default, skip_serializing_if = "Keybinds::is_empty")]
+    mouse_keybinds: Keybinds,
     /// A panel that this client does not know is left out of the file at the next write.
     #[serde(default, deserialize_with = "known_panels")]
     panel_widths: BTreeMap<Panel, u16>,
@@ -266,7 +270,10 @@ impl SettingsStore {
                 .as_deref()
                 .and_then(|text| crate::updates::Version::parse(text).ok()),
         };
-        Ok((settings, file.keybinds.checked()))
+        Ok((
+            settings,
+            file.keybinds.with_mouse(file.mouse_keybinds).checked(),
+        ))
     }
 
     /// Replaces the stored settings. See [`SettingsStore::update`] for a file that cannot
@@ -335,6 +342,7 @@ impl SettingsStore {
             .scale_percent
             .clamp(SCALE_MIN_PERCENT, SCALE_MAX_PERCENT);
         let keybinds = keybinds.checked();
+        let (keys, mouse_keybinds) = keybinds.split_mouse();
         SETTINGS.store(
             self.data_dir.files(),
             &SettingsFile {
@@ -342,7 +350,8 @@ impl SettingsStore {
                 scale_percent: settings.scale_percent,
                 server_book_collapsed: settings.server_book_collapsed,
                 theme: settings.theme,
-                keybinds: keybinds.clone(),
+                keybinds: keys,
+                mouse_keybinds,
                 panel_widths: settings.panel_widths.stored(),
                 call_panel_closed: settings.call_panel_closed,
                 call_window_panel_closed: settings.call_window_panel_closed,
@@ -597,6 +606,80 @@ mod tests {
                 .keys,
             Some(keys)
         );
+    }
+
+    /// A binding with a button of the mouse is written apart from the bindings of keys, so that
+    /// a client of 0.3.0, which reads every key name of the bindings of keys and fails on the
+    /// whole file at one that it does not know, reads the action without keys (ADR 0777).
+    #[test]
+    fn a_binding_with_a_button_of_the_mouse_is_read_again_and_a_client_of_0_3_0_reads_no_keys() {
+        use crate::global_keys::KeyCombo;
+        use crate::keybinds::KeyAction;
+        let (_directory, data_dir, store) = store();
+        let file = data_dir.root().join(SETTINGS_FILE);
+        let button: KeyCombo = "mouse4".parse().unwrap();
+        store
+            .update_keybinds(|keybinds| {
+                keybinds
+                    .set(KeyAction::PushToTalk, Some(button.clone()))
+                    .unwrap();
+                keybinds
+                    .set(
+                        KeyAction::ToggleCamera,
+                        Some("control+alt+c".parse().unwrap()),
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["format_version"], 3);
+        assert_eq!(
+            written["keybinds"]["push_to_talk"],
+            serde_json::json!({"keys": null, "outside": true})
+        );
+        assert_eq!(
+            written["keybinds"]["toggle_camera"]["keys"],
+            "control+alt+c"
+        );
+        assert_eq!(written["mouse_keybinds"]["push_to_talk"]["keys"], "mouse4");
+        // The names of the keys that a client of 0.3.0 reads have no button.
+        for binding in written["keybinds"].as_object().unwrap().values() {
+            if let Some(keys) = binding["keys"].as_str() {
+                assert!(!keys.parse::<KeyCombo>().unwrap().has_mouse(), "{keys}");
+            }
+        }
+        let reopened = SettingsStore::new(data_dir.clone());
+        let keybinds = reopened.load_keybinds().unwrap();
+        assert_eq!(keybinds.get(KeyAction::PushToTalk).keys, Some(button));
+        // A client of 0.3.0 writes the file again without the part that it does not know: the
+        // action keeps no keys.
+        let mut earlier = written.clone();
+        earlier.as_object_mut().unwrap().remove("mouse_keybinds");
+        fs::write(&file, earlier.to_string()).unwrap();
+        let keybinds = reopened.load_keybinds().unwrap();
+        assert_eq!(keybinds.get(KeyAction::PushToTalk).keys, None);
+        assert!(!keybinds.get(KeyAction::PushToTalk).inherited);
+    }
+
+    /// A binding that this client cannot read is left out, and the rest of the file is read.
+    #[test]
+    fn a_binding_of_a_later_client_leaves_the_rest_of_the_file() {
+        use crate::keybinds::KeyAction;
+        let (_directory, data_dir, store) = store();
+        fs::write(
+            data_dir.root().join(SETTINGS_FILE),
+            r#"{"format_version":3,"scale_percent":120,"keybinds":{"search":{"keys":"control+hyper","outside":false},"notices":{"keys":"control+n","outside":false}},"mouse_keybinds":{"toggle_mute":{"keys":"mouse9","outside":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap().scale_percent, 120);
+        let keybinds = store.load_keybinds().unwrap();
+        assert_eq!(
+            keybinds.get(KeyAction::Notices).keys,
+            Some("control+n".parse().unwrap())
+        );
+        assert!(!keybinds.is_changed(KeyAction::Search));
+        assert!(!keybinds.is_changed(KeyAction::ToggleMute));
     }
 
     #[test]

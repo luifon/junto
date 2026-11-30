@@ -2831,6 +2831,8 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
                 | PlatformInput::MouseExited(_)
                 | PlatformInput::ScrollWheel(_)
                 | PlatformInput::Pinch(_)
+                // Modified: added.
+                | PlatformInput::NavigationSwipe(_)
         ) {
             lock.cursor_visible.store(true, Ordering::Relaxed);
         }

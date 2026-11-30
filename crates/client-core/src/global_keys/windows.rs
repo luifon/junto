@@ -1,13 +1,15 @@
-//! The reader of the keyboard of Windows (ADR 0776): the state of each key, which Windows
-//! gives every program whichever window is in front.
+//! The reader of the keyboard of Windows (ADR 0776): the state of each key and of the middle
+//! and side buttons of the mouse, which Windows gives every program whichever window is in
+//! front.
 
 #![allow(unsafe_code)]
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_F1, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_F1, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 
-use super::{Key, KeyReader, ReadError};
+use super::{Key, KeyReader, MouseButton, ReadError};
 
 /// The virtual keys of a key: both keys of the Windows key.
 fn codes(key: Key) -> Vec<i32> {
@@ -36,6 +38,9 @@ fn codes(key: Key) -> Vec<i32> {
         Key::Minus => vec![0xBD],
         Key::BracketLeft => vec![0xDB],
         Key::BracketRight => vec![0xDD],
+        Key::Mouse(MouseButton::Middle) => vec![i32::from(VK_MBUTTON)],
+        Key::Mouse(MouseButton::Back) => vec![i32::from(VK_XBUTTON1)],
+        Key::Mouse(MouseButton::Forward) => vec![i32::from(VK_XBUTTON2)],
     }
 }
 
@@ -58,20 +63,27 @@ impl KeyReader for Reader {
     }
 }
 
-/// The reader against the keyboard of the desktop of the run. It does nothing without
-/// `JUNTO_TEST_GLOBAL_KEYS`. It presses F24, which no application of the machine uses, through
-/// `SendInput`, as a keyboard does.
+/// The reader against the keyboard and the mouse of the desktop of the run. It does nothing
+/// without `JUNTO_TEST_GLOBAL_KEYS`. It presses F24, which no application of the machine uses,
+/// and the forward button of the mouse through `SendInput`, as a keyboard and a mouse do.
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_F24,
-        VK_UP,
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_CONTROL, VK_F24, VK_UP,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::XBUTTON2;
 
     use super::*;
 
+    fn send(input: INPUT) {
+        // SAFETY: one input of the size that SendInput is told.
+        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+        assert_eq!(sent, 1, "SendInput");
+    }
+
     fn press(key: u16, down: bool) {
-        let input = INPUT {
+        send(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
@@ -82,10 +94,48 @@ mod tests {
                     dwExtraInfo: 0,
                 },
             },
-        };
-        // SAFETY: one keyboard input of the size that SendInput is told.
-        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
-        assert_eq!(sent, 1, "SendInput");
+        });
+    }
+
+    fn press_forward_button(down: bool) {
+        send(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: u32::from(XBUTTON2),
+                    dwFlags: if down {
+                        MOUSEEVENTF_XDOWN
+                    } else {
+                        MOUSEEVENTF_XUP
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    /// A binding of the side button of the mouse (ADR 0777): its hold is read whichever window
+    /// is in front, and the other buttons stay let go.
+    #[test]
+    fn a_side_button_of_the_mouse_is_read_whichever_window_is_in_front() {
+        if std::env::var_os("JUNTO_TEST_GLOBAL_KEYS").is_none() {
+            return;
+        }
+        let mut reader = Reader;
+        let keys = [
+            Key::Mouse(MouseButton::Middle),
+            Key::Mouse(MouseButton::Back),
+            Key::Mouse(MouseButton::Forward),
+        ];
+        assert_eq!(reader.held(&keys).unwrap(), []);
+        press_forward_button(true);
+        let held = reader.held(&keys).unwrap();
+        press_forward_button(false);
+        assert_eq!(held, [Key::Mouse(MouseButton::Forward)]);
+        assert_eq!(reader.held(&keys).unwrap(), []);
     }
 
     /// A binding of named keys from the keyboard of the system (ADR 0777): Control with Up
