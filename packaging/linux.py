@@ -110,7 +110,7 @@ echo "Junto is in the application menu: $data/applications/{APPLICATION_ID}.desk
 """
 
 
-# The Debian package (ADR 0728). The program and its bundled libraries are in /usr/lib/junto,
+# The Debian package (ADR 0728). The program, its host and its bundled libraries are in /usr/lib/junto,
 # /usr/bin/junto leads to it, and the menu entry and the icons are in /usr/share. Its
 # dependencies are the libraries of HOST, by the names of their packages in Debian 12 and, after
 # a bar, the names of the packages that replaced them in later releases (the 64-bit time
@@ -131,6 +131,8 @@ DEB_DEPENDS = [
 # sound server.
 DEB_RECOMMENDS = ["mesa-vulkan-drivers | vulkan-icd", "xdg-desktop-portal", "pipewire"]
 DEB_PROGRAM = pathlib.PurePosixPath("usr/lib/junto")
+# The native messaging host of the browser extension (ADR 0738), beside the program.
+HOST_PROGRAM = "junto-browser-host"
 
 
 def deb_name(version, architecture):
@@ -163,7 +165,7 @@ def debian(directory, version, architecture, output, epoch):
     try:
         program = root / DEB_PROGRAM
         program.mkdir(parents=True)
-        for name in ["junto", "lib", "licences"]:
+        for name in ["junto", HOST_PROGRAM, "lib", "licences"]:
             if (directory / name).is_dir():
                 shutil.copytree(directory / name, program / name)
             else:
@@ -254,9 +256,6 @@ def icon_theme(directory, icon_tool):
         picture.parent.mkdir(parents=True, exist_ok=True)
         icons.run(icon_tool, "png", size, picture)
         picture.chmod(0o644)
-
-
-HOST_PROGRAM = "junto-browser-host"
 
 
 def tree(directory, client, recover, host, version, architecture, licence_texts, icon_tool):
