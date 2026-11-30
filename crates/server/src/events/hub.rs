@@ -10,7 +10,7 @@ use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Level;
 use junto_protocol::ids::{AccountId, ChannelId, DeviceId};
 use time::OffsetDateTime;
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
@@ -236,6 +236,24 @@ pub enum Lane {
     Session,
 }
 
+/// The read of one batch whose deadline a test controls (ADR 0904).
+pub struct ControlledRead {
+    /// Resolves when the read starts.
+    pub started: oneshot::Receiver<()>,
+    /// Lets the deadline of the read pass.
+    pub pass: oneshot::Sender<()>,
+    /// Resolves when the connection has given up the read because its deadline passed. A read
+    /// that ended in another way is an error here.
+    pub given_up: oneshot::Receiver<()>,
+}
+
+/// The side of a [`ControlledRead`] that the connection holds.
+pub(super) struct ControlledDeadline {
+    pub(super) started: oneshot::Sender<()>,
+    pub(super) passed: oneshot::Receiver<()>,
+    pub(super) given_up: oneshot::Sender<()>,
+}
+
 pub struct PresenceLink {
     pub account_id: AccountId,
     pub session_id: Uuid,
@@ -249,6 +267,7 @@ pub struct Streams {
     event_reads: Arc<Semaphore>,
     session_reads: Arc<Semaphore>,
     held: watch::Sender<bool>,
+    controlled: Mutex<Option<(AccountId, ControlledDeadline)>>,
     appearance: watch::Sender<()>,
     calls: CallRegistry,
 }
@@ -266,6 +285,7 @@ impl Streams {
             event_reads: Arc::new(Semaphore::new(limits.concurrent_deliveries.max(1))),
             session_reads: Arc::new(Semaphore::new(limits.concurrent_session_checks.max(1))),
             held: watch::Sender::new(false),
+            controlled: Mutex::new(None),
             appearance: watch::Sender::new(()),
             calls: CallRegistry::default(),
         }
@@ -709,6 +729,34 @@ impl Streams {
 
     pub fn held(&self) -> watch::Receiver<bool> {
         self.held.subscribe()
+    }
+
+    /// Gives the next read of a batch for this account a deadline that passes when the test
+    /// says so, in place of the deadline of the limits. Every other read keeps the deadline
+    /// of the limits. Only tests control a read (ADR 0904).
+    pub fn control_next_batch(&self, account_id: AccountId) -> ControlledRead {
+        let (started, starts) = oneshot::channel();
+        let (pass, passed) = oneshot::channel();
+        let (given_up, gives_up) = oneshot::channel();
+        *lock(&self.controlled) = Some((
+            account_id,
+            ControlledDeadline {
+                started,
+                passed,
+                given_up,
+            },
+        ));
+        ControlledRead {
+            started: starts,
+            pass,
+            given_up: gives_up,
+        }
+    }
+
+    pub(super) fn controlled_batch(&self, account_id: AccountId) -> Option<ControlledDeadline> {
+        lock(&self.controlled)
+            .take_if(|(controlled, _)| *controlled == account_id)
+            .map(|(_, deadline)| deadline)
     }
 }
 
