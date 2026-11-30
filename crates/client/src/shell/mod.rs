@@ -997,7 +997,7 @@ impl Shell {
                     this.text_selection.stop_drag();
                     this.keys.modifiers = Modifiers::none();
                     this.keys.down = None;
-                    this.keys.button = None;
+                    this.keys.buttons.clear();
                     this.keys.talks = false;
                     this.keys.mutes = false;
                     let id = cx.entity_id();
@@ -1432,7 +1432,8 @@ impl Shell {
         }
     }
 
-    /// The keys that the window holds now: its modifiers and the last key that went down.
+    /// The keys that the window holds now: its modifiers, the last key that went down and the
+    /// buttons of the mouse.
     fn held_keys(&self) -> Vec<Key> {
         let modifiers = self.keys.modifiers;
         [
@@ -1444,7 +1445,7 @@ impl Shell {
         .into_iter()
         .filter_map(|(held, key)| held.then_some(key))
         .chain(self.keys.down)
-        .chain(self.keys.button)
+        .chain(self.keys.buttons.iter().copied())
         .collect()
     }
 
@@ -1542,16 +1543,7 @@ impl Shell {
                     // A modifier alone waits for the rest of the combination.
                     return;
                 }
-                let result = self.state.update(cx, |state, cx| {
-                    state.change_keybinds(KeybindChange::Set(action, Some(pressed)), cx)
-                });
-                match result {
-                    Ok(()) => {
-                        self.keys.recording = None;
-                        self.keys.refusal = None;
-                    }
-                    Err(error) => self.keys.refusal = Some(text::keybind_refused(&error)),
-                }
+                self.record_keys(action, pressed, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1587,6 +1579,20 @@ impl Shell {
         self.perform_key_action(action, window, cx);
     }
 
+    /// Gives the action the recorded keys, or states why they are refused; the wait then goes on.
+    fn record_keys(&mut self, action: KeyAction, pressed: KeyCombo, cx: &mut Context<Self>) {
+        let result = self.state.update(cx, |state, cx| {
+            state.change_keybinds(KeybindChange::Set(action, Some(pressed)), cx)
+        });
+        match result {
+            Ok(()) => {
+                self.keys.recording = None;
+                self.keys.refusal = None;
+            }
+            Err(error) => self.keys.refusal = Some(text::keybind_refused(&error)),
+        }
+    }
+
     /// A button of the mouse went down in the window, before the element under the pointer
     /// (ADR 0777): the button of a new binding while the settings wait for keys, or the action
     /// of a binding. The left and right buttons are not a binding, and their presses go on to
@@ -1607,18 +1613,9 @@ impl Shell {
         let Some(pressed) = pressed_button(event.modifiers, button) else {
             return;
         };
-        self.keys.button = Some(button);
+        self.keys.buttons.insert(button);
         if let Some(action) = self.keys.recording {
-            let result = self.state.update(cx, |state, cx| {
-                state.change_keybinds(KeybindChange::Set(action, Some(pressed)), cx)
-            });
-            match result {
-                Ok(()) => {
-                    self.keys.recording = None;
-                    self.keys.refusal = None;
-                }
-                Err(error) => self.keys.refusal = Some(text::keybind_refused(&error)),
-            }
+            self.record_keys(action, pressed, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1641,11 +1638,48 @@ impl Shell {
 
     /// A button of the mouse went up in the window.
     fn call_button_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
-        if self.keys.button.is_some() && mouse_key(event.button) == self.keys.button {
-            self.keys.button = None;
+        if mouse_key(event.button).is_some_and(|button| self.keys.buttons.remove(&button)) {
             self.follow_held_keys(cx);
         }
         self.finish_keybind_recording(cx);
+    }
+
+    /// A finished swipe to the previous or the next place in the window, which some mice of
+    /// macOS send for a side button (ADR 0777): a press of that button that has no hold. The
+    /// reader of the system does not see it, so the window does its action also while the
+    /// system gives the binding.
+    fn call_swipe(
+        &mut self,
+        event: &gpui::NavigationSwipeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let button = mouse_key(gpui::MouseButton::Navigate(event.direction));
+        let Some(pressed) = button.and_then(|button| pressed_button(event.modifiers, button))
+        else {
+            return;
+        };
+        if let Some(action) = self.keys.recording {
+            if action.holds() {
+                self.keys.refusal = Some(text::SWIPE_REFUSED.to_owned());
+            } else {
+                self.record_keys(action, pressed, cx);
+                self.finish_keybind_recording(cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.state.read(cx).recording_keybind() {
+            cx.stop_propagation();
+            return;
+        }
+        let action = self.state.read(cx).keybinds().action_for(&pressed);
+        let Some(action) = action.filter(|action| !action.holds()) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.perform_key_action(action, window, cx);
     }
 
     /// A key went up in the window.
@@ -2933,8 +2967,9 @@ fn pressed_button(modifiers: Modifiers, button: Key) -> Option<KeyCombo> {
     KeyCombo::new(keys).ok()
 }
 
-/// A listener of the window for every press and release of a button of the mouse, before the
-/// element under the pointer, also on a layer that covers the shell (ADR 0777).
+/// A listener of the window for every press and release of a button of the mouse and every
+/// swipe to the previous or the next place, before the element under the pointer, also on a
+/// layer that covers the shell (ADR 0777).
 pub(super) fn mouse_buttons(shell: gpui::WeakEntity<Shell>) -> gpui::AnyElement {
     gpui::canvas(
         |_, _, _| (),
@@ -2955,6 +2990,16 @@ pub(super) fn mouse_buttons(shell: gpui::WeakEntity<Shell>) -> gpui::AnyElement 
                     shell.update(cx, |this, cx| this.call_button_up(event, cx));
                 }
             });
+            let swiped = shell.clone();
+            window.on_mouse_event(
+                move |event: &gpui::NavigationSwipeEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && let Some(shell) = swiped.upgrade()
+                    {
+                        shell.update(cx, |this, cx| this.call_swipe(event, window, cx));
+                    }
+                },
+            );
         },
     )
     .absolute()

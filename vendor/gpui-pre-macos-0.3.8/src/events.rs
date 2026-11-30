@@ -1,8 +1,10 @@
+// Modified: this file differs from the published gpui-pre-macos 0.3.8. A swipe is a gesture and
+// not a press of a navigation button (ADR 0757, ADR 0777).
 use gpui::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    NavigationDirection, PinchEvent, Pixels, PlatformInput, PressureStage, ScrollDelta,
-    ScrollWheelEvent, TouchPhase, point, px,
+    NavigationDirection, NavigationSwipeEvent, PinchEvent, Pixels, PlatformInput, PressureStage,
+    ScrollDelta, ScrollWheelEvent, TouchPhase, point, px,
 };
 
 use crate::{
@@ -207,33 +209,21 @@ pub(crate) unsafe fn platform_input_from_native(
                     })
                 })
             }
-            // Some mice (like Logitech MX Master) send navigation buttons as swipe events
-            NSEventType::NSEventTypeSwipe => {
-                let navigation_direction = match native_event.phase() {
-                    NSEventPhase::NSEventPhaseEnded => match native_event.deltaX() {
-                        x if x > 0.0 => Some(NavigationDirection::Back),
-                        x if x < 0.0 => Some(NavigationDirection::Forward),
-                        _ => return None,
-                    },
-                    _ => return None,
-                };
-
-                match navigation_direction {
-                    Some(direction) => window_height.map(|window_height| {
-                        PlatformInput::MouseDown(MouseDownEvent {
-                            button: MouseButton::Navigate(direction),
-                            position: point(
-                                px(native_event.locationInWindow().x as f32),
-                                window_height - px(native_event.locationInWindow().y as f32),
-                            ),
-                            modifiers: read_modifiers(native_event),
-                            click_count: 1,
-                            first_mouse: false,
-                        })
-                    }),
-                    _ => None,
-                }
-            }
+            // Some mice (like Logitech MX Master) send navigation buttons as swipe events.
+            // Modified: a swipe is an event of its own. It has no release, so a press of a button
+            // for it was never let go.
+            NSEventType::NSEventTypeSwipe => window_height.and_then(|window_height| {
+                NavigationSwipeEvent::from_report(
+                    matches!(native_event.phase(), NSEventPhase::NSEventPhaseEnded),
+                    native_event.deltaX(),
+                    point(
+                        px(native_event.locationInWindow().x as f32),
+                        window_height - px(native_event.locationInWindow().y as f32),
+                    ),
+                    read_modifiers(native_event),
+                )
+                .map(PlatformInput::NavigationSwipe)
+            }),
             NSEventType::NSEventTypeMagnify => window_height.map(|window_height| {
                 let phase = match native_event.phase() {
                     NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {

@@ -215,7 +215,7 @@ impl AppState {
     pub fn system_gives(&self, action: KeyAction) -> bool {
         let source = matches!(
             self.global_keys.state(),
-            KeysState::Reading | KeysState::Portal
+            KeysState::Reading | KeysState::ReadingKeysOnly | KeysState::Portal
         );
         source
             && self.keybind_global_ready

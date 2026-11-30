@@ -1,3 +1,6 @@
+// Modified: this file differs from the published gpui-pre 0.3.8. It adds the event of a swipe to
+// the previous or the next place (ADR 0757, ADR 0777).
+
 use crate::{
     Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
     Point, Render, TouchDragEvent, Window, point, seal::Sealed,
@@ -489,6 +492,55 @@ pub enum NavigationDirection {
     Forward,
 }
 
+// Modified: added.
+/// A finished swipe to the previous or the next place, which macOS reports for a trackpad and
+/// for the navigation buttons of some mice. It is one event: no button is down after it, and
+/// no release follows it.
+#[derive(Clone, Debug, Default)]
+pub struct NavigationSwipeEvent {
+    /// The direction of the swipe.
+    pub direction: NavigationDirection,
+
+    /// The position of the mouse on the window.
+    pub position: Point<Pixels>,
+
+    /// The modifiers that were held down when the swipe ended.
+    pub modifiers: Modifiers,
+}
+
+impl NavigationSwipeEvent {
+    /// The event of a report of the platform: whether the swipe ended, and its horizontal
+    /// distance, positive to the previous place. A swipe that has not ended, or that is
+    /// vertical, is none.
+    pub fn from_report(
+        ended: bool,
+        delta_x: f64,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+    ) -> Option<Self> {
+        let direction = match delta_x {
+            _ if !ended => return None,
+            x if x > 0.0 => NavigationDirection::Back,
+            x if x < 0.0 => NavigationDirection::Forward,
+            _ => return None,
+        };
+        Some(Self {
+            direction,
+            position,
+            modifiers,
+        })
+    }
+}
+
+impl Sealed for NavigationSwipeEvent {}
+impl InputEvent for NavigationSwipeEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::NavigationSwipe(self)
+    }
+}
+impl GestureEvent for NavigationSwipeEvent {}
+impl MouseEvent for NavigationSwipeEvent {}
+
 /// A mouse move event from the platform.
 #[derive(Clone, Debug, Default)]
 pub struct MouseMoveEvent {
@@ -789,6 +841,9 @@ pub enum PlatformInput {
     ScrollWheel(ScrollWheelEvent),
     /// A pinch gesture was performed.
     Pinch(PinchEvent),
+    // Modified: added.
+    /// A swipe to the previous or the next place ended.
+    NavigationSwipe(NavigationSwipeEvent),
     /// A long-press gesture recognized from touch input.
     LongPress(LongPressEvent),
     /// A direct touch drag claimed by an element.
@@ -812,6 +867,7 @@ impl PlatformInput {
             PlatformInput::MouseExited(event) => Some(event),
             PlatformInput::ScrollWheel(event) => Some(event),
             PlatformInput::Pinch(event) => Some(event),
+            PlatformInput::NavigationSwipe(event) => Some(event),
             PlatformInput::LongPress(event) => Some(event),
             PlatformInput::TouchDrag(event) => Some(event),
             PlatformInput::FileDrop(event) => Some(event),
@@ -831,6 +887,7 @@ impl PlatformInput {
             PlatformInput::MouseExited(_) => None,
             PlatformInput::ScrollWheel(_) => None,
             PlatformInput::Pinch(_) => None,
+            PlatformInput::NavigationSwipe(_) => None,
             PlatformInput::LongPress(_) => None,
             PlatformInput::TouchDrag(_) => None,
             PlatformInput::FileDrop(_) => None,
@@ -852,6 +909,7 @@ impl PlatformInput {
             PlatformInput::MouseExited(_) => "mouse_exited",
             PlatformInput::ScrollWheel(_) => "scroll_wheel",
             PlatformInput::Pinch(_) => "pinch",
+            PlatformInput::NavigationSwipe(_) => "navigation_swipe",
             PlatformInput::LongPress(_) => "long_press",
             PlatformInput::TouchDrag(_) => "touch_drag",
             PlatformInput::FileDrop(_) => "file_drop",

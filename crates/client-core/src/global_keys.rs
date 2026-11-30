@@ -392,6 +392,12 @@ impl Edges {
 /// is in front.
 pub trait KeyReader: Send {
     fn held(&mut self, keys: &[Key]) -> Result<Vec<Key>, ReadError>;
+
+    /// False while the reader cannot read the buttons of the mouse: its readings then hold
+    /// keys only.
+    fn reads_mouse(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -516,6 +522,7 @@ pub const INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
 pub struct Poller {
     keys: std::sync::mpsc::Sender<(Option<CallKeys>, Option<u64>)>,
     failure: std::sync::Arc<std::sync::Mutex<Option<ReadError>>>,
+    reads_mouse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Poller {
@@ -532,6 +539,9 @@ impl Poller {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
         };
+        let reads_mouse =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(reader.reads_mouse()));
+        let told_mouse = reads_mouse.clone();
         let started = std::thread::Builder::new()
             .name("junto-call-keys".to_owned())
             .spawn(move || {
@@ -572,7 +582,9 @@ impl Poller {
                     } else {
                         wanted.as_ref().map_or_else(Vec::new, CallKeys::keys)
                     };
-                    match reader.held(&read) {
+                    let reading = reader.held(&read);
+                    told_mouse.store(reader.reads_mouse(), std::sync::atomic::Ordering::Release);
+                    match reading {
                         Ok(held) => {
                             tell(None);
                             if let Some(boundary) = resume {
@@ -600,12 +612,21 @@ impl Poller {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(ReadError::Failed(error.to_string()));
         }
-        Self { keys, failure }
+        Self {
+            keys,
+            failure,
+            reads_mouse,
+        }
     }
 
     /// The keys that the call needs now; absent without a call, which stops the readings.
     pub fn set(&self, keys: Option<CallKeys>) {
         let _ = self.keys.send((keys.map(CallKeys::resolved), None));
+    }
+
+    /// False while the reader cannot read the buttons of the mouse.
+    pub fn reads_mouse(&self) -> bool {
+        self.reads_mouse.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Why the last reading failed, while it fails.
@@ -622,6 +643,9 @@ impl Poller {
 pub enum KeysState {
     /// The keyboard of the system is read while a call needs it.
     Reading,
+    /// The keys of the keyboard of the system are read, and the buttons of the mouse are not:
+    /// an X server without XInput 2.
+    ReadingKeysOnly,
     /// The last reading failed: on macOS without the permission Input Monitoring.
     Failed(ReadError),
     /// The desktop gives the presses of the shortcuts that Junto bound through its portal.
@@ -741,17 +765,18 @@ impl GlobalKeys {
         }
     }
 
-    /// True when the source gives the buttons of the mouse: a reader of the system does, the
-    /// global shortcuts portal binds keys only.
+    /// True when the source gives the buttons of the mouse now: a reader of the system does
+    /// where it can read them, the global shortcuts portal binds keys only.
     pub fn gives_mouse(&self) -> bool {
-        matches!(self.source, Source::Poller(_))
+        matches!(self.state(), KeysState::Reading)
     }
 
     pub fn state(&self) -> KeysState {
         match &self.source {
             Source::Poller(poller) => match poller.failure() {
                 Some(error) => KeysState::Failed(error),
-                None => KeysState::Reading,
+                None if poller.reads_mouse() => KeysState::Reading,
+                None => KeysState::ReadingKeysOnly,
             },
             #[cfg(target_os = "linux")]
             Source::Portal { failure, .. } => {
@@ -779,6 +804,7 @@ type Reading = Option<Result<Vec<Key>, ReadError>>;
 pub struct HeldKeys {
     held: std::sync::Arc<std::sync::Mutex<Reading>>,
     readings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    without_mouse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -789,6 +815,12 @@ impl HeldKeys {
             .held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+    }
+
+    /// Whether the next readings cannot read the buttons of the mouse.
+    pub fn lose_mouse(&self, lost: bool) {
+        self.without_mouse
+            .store(lost, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn readings(&self) -> usize {
@@ -807,7 +839,17 @@ impl KeyReader for HeldKeys {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or(Ok(Vec::new()))?;
-        Ok(held.into_iter().filter(|key| keys.contains(key)).collect())
+        let mouse = self.reads_mouse();
+        Ok(held
+            .into_iter()
+            .filter(|key| keys.contains(key) && (mouse || !key.is_mouse()))
+            .collect())
+    }
+
+    fn reads_mouse(&self) -> bool {
+        !self
+            .without_mouse
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

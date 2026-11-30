@@ -59,13 +59,79 @@ fn button(button: MouseButton) -> u32 {
     }
 }
 
-pub struct Reader {
+/// What the reader asks of the X server.
+trait Server: Send {
+    /// The keys that the server holds down, a bit for each key code.
+    fn keymap(&self) -> Result<[u8; 32], ReadError>;
+
+    /// True when the server has XInput 2, which the buttons of the mouse need.
+    fn has_xinput2(&self) -> bool;
+
+    /// The buttons of the pointer of this client that the server holds down.
+    fn buttons(&self) -> Result<Vec<u32>, ReadError>;
+}
+
+struct Display {
     connection: RustConnection,
+    root: u32,
+}
+
+impl Server for Display {
+    fn keymap(&self) -> Result<[u8; 32], ReadError> {
+        Ok(self
+            .connection
+            .query_keymap()
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?
+            .keys)
+    }
+
+    fn has_xinput2(&self) -> bool {
+        self.connection
+            .xinput_xi_query_version(2, 0)
+            .ok()
+            .and_then(|version| version.reply().ok())
+            .is_some_and(|version| version.major_version >= 2)
+    }
+
+    /// The state of the core protocol has the buttons 1 to 5 only, so the buttons are read
+    /// through XInput 2, from the pointer of this client, which holds the buttons of every
+    /// mouse that is attached to it. The pointer is asked for at each reading: it changes when
+    /// the person removes a master pointer or gives the client another one.
+    fn buttons(&self) -> Result<Vec<u32>, ReadError> {
+        let pointer = self
+            .connection
+            .xinput_xi_get_client_pointer(x11rb::NONE)
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        if !pointer.set {
+            return Err(failed("the X server has no pointer for Junto"));
+        }
+        let mask = self
+            .connection
+            .xinput_xi_query_pointer(self.root, pointer.deviceid)
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?
+            .buttons;
+        Ok((0..32 * mask.len() as u32)
+            .filter(|number| {
+                mask.get((number / 32) as usize)
+                    .is_some_and(|word| word & (1 << (number % 32)) != 0)
+            })
+            .collect())
+    }
+}
+
+pub struct Reader {
+    server: Box<dyn Server>,
     /// The key codes of each key symbol of the layout.
     codes: HashMap<u32, Vec<u8>>,
-    root: u32,
-    /// The pointer of this client in XInput 2, asked for at the first reading of a button.
-    pointer: Option<u16>,
+    xinput2: bool,
+    /// The last reading of the buttons of the mouse succeeded.
+    reads_mouse: bool,
 }
 
 fn failed(error: impl std::fmt::Display) -> ReadError {
@@ -101,67 +167,34 @@ impl Reader {
             .first()
             .map(|screen| screen.root)
             .ok_or_else(|| ReadError::Failed("the X server has no screen".to_owned()))?;
-        Ok(Self {
-            connection,
+        Ok(Self::with_server(
+            Box::new(Display { connection, root }),
             codes,
-            root,
-            pointer: None,
-        })
+        ))
     }
 
-    /// The buttons of the mouse that the X server holds down. The state of the core protocol
-    /// has the buttons 1 to 5 only, so the side buttons are read through XInput 2, from the
-    /// pointer of this client, which holds the buttons of every mouse.
-    fn buttons(&mut self) -> Result<Vec<u32>, ReadError> {
-        let pointer = match self.pointer {
-            Some(pointer) => pointer,
-            None => {
-                self.connection
-                    .xinput_xi_query_version(2, 0)
-                    .map_err(failed)?
-                    .reply()
-                    .map_err(failed)?;
-                let pointer = self
-                    .connection
-                    .xinput_xi_get_client_pointer(x11rb::NONE)
-                    .map_err(failed)?
-                    .reply()
-                    .map_err(failed)?
-                    .deviceid;
-                *self.pointer.insert(pointer)
-            }
-        };
-        let mask = self
-            .connection
-            .xinput_xi_query_pointer(self.root, pointer)
-            .map_err(failed)?
-            .reply()
-            .map_err(failed)?
-            .buttons;
-        Ok((0..32 * mask.len() as u32)
-            .filter(|number| {
-                mask.get((number / 32) as usize)
-                    .is_some_and(|word| word & (1 << (number % 32)) != 0)
-            })
-            .collect())
+    fn with_server(server: Box<dyn Server>, codes: HashMap<u32, Vec<u8>>) -> Self {
+        let xinput2 = server.has_xinput2();
+        Self {
+            server,
+            codes,
+            xinput2,
+            reads_mouse: xinput2,
+        }
     }
 }
 
 impl KeyReader for Reader {
     fn held(&mut self, keys: &[Key]) -> Result<Vec<Key>, ReadError> {
-        let map = self
-            .connection
-            .query_keymap()
-            .map_err(failed)?
-            .reply()
-            .map_err(failed)?
-            .keys;
+        let map = self.server.keymap()?;
         let down = |code: u8| map[usize::from(code / 8)] & (1 << (code % 8)) != 0;
-        let buttons = if keys.iter().any(|key| key.is_mouse()) {
-            self.buttons()?
-        } else {
-            Vec::new()
-        };
+        let mut buttons = Vec::new();
+        if self.xinput2 && keys.iter().any(|key| key.is_mouse()) {
+            // Without the buttons the reading still has the keys.
+            let read = self.server.buttons();
+            self.reads_mouse = read.is_ok();
+            buttons = read.unwrap_or_default();
+        }
         Ok(keys
             .iter()
             .copied()
@@ -175,6 +208,101 @@ impl KeyReader for Reader {
             })
             .collect())
     }
+
+    fn reads_mouse(&self) -> bool {
+        self.reads_mouse
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const CONTROL: u8 = 37;
+    const M: u8 = 58;
+
+    struct State {
+        xinput2: bool,
+        keys: Vec<u8>,
+        buttons: Result<Vec<u32>, ReadError>,
+    }
+
+    struct TestServer(Arc<Mutex<State>>);
+
+    impl Server for TestServer {
+        fn keymap(&self) -> Result<[u8; 32], ReadError> {
+            let mut map = [0; 32];
+            for code in &self.0.lock().unwrap().keys {
+                map[usize::from(code / 8)] |= 1 << (code % 8);
+            }
+            Ok(map)
+        }
+
+        fn has_xinput2(&self) -> bool {
+            self.0.lock().unwrap().xinput2
+        }
+
+        fn buttons(&self) -> Result<Vec<u32>, ReadError> {
+            let state = self.0.lock().unwrap();
+            if !state.xinput2 {
+                return Err(failed("the extension XInputExtension is missing"));
+            }
+            state.buttons.clone()
+        }
+    }
+
+    fn reader(state: State) -> (Reader, Arc<Mutex<State>>) {
+        let state = Arc::new(Mutex::new(state));
+        let codes = HashMap::from([(0xffe3, vec![CONTROL]), (u32::from(b'M'), vec![M])]);
+        let reader = Reader::with_server(Box::new(TestServer(state.clone())), codes);
+        (reader, state)
+    }
+
+    const MIXED: [Key; 3] = [
+        Key::Control,
+        Key::Letter('M'),
+        Key::Mouse(MouseButton::Back),
+    ];
+
+    /// Without XInput 2 the keys of a list that also has a button are read.
+    #[test]
+    fn without_xinput_2_the_keys_of_a_mixed_list_are_read_and_the_buttons_are_not() {
+        let (mut reader, state) = reader(State {
+            xinput2: false,
+            keys: vec![CONTROL],
+            buttons: Ok(vec![8]),
+        });
+        assert!(!reader.reads_mouse(), "also before the first reading");
+        assert_eq!(reader.held(&MIXED).unwrap(), [Key::Control]);
+        state.lock().unwrap().keys.push(M);
+        assert_eq!(
+            reader.held(&MIXED).unwrap(),
+            [Key::Control, Key::Letter('M')]
+        );
+        assert!(!reader.reads_mouse());
+    }
+
+    /// A reading of the buttons that fails, such as one with no pointer for the client, leaves
+    /// the keys, and the next one that succeeds gives the buttons again.
+    #[test]
+    fn a_failed_reading_of_the_buttons_leaves_the_keys_and_a_later_one_recovers() {
+        let (mut reader, state) = reader(State {
+            xinput2: true,
+            keys: vec![CONTROL],
+            buttons: Ok(vec![8]),
+        });
+        let both = [Key::Control, Key::Mouse(MouseButton::Back)];
+        assert!(reader.reads_mouse());
+        assert_eq!(reader.held(&MIXED).unwrap(), both);
+        state.lock().unwrap().buttons = Err(failed("bad device"));
+        assert_eq!(reader.held(&MIXED).unwrap(), [Key::Control]);
+        assert!(!reader.reads_mouse());
+        state.lock().unwrap().buttons = Ok(vec![8]);
+        assert_eq!(reader.held(&MIXED).unwrap(), both);
+        assert!(reader.reads_mouse());
+    }
 }
 
 /// The reader against the X server of the run. It does nothing without
@@ -182,6 +310,8 @@ impl KeyReader for Reader {
 /// presses the keys through the XTEST extension, as a keyboard does.
 #[cfg(test)]
 mod tests {
+    use x11rb::protocol::xinput;
+
     use super::*;
 
     /// The tests press keys of one X server, so they run one after the other.
@@ -304,6 +434,120 @@ mod tests {
             [Key::Mouse(MouseButton::Middle)]
         );
         xdotool(&["mouseup", "2"]);
+        assert_eq!(reader.held(&keys).unwrap(), []);
+    }
+
+    const POINTER: &str = "junto-test pointer";
+    /// `XIAllMasterDevices`.
+    const ALL_MASTERS: u16 = 1;
+
+    impl Server for std::sync::Arc<Display> {
+        fn keymap(&self) -> Result<[u8; 32], ReadError> {
+            self.as_ref().keymap()
+        }
+
+        fn has_xinput2(&self) -> bool {
+            self.as_ref().has_xinput2()
+        }
+
+        fn buttons(&self) -> Result<Vec<u32>, ReadError> {
+            self.as_ref().buttons()
+        }
+    }
+
+    /// The master pointer that the tests add, when the server has it.
+    fn added_pointer(connection: &RustConnection) -> Option<u16> {
+        connection
+            .xinput_xi_query_device(ALL_MASTERS)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos
+            .iter()
+            .find(|device| device.name == POINTER.as_bytes())
+            .map(|device| device.deviceid)
+    }
+
+    fn change_masters(connection: &RustConnection, data: xinput::HierarchyChangeData) {
+        // In units of four bytes: the head, and the name with its padding.
+        let len = match &data {
+            xinput::HierarchyChangeData::AddMaster(added) => 2 + added.name.len().div_ceil(4),
+            _ => 3,
+        };
+        connection
+            .xinput_xi_change_hierarchy(&[xinput::HierarchyChange {
+                len: u16::try_from(len).unwrap(),
+                data,
+            }])
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    /// Adds a second master pointer with its keyboard.
+    fn add_pointer(connection: &RustConnection) -> u16 {
+        change_masters(
+            connection,
+            xinput::HierarchyChangeData::AddMaster(xinput::HierarchyChangeDataAddMaster {
+                send_core: true,
+                enable: true,
+                name: b"junto-test".to_vec(),
+            }),
+        );
+        added_pointer(connection).expect("the added master pointer")
+    }
+
+    fn remove_pointer(connection: &RustConnection, pointer: u16) {
+        change_masters(
+            connection,
+            xinput::HierarchyChangeData::RemoveMaster(xinput::HierarchyChangeDataRemoveMaster {
+                deviceid: pointer,
+                return_mode: xinput::ChangeMode::FLOAT,
+                return_pointer: 0,
+                return_keyboard: 0,
+            }),
+        );
+    }
+
+    /// The client pointer of the reader changes while the session runs: the reader follows it
+    /// when its master pointer is removed, and when the client gets another one.
+    #[test]
+    fn the_buttons_are_read_after_a_change_of_the_master_pointers() {
+        if std::env::var_os("JUNTO_TEST_GLOBAL_KEYS").is_none() {
+            return;
+        }
+        let _server = one_at_a_time();
+        let (connection, _) = x11rb::connect(None).unwrap();
+        let root = connection.setup().roots[0].root;
+        let display = std::sync::Arc::new(Display { connection, root });
+        let mut reader = Reader::with_server(Box::new(display.clone()), HashMap::new());
+        let own = &display.connection;
+        let give = |pointer: u16| {
+            own.xinput_xi_set_client_pointer(x11rb::NONE, pointer)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let keys = [Key::Mouse(MouseButton::Back)];
+        // The presses of xdotool are presses of the first master pointer, not of the added one.
+        let added = add_pointer(own);
+        give(added);
+        xdotool(&["mousedown", "8"]);
+        let other = reader.held(&keys);
+        remove_pointer(own, added);
+        let removed = reader.held(&keys);
+        let reads_mouse = reader.reads_mouse();
+        let added = add_pointer(own);
+        give(added);
+        let given = reader.held(&keys);
+        remove_pointer(own, added);
+        let again = reader.held(&keys);
+        xdotool(&["mouseup", "8"]);
+        assert_eq!(other.unwrap(), [], "the added pointer has no button down");
+        assert_eq!(removed.unwrap(), keys, "after the removal of the pointer");
+        assert!(reads_mouse);
+        assert_eq!(given.unwrap(), [], "another pointer given to the client");
+        assert_eq!(again.unwrap(), keys);
         assert_eq!(reader.held(&keys).unwrap(), []);
     }
 }

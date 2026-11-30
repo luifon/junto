@@ -282,6 +282,48 @@ fn the_poller_reads_only_while_a_call_needs_the_keys_and_tells_a_refusal() {
     assert_eq!(reader.readings(), readings);
 }
 
+/// A reader that cannot read the buttons of the mouse leaves the keys of the keyboard: their
+/// presses are events, a button that was held ends its hold, and the source does not give the
+/// bindings with a button until the buttons are read again.
+#[test]
+fn a_reader_without_the_buttons_of_the_mouse_still_gives_the_keys() {
+    let reader = HeldKeys::default();
+    let events: std::sync::Arc<std::sync::Mutex<Vec<KeyEvent>>> = std::sync::Arc::default();
+    let told = events.clone();
+    let source = GlobalKeys::with_reader(Box::new(reader.clone()), move |event| {
+        told.lock().unwrap().push(event);
+    });
+    assert!(source.gives_mouse());
+    source.set(Some(CallKeys {
+        bindings: vec![
+            (PushToTalk, combo("mouse4")),
+            (ToggleMute, combo("control+m")),
+        ],
+    }));
+    reader.hold(Ok(vec![Key::Mouse(MouseButton::Back)]));
+    assert_eq!(until_events(&events, 1), [KeyEvent::Held(PushToTalk, true)]);
+    reader.lose_mouse(true);
+    assert_eq!(
+        until_events(&events, 2)[1],
+        KeyEvent::Held(PushToTalk, false)
+    );
+    assert_eq!(source.state(), KeysState::ReadingKeysOnly);
+    assert!(!source.gives_mouse());
+    reader.hold(Ok(vec![
+        Key::Control,
+        Key::Letter('M'),
+        Key::Mouse(MouseButton::Back),
+    ]));
+    assert_eq!(until_events(&events, 3)[2], KeyEvent::Pressed(ToggleMute));
+    reader.lose_mouse(false);
+    assert_eq!(
+        until_events(&events, 4)[3],
+        KeyEvent::Held(PushToTalk, true)
+    );
+    assert_eq!(source.state(), KeysState::Reading);
+    assert!(source.gives_mouse());
+}
+
 #[test]
 fn equal_global_bindings_dispatch_only_the_first_action_of_the_registry() {
     let combo: KeyCombo = "control+shift+m".parse().unwrap();

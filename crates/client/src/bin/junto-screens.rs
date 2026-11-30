@@ -3433,30 +3433,42 @@ fn draw_keybinds(studio: &mut Studio) -> Result<(), String> {
             bound(shell, cx);
         },
     )?;
-    for (name, refusal) in [
-        ("settings-keybinds-recording", None),
+    for (name, action, refusal) in [
+        ("settings-keybinds-recording", KeyAction::ToggleMute, None),
         (
             "settings-keybinds-refused",
+            KeyAction::ToggleMute,
             Some(junto_client::text::PRIMARY_BUTTON_REFUSED),
+        ),
+        (
+            "settings-keybinds-swipe-refused",
+            KeyAction::PushToTalk,
+            Some(junto_client::text::SWIPE_REFUSED),
         ),
     ] {
         studio.draw(
             Screen::new(name, two_servers()),
             move |shell, window, cx| {
                 section(shell, window, cx);
-                shell.show_keybind_recording(KeyAction::ToggleMute, refusal, cx);
+                shell.show_keybind_recording(action, refusal, cx);
             },
         )?;
     }
-    studio.draw(
-        Screen::new("settings-keybinds-portal", two_servers()),
-        move |shell, window, cx| {
-            section(shell, window, cx);
-            shell.state().clone().update(cx, |state, cx| {
-                state.show_global_keys_state(KeysState::Portal, cx);
-            });
-        },
-    )
+    for (name, reach) in [
+        ("settings-keybinds-portal", KeysState::Portal),
+        ("settings-keybinds-keys-only", KeysState::ReadingKeysOnly),
+    ] {
+        studio.draw(
+            Screen::new(name, two_servers()),
+            move |shell, window, cx| {
+                section(shell, window, cx);
+                shell.state().clone().update(cx, |state, cx| {
+                    state.show_global_keys_state(reach, cx);
+                });
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The section "Permissions" of the settings with the rules of each system, and the section

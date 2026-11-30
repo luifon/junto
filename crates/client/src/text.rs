@@ -1235,6 +1235,9 @@ pub const RESET_ALL_KEYBINDS: &str = "Reset all";
 pub const PRESS_KEYS: &str = "Press the keys or a mouse button…";
 pub const PRIMARY_BUTTON_REFUSED: &str = "The left and right mouse buttons cannot be a binding, so \
      that a click does not do an action. Use the middle button or a side button.";
+pub const SWIPE_REFUSED: &str = "A swipe cannot be held, so it cannot be the binding of an action \
+     that lasts while it is held. Press a key or a button of the mouse that the system reports as \
+     a button.";
 pub const NO_KEYS: &str = "None";
 pub const SET_KEYS: &str = "Set";
 pub const CHANGE_KEYS: &str = "Change";
@@ -1329,6 +1332,10 @@ pub fn keybind_refused(error: &junto_client_core::keybinds::KeybindError) -> Str
 }
 pub const KEYS_EVERYWHERE: &str =
     "The key of push to talk and the mute key work also while another application is in front.";
+pub const KEYS_WITHOUT_MOUSE: &str = "The key of push to talk and the mute key work also while \
+     another application is in front. A binding with a mouse button works only while a window of \
+     Junto is in front: the X server does not let Junto read the buttons, which needs its \
+     extension XInput 2.";
 pub const KEYS_NEED_PERMISSION: &str = "To use the key of push to talk and the mute key while \
      another application is in front, allow Junto under Input Monitoring in Privacy & Security of \
      the System Settings. Until then they work while Junto is in front.";
