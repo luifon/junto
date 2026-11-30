@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 import icons
@@ -84,6 +85,10 @@ class Check:
                                          release_tool=TARGET / "junto-release.exe")
         self.setup = self.packages / "Junto-1.0.0-windows-x86_64-setup.exe"
         expect(self.setup.is_file(), "the release tool wrote no setup program")
+        folder = self.packages / "package-directory/Junto"
+        carried = sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+        print(f"    the setup program has {self.setup.stat().st_size} bytes, its uninstall program "
+              f"{(folder / 'uninstall.exe').stat().st_size} bytes, the folder {carried} bytes", flush=True)
         self.zip = self.packages / "Junto-1.0.0-windows-x86_64.zip"
         with zipfile.ZipFile(self.zip) as archive:
             names = sorted(archive.namelist())
@@ -271,7 +276,9 @@ class Check:
         expected = self.packages / "package-directory/Junto"
         with window_frame.kept_uninstall_entry(), window_frame.kept_scheme():
             for remove_data in (False, True):
+                began = time.monotonic()
                 result = ran([self.setup, "--quiet", "--no-start"], env=environment, timeout=300)
+                print(f"    the setup program ran for {time.monotonic() - began:.1f} s", flush=True)
                 expect(result.returncode == 0 and "installed version 1.0.0" in result.stdout,
                        "the setup program did not install", result)
                 check_lifecycle.compare(folder.parent, folder, expected)

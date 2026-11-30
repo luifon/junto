@@ -8,8 +8,10 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use junto_client_core::releases;
 use junto_client_core::releases::setup::{self, Places, SetupSystem, UninstallEntry};
 use junto_client_core::updates::Version;
+use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 struct Recorded {
@@ -295,4 +297,115 @@ fn uninstall_refuses_a_folder_without_a_windows_installation() {
     assert!(setup::uninstall(&places, true, &system).is_err());
     assert_eq!(fs::read_to_string(personal).unwrap(), "keep");
     assert_eq!(*system.unregistered.borrow(), 0);
+}
+
+/// Bytes that do not repeat, from a fixed sequence.
+fn noise(length: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[test]
+fn a_setup_program_carries_the_folder_compressed_and_installs_the_same_files() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = root.path().join("junto-installer.exe");
+    fs::write(&installer, b"MZ the installer program").unwrap();
+    let package = package(root.path(), "0.1.0");
+    // Machine code with calls, which the filter for x86 changes, an empty file, and bytes
+    // that no compression makes smaller.
+    let code: Vec<u8> = (0..100_000u32)
+        .flat_map(|call| {
+            let mut bytes = vec![0xe8];
+            bytes.extend_from_slice(&(call * 5).wrapping_neg().to_le_bytes());
+            bytes
+        })
+        .collect();
+    let files = [
+        ("junto.exe", code),
+        ("junto-recover.exe", noise(70_000)),
+        ("licences/empty.txt", Vec::new()),
+        (
+            "licences/Junto-LICENSE.txt",
+            b"licence text\n".repeat(50_000),
+        ),
+    ];
+    for (name, content) in &files {
+        fs::write(package.join("Junto").join(name), content).unwrap();
+    }
+    let carried: usize = files.iter().map(|(_, content)| content.len()).sum();
+    let output = root.path().join("setup.exe");
+    setup::write(&installer, &package, &output).unwrap();
+    let size = usize::try_from(fs::metadata(&output).unwrap().len()).unwrap();
+    assert!(
+        size < carried / 4,
+        "the setup program of {carried} bytes of files has {size} bytes"
+    );
+    let places = places(root.path());
+    let payload = setup::payload(&output).unwrap();
+    setup::install(&payload, &places, false, &Recorded::default()).unwrap();
+    for (name, content) in &files {
+        assert_eq!(&fs::read(places.folder().join(name)).unwrap(), content);
+    }
+}
+
+/// A setup program of any bytes, with the trailer that states their length and SHA-256.
+fn setup_program_of(root: &Path, payload: &[u8]) -> PathBuf {
+    let mut bytes = b"MZ the installer program".to_vec();
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&Sha256::digest(payload));
+    bytes.extend_from_slice(b"JUNTO-SETUP-2\0\0\0");
+    let path = root.join("other-setup.exe");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_payload_that_is_not_the_compressed_archive_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let places = places(root.path());
+    let system = Recorded::default();
+    let whole = setup::payload(&setup_program(root.path(), "0.1.1")).unwrap();
+    setup::install(
+        &setup::payload(&setup_program(root.path(), "0.1.0")).unwrap(),
+        &places,
+        false,
+        &system,
+    )
+    .unwrap();
+    let mut archive = Vec::new();
+    releases::archive::pack(&package(root.path(), "0.1.2"), &mut archive).unwrap();
+    for (case, payload) in [
+        ("a truncated archive", whole[..whole.len() - 5].to_vec()),
+        ("an empty payload", Vec::new()),
+        ("bytes after the archive", [&whole[..], b"x"].concat()),
+        ("an archive that is not compressed", archive),
+        ("bytes that are no archive", noise(5000)),
+    ] {
+        let program = setup_program_of(root.path(), &payload);
+        let payload = setup::payload(&program).unwrap();
+        assert!(
+            setup::install(&payload, &places, false, &system).is_err(),
+            "{case} was installed"
+        );
+        assert_eq!(
+            places.installed(),
+            Some(Version::new(0, 1, 0)),
+            "{case} changed the installation"
+        );
+        let left: Vec<_> = fs::read_dir(places.updates())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "lock")
+            .collect();
+        assert!(left.is_empty(), "{case} left {left:?}");
+    }
 }

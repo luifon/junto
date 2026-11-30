@@ -83,6 +83,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The checks of the Windows package write a setup program with a debug build (ADR 0728).
+[profile.dev.package.lzma-rust2]
+opt-level = 3
+
 # The schema functions that the derive macro makes for the large enums of the protocol are
 # one expression each. Without optimization such a function needs several hundred KiB of
 # stack, because every value of the expression gets a place of its own (ADR 0906).

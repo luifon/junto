@@ -1,7 +1,7 @@
 //! The Windows setup program (ADR 0728): its file, which is the program `junto-installer`
-//! followed by the archive of the Windows folder, and the installation and the removal of
-//! Junto for one account without administrator rights. The decisions are portable; the
-//! operations of Windows are behind [`SetupSystem`].
+//! followed by the compressed archive of the Windows folder, and the installation and the
+//! removal of Junto for one account without administrator rights. The decisions are portable;
+//! the operations of Windows are behind [`SetupSystem`].
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::compression::{Decompressor, compress};
 use super::{Error, archive, install};
 use crate::updates::Version;
 
-/// The end of a setup program: the length of the archive (eight bytes, big-endian), its
-/// SHA-256, and this mark.
-const MARK: &[u8; 16] = b"JUNTO-SETUP-1\0\0\0";
+/// The end of a setup program: the length of the compressed archive (eight bytes,
+/// big-endian), its SHA-256, and this mark.
+const MARK: &[u8; 16] = b"JUNTO-SETUP-2\0\0\0";
 const TRAILER: u64 = 8 + 32 + 16;
 
 /// The name of the installed folder and of the program in it (ADR 0755).
@@ -25,7 +26,7 @@ pub const UNINSTALLER: &str = "uninstall.exe";
 /// The Start menu entry.
 pub const SHORTCUT: &str = "Junto.lnk";
 
-/// Writes a setup program: `installer`, then the archive of the folder `Junto` of
+/// Writes a setup program: `installer`, then the compressed archive of the folder `Junto` of
 /// `package`, then the trailer. `output` must not exist.
 pub fn write(installer: &Path, package: &Path, output: &Path) -> Result<(), Error> {
     let stub = fs::read(installer)?;
@@ -39,15 +40,23 @@ pub fn write(installer: &Path, package: &Path, output: &Path) -> Result<(), Erro
     )?;
     let mut archive = Vec::new();
     archive::pack(package, &mut archive)?;
+    let compressed = compress(&archive)?;
+    let mut restored = Vec::new();
+    let mut decompressor = Decompressor::new(&compressed);
+    decompressor.read_to_end(&mut restored)?;
+    decompressor.finish()?;
+    if restored != archive {
+        return Err(Error::Invalid("the compressed archive differs"));
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)?;
     let written = (|| -> std::io::Result<()> {
         file.write_all(&stub)?;
-        file.write_all(&archive)?;
-        file.write_all(&(archive.len() as u64).to_be_bytes())?;
-        file.write_all(&Sha256::digest(&archive))?;
+        file.write_all(&compressed)?;
+        file.write_all(&(compressed.len() as u64).to_be_bytes())?;
+        file.write_all(&Sha256::digest(&compressed))?;
         file.write_all(MARK)?;
         file.sync_all()
     })();
@@ -72,8 +81,8 @@ fn find_trailer(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((u64::from_be_bytes(length), digest))
 }
 
-/// The archive that a setup program holds, after the check of its length and SHA-256: a
-/// download that ended early or changed is refused before anything is written.
+/// The compressed archive that a setup program holds, after the check of its length and
+/// SHA-256: a download that ended early or changed is refused before anything is written.
 pub fn payload(setup: &Path) -> Result<Vec<u8>, Error> {
     let mut file = File::open(setup)?;
     let size = file.metadata()?.len();
@@ -284,18 +293,18 @@ fn size_of(directory: &Path) -> u64 {
         .sum()
 }
 
-/// Installs the archive of a setup program for the account: the folder `Junto` in
+/// Installs the compressed archive of a setup program for the account: the folder `Junto` in
 /// `programs`, replaced entry by entry when it exists, as an update replaces it (ADR 0755),
 /// the Start menu entry and the entry of the list of installed programs. A newer installed
 /// version is kept unless `allow_older` is set.
 pub fn install(
-    archive: &[u8],
+    compressed: &[u8],
     places: &Places,
     allow_older: bool,
     system: &impl SetupSystem,
 ) -> Result<Installed, Error> {
     install_with(
-        archive,
+        compressed,
         places,
         allow_older,
         system,
@@ -304,7 +313,7 @@ pub fn install(
 }
 
 fn install_with(
-    archive: &[u8],
+    compressed: &[u8],
     places: &Places,
     allow_older: bool,
     system: &impl SetupSystem,
@@ -317,7 +326,7 @@ fn install_with(
     }
     let lock = updates_lock(&updates)?;
     let stage = updates.join(install::random_name("stage-")?);
-    archive::unpack(&mut &archive[..], &stage)?;
+    unpack(compressed, &stage)?;
     let result = install_from(&stage, places, allow_older, system, exchange);
     if matches!(result, Err(Error::ExchangeIncomplete)) {
         return Err(Error::SetupIncomplete(stage));
@@ -325,6 +334,17 @@ fn install_with(
     finish(&updates, &stage);
     drop(lock);
     result
+}
+
+/// Extracts the compressed archive into the new directory `stage`. Errors remove it.
+fn unpack(compressed: &[u8], stage: &Path) -> Result<(), Error> {
+    let mut decompressor = Decompressor::new(compressed);
+    archive::unpack(&mut decompressor, stage)?;
+    let finished = decompressor.finish();
+    if finished.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    finished
 }
 
 fn install_from(
@@ -496,15 +516,21 @@ mod tests {
             br#"{"format":1,"version":"0.1.0","system":"windows","package":"directory","architecture":"x86_64"}"#)?;
         let mut bytes = Vec::new();
         archive::pack(&package, &mut bytes)?;
-        let result = install_with(&bytes, &places, false, &Unused, |application, candidate| {
-            super::super::windows::exchange_entries_with(application, candidate, |from, to| {
-                if from.parent() == Some(application) {
-                    fs::rename(from, to)
-                } else {
-                    Err(std::io::Error::other("replacement and restoration refused"))
-                }
-            })
-        });
+        let result = install_with(
+            &compress(&bytes)?,
+            &places,
+            false,
+            &Unused,
+            |application, candidate| {
+                super::super::windows::exchange_entries_with(application, candidate, |from, to| {
+                    if from.parent() == Some(application) {
+                        fs::rename(from, to)
+                    } else {
+                        Err(std::io::Error::other("replacement and restoration refused"))
+                    }
+                })
+            },
+        );
         let error = result.err().ok_or("replacement succeeded")?;
         let entries = fs::read_dir(places.updates())?.collect::<Result<Vec<_>, _>>()?;
         assert!(
