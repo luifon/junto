@@ -25,7 +25,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
 /// The longest time that the body of one live test may take. A wait for a lock that other
@@ -292,13 +292,14 @@ impl Drop for WaitingAt {
     }
 }
 
-/// The await that a body waits at, as the stack of the poll that reached it, or the output of
-/// a body that ended now. The body is polled with one waker and then with another: the wait
+/// The await that a body waits at, as the stack of the poll that reached it. The body is polled with one waker and then with another: the wait
 /// releases the waker of the first poll when it stores the one of the second, in the second
 /// poll, and the stack of that release is the stack of the wait. Of several waits at the same
 /// time, the one that is polled last is read. A wait whose end came between the two polls is
-/// stated.
-fn pending_await<F: Future>(mut body: Pin<&mut F>) -> Result<F::Output, String> {
+/// stated. The body is past its limit: when one of the polls ends it, its output is dropped
+/// and its end is stated.
+fn pending_await<F: Future>(mut body: Pin<&mut F>) -> String {
+    const ENDED: &str = "not read: the body ended while this was read, after its limit";
     let reading = Arc::new(AtomicBool::new(false));
     let stack = Arc::new(Mutex::new(None));
     let woken = Arc::new(AtomicBool::new(false));
@@ -308,26 +309,30 @@ fn pending_await<F: Future>(mut body: Pin<&mut F>) -> Result<F::Output, String> 
         stack: stack.clone(),
         woken: woken.clone(),
     }));
-    if let Poll::Ready(output) = body.as_mut().poll(&mut Context::from_waker(&waker)) {
-        return Ok(output);
+    if body
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_ready()
+    {
+        return ENDED.to_owned();
     }
     drop(waker);
     reading.store(true, Ordering::SeqCst);
     let polled = body.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     reading.store(false, Ordering::SeqCst);
-    if let Poll::Ready(output) = polled {
-        return Ok(output);
+    if polled.is_ready() {
+        return ENDED.to_owned();
     }
     let stack = stack.lock().unwrap_or_else(PoisonError::into_inner).take();
     let read = stack.map_or_else(
         || "not read: the wait stored no waker of its own".to_owned(),
         |stack| own_frames(&stack),
     );
-    Err(if woken.load(Ordering::SeqCst) {
+    if woken.load(Ordering::SeqCst) {
         format!("{read}\nIts waker was called while this was read.")
     } else {
         read
-    })
+    }
 }
 
 /// The frames of a stack without those of the standard library and of [`pending_await`]
@@ -379,7 +384,8 @@ fn own_frames(stack: &str) -> String {
 fn threads() -> String {
     let process = std::process::id();
     let path = std::env::temp_dir().join(format!("junto-test-threads-{process}"));
-    let read = if cfg!(target_os = "linux") {
+    let written = path.with_extension("sample");
+    let command = if cfg!(target_os = "linux") {
         #[cfg(target_os = "linux")]
         if let Err(error) = rustix::process::set_ptracer(rustix::process::PTracer::Any) {
             return format!("not read: {error}");
@@ -391,20 +397,37 @@ fn threads() -> String {
             .args(["gdb", "-nx", "-batch", "-p", &process.to_string()])
             .args(["-ex", "thread apply all bt 40"])
             .env_remove("DEBUGINFOD_URLS");
-        Some(command)
+        command
     } else if cfg!(target_os = "macos") {
         let mut command = std::process::Command::new("sample");
-        command.args([&process.to_string(), "1"]);
-        Some(command)
+        command
+            .args([&process.to_string(), "1", "-file"])
+            .arg(&written);
+        command
     } else {
-        None
-    };
-    let Some(mut command) = read else {
         return "not read: no program of this system reads them".to_owned();
     };
+    let limit = Duration::from_secs(THREADS_SECONDS.into());
+    let mut text = read_by(command, &path, limit);
+    if let Ok(report) = std::fs::read(&written) {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&report));
+        let _ = std::fs::remove_file(&written);
+    }
+    text
+}
+
+/// Runs a program that reads the stacks, which is ended after `limit`. Returns how it ended
+/// and what it wrote, with `path` as the file of its output while it runs. A program that does
+/// not start, that fails or that is ended is stated as not read.
+pub fn read_by(
+    mut command: std::process::Command,
+    path: &std::path::Path,
+    limit: Duration,
+) -> String {
     let mut run = || -> std::io::Result<String> {
         // A file takes the output: a pipe is not read while the reader holds this process.
-        let file = std::fs::File::create(&path)?;
+        let file = std::fs::File::create(path)?;
         let errors = file.try_clone()?;
         let mut reader = command
             .stdin(std::process::Stdio::null())
@@ -416,19 +439,20 @@ fn threads() -> String {
             if let Some(status) = reader.try_wait()? {
                 break status;
             }
-            if started.elapsed() >= Duration::from_secs(THREADS_SECONDS.into()) {
+            if started.elapsed() >= limit {
                 reader.kill()?;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let text = std::fs::read(&path)?;
+        let text = std::fs::read(path)?;
         Ok(format!(
-            "{command:?} ended with {status}\n{}",
+            "{}{command:?} ended with {status}\n{}",
+            if status.success() { "" } else { "not read: " },
             String::from_utf8_lossy(&text)
         ))
     };
     let text = run().unwrap_or_else(|error| format!("not read: {error}"));
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path);
     text
 }
 
@@ -530,14 +554,7 @@ pub async fn limited_within<F: Future>(
     } else {
         ""
     };
-    let waits_at = match pending_await(body.as_mut()) {
-        Ok(output) => {
-            drop(body);
-            drop(watch);
-            return output;
-        }
-        Err(waits_at) => waits_at,
-    };
+    let waits_at = pending_await(body.as_mut());
     let failure = format!(
         "{}: this did not end within {limit:?}{waited}; the last steps of the test:{}\n\
          It waits at:{waits_at}",

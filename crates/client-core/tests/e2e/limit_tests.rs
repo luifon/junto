@@ -1,7 +1,10 @@
 //! The time limit of a live test (ADR 0904).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::limit::{limited_for, step};
@@ -60,6 +63,67 @@ async fn a_body_that_does_not_end_fails_with_the_await_that_it_waits_at() {
     .into_panic();
     let message = failed.downcast_ref::<String>().unwrap();
     assert!(message.contains("It waits at:not read"), "{message}");
+}
+
+/// Ends when it is polled with another waker than that of its task, with the output that it
+/// holds, and not before: only the reading of its await polls it so. With `second`, the first
+/// of these polls does not end it.
+struct EndsWhileItsAwaitIsRead {
+    output: Option<Dropped>,
+    of_task: Option<Waker>,
+    second: bool,
+}
+
+impl Future for EndsWhileItsAwaitIsRead {
+    type Output = Dropped;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Dropped> {
+        let of_task = self
+            .of_task
+            .get_or_insert_with(|| context.waker().clone())
+            .clone();
+        if of_task.will_wake(context.waker()) {
+            return Poll::Pending;
+        }
+        if std::mem::take(&mut self.second) {
+            return Poll::Pending;
+        }
+        Poll::Ready(self.output.take().unwrap())
+    }
+}
+
+/// A body that reached its limit fails also when it ends while its await is read, and the
+/// failure states that end.
+#[tokio::test]
+async fn a_body_that_ends_while_its_await_is_read_fails_at_its_limit() {
+    for second in [false, true] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = EndsWhileItsAwaitIsRead {
+            output: Some(Dropped(dropped.clone())),
+            of_task: None,
+            second,
+        };
+        let ended = tokio::spawn(async move {
+            step("ends too late");
+            limited_for(Duration::from_millis(50), body).await;
+        })
+        .await;
+        let Err(failed) = ended else {
+            panic!("the body passed after its limit (second poll: {second})");
+        };
+        assert!(dropped.load(Ordering::SeqCst));
+        let message = failed.into_panic();
+        let message = message.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("this did not end within 50ms"),
+            "{message}"
+        );
+        assert!(message.contains("ends too late"), "{message}");
+        assert!(
+            message.contains("It waits at:not read: the body ended while this was read"),
+            "{message}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -180,12 +244,19 @@ fn run_child(test: &str) -> (Option<i32>, String, std::time::Duration) {
     )
 }
 
+/// Holds its thread for longer than every limit of these tests. The stacks of the threads
+/// name this function.
+#[inline(never)]
+fn held_thread_of_a_limit_test() {
+    std::thread::sleep(Duration::from_secs(20));
+}
+
 /// Waits in its drop for longer than every limit of these tests.
 struct Stuck;
 
 impl Drop for Stuck {
     fn drop(&mut self) {
-        std::thread::sleep(Duration::from_secs(20));
+        held_thread_of_a_limit_test();
     }
 }
 
@@ -325,7 +396,7 @@ async fn child_whose_body_leaves_a_blocking_task_that_does_not_end() {
         let (started, has_started) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _ = started.send(());
-            std::thread::sleep(Duration::from_secs(20));
+            held_thread_of_a_limit_test();
         });
         has_started.await.unwrap();
     })
@@ -391,15 +462,84 @@ fn the_end_of_the_runtime_of_a_test_is_bounded_too() {
         let (_, threads) = errors
             .split_once("The threads of the test process: ")
             .expect(&errors);
-        // A machine without gdb states that, and only Linux is checked.
-        #[cfg(target_os = "linux")]
-        assert!(
-            threads.contains("limit_tests.rs") || threads.contains("timeout: failed to run"),
-            "{child}: {errors}"
-        );
-        #[cfg(not(target_os = "linux"))]
-        assert!(!threads.is_empty());
+        check_threads(threads).unwrap_or_else(|missing| panic!("{child}: {missing}: {errors}"));
     }
+}
+
+/// Linux reads the stacks with gdb, and a machine without gdb states that.
+#[cfg(target_os = "linux")]
+fn check_threads(threads: &str) -> Result<(), &'static str> {
+    if threads.contains("held_thread_of_a_limit_test") || threads.contains("timeout: failed to run")
+    {
+        Ok(())
+    } else {
+        Err("no stack names the function that holds its thread")
+    }
+}
+
+/// `sample` is a part of macOS.
+#[cfg(target_os = "macos")]
+fn check_threads(threads: &str) -> Result<(), &'static str> {
+    if !threads.starts_with("\"sample\"") || !threads.contains("ended with exit status: 0\n") {
+        Err("sample did not read the stacks")
+    } else if !threads.contains("held_thread_of_a_limit_test") {
+        Err("no stack names the function that holds its thread")
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn check_threads(threads: &str) -> Result<(), &'static str> {
+    if threads
+        .lines()
+        .next()
+        .is_some_and(|line| line == "not read: no program of this system reads them")
+    {
+        Ok(())
+    } else {
+        Err("the report does not state that no program reads the stacks")
+    }
+}
+
+/// The report states a reader of the stacks that does not start, that fails or that does not
+/// end, with what the reader wrote, and the last one is ended at its limit.
+#[cfg(unix)]
+#[test]
+fn a_reader_of_the_stacks_that_fails_is_stated_and_bounded() {
+    let path = std::env::temp_dir().join(format!("junto-test-reader-{}", std::process::id()));
+    let read = |program: &str, arguments: &[&str], limit| {
+        let mut command = std::process::Command::new(program);
+        command.args(arguments);
+        crate::limit::read_by(command, &path, limit)
+    };
+    let minute = Duration::from_secs(60);
+
+    let text = read("/nonexistent/reader-of-the-stacks", &[], minute);
+    assert!(text.starts_with("not read: "), "{text}");
+
+    let text = read(
+        "sh",
+        &["-c", "echo it has no permission >&2; exit 3"],
+        minute,
+    );
+    assert!(text.starts_with("not read: \"sh\""), "{text}");
+    assert!(text.contains("ended with exit status: 3\n"), "{text}");
+    assert!(text.contains("it has no permission"), "{text}");
+
+    let started = std::time::Instant::now();
+    let text = read("sleep", &["60"], Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(10), "{text}");
+    assert!(text.starts_with("not read: \"sleep\""), "{text}");
+    assert!(text.contains("signal: 9"), "{text}");
+
+    let text = read("echo", &["the stacks"], minute);
+    assert!(text.starts_with("\"echo\""), "{text}");
+    assert!(
+        text.contains("ended with exit status: 0\nthe stacks"),
+        "{text}"
+    );
+    assert!(!path.exists());
 }
 
 /// True while a process with this number exists.
