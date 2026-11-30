@@ -24,6 +24,12 @@ pub fn compress(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(writer.finish()?.finish()?)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes that the decompressors of this thread have given.
+    pub static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub struct Decompressor<'a>(BcjReader<Lzma2Reader<&'a [u8]>>);
 
 impl<'a> Decompressor<'a> {
@@ -46,6 +52,9 @@ impl<'a> Decompressor<'a> {
 
 impl Read for Decompressor<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buffer)
+        let length = self.0.read(buffer)?;
+        #[cfg(test)]
+        DECODED.with(|decoded| decoded.set(decoded.get() + length as u64));
+        Ok(length)
     }
 }

@@ -550,4 +550,121 @@ mod tests {
         assert!(error.to_string().contains(&stage.display().to_string()));
         Ok(())
     }
+
+    /// The header of an archive entry that declares `size` bytes of content.
+    fn header(name: &str, size: u64) -> Vec<u8> {
+        let mut bytes = (name.len() as u16).to_be_bytes().to_vec();
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes
+    }
+
+    /// The part of a header that the reader has when it checks the name.
+    fn name_only(name: &str) -> Vec<u8> {
+        header(name, 0)[..2 + name.len()].to_vec()
+    }
+
+    /// Every path below a directory, with the content of the files.
+    fn tree(directory: &Path) -> std::io::Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                found.push((path.clone(), None));
+                found.extend(tree(&path)?);
+            } else {
+                found.push((path.clone(), Some(fs::read(&path)?)));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    #[test]
+    fn a_compressed_archive_beyond_the_limits_is_refused_at_the_header_that_shows_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let places = Places::of_account(&root.path().join("Local"), &root.path().join("Roaming"));
+        fs::create_dir_all(places.folder())?;
+        fs::write(places.program(), b"installed program")?;
+        fs::write(places.folder().join(install::DESCRIPTION),
+            br#"{"format":1,"version":"0.1.0","system":"windows","package":"directory","architecture":"x86_64"}"#)?;
+        super::super::create_private_directory(&places.updates())?;
+        fs::write(places.updates().join("lock"), b"")?;
+        let before = tree(root.path())?;
+
+        // Every archive starts with a valid file, so that a refusal has something to remove.
+        let mut start = b"JUNTO-ARCHIVE-1\n".to_vec();
+        start.extend(header("Junto/junto.exe", 11));
+        start.extend_from_slice(b"new program");
+        let mut many = start.clone();
+        for index in 1..10_000 {
+            many.extend(header(&format!("Junto/{index}"), 0));
+        }
+        // Each case: the bytes up to the header, the part of the header that shows the
+        // refusal, the rest of the entry, and the error.
+        let absolute = root.path().join("escaped.txt").display().to_string();
+        let escape = b"\0\0\0\0\0\0\0\0\x07escaped".to_vec();
+        let max = super::super::MAX_ARCHIVE;
+        let mut cases = vec![
+            (
+                "an oversized file",
+                &start,
+                header("Junto/large", max + 1),
+                Vec::new(),
+                "archive size",
+            ),
+            (
+                "files that are oversized together",
+                &start,
+                header("Junto/large", max - 10),
+                Vec::new(),
+                "archive size",
+            ),
+            (
+                "too many entries",
+                &many,
+                name_only("Junto/10000"),
+                header("", 0)[2..].to_vec(),
+                "archive path",
+            ),
+        ];
+        for name in [
+            "../escaped.txt",
+            "Junto/../../../../../escaped.txt",
+            "Junto\\..\\..\\escaped.txt",
+            absolute.as_str(),
+        ] {
+            cases.push((
+                "an escaping name",
+                &start,
+                name_only(name),
+                escape.clone(),
+                "archive path",
+            ));
+        }
+        let filler = vec![0; 1024 * 1024];
+        for (case, start, shown, rest, message) in cases {
+            let mut archive = [start.as_slice(), &shown, &rest].concat();
+            let refused_at = (start.len() + shown.len()) as u64;
+            archive.extend(header("Junto/filler", filler.len() as u64));
+            archive.extend_from_slice(&filler);
+            archive.extend_from_slice(&0u16.to_be_bytes());
+            let compressed = compress(&archive)?;
+            assert!(compressed.len() < archive.len() / 10, "{case}");
+
+            super::super::compression::DECODED.set(0);
+            let result = install(&compressed, &places, true, &Unused);
+            assert!(
+                matches!(&result, Err(Error::Invalid(error)) if *error == message),
+                "{case}: {result:?}"
+            );
+            let decoded = super::super::compression::DECODED.get();
+            assert_eq!(decoded, refused_at, "{case}: bytes decoded at the refusal");
+            assert!(tree(root.path())? == before, "{case} changed a file");
+        }
+        Ok(())
+    }
 }
