@@ -598,9 +598,49 @@ impl Window {
         position: gpui::Point<gpui::Pixels>,
         button: gpui::MouseButton,
     ) {
+        self.pointer_to(position);
         let (down, _) = pointer_press(position, button, 1);
         self.holding(|this| {
             this.cx.update(|window, cx| window.dispatch_event(down, cx));
+            this.cx.run_until_parked();
+        });
+    }
+
+    /// Moves the pointer to a point of the control with this name, and again to the same
+    /// place of it while the window draws the control elsewhere for the pointer (a row can
+    /// give back the space that a form kept, ADR 0730), as a person follows a control to its
+    /// place. Returns the point of the press.
+    fn follow(
+        &mut self,
+        name: &'static str,
+        point: gpui::Point<gpui::Pixels>,
+    ) -> gpui::Point<gpui::Pixels> {
+        let Some(first) = self.cx.debug_bounds(name) else {
+            self.pointer_to(point);
+            return point;
+        };
+        let offset = point - first.origin;
+        let mut aim = point;
+        for _ in 0..5 {
+            self.pointer_to(aim);
+            let Some(bounds) = self.cx.debug_bounds(name) else {
+                break;
+            };
+            let next = bounds.origin + offset;
+            if next == aim {
+                break;
+            }
+            aim = next;
+        }
+        aim
+    }
+
+    /// Moves the pointer to the point of a press, as a person does before the press, and lets
+    /// the window draw what the pointer over the control changes.
+    fn pointer_to(&mut self, position: gpui::Point<gpui::Pixels>) {
+        self.holding(|this| {
+            this.cx
+                .simulate_mouse_move(position, None::<gpui::MouseButton>, Modifiers::none());
             this.cx.run_until_parked();
         });
     }
@@ -657,6 +697,13 @@ impl Window {
             .state
             .read_with(&self.cx, |state, _| state.client().requests());
         let started = requests.next();
+        let position = match target {
+            Some(name) => self.follow(name, position),
+            None => {
+                self.pointer_to(position);
+                position
+            }
+        };
         let refused = gpui::refused_presses();
         let (down, up) = pointer_press(position, button, count);
         for (index, input) in [down, up].into_iter().enumerate() {
@@ -1108,10 +1155,9 @@ impl Window {
             .debug_bounds(name)
             .unwrap_or_else(|| panic!("{name} is not drawn"));
         let down = gpui::px(14.0).min(bounds.size.height / 2.0);
-        self.press_at(
-            gpui::point(bounds.left() + gpui::px(4.0), bounds.top() + down),
-            gpui::MouseButton::Right,
-        );
+        let point = gpui::point(bounds.left() + gpui::px(4.0), bounds.top() + down);
+        let point = self.follow(name, point);
+        self.press_at(point, gpui::MouseButton::Right);
         self.settle();
     }
 
@@ -1182,10 +1228,9 @@ impl Window {
             .cx
             .debug_bounds(name)
             .unwrap_or_else(|| panic!("{name} is not drawn"));
-        self.press_at(
-            gpui::point(bounds.left() + gpui::px(4.0), bounds.center().y),
-            gpui::MouseButton::Right,
-        );
+        let point = gpui::point(bounds.left() + gpui::px(4.0), bounds.center().y);
+        let point = self.follow(name, point);
+        self.press_at(point, gpui::MouseButton::Right);
         self.settle();
     }
 
@@ -1617,6 +1662,7 @@ impl Window {
             .debug_bounds(row)
             .unwrap_or_else(|| panic!("{row} is not drawn"))
             .center();
+        let middle = self.follow(row, middle);
         self.press_at_count(middle, gpui::MouseButton::Left, 1);
         self.press_at_count(middle, gpui::MouseButton::Left, 2);
         self.settle();

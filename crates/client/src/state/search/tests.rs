@@ -632,7 +632,7 @@ fn the_results_of_a_later_page_follow_the_listed_ones_in_the_order_of_the_server
 
 #[test]
 fn chosen_dates_include_the_whole_local_day_across_daylight_saving() {
-    let zone = Zone::Named(chrono_tz::America::New_York);
+    let zone = Zone::Named(crate::zones::Tz::named("America/New_York").unwrap());
     let day = time::macros::date!(2026 - 03 - 08);
     let filter = DateFilter::Range {
         from: day,

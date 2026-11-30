@@ -7,19 +7,131 @@
 //! the rules of the zones are carried in the binary, so the list is the same on every
 //! system and does not depend on files of the system.
 
-use chrono::{TimeZone as _, Timelike as _};
-use chrono_tz::Tz;
-use time::OffsetDateTime;
+use std::sync::{LazyLock, OnceLock};
+
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
+use time::{Date, OffsetDateTime};
 
 /// The zone that a quiet time names when the zone of the system is not known.
 pub const FALLBACK: &str = "UTC";
+
+/// A zone of the database of this build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tz(Listed);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Listed {
+    Utc,
+    /// The place of the name in [`Database::names`].
+    At(u16),
+}
+
+/// The database that the binary carries, read once. The rules of a zone are read when a
+/// time is first shown in it.
+struct Database {
+    source: TimeZoneDatabase,
+    names: Vec<String>,
+    rules: Vec<OnceLock<TimeZone>>,
+}
+
+static DATABASE: LazyLock<Database> = LazyLock::new(|| {
+    let source = TimeZoneDatabase::bundled();
+    let mut names: Vec<String> = source
+        .available()
+        .map(|name| name.as_str().to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    let rules = names.iter().map(|_| OnceLock::new()).collect();
+    Database {
+        source,
+        names,
+        rules,
+    }
+});
+
+impl Tz {
+    pub const UTC: Self = Self(Listed::Utc);
+
+    /// The zone with this name, written as the database writes it.
+    pub fn named(name: &str) -> Option<Self> {
+        if name == FALLBACK {
+            return Some(Self::UTC);
+        }
+        let place = DATABASE
+            .names
+            .binary_search_by(|listed| listed.as_str().cmp(name))
+            .ok()?;
+        u16::try_from(place)
+            .ok()
+            .map(|place| Self(Listed::At(place)))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            Listed::Utc => FALLBACK,
+            Listed::At(place) => DATABASE
+                .names
+                .get(usize::from(place))
+                .map_or(FALLBACK, String::as_str),
+        }
+    }
+
+    fn rules(self) -> &'static TimeZone {
+        static UTC: TimeZone = TimeZone::UTC;
+        let Listed::At(place) = self.0 else {
+            return &UTC;
+        };
+        let Some(rules) = DATABASE.rules.get(usize::from(place)) else {
+            return &UTC;
+        };
+        rules.get_or_init(|| {
+            DATABASE.source.get(self.name()).unwrap_or_else(|error| {
+                tracing::error!(zone = self.name(), %error, "the rules of a zone of the database could not be read");
+                TimeZone::UTC
+            })
+        })
+    }
+
+    /// The offset of the clock of the zone from UTC at an instant, in seconds.
+    pub fn offset_at(self, at: OffsetDateTime) -> Option<i32> {
+        Some(self.rules().to_offset(timestamp(at)?).seconds())
+    }
+
+    /// The first instant at which the clock of the zone shows `minute` of `date`. Absent
+    /// for a time that the clock skips; the earlier of two instants for a time that it
+    /// shows twice.
+    pub fn earliest(self, date: Date, minute: u16) -> Option<OffsetDateTime> {
+        let local = jiff::civil::DateTime::new(
+            i16::try_from(date.year()).ok()?,
+            i8::try_from(u8::from(date.month())).ok()?,
+            i8::try_from(date.day()).ok()?,
+            i8::try_from(minute / 60).ok()?,
+            i8::try_from(minute % 60).ok()?,
+            0,
+            0,
+        )
+        .ok()?;
+        let offset = match self.rules().to_ambiguous_timestamp(local).offset() {
+            AmbiguousOffset::Unambiguous { offset } => offset,
+            AmbiguousOffset::Gap { .. } => return None,
+            AmbiguousOffset::Fold { before, .. } => before,
+        };
+        let first = offset.to_timestamp(local).ok()?;
+        OffsetDateTime::from_unix_timestamp(first.as_second()).ok()
+    }
+}
+
+fn timestamp(at: OffsetDateTime) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::new(at.unix_timestamp(), i32::try_from(at.nanosecond()).ok()?).ok()
+}
 
 /// The most names that one search of the list returns.
 pub const MOST_MATCHES: usize = 50;
 
 /// The zone with a name, when the database of this build holds it.
 fn zone(name: &str) -> Option<Tz> {
-    name.parse().ok()
+    Tz::named(name)
 }
 
 /// True for a name of a zone that this build holds. The server decides with its own
@@ -30,7 +142,7 @@ pub fn is_known(name: &str) -> bool {
 
 /// Every name of the database, in the order of the alphabet.
 pub fn names() -> impl Iterator<Item = &'static str> {
-    chrono_tz::TZ_VARIANTS.iter().map(|zone| zone.name())
+    DATABASE.names.iter().map(String::as_str)
 }
 
 /// The time zone of the system: the zone that the variable `TZ` states
@@ -97,11 +209,8 @@ pub fn known_or_fallback(name: Option<&str>) -> String {
 /// instant. Absent for a name that this build does not hold: such a zone gives no quiet
 /// time, as on the server (ADR 0412).
 pub fn minute_in(name: &str, at: OffsetDateTime) -> Option<u16> {
-    let zone = zone(name)?;
-    let local = zone
-        .timestamp_opt(at.unix_timestamp(), at.nanosecond())
-        .single()?;
-    u16::try_from(local.hour() * 60 + local.minute()).ok()
+    let local = zone(name)?.rules().to_datetime(timestamp(at)?);
+    u16::try_from(i32::from(local.hour()) * 60 + i32::from(local.minute())).ok()
 }
 
 /// A name without the differences that a person does not type: case, and the space that
@@ -162,7 +271,7 @@ mod tests {
     #[test]
     fn the_variable_tz_states_a_zone_by_its_name_by_the_path_of_its_file_or_by_a_link() {
         let no_link = |_: &std::path::Path| None;
-        let lisbon = Some(chrono_tz::Europe::Lisbon);
+        let lisbon = Tz::named("Europe/Lisbon");
         assert_eq!(zone_of_variable("Europe/Lisbon", no_link), lisbon);
         assert_eq!(zone_of_variable(":Europe/Lisbon", no_link), lisbon);
         assert_eq!(
@@ -174,7 +283,7 @@ mod tests {
                 ":/usr/share/zoneinfo/America/Argentina/Buenos_Aires",
                 no_link
             ),
-            Some(chrono_tz::America::Argentina::Buenos_Aires)
+            Tz::named("America/Argentina/Buenos_Aires")
         );
         // `/etc/localtime` is a link to a file of the database, on macOS in another
         // directory than on Linux.
@@ -184,7 +293,7 @@ mod tests {
         };
         assert_eq!(
             zone_of_variable(":/etc/localtime", localtime),
-            Some(chrono_tz::Asia::Tokyo)
+            Tz::named("Asia/Tokyo")
         );
         assert_eq!(zone_of_variable("/etc/localtime", no_link), None);
         // A rule in the form of POSIX names no zone of the database.
@@ -257,6 +366,120 @@ mod tests {
         assert_eq!(
             minute_in("Europe/Lisbon", utc(2027, 10, 31, 1, 30)),
             Some(60 + 30)
+        );
+    }
+
+    #[test]
+    fn the_earliest_instant_of_a_time_that_a_clock_skips_shows_once_or_shows_twice() {
+        let earliest = |name: &str, (year, month, day): (i32, u8, u8), hour: u16, minute: u16| {
+            let month = Month::try_from(month).unwrap();
+            let date = Date::from_calendar_date(year, month, day).unwrap();
+            Tz::named(name).unwrap().earliest(date, hour * 60 + minute)
+        };
+        for (name, date, (hour, minute), expected) in [
+            // The clock goes from 00:59 to 02:00.
+            (
+                "Europe/Lisbon",
+                (2027, 3, 28),
+                (0, 59),
+                Some(utc(2027, 3, 28, 0, 59)),
+            ),
+            ("Europe/Lisbon", (2027, 3, 28), (1, 0), None),
+            ("Europe/Lisbon", (2027, 3, 28), (1, 59), None),
+            (
+                "Europe/Lisbon",
+                (2027, 3, 28),
+                (2, 0),
+                Some(utc(2027, 3, 28, 1, 0)),
+            ),
+            // The hour from 01:00 to 01:59 is shown twice.
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (0, 59),
+                Some(utc(2027, 10, 30, 23, 59)),
+            ),
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (1, 30),
+                Some(utc(2027, 10, 31, 0, 30)),
+            ),
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (2, 0),
+                Some(utc(2027, 10, 31, 2, 0)),
+            ),
+            // Half an hour is skipped, and half an hour is shown twice.
+            (
+                "Australia/Lord_Howe",
+                (2027, 10, 3),
+                (1, 59),
+                Some(utc(2027, 10, 2, 15, 29)),
+            ),
+            ("Australia/Lord_Howe", (2027, 10, 3), (2, 15), None),
+            (
+                "Australia/Lord_Howe",
+                (2027, 10, 3),
+                (2, 30),
+                Some(utc(2027, 10, 2, 15, 30)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (1, 29),
+                Some(utc(2027, 4, 3, 14, 29)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (1, 45),
+                Some(utc(2027, 4, 3, 14, 45)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (2, 0),
+                Some(utc(2027, 4, 3, 15, 30)),
+            ),
+            // A change at midnight, forward and back.
+            ("America/Sao_Paulo", (2018, 11, 4), (0, 0), None),
+            (
+                "America/Sao_Paulo",
+                (2018, 11, 4),
+                (1, 0),
+                Some(utc(2018, 11, 4, 3, 0)),
+            ),
+            (
+                "America/Sao_Paulo",
+                (2019, 2, 16),
+                (23, 30),
+                Some(utc(2019, 2, 17, 1, 30)),
+            ),
+            (
+                "America/Sao_Paulo",
+                (2019, 2, 17),
+                (0, 0),
+                Some(utc(2019, 2, 17, 3, 0)),
+            ),
+        ] {
+            assert_eq!(
+                earliest(name, date, hour, minute),
+                expected,
+                "{name} {date:?} {hour}:{minute}"
+            );
+        }
+        // A day without midnight starts at its first time.
+        let sao_paulo = crate::state::feed::Zone::Named(Tz::named("America/Sao_Paulo").unwrap());
+        let day = |month, day| Date::from_calendar_date(2018, month, day).unwrap();
+        assert_eq!(
+            sao_paulo.start_of(day(Month::November, 4)),
+            utc(2018, 11, 4, 3, 0)
+        );
+        assert_eq!(
+            sao_paulo.start_of(day(Month::November, 5)),
+            utc(2018, 11, 5, 2, 0)
         );
     }
 

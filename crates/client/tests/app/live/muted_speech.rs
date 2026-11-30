@@ -73,13 +73,31 @@ fn local_speech_while_muted_offers_unmute_without_bypassing_held_keys(cx: &mut T
     });
 
     // The notice stays through a pause in the speech and goes after its hold.
-    window.sound.say("tone", &vec![0.0; 48_000 * 8], 48_000);
+    window.sound.hush("tone", true);
+    // The clock when the window still heard the speech. The level is read while a wait
+    // moves the clock, so the pause starts after this and at the end of the wait at the latest.
+    let mut heard_at = window.cx.executor().now();
+    window.until("the window reads the pause in the speech", |window| {
+        let hears = window.state.read_with(&window.cx, |state, _| {
+            junto_client::state::view::speech_heard(state.shown_levels().speech_input)
+        });
+        if hears {
+            heard_at = window.cx.executor().now();
+        }
+        !hears
+    });
     window.pass(std::time::Duration::from_secs(2));
     window.settle();
     assert!(window.shows("muted-speech"));
     window.until("remote speech alone does not warn", |window| {
         !window.shows("muted-speech") && heard(&window.sound, ADMIN_TONE_HZ) > HEARD_DBFS
     });
+    let held = window.cx.executor().now().duration_since(heard_at);
+    assert!(
+        held >= junto_client::state::muted_speech::HOLD,
+        "the notice went {held:?} after the speech"
+    );
+    window.sound.hush("tone", false);
     window.until("local speech starts the notice again", |window| {
         window.shows("muted-speech")
     });

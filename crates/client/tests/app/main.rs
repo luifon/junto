@@ -63,6 +63,7 @@ mod formatting_marks;
 mod forwarding;
 mod glossary;
 mod gpui_panics;
+mod gpui_scheduler;
 mod group_conversations;
 mod hidden_conversations;
 mod keybinds;

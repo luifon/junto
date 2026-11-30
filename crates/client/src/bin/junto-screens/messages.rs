@@ -938,6 +938,12 @@ The answer is ||a **spoiler** with `code` and [a guide](https://example.test)||.
     // The emoji picker, the menu of a message, and the question before a deletion.
     let made = general();
     let (own, other) = (made.messages[5].id, made.messages[1].id);
+    // The message that replies to another one.
+    let reply = made
+        .messages
+        .iter()
+        .find(|message| message.reply_to.is_some())
+        .map_or(own, |message| message.id);
     studio.draw(
         Screen::new("messages-emoji-picker", with_timeline(general().timeline())),
         move |shell, window, cx| {
@@ -1012,6 +1018,17 @@ The answer is ||a **spoiler** with `code` and [a guide](https://example.test)||.
         move |shell, _, cx| {
             prepare(shell, none(), cx);
             shell.hover_message_fixture(Pane::Main, own, cx);
+        },
+    )?;
+    // The bar of a reply starts under the line of the quoted message (ADR 0740).
+    studio.draw(
+        Screen::new(
+            "messages-hover-bar-reply",
+            with_timeline(general().timeline()),
+        ),
+        move |shell, _, cx| {
+            prepare(shell, none(), cx);
+            shell.hover_message_fixture(Pane::Main, reply, cx);
         },
     )?;
     studio.draw(

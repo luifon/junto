@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes};
 
 use crate::error::ApiResult;
 use crate::events::delivery::{self, Batch, Ended, Opened, Start, Subscription};
-use crate::events::hub::{Lane, Link, Registration};
+use crate::events::hub::{ControlledDeadline, Lane, Link, Registration};
 use crate::events::transport::{Guarded, Inbound, Violation};
 use crate::state::AppState;
 
@@ -450,6 +450,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         T: Send + 'static,
         F: Future<Output = ApiResult<T>> + Send + 'static,
     {
+        self.read_until(lane, None, work).await
+    }
+
+    /// Like [`Self::read`], with the deadline that a test controls, if there is one.
+    async fn read_until<T, F>(
+        &self,
+        lane: Lane,
+        controlled: Option<ControlledDeadline>,
+        work: F,
+    ) -> Read<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = ApiResult<T>> + Send + 'static,
+    {
         let deadline = self.app.streams.limits().read_deadline.unsigned_abs();
         let places = self.app.streams.places(lane);
         let (waiting, mut given_up) = oneshot::channel::<()>();
@@ -462,23 +476,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             };
             Some(work.await)
         }));
+        let passes = async {
+            match controlled {
+                Some(controlled) => {
+                    let _ = controlled.started.send(());
+                    let _ = controlled.passed.await;
+                    Some(controlled.given_up)
+                }
+                None => {
+                    tokio::time::sleep(deadline).await;
+                    None
+                }
+            }
+        };
+        let mut given_up_by_test = None;
         let outcome = tokio::select! {
             biased;
             () = self.link.attention() => Read::Interrupted,
-            done = tokio::time::timeout(deadline, &mut reading) => match done {
-                Ok(Ok(Some(Ok(value)))) => Read::Done(value),
-                Ok(Ok(Some(Err(error)))) => {
+            done = &mut reading => match done {
+                Ok(Some(Ok(value))) => Read::Done(value),
+                Ok(Some(Err(error))) => {
                     tracing::warn!(code = ?error.code(), "a read of the event stream failed");
                     Read::Failed
                 }
-                Ok(Ok(None) | Err(_)) => Read::Failed,
-                Err(_) => {
-                    tracing::warn!("a read of the event stream took too long");
-                    Read::Failed
-                }
+                Ok(None) | Err(_) => Read::Failed,
             },
+            controlled = passes => {
+                tracing::warn!("a read of the event stream took too long");
+                given_up_by_test = controlled;
+                Read::Failed
+            }
         };
         drop(waiting);
+        if let Some(given_up) = given_up_by_test {
+            let _ = given_up.send(());
+        }
         outcome
     }
 
@@ -566,8 +598,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             .authorization_validity
             .unsigned_abs();
         let (app, who, most) = (self.app.clone(), self.who, self.pace.size);
+        let controlled = app.streams.controlled_batch(self.who.account_id);
         let batch = self
-            .read(Lane::Events, async move {
+            .read_until(Lane::Events, controlled, async move {
                 delivery::next_batch(&app, &who, subscription, most).await
             })
             .await;

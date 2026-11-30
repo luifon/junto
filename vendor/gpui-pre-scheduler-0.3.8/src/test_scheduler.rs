@@ -1,3 +1,5 @@
+// Modified: this file differs from the published gpui-pre-scheduler 0.3.8. A wait with a time
+// limit reads its range of ticks before it locks the generator (`block_until`).
 use crate::{
     BackgroundExecutor, Clock, Instant, LocalExecutor, Priority, RunnableMeta, Scheduler,
     SessionId, Task, TestClock, Timer,
@@ -110,9 +112,12 @@ impl TestScheduler {
         });
         let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
         let max_ticks = if timeout.is_some() {
-            self.rng
-                .lock()
-                .random_range(self.state.lock().timeout_ticks.clone())
+            // Modified: the range is read before the generator is locked. Every other place
+            // locks the state before the generator; a wake from another thread, which locks the
+            // state and then the generator, and this wait, which held the generator while it
+            // locked the state, waited for each other without an end.
+            let ticks = self.state.lock().timeout_ticks.clone();
+            self.rng.lock().random_range(ticks)
         } else {
             usize::MAX
         };

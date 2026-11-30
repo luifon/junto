@@ -826,7 +826,8 @@ mod tests {
     #[test]
     fn today_and_this_week_end_at_midnight_across_both_changes_of_the_clock() {
         use time::macros::datetime;
-        let zone = super::super::feed::Zone::Named(chrono_tz::Europe::Berlin);
+        let zone =
+            super::super::feed::Zone::Named(crate::zones::Tz::named("Europe/Berlin").unwrap());
         // The clock goes back on Sunday 2026-10-25: Monday starts at 23:00 UTC, not 22:00.
         let autumn = datetime!(2026-10-21 12:00 UTC);
         assert_eq!(

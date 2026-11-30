@@ -339,7 +339,9 @@ impl Shell {
         div()
             .debug_selector(move || format!("message-actions:{message_id}"))
             .absolute()
-            .top(u(-10.0))
+            // A reply starts with the line of the quoted message, which takes a press: the
+            // bar starts under that line, so that it comes under no pointer on the quote.
+            .top(u(if row.reply.is_some() { 22.0 } else { -10.0 }))
             .right(u(18.0))
             .flex()
             .flex_wrap()

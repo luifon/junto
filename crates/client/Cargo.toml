@@ -144,12 +144,12 @@ backtrace = "0.3"
 # gpui uses. The pictures of messages are decoded with it, GIF with the decoder that gpui
 # builds already (ADR 0740).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-# The time zone of the system, for the times of messages. gpui uses the same crate.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# The names and the rules of the IANA time zones, carried in the binary: a daily quiet
-# time names a zone (ADR 0412), and Windows has no files of the database (ADR 0798).
-chrono-tz = "0.10"
-# The name of the time zone of the system. chrono uses the same crate.
+# The names and the rules of the IANA time zones, carried in the binary, for the times of
+# messages and a daily quiet time, which names a zone (ADR 0412). Windows has no files of the
+# database, and the crate reads no file of the system without its features `tz-system` and
+# `tzdb-zoneinfo` (ADR 0798).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# The name of the time zone of the system. chrono, which gpui uses, uses the same crate.
 iana-time-zone = "0.1"
 # The download directory of the person.
 dirs = "5"
@@ -210,8 +210,6 @@ junto-alloc-count = { path = "../alloc-count" }
 serde_json = { workspace = true }
 # The server inside the test process, for the tests that need its recorder in memory.
 junto-server = { path = "../server" }
-# The tokens of the source files, for the check that no code names `chrono::Local`.
-proc-macro2 = "1"
 sqlx = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util"] }
@@ -219,6 +217,8 @@ tokio = { workspace = true, features = ["io-util"] }
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The permission to read the stacks of a test that does not end (ADR 0904).
+rustix = { workspace = true }
 # The activation token that the notification service of the test `notification_focus` asks
 # of the compositor. gpui uses the same crates.
 wayland-client = "0.31.11"
