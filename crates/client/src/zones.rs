@@ -370,6 +370,120 @@ mod tests {
     }
 
     #[test]
+    fn the_earliest_instant_of_a_time_that_a_clock_skips_shows_once_or_shows_twice() {
+        let earliest = |name: &str, (year, month, day): (i32, u8, u8), hour: u16, minute: u16| {
+            let month = Month::try_from(month).unwrap();
+            let date = Date::from_calendar_date(year, month, day).unwrap();
+            Tz::named(name).unwrap().earliest(date, hour * 60 + minute)
+        };
+        for (name, date, (hour, minute), expected) in [
+            // The clock goes from 00:59 to 02:00.
+            (
+                "Europe/Lisbon",
+                (2027, 3, 28),
+                (0, 59),
+                Some(utc(2027, 3, 28, 0, 59)),
+            ),
+            ("Europe/Lisbon", (2027, 3, 28), (1, 0), None),
+            ("Europe/Lisbon", (2027, 3, 28), (1, 59), None),
+            (
+                "Europe/Lisbon",
+                (2027, 3, 28),
+                (2, 0),
+                Some(utc(2027, 3, 28, 1, 0)),
+            ),
+            // The hour from 01:00 to 01:59 is shown twice.
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (0, 59),
+                Some(utc(2027, 10, 30, 23, 59)),
+            ),
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (1, 30),
+                Some(utc(2027, 10, 31, 0, 30)),
+            ),
+            (
+                "Europe/Lisbon",
+                (2027, 10, 31),
+                (2, 0),
+                Some(utc(2027, 10, 31, 2, 0)),
+            ),
+            // Half an hour is skipped, and half an hour is shown twice.
+            (
+                "Australia/Lord_Howe",
+                (2027, 10, 3),
+                (1, 59),
+                Some(utc(2027, 10, 2, 15, 29)),
+            ),
+            ("Australia/Lord_Howe", (2027, 10, 3), (2, 15), None),
+            (
+                "Australia/Lord_Howe",
+                (2027, 10, 3),
+                (2, 30),
+                Some(utc(2027, 10, 2, 15, 30)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (1, 29),
+                Some(utc(2027, 4, 3, 14, 29)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (1, 45),
+                Some(utc(2027, 4, 3, 14, 45)),
+            ),
+            (
+                "Australia/Lord_Howe",
+                (2027, 4, 4),
+                (2, 0),
+                Some(utc(2027, 4, 3, 15, 30)),
+            ),
+            // A change at midnight, forward and back.
+            ("America/Sao_Paulo", (2018, 11, 4), (0, 0), None),
+            (
+                "America/Sao_Paulo",
+                (2018, 11, 4),
+                (1, 0),
+                Some(utc(2018, 11, 4, 3, 0)),
+            ),
+            (
+                "America/Sao_Paulo",
+                (2019, 2, 16),
+                (23, 30),
+                Some(utc(2019, 2, 17, 1, 30)),
+            ),
+            (
+                "America/Sao_Paulo",
+                (2019, 2, 17),
+                (0, 0),
+                Some(utc(2019, 2, 17, 3, 0)),
+            ),
+        ] {
+            assert_eq!(
+                earliest(name, date, hour, minute),
+                expected,
+                "{name} {date:?} {hour}:{minute}"
+            );
+        }
+        // A day without midnight starts at its first time.
+        let sao_paulo = crate::state::feed::Zone::Named(Tz::named("America/Sao_Paulo").unwrap());
+        let day = |month, day| Date::from_calendar_date(2018, month, day).unwrap();
+        assert_eq!(
+            sao_paulo.start_of(day(Month::November, 4)),
+            utc(2018, 11, 4, 3, 0)
+        );
+        assert_eq!(
+            sao_paulo.start_of(day(Month::November, 5)),
+            utc(2018, 11, 5, 2, 0)
+        );
+    }
+
+    #[test]
     fn the_zone_of_the_system_is_a_name_of_the_list() {
         #[allow(clippy::disallowed_methods)]
         let system = system();
