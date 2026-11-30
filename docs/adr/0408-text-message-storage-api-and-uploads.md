@@ -313,8 +313,8 @@ Attachments:
   it, so the bound of 33,554,432 pixels of a decoded picture could not be kept for a frame
   that is larger than its sequence header states (read in the code, not measured).
   The main branch of `rav1d` (version 1.1.1 in its manifest, not published on that day) has
-  the correction: of 6,000 such files none ended its process, 1,764 were decoded and 4,236
-  refused. These were small files, changed at random, on one system. Its main branch also has
+  the correction, commit 6c6f463: of 6,000 such files none ended its process, 1,764 were
+  decoded and 4,236 refused. These were small files, changed at random, on one system. Its main branch also has
   a Rust interface that 1.1.0 does not have, with the frame size limit and the number of
   threads as settings. Planned once 1.1.1 is published: that interface, with the frame size
   limit set, and `avif-parse` for the boxes, in place of `avif-decode`; the server then gives
