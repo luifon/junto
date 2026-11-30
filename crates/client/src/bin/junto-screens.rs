@@ -100,6 +100,8 @@ mod admin;
 mod book;
 #[path = "junto-screens/cameras.rs"]
 mod cameras;
+#[path = "junto-screens/counts.rs"]
+mod counts;
 #[path = "junto-screens/direct.rs"]
 mod direct;
 #[path = "junto-screens/discovery.rs"]
@@ -824,18 +826,21 @@ impl Studio {
         junto_client::ui::take_unsettled();
         let mut areas = None;
         let mut controls = Vec::new();
+        let mut drawn_counts = Vec::new();
         let mut settled = false;
         // The areas of the frame before the last one, which an error states against the last.
         let mut before = Vec::new();
         for _ in 0..SETTLE_FRAMES {
             junto_client::ui::record_areas();
             junto_client::ui::record_controls();
+            junto_client::ui::record_counts();
             self.cx
                 .update_window(window.into(), |_, window, _| window.refresh())
                 .map_err(|error| format!("{error:#}"))?;
             self.cx.run_until_parked();
             let drawn = junto_client::ui::take_areas();
             controls = junto_client::ui::take_controls();
+            drawn_counts = junto_client::ui::take_counts();
             if areas.as_ref() == Some(&drawn) {
                 settled = true;
                 break;
@@ -873,6 +878,11 @@ impl Studio {
         if let Some(problem) = check.and_then(|check| check(&image)) {
             self.bands.push(format!("{name}: {problem}"));
         }
+        self.bands.extend(
+            counts::problems(&image, &drawn_counts, image.width() as f32 / width)
+                .into_iter()
+                .map(|problem| format!("{name}: {problem}")),
+        );
         self.bands.extend(
             junto_client::ui::outside(&controls, px(width))
                 .into_iter()
@@ -2250,6 +2260,14 @@ fn draw_rules(studio: &mut Studio) -> Result<(), String> {
             .servers(vec![asked(), harbor()]),
         show_daily,
     )?;
+    // In a narrow window the buttons of the header open the panel of the call, with the count
+    // of the request on the button of the people, beside the borders of the header (ADR 0703).
+    studio.draw(
+        Screen::call("call-counts-narrow", in_call(Phase::Connected))
+            .servers(vec![asked(), harbor()])
+            .size(720.0, 480.0),
+        show_daily,
+    )?;
 
     // View F, locked: a person outside chooses the locked room. Another room is full.
     let outside = || {
@@ -3356,16 +3374,23 @@ fn draw_components(studio: &mut Studio) -> Result<(), String> {
         })
         .map_err(|error| format!("{error:#}"))?;
     for _ in 0..2 {
+        junto_client::ui::record_counts();
         studio
             .cx
             .update_window(window.into(), |_, window, _| window.refresh())
             .map_err(|error| format!("{error:#}"))?;
         studio.cx.run_until_parked();
     }
+    let drawn_counts = junto_client::ui::take_counts();
     let image = studio
         .cx
         .capture_screenshot(window.into())
         .map_err(|error| format!("components: {error:#}"))?;
+    studio.bands.extend(
+        counts::problems(&image, &drawn_counts, image.width() as f32 / WINDOW.0)
+            .into_iter()
+            .map(|problem| format!("components: {problem}")),
+    );
     let file = studio.out.join("components.png");
     image.save(&file).map_err(|error| error.to_string())?;
     println!("{}", file.display());
