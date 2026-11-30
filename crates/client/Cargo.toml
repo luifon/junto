@@ -217,6 +217,8 @@ tokio = { workspace = true, features = ["io-util"] }
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The permission to read the stacks of a test that does not end (ADR 0904).
+rustix = { workspace = true }
 # The activation token that the notification service of the test `notification_focus` asks
 # of the compositor. gpui uses the same crates.
 wayland-client = "0.31.11"

@@ -15,6 +15,53 @@ impl Drop for Dropped {
     }
 }
 
+/// The line of the await of the next function.
+const AWAITED_AT: u32 = line!() + 3;
+/// The answer whose sender stays open and never sends.
+async fn an_answer_that_does_not_come(answer: tokio::sync::oneshot::Receiver<()>) {
+    let _ = answer.await;
+}
+
+/// The failure of a body names the await that the body waits at, also under a wait with a
+/// time limit of its own, and a wait that stores no waker is stated.
+#[tokio::test]
+async fn a_body_that_does_not_end_fails_with_the_await_that_it_waits_at() {
+    for own_limit in [false, true] {
+        let failed = tokio::spawn(async move {
+            let (_sender, answer) = tokio::sync::oneshot::channel();
+            limited_for(Duration::from_millis(50), async move {
+                let wait = an_answer_that_does_not_come(answer);
+                if own_limit {
+                    let _ = tokio::time::timeout(Duration::from_secs(60), wait).await;
+                } else {
+                    wait.await;
+                }
+            })
+            .await;
+        })
+        .await
+        .unwrap_err()
+        .into_panic();
+        let message = failed.downcast_ref::<String>().unwrap();
+        let (_, waits_at) = message.split_once("It waits at:").expect(message);
+        assert!(waits_at.contains("limit_tests.rs:"), "{message}");
+        assert!(!waits_at.contains("limit.rs:"), "{message}");
+        assert!(
+            own_limit || waits_at.contains(&format!("limit_tests.rs:{AWAITED_AT}:")),
+            "{message}"
+        );
+    }
+    let failed = tokio::spawn(limited_for(
+        Duration::from_millis(50),
+        std::future::pending::<()>(),
+    ))
+    .await
+    .unwrap_err()
+    .into_panic();
+    let message = failed.downcast_ref::<String>().unwrap();
+    assert!(message.contains("It waits at:not read"), "{message}");
+}
+
 #[tokio::test]
 async fn a_body_that_does_not_end_is_dropped_and_fails_with_its_last_steps() {
     let dropped = Arc::new(AtomicBool::new(false));
@@ -341,6 +388,17 @@ fn the_end_of_the_runtime_of_a_test_is_bounded_too() {
             "{child}: {errors}"
         );
         assert!(errors.contains(step), "{child}: {errors}");
+        let (_, threads) = errors
+            .split_once("The threads of the test process: ")
+            .expect(&errors);
+        // A machine without gdb states that, and only Linux is checked.
+        #[cfg(target_os = "linux")]
+        assert!(
+            threads.contains("limit_tests.rs") || threads.contains("timeout: failed to run"),
+            "{child}: {errors}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(!threads.is_empty());
     }
 }
 

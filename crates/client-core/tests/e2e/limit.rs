@@ -5,11 +5,12 @@
 //!
 //! The body of each async live test runs under [`limited`]. A watch is armed before the
 //! body starts and covers the body and every cleanup of it, on every way the test ends.
-//! When the body has not ended after [`TEST_LIMIT`], the failure is reported, the body is
-//! dropped, which ends its servers and calls, and the test fails with its last steps. When
-//! the test and its cleanup have not ended after [`TEST_LIMIT`] and [`CLEANUP_LIMIT`], the
-//! watch ends the processes that the tests started ([`adopt`]), reports the test, and ends
-//! the test process with [`LIMIT_EXIT_CODE`]. A test that is not one future holds a
+//! When the body has not ended after [`TEST_LIMIT`], the failure is reported with the await
+//! that the body waits at ([`pending_await`]), the body is dropped, which ends its servers
+//! and calls, and the test fails with its last steps. When the test and its cleanup have not
+//! ended after [`TEST_LIMIT`] and [`CLEANUP_LIMIT`], the watch ends the processes that the
+//! tests started ([`adopt`]), reports the test and the stacks of the threads of the process
+//! ([`threads`]), and ends the test process with [`LIMIT_EXIT_CODE`]. A test that is not one future holds a
 //! [`watch`] for its whole run.
 //!
 //! A test that waits for a lock that other tests hold, such as the media server of the
@@ -20,8 +21,11 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 /// The longest time that the body of one live test may take. A wait for a lock that other
@@ -38,6 +42,9 @@ pub const LIMIT_EXIT_CODE: i32 = 124;
 /// How long a forced end waits for the report and for the end of the started processes.
 /// The standard error can be a pipe that nobody reads.
 const FORCED_END_WAIT: Duration = Duration::from_secs(2);
+
+/// How many seconds the program that reads the stacks of the threads may take.
+const THREADS_SECONDS: u32 = 30;
 
 /// How many steps a failure names.
 const KEPT_STEPS: usize = 12;
@@ -261,6 +268,170 @@ fn end_children() {
     }
 }
 
+/// A waker whose release by a wait of the body is the moment at which the stack of that wait
+/// is read.
+struct WaitingAt {
+    thread: std::thread::ThreadId,
+    reading: Arc<AtomicBool>,
+    stack: Arc<Mutex<Option<String>>>,
+    woken: Arc<AtomicBool>,
+}
+
+impl Wake for WaitingAt {
+    fn wake(self: Arc<Self>) {
+        self.woken.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WaitingAt {
+    fn drop(&mut self) {
+        if self.thread == std::thread::current().id() && self.reading.load(Ordering::SeqCst) {
+            let stack = std::backtrace::Backtrace::force_capture().to_string();
+            *self.stack.lock().unwrap_or_else(PoisonError::into_inner) = Some(stack);
+        }
+    }
+}
+
+/// The await that a body waits at, as the stack of the poll that reached it, or the output of
+/// a body that ended now. The body is polled with one waker and then with another: the wait
+/// releases the waker of the first poll when it stores the one of the second, in the second
+/// poll, and the stack of that release is the stack of the wait. Of several waits at the same
+/// time, the one that is polled last is read. A wait whose end came between the two polls is
+/// stated.
+fn pending_await<F: Future>(mut body: Pin<&mut F>) -> Result<F::Output, String> {
+    let reading = Arc::new(AtomicBool::new(false));
+    let stack = Arc::new(Mutex::new(None));
+    let woken = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(WaitingAt {
+        thread: std::thread::current().id(),
+        reading: reading.clone(),
+        stack: stack.clone(),
+        woken: woken.clone(),
+    }));
+    if let Poll::Ready(output) = body.as_mut().poll(&mut Context::from_waker(&waker)) {
+        return Ok(output);
+    }
+    drop(waker);
+    reading.store(true, Ordering::SeqCst);
+    let polled = body.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    reading.store(false, Ordering::SeqCst);
+    if let Poll::Ready(output) = polled {
+        return Ok(output);
+    }
+    let stack = stack.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let read = stack.map_or_else(
+        || "not read: the wait stored no waker of its own".to_owned(),
+        |stack| own_frames(&stack),
+    );
+    Err(if woken.load(Ordering::SeqCst) {
+        format!("{read}\nIts waker was called while this was read.")
+    } else {
+        read
+    })
+}
+
+/// The frames of a stack without those of the standard library and of [`pending_await`]
+/// itself.
+fn own_frames(stack: &str) -> String {
+    let mut frames: Vec<Vec<&str>> = Vec::new();
+    for line in stack.lines() {
+        let start = line
+            .trim_start()
+            .split_once(": ")
+            .is_some_and(|(number, _)| number.bytes().all(|byte| byte.is_ascii_digit()));
+        match frames.last_mut() {
+            Some(frame) if !start => frame.push(line),
+            _ => frames.push(vec![line]),
+        }
+    }
+    // The name of a frame without the types that it is made for, which can name anything.
+    let name = |frame: &Vec<&str>| {
+        let name = frame[0].split_once(": ").map_or("", |(_, name)| name);
+        match name.find('<') {
+            None | Some(0) => name.to_owned(),
+            Some(types) => name[..types].to_owned(),
+        }
+    };
+    let library = [
+        "core::", "<core::", "alloc::", "<alloc::", "std::", "<std::",
+    ];
+    let kept: Vec<String> = frames
+        .iter()
+        .take_while(|frame| !name(frame).contains("pending_await"))
+        .filter(|frame| {
+            !name(frame).contains("WaitingAt")
+                && !library.iter().any(|path| name(frame).starts_with(path))
+                && !frame.iter().any(|line| line.contains("/rustc/"))
+        })
+        .map(|frame| frame.join("\n"))
+        .collect();
+    if kept.is_empty() {
+        format!("\n{stack}")
+    } else {
+        format!("\n{}", kept.join("\n"))
+    }
+}
+
+/// The stacks of the threads of this process, which name what a wait without an end waits
+/// for when the wait holds a thread: the drop of a task, or a blocking task. A program of the
+/// system reads them, because the process can read the stack of its own threads only with
+/// unsafe code.
+fn threads() -> String {
+    let process = std::process::id();
+    let path = std::env::temp_dir().join(format!("junto-test-threads-{process}"));
+    let read = if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = rustix::process::set_ptracer(rustix::process::PTracer::Any) {
+            return format!("not read: {error}");
+        }
+        // The reader stops every thread of this process, so another program has to end it.
+        let mut command = std::process::Command::new("timeout");
+        command
+            .args(["--signal=KILL", &THREADS_SECONDS.to_string()])
+            .args(["gdb", "-nx", "-batch", "-p", &process.to_string()])
+            .args(["-ex", "thread apply all bt 40"])
+            .env_remove("DEBUGINFOD_URLS");
+        Some(command)
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("sample");
+        command.args([&process.to_string(), "1"]);
+        Some(command)
+    } else {
+        None
+    };
+    let Some(mut command) = read else {
+        return "not read: no program of this system reads them".to_owned();
+    };
+    let mut run = || -> std::io::Result<String> {
+        // A file takes the output: a pipe is not read while the reader holds this process.
+        let file = std::fs::File::create(&path)?;
+        let errors = file.try_clone()?;
+        let mut reader = command
+            .stdin(std::process::Stdio::null())
+            .stdout(file)
+            .stderr(errors)
+            .spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = reader.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= Duration::from_secs(THREADS_SECONDS.into()) {
+                reader.kill()?;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let text = std::fs::read(&path)?;
+        Ok(format!(
+            "{command:?} ended with {status}\n{}",
+            String::from_utf8_lossy(&text)
+        ))
+    };
+    let text = run().unwrap_or_else(|error| format!("not read: {error}"));
+    let _ = std::fs::remove_file(&path);
+    text
+}
+
 /// Runs the body of a live test. A body that has not ended after [`TEST_LIMIT`] is
 /// dropped, and the test fails with its last steps.
 pub async fn limited<F: Future>(body: F) -> F::Output {
@@ -359,8 +530,17 @@ pub async fn limited_within<F: Future>(
     } else {
         ""
     };
+    let waits_at = match pending_await(body.as_mut()) {
+        Ok(output) => {
+            drop(body);
+            drop(watch);
+            return output;
+        }
+        Err(waits_at) => waits_at,
+    };
     let failure = format!(
-        "{}: this did not end within {limit:?}{waited}; the last steps of the test:{}",
+        "{}: this did not end within {limit:?}{waited}; the last steps of the test:{}\n\
+         It waits at:{waits_at}",
         this_test(),
         last_steps()
     );
@@ -407,9 +587,11 @@ impl Watch {
             end_children();
             let reported = report(format!(
                 "{failure}; the last steps of the test:{}\nThe processes that the tests \
-                 started and the test process end.",
+                 started end, and the test process ends after the stacks of its threads.",
                 described(&steps)
             ));
+            let _ = reported.recv_timeout(FORCED_END_WAIT);
+            let reported = report(format!("The threads of the test process: {}", threads()));
             let _ = reported.recv_timeout(FORCED_END_WAIT);
             std::process::exit(LIMIT_EXIT_CODE);
         });
