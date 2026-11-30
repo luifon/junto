@@ -3,6 +3,7 @@
 //! between that host and the running client, and the manifest that names the host to Chrome.
 
 pub mod frames;
+mod greeting;
 pub mod host;
 pub mod install;
 pub mod link;

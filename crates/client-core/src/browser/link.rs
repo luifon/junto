@@ -1,8 +1,9 @@
 //! The local link between the running client and the native messaging host (ADR 0738). The
 //! client listens on a port of the loopback interface and writes the port with a random
 //! token to `browser-link.json` in its data directory, a file that only the user can read
-//! (ADR 0711). A host proves the token in its first message; the client takes one host at a
-//! time and refuses a further one with a stated reason.
+//! (ADR 0711). The client and the host prove to each other that they know the token
+//! (`greeting`); the client takes one host at a time and refuses a further one with a stated
+//! reason.
 
 use std::io;
 use std::net::{Ipv4Addr, TcpListener as StdListener};
@@ -16,7 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::frames::{read_frame_async, write_frame_async};
+use super::frames::{read_frame_async, read_message_async, write_message_async};
+use super::greeting::{FromClient, FromHost, Side, decoded, encoded, new_nonce, prove, proves};
 use super::messages::{FromExtension, PROTOCOL_VERSION, ToExtension};
 use crate::paths::DataDir;
 use crate::storage::{Dir, StorageError};
@@ -31,21 +33,6 @@ const MAX_LINK_FILE: usize = 256;
 pub(crate) struct Endpoint {
     pub port: u16,
     pub token: String,
-}
-
-/// The first message of a host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub(crate) enum Greeting {
-    Host { token: String },
-}
-
-/// The answer of the client to the first message of a host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub(crate) enum GreetingAnswer {
-    Accepted,
-    Refused { reason: String },
 }
 
 /// What the client knows of the extension.
@@ -104,19 +91,6 @@ impl std::fmt::Debug for BrowserLink {
             .field("state", &*self.inner.shared.state.borrow())
             .finish_non_exhaustive()
     }
-}
-
-/// True when both tokens are equal, in a time that does not depend on where they differ.
-pub(crate) fn same_token(given: &str, held: &str) -> bool {
-    let (given, held) = (given.as_bytes(), held.as_bytes());
-    if given.len() != held.len() {
-        return false;
-    }
-    given
-        .iter()
-        .zip(held)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
 }
 
 fn new_token() -> io::Result<String> {
@@ -229,16 +203,30 @@ impl Drop for Inner {
         {
             task.abort();
         }
-        // A later start of another client of this directory may have written its own file.
-        let Ok(_writing) = self.directory.lock() else {
-            return;
-        };
-        let mut buffer = [0u8; MAX_LINK_FILE];
-        if let Ok(Some(count)) = self.directory.files().read_private(LINK_FILE, &mut buffer)
-            && buffer[..count] == self.written[..]
-        {
-            let _ = self.directory.files().remove(LINK_FILE);
+        // The window can drop the last link, and its thread does not wait for the lock of the
+        // data directory. A process that ends first leaves the file, which proves nothing
+        // about the program on its port (`greeting`).
+        let (directory, written) = (self.directory.clone(), std::mem::take(&mut self.written));
+        let removing = std::thread::Builder::new()
+            .name("browser-link-file".into())
+            .spawn(move || remove_file(&directory, &written));
+        if let Err(error) = removing {
+            tracing::warn!(%error, "the link file of the browser host was not removed");
         }
+    }
+}
+
+/// Removes the link file when it is still `written`.
+pub(super) fn remove_file(directory: &DataDir, written: &[u8]) {
+    // A later start of another client of this directory may have written its own file.
+    let Ok(_writing) = directory.lock() else {
+        return;
+    };
+    let mut buffer = [0u8; MAX_LINK_FILE];
+    if let Ok(Some(count)) = directory.files().read_private(LINK_FILE, &mut buffer)
+        && buffer[..count] == *written
+    {
+        let _ = directory.files().remove(LINK_FILE);
     }
 }
 
@@ -269,31 +257,37 @@ async fn accept(
     }
 }
 
-fn invalid(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-}
-
-async fn write_message<T: Serialize>(
+/// Proves the token to a host and takes its proof.
+async fn greet(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    message: &T,
+    token: &str,
 ) -> io::Result<()> {
-    write_frame_async(writer, &serde_json::to_vec(message).map_err(invalid)?).await
+    let refused = |what: &str| io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned());
+    let Some(FromHost::Host { nonce }) = read_message_async(reader).await? else {
+        return Err(refused("the host did not greet"));
+    };
+    let (host, client) = (decoded(&nonce)?, new_nonce()?);
+    let greeting = FromClient::Client {
+        nonce: encoded(&client),
+        proof: encoded(&prove(token, Side::Client, &host, &client)?),
+    };
+    write_message_async(writer, &greeting).await?;
+    let Some(FromHost::Proof { proof }) = read_message_async(reader).await? else {
+        return Err(refused("the host gave no proof of the token of the link"));
+    };
+    if !proves(token, Side::Host, &host, &client, &decoded(&proof)?) {
+        return Err(refused("the host did not prove the token of the link"));
+    }
+    Ok(())
 }
 
 async fn serve(stream: TcpStream, token: &str, shared: &Shared) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
-    let first = tokio::time::timeout(GREETING_WAIT, read_frame_async(&mut reader))
+    tokio::time::timeout(GREETING_WAIT, greet(&mut reader, &mut writer, token))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the host did not greet"))??
-        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-    let Greeting::Host { token: given } = serde_json::from_slice(&first).map_err(invalid)?;
-    if !same_token(&given, token) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the host did not give the token of the link",
-        ));
-    }
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the host did not greet"))??;
     let (sender, mut outgoing) = mpsc::unbounded_channel();
     let taken = {
         let mut held = shared
@@ -307,10 +301,10 @@ async fn serve(stream: TcpStream, token: &str, shared: &Shared) -> io::Result<()
         !busy
     };
     if !taken {
-        let refused = GreetingAnswer::Refused {
+        let refused = FromClient::Refused {
             reason: ANOTHER_HOST.to_owned(),
         };
-        write_message(&mut writer, &refused).await?;
+        write_message_async(&mut writer, &refused).await?;
         return Ok(());
     }
     let result = relay(&mut reader, &mut writer, &mut outgoing, &sender, shared).await;
@@ -335,14 +329,14 @@ async fn relay(
     sender: &mpsc::UnboundedSender<ToExtension>,
     shared: &Shared,
 ) -> io::Result<()> {
-    write_message(writer, &GreetingAnswer::Accepted).await?;
+    write_message_async(writer, &FromClient::Accepted).await?;
     shared.state.send_replace(LinkState::Waiting);
     let _ = sender.send(ToExtension::Hello {
         version: PROTOCOL_VERSION,
     });
     let writing = async {
         while let Some(message) = outgoing.recv().await {
-            write_message(writer, &message).await?;
+            write_message_async(writer, &message).await?;
         }
         Ok::<(), io::Error>(())
     };

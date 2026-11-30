@@ -7,12 +7,13 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::frames::{MAX_FRAME, read_frame, write_frame};
+use super::greeting::{Side, prove, proves};
 use super::host::{ReachError, reach, run};
 use super::install::{
     Installed, NoRegistration, Placement, Registration, chrome_data, extension_installed, host_of,
     install, manifest, manifest_file, remove,
 };
-use super::link::{ANOTHER_HOST, BrowserLink, LINK_FILE, LinkEvent, LinkState, same_token};
+use super::link::{ANOTHER_HOST, BrowserLink, LINK_FILE, LinkEvent, LinkState, remove_file};
 use super::messages::{
     EndReason, FromExtension, PROTOCOL_VERSION, PictureLimit, Refusal, ToExtension,
 };
@@ -102,11 +103,17 @@ fn the_messages_have_the_forms_of_the_extension() {
 }
 
 #[test]
-fn tokens_are_compared_whole() {
-    assert!(same_token("ab12", "ab12"));
-    assert!(!same_token("ab12", "ab13"));
-    assert!(!same_token("ab1", "ab12"));
-    assert!(!same_token("", "ab12"));
+fn a_proof_belongs_to_its_token_its_side_and_both_nonces() {
+    let (host, client) = ([1; 32], [2; 32]);
+    let proof = prove("token", Side::Client, &host, &client).unwrap();
+    assert!(proves("token", Side::Client, &host, &client, &proof));
+    assert!(!proves("other", Side::Client, &host, &client, &proof));
+    assert!(!proves("token", Side::Host, &host, &client, &proof));
+    assert!(!proves("token", Side::Client, &client, &host, &proof));
+    assert!(!proves("token", Side::Client, &host, &[3; 32], &proof));
+    let mut changed = proof;
+    changed[31] ^= 1;
+    assert!(!proves("token", Side::Client, &host, &client, &changed));
 }
 
 /// A stand-in of the host: the client side of `host::reach`.
@@ -220,7 +227,7 @@ fn a_host_with_the_token_is_taken_and_the_messages_pass_both_ways() {
 }
 
 #[test]
-fn a_second_host_is_refused_with_its_reason_and_a_wrong_token_is_closed() {
+fn a_second_host_is_refused_with_its_reason_and_a_wrong_proof_is_closed() {
     let runtime = runtime();
     let (_root, directory) = directory();
     let link = BrowserLink::start(&directory, runtime.handle()).unwrap();
@@ -236,7 +243,7 @@ fn a_second_host_is_refused_with_its_reason_and_a_wrong_token_is_closed() {
     first.send(&FromExtension::Hello { version: 1 });
     wait_for(&mut state, &runtime, LinkState::OtherVersion(1));
 
-    // A host that does not know the token is not answered.
+    // A host that does not know the token is not taken.
     let mut buffer = [0u8; 256];
     let count = directory
         .files()
@@ -245,14 +252,26 @@ fn a_second_host_is_refused_with_its_reason_and_a_wrong_token_is_closed() {
         .unwrap();
     let endpoint: serde_json::Value = serde_json::from_slice(&buffer[..count]).unwrap();
     let port = endpoint["port"].as_u64().unwrap() as u16;
-    let mut stranger = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stranger.set_read_timeout(Some(WAIT)).unwrap();
-    write_frame(
-        &mut stranger,
-        &serde_json::to_vec(&json!({ "kind": "host", "token": "0".repeat(64) })).unwrap(),
-    )
-    .unwrap();
-    assert!(read_frame(&mut stranger).unwrap_or(None).is_none());
+    let proof = "A".repeat(43);
+    for (answer, sees) in [
+        (json!({ "kind": "proof", "proof": proof }), 1),
+        (json!({ "kind": "host", "nonce": proof }), 1),
+        (json!({ "kind": "proof", "proof": "A" }), 1),
+    ] {
+        let mut stranger = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stranger.set_read_timeout(Some(WAIT)).unwrap();
+        stranger
+            .write_all(&frame(&json!({ "kind": "host", "nonce": proof })))
+            .unwrap();
+        let mut answers = 0;
+        stranger.write_all(&frame(&answer)).unwrap();
+        while let Ok(Some(told)) = read_frame(&mut stranger) {
+            let told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+            assert_eq!(told["kind"], "client", "{told}");
+            answers += 1;
+        }
+        assert_eq!(answers, sees);
+    }
     assert_eq!(link.current(), LinkState::OtherVersion(1));
 }
 
@@ -275,13 +294,47 @@ fn the_link_file_is_private_and_goes_with_the_link() {
     let later = BrowserLink::start(&directory, runtime.handle()).unwrap();
     let kept = std::fs::read(&path).unwrap();
     drop(link);
+    remove_file(&directory, b"the file of the earlier link");
     assert_eq!(std::fs::read(&path).unwrap(), kept);
     drop(later);
-    assert!(!path.exists());
+    wait_for_removal(&path);
     assert!(matches!(
         TestHost::reach(directory.root()),
         Err(ReachError::NoClient)
     ));
+}
+
+fn wait_for_removal(path: &Path) {
+    let until = std::time::Instant::now() + WAIT;
+    while path.exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the link file is still there"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_dropped_link_does_not_wait_for_the_lock_of_the_data_directory() {
+    let runtime = runtime();
+    let (_root, directory) = directory();
+    let path = directory.root().join(LINK_FILE);
+    let link = BrowserLink::start(&directory, runtime.handle()).unwrap();
+    let held = directory.lock().unwrap();
+    let (dropped, ended) = mpsc::channel();
+    let dropping = std::thread::spawn(move || {
+        drop(link);
+        let _ = dropped.send(());
+    });
+    assert!(
+        ended.recv_timeout(WAIT).is_ok(),
+        "the drop of the link waits for the lock"
+    );
+    assert!(path.is_file());
+    drop(held);
+    dropping.join().unwrap();
+    wait_for_removal(&path);
 }
 
 /// The standard input of the host in a test: frames that the test sends, and its end.
@@ -384,6 +437,111 @@ fn the_host_relays_both_ways_waits_for_a_client_and_tells_the_extension_when_it_
     drop(send);
     host.join().unwrap().unwrap();
     wait_for(&mut state, &runtime, LinkState::NoHost);
+}
+
+/// What a listener on the port of a link file that a client left behind does.
+#[derive(Clone, Copy, Debug)]
+enum Impostor {
+    /// It accepts the host without a proof.
+    Accepts,
+    /// It sends a proof that it invents.
+    InventsProof,
+    /// It sends what the host sent back to it.
+    Reflects,
+    /// It sends a message of which it never sends the end.
+    Trickles,
+}
+
+/// Runs the host against a listener that has the port of the link file but not its token.
+/// Returns everything that the listener received and everything that Chrome received.
+fn run_against(impostor: Impostor) -> (Vec<u8>, Vec<serde_json::Value>, String) {
+    let (_root, directory) = directory();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let token = "5e".repeat(32);
+    {
+        let _writing = directory.lock().unwrap();
+        let left = json!({ "port": listener.local_addr().unwrap().port(), "token": token });
+        directory
+            .files()
+            .write(LINK_FILE, &serde_json::to_vec(&left).unwrap())
+            .unwrap();
+    }
+    let (send, input) = mpsc::channel();
+    let output = Output::default();
+    let (root, written) = (directory.root().to_owned(), output.clone());
+    send.send(frame(
+        &json!({ "kind": "offer", "request": 1, "share": "s", "sdp": "v=0", "sound": true }),
+    ))
+    .unwrap();
+    let host = std::thread::spawn(move || {
+        run(
+            Input(input, Vec::new()),
+            written,
+            root,
+            Duration::from_secs(60),
+        )
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut received = read_frame(&mut stream).unwrap().unwrap();
+    let choose = json!({ "kind": "choose", "request": 1, "frameRate": 30, "limit": null });
+    let answers = match impostor {
+        Impostor::Accepts => vec![frame(&json!({ "kind": "accepted" })), frame(&choose)],
+        Impostor::InventsProof => vec![
+            frame(&json!({ "kind": "client", "nonce": "A".repeat(43), "proof": "A".repeat(43) })),
+            frame(&json!({ "kind": "accepted" })),
+            frame(&choose),
+        ],
+        Impostor::Reflects => {
+            let greeting: serde_json::Value = serde_json::from_slice(&received).unwrap();
+            vec![
+                frame(
+                    &json!({ "kind": "client", "nonce": greeting["nonce"], "proof": greeting["nonce"] }),
+                ),
+                frame(&json!({ "kind": "accepted" })),
+                frame(&choose),
+            ]
+        }
+        Impostor::Trickles => Vec::new(),
+    };
+    for answer in answers {
+        // The host may have closed the connection already.
+        let _ = stream.write_all(&answer);
+    }
+    if matches!(impostor, Impostor::Trickles) {
+        let until = std::time::Instant::now() + WAIT;
+        let _ = stream.write_all(&200u32.to_le_bytes());
+        while stream.write_all(b" ").is_ok() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the host kept a listener that did not prove the token"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    received.extend(rest);
+    drop(send);
+    drop(stream);
+    host.join().unwrap().unwrap();
+    (received, output.messages(), token)
+}
+
+#[test]
+fn a_listener_on_the_port_of_a_client_that_crashed_gets_neither_the_token_nor_a_message() {
+    for impostor in [
+        Impostor::Accepts,
+        Impostor::InventsProof,
+        Impostor::Reflects,
+        Impostor::Trickles,
+    ] {
+        let (received, to_chrome, token) = run_against(impostor);
+        let received = String::from_utf8_lossy(&received).into_owned();
+        assert!(!received.contains(&token), "{impostor:?}: {received}");
+        assert!(!received.contains("offer"), "{impostor:?}: {received}");
+        assert!(to_chrome.is_empty(), "{impostor:?}: {to_chrome:?}");
+    }
 }
 
 fn placement(root: &Path, system: System) -> Placement {

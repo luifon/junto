@@ -1,10 +1,10 @@
 //! The native messaging host (`junto-browser-host`, ADR 0738). Chrome starts it when the
 //! extension connects and passes messages on its standard input and output. The host
-//! connects to the client of the data directory of the user (`browser-link.json`), proves
-//! the token of the link, and relays the frames in both directions unchanged. While no
-//! client runs it tries again every second; when the client goes away it tells the
-//! extension (`client-ended`) and waits for the next client. It ends when Chrome closes its
-//! standard input.
+//! connects to the client of the data directory of the user (`browser-link.json`), takes the
+//! client's proof of the token of the link, gives its own (`greeting`), and relays the frames
+//! in both directions unchanged. While no client runs it tries again every second; when the
+//! client goes away it tells the extension (`client-ended`) and waits for the next client. It
+//! ends when Chrome closes its standard input.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -12,15 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::frames::{read_frame, write_frame};
-use super::link::{Greeting, GreetingAnswer, read_endpoint};
+use super::greeting::{FromClient, FromHost, Side, decoded, encoded, new_nonce, prove, proves};
+use super::link::{Endpoint, read_endpoint};
 use super::messages::ToExtension;
 
 /// The time between two attempts to reach a client.
 pub const ATTEMPT_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
+/// The time of the whole greeting: a listener that does not prove the token holds the host no
+/// longer.
+const GREETING_WAIT: Duration = Duration::from_secs(2);
 
 enum Event {
     FromChrome(Vec<u8>),
@@ -33,6 +37,8 @@ enum Event {
 pub enum ReachError {
     #[error("no Junto client runs for this data directory")]
     NoClient,
+    #[error("the program on the port of the link did not prove the token of the client")]
+    NotTheClient,
     #[error("the Junto client refused the host: {0}")]
     Refused(String),
     #[error(transparent)]
@@ -43,12 +49,45 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-/// Connects to the client of the data directory at `root` and proves the token.
+/// Reads from the stream until the greeting must have ended.
+struct Greeted<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Greeted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Greeted<'_> {
+    fn receive(&mut self) -> io::Result<FromClient> {
+        let frame =
+            read_frame(self)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        serde_json::from_slice(&frame).map_err(invalid)
+    }
+
+    fn send(&mut self, message: &FromHost) -> io::Result<()> {
+        write_frame(
+            &mut self.stream,
+            &serde_json::to_vec(message).map_err(invalid)?,
+        )
+    }
+}
+
+/// Connects to the client of the data directory at `root`. The client proves the token of the
+/// link, then the host does.
 pub fn reach(root: &Path) -> Result<TcpStream, ReachError> {
     let endpoint = read_endpoint(root)
         .map_err(|error| ReachError::Io(io::Error::other(error.to_string())))?
         .ok_or(ReachError::NoClient)?;
-    let mut stream = match TcpStream::connect_timeout(
+    let stream = match TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port)),
         CONNECT_WAIT,
     ) {
@@ -59,22 +98,35 @@ pub fn reach(root: &Path) -> Result<TcpStream, ReachError> {
         Err(error) => return Err(error.into()),
     };
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(CONNECT_WAIT))?;
-    let greeting = Greeting::Host {
-        token: endpoint.token,
+    greet(&stream, &endpoint)?;
+    stream.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+fn greet(stream: &TcpStream, endpoint: &Endpoint) -> Result<(), ReachError> {
+    let mut link = Greeted {
+        stream,
+        until: Instant::now() + GREETING_WAIT,
     };
-    write_frame(
-        &mut stream,
-        &serde_json::to_vec(&greeting).map_err(invalid)?,
-    )?;
-    let answer =
-        read_frame(&mut stream)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-    match serde_json::from_slice(&answer).map_err(invalid)? {
-        GreetingAnswer::Accepted => {
-            stream.set_read_timeout(None)?;
-            Ok(stream)
-        }
-        GreetingAnswer::Refused { reason } => Err(ReachError::Refused(reason)),
+    let host = new_nonce()?;
+    link.send(&FromHost::Host {
+        nonce: encoded(&host),
+    })?;
+    let FromClient::Client { nonce, proof } = link.receive()? else {
+        return Err(ReachError::NotTheClient);
+    };
+    let (client, proof) = (decoded(&nonce)?, decoded(&proof)?);
+    if !proves(&endpoint.token, Side::Client, &host, &client, &proof) {
+        return Err(ReachError::NotTheClient);
+    }
+    let proof = prove(&endpoint.token, Side::Host, &host, &client)?;
+    link.send(&FromHost::Proof {
+        proof: encoded(&proof),
+    })?;
+    match link.receive()? {
+        FromClient::Accepted => Ok(()),
+        FromClient::Refused { reason } => Err(ReachError::Refused(reason)),
+        FromClient::Client { .. } => Err(ReachError::NotTheClient),
     }
 }
 
@@ -176,9 +228,9 @@ enum Waited {
 /// Waits for the next attempt. A message of the extension while no client runs has nobody
 /// to answer it and is dropped.
 fn wait_without_client(received: &mpsc::Receiver<Event>, interval: Duration) -> Waited {
-    let until = std::time::Instant::now() + interval;
+    let until = Instant::now() + interval;
     loop {
-        let left = until.saturating_duration_since(std::time::Instant::now());
+        let left = until.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
             Ok(Event::FromChrome(_) | Event::ClientEnded(_)) => {}
             Ok(Event::ChromeEnded) | Err(RecvTimeoutError::Disconnected) => {
