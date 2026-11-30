@@ -22,7 +22,12 @@
 //!   at least 150 ms of silence, in dB: the median and the worst phrase;
 //! - SI-SDR: the scale-invariant ratio of signal to distortion of the output against the clean
 //!   speech through the same chain, over the frames where the speech is active;
-//! - ms/s: the processor time of the suppressor per second of sound.
+//! - processor: the processor time that the thread of the suppressor used per second of sound,
+//!   which leaves out the time in which the system ran something else on the processor. It is
+//!   taken over a whole clip, because Windows counts the time of a thread in steps of 15.6 ms;
+//! - frame: the time that passed for one frame of 10 ms, with the time in which the thread did
+//!   not run: the median, the 99th of 100 and the longest one, and the frames that took longer
+//!   than 10 ms, which is the time that the device gives.
 //!
 //! The inputs: the speech at its level (-26 dBFS) and 20 dB lower, with the gain control on and
 //! off, and the speech of a microphone at 16 kHz and at 8 kHz, converted to 48 kHz by the
@@ -32,6 +37,8 @@
 
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+use cpu_time::ThreadTime;
 
 use junto_media::audio::FRAME_SAMPLES;
 use junto_media::audio::denoise::{DeepFilter, Denoiser, MODEL_FILE, load_model};
@@ -165,13 +172,43 @@ impl Running {
     }
 }
 
+/// The times of a suppressor over a clip.
+#[derive(Default)]
+struct Times {
+    /// The processor time of the thread.
+    processor: Duration,
+    /// The time that passed for each frame, in order of length.
+    frames: Vec<Duration>,
+}
+
+impl std::fmt::Display for Times {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let count = self.frames.len();
+        let at = |share: usize| ms(self.frames[(count * share / 100).min(count - 1)]);
+        let late = self
+            .frames
+            .iter()
+            .filter(|time| **time > Duration::from_millis(10))
+            .count();
+        write!(
+            f,
+            "processor {:>5.1} ms/s  frame {:.2} / {:.2} / {:.2} ms, {late} late",
+            ms(self.processor) / (count as f64 / 100.0),
+            at(50),
+            at(99),
+            at(100),
+        )
+    }
+}
+
 /// The chain of the client over a clip: the processing module, then the suppressor when one is
-/// given. The output is aligned with the input. Also the processor time of the suppressor.
+/// given. The output is aligned with the input. Also the times of the suppressor.
 fn chain(
     samples: &[i16],
     automatic_gain: bool,
     suppressor: Option<Suppressor<'_>>,
-) -> (Vec<f64>, Duration) {
+) -> (Vec<f64>, Times) {
     let processor = Processor::new(Processing {
         echo_cancellation: true,
         noise_suppression: NoiseSuppression::Off,
@@ -179,21 +216,30 @@ fn chain(
     });
     let mut running = suppressor.map(Running::new);
     let delay = running.as_ref().map_or(0, Running::delay);
-    let mut output = Vec::with_capacity(samples.len() + delay);
-    let mut spent = Duration::ZERO;
-    for chunk in samples.as_chunks::<FRAME_SAMPLES>().0 {
-        let mut frame = *chunk;
-        processor.capture(&mut frame);
-        if let Some(running) = &mut running {
-            let start = Instant::now();
-            running.process(&mut frame);
-            spent += start.elapsed();
-        }
-        output.extend(frame.iter().map(|sample| f64::from(*sample) / 32768.0));
+    let mut frames: Vec<[i16; FRAME_SAMPLES]> = samples.as_chunks().0.to_vec();
+    for frame in &mut frames {
+        processor.capture(frame);
     }
+    let mut times = Times::default();
+    if let Some(running) = &mut running {
+        times.frames.reserve(frames.len());
+        let start = ThreadTime::now();
+        for frame in &mut frames {
+            let start = Instant::now();
+            running.process(frame);
+            times.frames.push(start.elapsed());
+        }
+        times.processor = start.elapsed();
+        times.frames.sort();
+    }
+    let mut output: Vec<f64> = frames
+        .iter()
+        .flatten()
+        .map(|sample| f64::from(*sample) / 32768.0)
+        .collect();
     output.drain(..delay.min(output.len()));
     output.resize(samples.len() / FRAME_SAMPLES * FRAME_SAMPLES, 0.0);
-    (output, spent)
+    (output, times)
 }
 
 /// The scale-invariant ratio of signal to distortion of `output` against `clean` over the
@@ -411,7 +457,6 @@ fn the_suppressor_through_the_capture_chain() {
         .collect();
     let model =
         std::env::var_os("JUNTO_NOISE_DEEP_FILTER_MODEL").map(|path| std::fs::read(&path).unwrap());
-    let seconds = (speech.len() / FRAME_SAMPLES) as f64 / 100.0;
     for (name, suppressor) in variants(model.as_deref()) {
         let start = Instant::now();
         let delay = Running::new(suppressor).delay();
@@ -423,10 +468,10 @@ fn the_suppressor_through_the_capture_chain() {
         let (clean, _) = chain(&speech, true, None);
         for (input, samples, gain) in &inputs {
             let (reference, _) = chain(samples, *gain, None);
-            let (output, spent) = chain(samples, *gain, Some(suppressor));
+            let (output, times) = chain(samples, *gain, Some(suppressor));
             let (_, level, start) = figures(&output, &reference, &marks);
             println!(
-                "  {input:<34} speech {level:>5.1} dB  SI-SDR {:>5.1} dB  phrases 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  words 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  {:>5.1} ms/s",
+                "  {input:<34} speech {level:>5.1} dB  SI-SDR {:>5.1} dB  phrases 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  words 30 ms {:>5.1} / {:>5.1}  50 ms {:>5.1} / {:>5.1}  {times}",
                 si_sdr(&output, &reference, &marks),
                 start[0],
                 start[1],
@@ -435,21 +480,19 @@ fn the_suppressor_through_the_capture_chain() {
                 start[4],
                 start[5],
                 start[6],
-                start[7],
-                spent.as_secs_f64() * 1000.0 / seconds
+                start[7]
             );
         }
         for (noise, samples) in &noises {
             let (reference, _) = chain(samples, true, None);
-            let (output, spent) = chain(samples, true, Some(suppressor));
+            let (output, times) = chain(samples, true, Some(suppressor));
             let (left, level, start) = figures(&output, &reference, &marks);
             println!(
-                "  {noise:<34} noise {left:>5.1} dB  speech {level:>5.1} dB  SI-SDR {:>5.1} dB (without {:>5.1})  words 50 ms {:>5.1} / {:>5.1}  {:>5.1} ms/s",
+                "  {noise:<34} noise {left:>5.1} dB  speech {level:>5.1} dB  SI-SDR {:>5.1} dB (without {:>5.1})  words 50 ms {:>5.1} / {:>5.1}  {times}",
                 si_sdr(&output, &clean, &marks),
                 si_sdr(&reference, &clean, &marks),
                 start[6],
-                start[7],
-                spent.as_secs_f64() * 1000.0 / seconds
+                start[7]
             );
         }
     }

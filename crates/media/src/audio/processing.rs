@@ -3,12 +3,12 @@
 //! suppression by the suppressor of `denoise` after it. Sending follows the voice settings.
 //! A separate echo filter receives copies of both sides for the muted-speech notice.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use livekit::webrtc::native::apm::AudioProcessingModule;
 
-use super::denoise::Suppressor;
+use super::denoise::{ModelLoad, Suppressor, model_load};
 use super::{FRAME_SAMPLES, PLAYOUT_CHANNELS, SAMPLE_RATE};
 
 /// The noise suppressor of the microphone (ADR 0733).
@@ -52,6 +52,12 @@ impl Processing {
             || self.noise_suppression != NoiseSuppression::Off
             || self.automatic_gain
     }
+
+    /// The parts that the module of the call library runs; absent while every part is off.
+    fn module(self) -> Option<(bool, bool)> {
+        self.any()
+            .then_some((self.echo_cancellation, self.automatic_gain))
+    }
 }
 
 struct Module {
@@ -65,32 +71,50 @@ struct Module {
 }
 
 impl Module {
-    fn new(settings: Processing, model: Option<&Path>) -> Self {
-        let apm = settings.any().then(|| {
+    fn new(settings: Processing) -> Self {
+        Self {
+            settings,
+            apm: apm(settings),
+            denoiser: None,
+            failed: false,
+        }
+    }
+}
+
+fn apm(settings: Processing) -> Option<AudioProcessingModule> {
+    settings
+        .module()
+        .map(|(echo_cancellation, automatic_gain)| {
             AudioProcessingModule::new(
-                settings.echo_cancellation,
-                settings.automatic_gain,
+                echo_cancellation,
+                automatic_gain,
                 // The high-pass filter removes the hum below speech. The module applies
                 // it together with its other parts.
                 true,
                 // The suppressor of `denoise` replaces the one of the module (ADR 0733).
                 false,
             )
-        });
-        Self {
-            settings,
-            apm,
-            denoiser: Suppressor::new(settings.noise_suppression, model),
-            failed: false,
-        }
+        })
+}
+
+fn suppressor(settings: Processing, load: &ModelLoad) -> Option<Suppressor> {
+    match settings.noise_suppression {
+        NoiseSuppression::Off => None,
+        NoiseSuppression::Standard => Some(Suppressor::new(load.clone(), false)),
+        NoiseSuppression::Strong => Some(Suppressor::new(load.clone(), true)),
     }
 }
 
 pub struct Processor {
     module: Mutex<Module>,
     speech: Mutex<Module>,
-    /// The model file of strong noise suppression in the place of the one of the installation.
-    model: Option<PathBuf>,
+    load: ModelLoad,
+}
+
+impl Drop for Processor {
+    fn drop(&mut self) {
+        drop(self.load.leave());
+    }
 }
 
 impl Processor {
@@ -99,17 +123,22 @@ impl Processor {
     }
 
     fn with_model(settings: Processing, model: Option<PathBuf>) -> Self {
+        Self::with_load(settings, model_load(model))
+    }
+
+    /// A processor whose network of strong noise suppression comes from this load.
+    pub(super) fn with_load(settings: Processing, load: ModelLoad) -> Self {
         Self {
-            module: Mutex::new(Module::new(settings, model.as_deref())),
-            speech: Mutex::new(Module::new(
-                Processing {
-                    echo_cancellation: true,
-                    noise_suppression: NoiseSuppression::Off,
-                    automatic_gain: false,
-                },
-                None,
-            )),
-            model,
+            module: Mutex::new(Module {
+                denoiser: suppressor(settings, &load),
+                ..Module::new(settings)
+            }),
+            speech: Mutex::new(Module::new(Processing {
+                echo_cancellation: true,
+                noise_suppression: NoiseSuppression::Off,
+                automatic_gain: false,
+            })),
+            load,
         }
     }
 
@@ -128,23 +157,50 @@ impl Processor {
             .is_some_and(Suppressor::strong)
     }
 
+    /// Whether a loaded network waits for a frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn strong_noise_suppression_waits(&self) -> bool {
+        self.load.waits()
+    }
+
+    /// Whether a thread loads the model of strong noise suppression.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn strong_noise_suppression_loads(&self) -> bool {
+        self.load.runs()
+    }
+
     pub fn settings(&self) -> Processing {
         self.lock().settings
     }
 
-    /// Replaces the module when a setting changed. The echo canceller starts again without
-    /// its history. The replaced module is dropped after the lock is released, so that the
-    /// frames of the microphone do not wait while the network of strong noise suppression is
-    /// freed.
+    /// Applies changed settings. A part whose settings did not change goes on with its history:
+    /// the module of the call library starts again without it when echo cancellation or the
+    /// gain control changes, and the suppressor stays while noise suppression is on. What is
+    /// replaced is dropped after the lock is released, so that the frames of the microphone do
+    /// not wait while the network of strong noise suppression is freed.
     pub fn set(&self, settings: Processing) {
-        let replaced = {
-            let mut module = self.lock();
-            if module.settings == settings {
-                return;
+        let mut module = self.lock();
+        let before = std::mem::replace(&mut module.settings, settings);
+        if before == settings {
+            return;
+        }
+        let mut replaced = None;
+        if before.module() != settings.module() {
+            replaced = std::mem::replace(&mut module.apm, apm(settings));
+            module.failed = false;
+        }
+        let strong = settings.noise_suppression == NoiseSuppression::Strong;
+        let (mut suppressor_off, mut network) = (None, None);
+        match &mut module.denoiser {
+            denoiser if settings.noise_suppression == NoiseSuppression::Off => {
+                suppressor_off = denoiser.take();
+                network = self.load.leave();
             }
-            std::mem::replace(&mut *module, Module::new(settings, self.model.as_deref()))
-        };
-        drop(replaced);
+            Some(denoiser) => network = denoiser.choose(strong),
+            denoiser => *denoiser = suppressor(settings, &self.load),
+        }
+        drop(module);
+        drop((replaced, suppressor_off, network));
     }
 
     /// Processes one mono frame of 10 ms of the microphone in place: the echo canceller, the

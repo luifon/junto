@@ -136,6 +136,9 @@ windows = { version = "0.62.2", features = ["Win32_Graphics_Imaging", "Win32_Med
 cc = "1"
 
 [dev-dependencies]
+# The processor time of a thread on each system, for the measurement of the noise suppressors
+# (ADR 0733).
+cpu-time = "1.0.0"
 # An executor without a tokio runtime, as the window has (ADR 0733).
 futures-executor = "0.3"
 # A link of a scheme that a test registers for itself.
