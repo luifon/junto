@@ -298,20 +298,39 @@ Attachments:
   the file." with the download control of the file, where a server of 0.1.0 gave a file
   row. A larger reducible picture is not a picture for a client of 0.1.0 (its bound of the
   pixels), and stays a file row there.
-  HEIC files remain files: no HEVC decoder in Rust exists without a C library (libheif,
-  libde265) or a decoder of the system, and the client builds no C code for its decoders.
-  AVIF files remain files: the AV1 decoders were measured on 2026-11-05 against the
-  conditions of a decoder of the client (no C build step, no tool that the CI images lack,
-  no new unsafe code in the client, a licence that `cargo deny` accepts, a 12-megapixel
-  photo decoded off the window thread in a time of seconds). `rav1d` 1.1.0 builds without
-  nasm with its `asm` feature off, but offers only `unsafe extern "C"` functions;
-  `rav1d-safe` is under AGPL-3.0; `avif-rust` 0.1.2 describes itself as experimental;
-  `oxideav-avif` 0.0.16 with `oxideav-av1` 0.1.21 (MIT,
-  Rust only) decoded a 4000 × 3000 AVIF in 0.40 s and a noisy 10 MB one in 2.04 s on an
-  Apple M-series Mac with pixels within 1 of the dav1d decoder of ffmpeg, but the manifest
-  of `oxideav-av1` describes it as a scaffold pending a clean-room re-implementation, so the
-  origin of its code is not settled, and the licence and origin of each dependency must be
-  clear.
+  HEIC files remain files. Every HEIC decoder decodes HEVC, which is covered by patents that
+  are licensed through patent pools (Access Advance, Via LA), and no available decoder's
+  licence grants those rights.
+  AVIF files remain files until a corrected `rav1d` is published. The client was planned to
+  decode them with `avif-decode` 3.0.0 on `rav1d` 1.1.0 (the Rust port of dav1d; BSD-2-Clause,
+  BSD-3-Clause and MPL-2.0; no C library and no unsafe code in the crates of Junto). On
+  2026-11-29 a damaged file ended the process: a panic in the error path of `rav1d` 1.1.0
+  happens inside a function of its C interface, where a panic aborts, and no
+  `catch_unwind` of the client can stop it. In a release build on Linux x86-64, with one
+  process for each file, 827 of 3,000 randomly damaged files ended their process. A picture of
+  another account would then close the application of everyone whose window shows it.
+  `avif-decode` also leaves the frame size limit of `rav1d` at zero and offers no setting for
+  it, so the bound of 33,554,432 pixels of a decoded picture could not be kept for a frame
+  that is larger than its sequence header states (read in the code, not measured).
+  The main branch of `rav1d` (version 1.1.1 in its manifest, not published on that day) has
+  the correction: of 6,000 such files none ended its process, 1,764 were decoded and 4,236
+  refused. These were small files, changed at random, on one system. Its main branch also has
+  a Rust interface that 1.1.0 does not have, with the frame size limit and the number of
+  threads as settings. Planned once 1.1.1 is published: that interface, with the frame size
+  limit set, and `avif-parse` for the boxes, in place of `avif-decode`; the server then gives
+  `image/avif` its preview metadata from the `ispe` and `irot` properties. On x86-64 the build
+  of `rav1d` then needs nasm. A helper process for the decoding was not chosen: it needs
+  checks of the packages on three systems, and its memory has no bound without unsafe code.
+  Measured for `avif-decode` with the assembly of `rav1d` 1.1.0 on Linux x86-64, two
+  processors, in a program of its own (stripped release build): the program grew by
+  3,166,472 bytes, and a synthetic picture of 4000 × 3000 pixels was decoded in 283 to 327 ms
+  (8 bits, a file of 2,985,027 bytes, three decodings) and in 406 to 511 ms (12 bits, a file
+  of 3,073,994 bytes, six decodings). Not measured: the client binary itself, macOS, Windows,
+  and the photo of a phone.
+  Of the other AV1 decoders, `rav1d-safe` is under AGPL-3.0, the `dav1d` crate needs a C
+  library, and the manifest of `oxideav-av1` describes it as a scaffold pending a clean-room
+  re-implementation, so the origin of its code is not settled, and the licence and origin of
+  each dependency must be clear.
   Every other file, a file above a bound and an animation without frames remain downloads
   with `application/octet-stream`.
   Before, only still PNG, JPEG and WebP files up to 8 MiB and 16,777,216 pixels got the
