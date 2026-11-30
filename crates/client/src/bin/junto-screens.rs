@@ -2889,6 +2889,7 @@ fn draw_all(studio: &mut Studio) -> Result<(), String> {
             },
         )?;
     }
+    draw_keybinds(studio)?;
     draw_permissions(studio)?;
     studio.draw(
         Screen::new(
@@ -3376,6 +3377,63 @@ fn draw_components(studio: &mut Studio) -> Result<(), String> {
     Ok(())
 }
 
+/// The section "Keyboard shortcuts" of the settings (ADR 0777): the default bindings with the
+/// mouse buttons that the person set, the wait for the keys of an action, the refusal of the
+/// left button, and how the keys reach Junto on a Wayland desktop with the portal.
+fn draw_keybinds(studio: &mut Studio) -> Result<(), String> {
+    use junto_client::state::KeybindChange;
+    use junto_client_core::global_keys::KeysState;
+    use junto_client_core::keybinds::KeyAction;
+    let section = |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {
+        shell.open(Open::Settings, window, cx);
+        shell.open_settings_section(SettingsSection::Keybinds, window, cx);
+    };
+    studio.draw(Screen::new("settings-keybinds", two_servers()), section)?;
+    let bound = |shell: &mut Shell, cx: &mut gpui::Context<Shell>| {
+        shell.state().clone().update(cx, |state, cx| {
+            for (action, keys) in [
+                (KeyAction::ToggleMute, "mouse4"),
+                (KeyAction::PushToTalk, "control+mouse5"),
+                (KeyAction::Search, "mouse3"),
+            ] {
+                let keys = keys.parse().ok();
+                let _ = state.change_keybinds(KeybindChange::Set(action, keys), cx);
+            }
+        });
+    };
+    studio.draw(
+        Screen::new("settings-keybinds-mouse", two_servers()),
+        move |shell, window, cx| {
+            section(shell, window, cx);
+            bound(shell, cx);
+        },
+    )?;
+    for (name, refusal) in [
+        ("settings-keybinds-recording", None),
+        (
+            "settings-keybinds-refused",
+            Some(junto_client::text::PRIMARY_BUTTON_REFUSED),
+        ),
+    ] {
+        studio.draw(
+            Screen::new(name, two_servers()),
+            move |shell, window, cx| {
+                section(shell, window, cx);
+                shell.show_keybind_recording(KeyAction::ToggleMute, refusal, cx);
+            },
+        )?;
+    }
+    studio.draw(
+        Screen::new("settings-keybinds-portal", two_servers()),
+        move |shell, window, cx| {
+            section(shell, window, cx);
+            shell.state().clone().update(cx, |state, cx| {
+                state.show_global_keys_state(KeysState::Portal, cx);
+            });
+        },
+    )
+}
+
 /// The section "Permissions" of the settings with the rules of each system, and the section
 /// "Notifications" with a refusal of macOS (ADR 0708).
 fn draw_permissions(studio: &mut Studio) -> Result<(), String> {
@@ -3497,6 +3555,7 @@ fn run(out: &Path) -> Result<(), String> {
         Some("book") => book::draw(&mut studio),
         Some("logo") => logo::draw(&mut studio),
         Some("channel-permissions") => permissions::draw(&mut studio),
+        Some("keybinds") => draw_keybinds(&mut studio),
         Some("permissions") => draw_permissions(&mut studio),
         Some("calls") => draw_calls(&mut studio),
         Some("sounds") => draw_sound_settings(&mut studio),

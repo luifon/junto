@@ -21,6 +21,8 @@ pub(crate) struct WindowKeys {
     pub modifiers: Modifiers,
     /// The last key other than a modifier that went down and not up yet.
     pub down: Option<Key>,
+    /// The last button of the mouse of a binding that went down and not up yet.
+    pub button: Option<Key>,
     /// The window holds the keys of push to talk, and of push to mute.
     pub talks: bool,
     pub mutes: bool,
@@ -302,6 +304,19 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the wait for the keys of an action, with why the last ones were refused, for the
+    /// screens.
+    #[cfg(feature = "test-support")]
+    pub fn show_keybind_recording(
+        &mut self,
+        action: KeyAction,
+        refusal: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_keybind_recording(action, cx);
+        self.keys.refusal = refusal.map(str::to_owned);
+    }
+
     pub(super) fn render_keybinds_section(
         &mut self,
         theme: &Theme,
@@ -402,7 +417,7 @@ impl Shell {
                         colors.ink
                     })
                     .debug_selector(move || format!("keybind-keys-{}", action.name()))
-                    .child(shown),
+                    .child(crate::ui::paint_text(shown.into(), None)),
             );
         if !recording {
             line = line.child(

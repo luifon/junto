@@ -997,6 +997,7 @@ impl Shell {
                     this.text_selection.stop_drag();
                     this.keys.modifiers = Modifiers::none();
                     this.keys.down = None;
+                    this.keys.button = None;
                     this.keys.talks = false;
                     this.keys.mutes = false;
                     let id = cx.entity_id();
@@ -1443,6 +1444,7 @@ impl Shell {
         .into_iter()
         .filter_map(|(held, key)| held.then_some(key))
         .chain(self.keys.down)
+        .chain(self.keys.button)
         .collect()
     }
 
@@ -1583,6 +1585,67 @@ impl Shell {
         }
         cx.stop_propagation();
         self.perform_key_action(action, window, cx);
+    }
+
+    /// A button of the mouse went down in the window, before the element under the pointer
+    /// (ADR 0777): the button of a new binding while the settings wait for keys, or the action
+    /// of a binding. The left and right buttons are not a binding, and their presses go on to
+    /// the element under the pointer.
+    fn call_button_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = mouse_key(event.button) else {
+            if self.keys.recording.is_some() {
+                self.keys.refusal = Some(text::PRIMARY_BUTTON_REFUSED.to_owned());
+                cx.notify();
+            }
+            return;
+        };
+        let Some(pressed) = pressed_button(event.modifiers, button) else {
+            return;
+        };
+        self.keys.button = Some(button);
+        if let Some(action) = self.keys.recording {
+            let result = self.state.update(cx, |state, cx| {
+                state.change_keybinds(KeybindChange::Set(action, Some(pressed)), cx)
+            });
+            match result {
+                Ok(()) => {
+                    self.keys.recording = None;
+                    self.keys.refusal = None;
+                }
+                Err(error) => self.keys.refusal = Some(text::keybind_refused(&error)),
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.state.read(cx).recording_keybind() {
+            cx.stop_propagation();
+            return;
+        }
+        self.follow_held_keys(cx);
+        let action = self.state.read(cx).keybinds().action_for(&pressed);
+        let Some(action) = action.filter(|action| !action.holds()) else {
+            return;
+        };
+        if self.state.read(cx).system_gives(action) {
+            return;
+        }
+        cx.stop_propagation();
+        self.perform_key_action(action, window, cx);
+    }
+
+    /// A button of the mouse went up in the window.
+    fn call_button_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+        if self.keys.button.is_some() && mouse_key(event.button) == self.keys.button {
+            self.keys.button = None;
+            self.follow_held_keys(cx);
+        }
+        self.finish_keybind_recording(cx);
     }
 
     /// A key went up in the window.
@@ -2384,6 +2447,7 @@ impl Render for Shell {
             .ink(theme.colors.ink)
             .map(|shell| Self::presses_and_escape(shell, cx))
             .children(press_end_hook())
+            .child(mouse_buttons(cx.entity().downgrade()))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.modifiers_changed(event.modifiers, cx);
             }))
@@ -2838,6 +2902,64 @@ fn pressed_combo(keystroke: &gpui::Keystroke) -> Option<KeyCombo> {
         keys.push(key);
     }
     KeyCombo::new(keys).ok()
+}
+
+/// The key of a button of the mouse that a binding can use: the middle and the side buttons.
+fn mouse_key(button: gpui::MouseButton) -> Option<Key> {
+    use junto_client_core::global_keys::MouseButton;
+    match button {
+        gpui::MouseButton::Middle => Some(Key::Mouse(MouseButton::Middle)),
+        gpui::MouseButton::Navigate(gpui::NavigationDirection::Back) => {
+            Some(Key::Mouse(MouseButton::Back))
+        }
+        gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward) => {
+            Some(Key::Mouse(MouseButton::Forward))
+        }
+        gpui::MouseButton::Left | gpui::MouseButton::Right => None,
+    }
+}
+
+/// The keys of a press of a button of the mouse: the modifiers that are held and the button.
+fn pressed_button(modifiers: Modifiers, button: Key) -> Option<KeyCombo> {
+    let keys = [
+        (modifiers.control, Key::Control),
+        (modifiers.alt, Key::Alt),
+        (modifiers.shift, Key::Shift),
+        (modifiers.platform, Key::Meta),
+    ]
+    .into_iter()
+    .filter_map(|(held, key)| held.then_some(key))
+    .chain([button]);
+    KeyCombo::new(keys).ok()
+}
+
+/// A listener of the window for every press and release of a button of the mouse, before the
+/// element under the pointer, also on a layer that covers the shell (ADR 0777).
+pub(super) fn mouse_buttons(shell: gpui::WeakEntity<Shell>) -> gpui::AnyElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            let down = shell.clone();
+            window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && let Some(shell) = down.upgrade()
+                {
+                    shell.update(cx, |this, cx| this.call_button_down(event, window, cx));
+                }
+            });
+            let up = shell.clone();
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && let Some(shell) = up.upgrade()
+                {
+                    shell.update(cx, |this, cx| this.call_button_up(event, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
 }
 
 /// For the panic tests (ADR 0757): a listener of the window for the end of every press of the

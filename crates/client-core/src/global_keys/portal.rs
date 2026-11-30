@@ -118,6 +118,13 @@ fn failed(error: zbus::Error) -> PortalError {
     }
 }
 
+/// The bindings that the portal binds: those without a button of the mouse, since the
+/// shortcuts of a desktop are keys only. Without one there is nothing to bind.
+fn shortcuts(keys: Option<CallKeys>) -> Option<CallKeys> {
+    keys.map(|keys| keys.resolved().without_mouse())
+        .filter(|keys| !keys.is_empty())
+}
+
 /// The suggestion of a key of a call in the form of the shortcuts of the desktop: the
 /// modifiers in capitals, then the name of the key symbol.
 pub fn trigger(combo: &KeyCombo) -> String {
@@ -147,6 +154,7 @@ pub fn trigger(combo: &KeyCombo) -> String {
             Key::Minus => "minus".to_owned(),
             Key::BracketLeft => "bracketleft".to_owned(),
             Key::BracketRight => "bracketright".to_owned(),
+            Key::Mouse(button) => format!("Mouse{}", button.number()),
         })
         .collect::<Vec<_>>()
         .join("+")
@@ -312,7 +320,7 @@ pub async fn run<T: Clone + Into<Requested>>(
     let mut ready = None;
     loop {
         let request: Requested = wanted.borrow_and_update().clone().into();
-        let keys = request.keys.map(CallKeys::resolved);
+        let keys = shortcuts(request.keys);
         if let Some(keys) = &keys
             && bound.as_ref().map(|(held, _)| held) != Some(keys)
         {
@@ -352,7 +360,7 @@ pub async fn run<T: Clone + Into<Requested>>(
                     return Ok(());
                 }
                 let next: Requested = wanted.borrow().clone().into();
-                if next.keys.map(CallKeys::resolved) != keys {
+                if shortcuts(next.keys) != keys {
                     holding.release();
                 }
             }

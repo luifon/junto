@@ -219,10 +219,11 @@ impl AppState {
         );
         source
             && self.keybind_global_ready
-            && self
-                .call_keys_told
-                .as_ref()
-                .is_some_and(|keys| keys.bindings.iter().any(|(bound, _)| *bound == action))
+            && self.call_keys_told.as_ref().is_some_and(|keys| {
+                keys.bindings.iter().any(|(bound, combo)| {
+                    *bound == action && (!combo.has_mouse() || self.global_keys.gives_mouse())
+                })
+            })
     }
 
     /// The keys of push to talk: the binding of the person, or the key of the sound settings
@@ -305,7 +306,18 @@ impl AppState {
 
     /// Where the keys of a call come from now.
     pub fn global_keys_state(&self) -> KeysState {
+        #[cfg(feature = "test-support")]
+        if let Some(shown) = &self.global_keys_shown {
+            return shown.clone();
+        }
         self.global_keys.state()
+    }
+
+    /// Shows this state of the keys of a call in the settings, for the screens.
+    #[cfg(feature = "test-support")]
+    pub fn show_global_keys_state(&mut self, state: KeysState, cx: &mut Context<Self>) {
+        self.global_keys_shown = Some(state);
+        cx.notify();
     }
 
     /// The calls send the microphone with push to talk while a window or the source of the

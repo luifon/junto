@@ -61,7 +61,7 @@ rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "even
 [target.'cfg(target_os = "linux")'.dependencies]
 # The keys of a call in every application (ADR 0776): the keyboard of an X11 session, and
 # the global shortcuts portal of a Wayland desktop. The client uses the same versions.
-x11rb = { version = "0.13", features = ["screensaver"] }
+x11rb = { version = "0.13", features = ["screensaver", "xinput"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
@@ -107,6 +107,13 @@ windows-sys = { version = "0.61", features = [
 # The status item of the menu bar (ADR 0759) and the badge of the Dock (ADR 0741), in the
 # versions that gpui and the client use.
 objc2 = "0.6"
+# The buttons of the mouse that the reader of the keys of a call reads (ADR 0776), in the
+# version that gpui uses.
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGEventSource",
+    "CGEventTypes",
+] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",

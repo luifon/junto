@@ -1,14 +1,16 @@
 //! The reader of the keyboard of an X11 session (ADR 0776): the keys that the X server holds
-//! down, whichever window has the focus. A Wayland session gives no program the keys of
-//! another one, also not through its X server, so the reader is for X11 sessions only.
+//! down, and the buttons of the mouse that it holds down, whichever window has the focus. A
+//! Wayland session gives no program the keys of another one, also not through its X server,
+//! so the reader is for X11 sessions only.
 
 use std::collections::HashMap;
 
 use x11rb::connection::Connection as _;
+use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
-use super::{Key, KeyReader, ReadError};
+use super::{Key, KeyReader, MouseButton, ReadError};
 
 /// True in an X11 session: an X display and no Wayland display.
 pub fn available() -> bool {
@@ -43,6 +45,17 @@ fn symbols(key: Key) -> Vec<u32> {
         Key::Minus => vec![0x2d],
         Key::BracketLeft => vec![0x5b],
         Key::BracketRight => vec![0x5d],
+        Key::Mouse(_) => Vec::new(),
+    }
+}
+
+/// The number of a button of the mouse in the X protocol: 1 is the left button, 3 the right
+/// one, 4 to 7 the wheel.
+fn button(button: MouseButton) -> u32 {
+    match button {
+        MouseButton::Middle => 2,
+        MouseButton::Back => 8,
+        MouseButton::Forward => 9,
     }
 }
 
@@ -50,6 +63,9 @@ pub struct Reader {
     connection: RustConnection,
     /// The key codes of each key symbol of the layout.
     codes: HashMap<u32, Vec<u8>>,
+    root: u32,
+    /// The pointer of this client in XInput 2, asked for at the first reading of a button.
+    pointer: Option<u16>,
 }
 
 fn failed(error: impl std::fmt::Display) -> ReadError {
@@ -80,7 +96,54 @@ impl Reader {
                 codes.entry(*symbol).or_default().push(code);
             }
         }
-        Ok(Self { connection, codes })
+        let root = setup
+            .roots
+            .first()
+            .map(|screen| screen.root)
+            .ok_or_else(|| ReadError::Failed("the X server has no screen".to_owned()))?;
+        Ok(Self {
+            connection,
+            codes,
+            root,
+            pointer: None,
+        })
+    }
+
+    /// The buttons of the mouse that the X server holds down. The state of the core protocol
+    /// has the buttons 1 to 5 only, so the side buttons are read through XInput 2, from the
+    /// pointer of this client, which holds the buttons of every mouse.
+    fn buttons(&mut self) -> Result<Vec<u32>, ReadError> {
+        let pointer = match self.pointer {
+            Some(pointer) => pointer,
+            None => {
+                self.connection
+                    .xinput_xi_query_version(2, 0)
+                    .map_err(failed)?
+                    .reply()
+                    .map_err(failed)?;
+                let pointer = self
+                    .connection
+                    .xinput_xi_get_client_pointer(x11rb::NONE)
+                    .map_err(failed)?
+                    .reply()
+                    .map_err(failed)?
+                    .deviceid;
+                *self.pointer.insert(pointer)
+            }
+        };
+        let mask = self
+            .connection
+            .xinput_xi_query_pointer(self.root, pointer)
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?
+            .buttons;
+        Ok((0..32 * mask.len() as u32)
+            .filter(|number| {
+                mask.get((number / 32) as usize)
+                    .is_some_and(|word| word & (1 << (number % 32)) != 0)
+            })
+            .collect())
     }
 }
 
@@ -94,15 +157,21 @@ impl KeyReader for Reader {
             .map_err(failed)?
             .keys;
         let down = |code: u8| map[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+        let buttons = if keys.iter().any(|key| key.is_mouse()) {
+            self.buttons()?
+        } else {
+            Vec::new()
+        };
         Ok(keys
             .iter()
             .copied()
-            .filter(|key| {
-                symbols(*key)
+            .filter(|key| match key {
+                Key::Mouse(pressed) => buttons.contains(&button(*pressed)),
+                _ => symbols(*key)
                     .iter()
                     .filter_map(|symbol| self.codes.get(symbol))
                     .flatten()
-                    .any(|code| down(*code))
+                    .any(|code| down(*code)),
             })
             .collect())
     }
@@ -114,6 +183,15 @@ impl KeyReader for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests press keys of one X server, so they run one after the other.
+    static SERVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        SERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn xdotool(arguments: &[&str]) {
         let status = std::process::Command::new("xdotool")
@@ -159,6 +237,7 @@ mod tests {
         if std::env::var_os("JUNTO_TEST_GLOBAL_KEYS").is_none() {
             return;
         }
+        let _server = one_at_a_time();
         add_key(0xffbe + 13 - 1);
         let mut reader = Reader::connect().unwrap();
         let keys = [
@@ -187,6 +266,44 @@ mod tests {
             [Key::Digit(7), Key::Function(13)]
         );
         xdotool(&["keyup", "7", "keyup", "F13"]);
+        assert_eq!(reader.held(&keys).unwrap(), []);
+    }
+
+    /// The middle and the side buttons of the mouse (ADR 0777): the side buttons are not in
+    /// the pointer state of the core protocol, and XInput 2 gives them.
+    #[test]
+    fn the_buttons_of_the_mouse_that_the_x_server_holds_are_read() {
+        if std::env::var_os("JUNTO_TEST_GLOBAL_KEYS").is_none() {
+            return;
+        }
+        let _server = one_at_a_time();
+        let mut reader = Reader::connect().unwrap();
+        let keys = [
+            Key::Control,
+            Key::Mouse(MouseButton::Middle),
+            Key::Mouse(MouseButton::Back),
+            Key::Mouse(MouseButton::Forward),
+        ];
+        assert_eq!(reader.held(&keys).unwrap(), []);
+        xdotool(&["mousedown", "8"]);
+        assert_eq!(reader.held(&keys).unwrap(), [Key::Mouse(MouseButton::Back)]);
+        xdotool(&["keydown", "ctrl", "mousedown", "9"]);
+        assert_eq!(
+            reader.held(&keys).unwrap(),
+            [
+                Key::Control,
+                Key::Mouse(MouseButton::Back),
+                Key::Mouse(MouseButton::Forward)
+            ]
+        );
+        xdotool(&["mouseup", "8", "mouseup", "9", "keyup", "ctrl"]);
+        assert_eq!(reader.held(&keys).unwrap(), []);
+        xdotool(&["mousedown", "2"]);
+        assert_eq!(
+            reader.held(&keys).unwrap(),
+            [Key::Mouse(MouseButton::Middle)]
+        );
+        xdotool(&["mouseup", "2"]);
         assert_eq!(reader.held(&keys).unwrap(), []);
     }
 }

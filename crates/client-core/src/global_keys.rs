@@ -50,6 +50,31 @@ pub enum Key {
     Minus,
     BracketLeft,
     BracketRight,
+    /// A button of the mouse other than the left and the right one, which a normal click
+    /// uses.
+    Mouse(MouseButton),
+}
+
+/// The buttons of the mouse that a key binding can use (ADR 0777), with the numbers by which
+/// they are named: 3 the middle button, 4 and 5 the side buttons back and forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MouseButton {
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseButton {
+    pub const ALL: [MouseButton; 3] =
+        [MouseButton::Middle, MouseButton::Back, MouseButton::Forward];
+
+    pub fn number(self) -> u8 {
+        match self {
+            MouseButton::Middle => 3,
+            MouseButton::Back => 4,
+            MouseButton::Forward => 5,
+        }
+    }
 }
 
 /// The keys that are neither modifiers nor letters, digits or function keys.
@@ -76,8 +101,12 @@ impl Key {
         matches!(self, Key::Control | Key::Alt | Key::Shift | Key::Meta)
     }
 
+    pub fn is_mouse(self) -> bool {
+        matches!(self, Key::Mouse(_))
+    }
+
     /// The keys that a reader reads: the modifiers, the letters, the digits, the function
-    /// keys and the named keys.
+    /// keys, the named keys and the buttons of the mouse.
     pub fn all() -> impl Iterator<Item = Key> {
         [Key::Control, Key::Alt, Key::Shift, Key::Meta]
             .into_iter()
@@ -85,6 +114,7 @@ impl Key {
             .chain((0..=9).map(Key::Digit))
             .chain((1..=24).map(Key::Function))
             .chain(NAMED.iter().map(|(key, _)| *key))
+            .chain(MouseButton::ALL.map(Key::Mouse))
     }
 
     fn name(self) -> String {
@@ -96,6 +126,7 @@ impl Key {
             Key::Letter(letter) => letter.to_ascii_lowercase().to_string(),
             Key::Digit(digit) => digit.to_string(),
             Key::Function(number) => format!("f{number}"),
+            Key::Mouse(button) => format!("mouse{}", button.number()),
             named => NAMED
                 .iter()
                 .find(|(key, _)| *key == named)
@@ -127,6 +158,11 @@ impl FromStr for Key {
                 .iter()
                 .find(|(_, name)| *name == named)
                 .map_or(Key::Escape, |(key, _)| *key),
+            button if button.starts_with("mouse") => MouseButton::ALL
+                .into_iter()
+                .find(|candidate| button[5..] == candidate.number().to_string())
+                .map(Key::Mouse)
+                .ok_or_else(|| KeyError(text.clone()))?,
             _ => {
                 let mut chars = text.chars();
                 match (chars.next(), chars.next()) {
@@ -193,10 +229,15 @@ impl KeyCombo {
     }
 
     /// True when the key fires only while the person types it on purpose: one modifier or
-    /// more with one other key.
+    /// more with one other key, or a button of the mouse, which typing does not press.
     pub fn is_shortcut(&self) -> bool {
-        self.keys.iter().any(|key| key.is_modifier())
-            && self.keys.iter().any(|key| !key.is_modifier())
+        self.has_mouse()
+            || (self.keys.iter().any(|key| key.is_modifier())
+                && self.keys.iter().any(|key| !key.is_modifier()))
+    }
+
+    pub fn has_mouse(&self) -> bool {
+        self.keys.iter().any(|key| key.is_mouse())
     }
 
     /// True when every key of the combination is held.
@@ -271,6 +312,12 @@ impl CallKeys {
 
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+
+    /// The bindings without a button of the mouse, for a source that gives keys only.
+    pub fn without_mouse(mut self) -> Self {
+        self.bindings.retain(|(_, combo)| !combo.has_mouse());
+        self
     }
 }
 
@@ -692,6 +739,12 @@ impl GlobalKeys {
             }
             Source::None => {}
         }
+    }
+
+    /// True when the source gives the buttons of the mouse: a reader of the system does, the
+    /// global shortcuts portal binds keys only.
+    pub fn gives_mouse(&self) -> bool {
+        matches!(self.source, Source::Poller(_))
     }
 
     pub fn state(&self) -> KeysState {

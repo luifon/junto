@@ -324,6 +324,51 @@ async fn the_shortcuts_are_bound_when_a_call_needs_them_and_their_presses_reach_
         .unwrap();
 }
 
+/// The shortcuts of a desktop are keys only: a binding with a button of the mouse is not
+/// bound, and works through the window of Junto (ADR 0776).
+#[tokio::test]
+async fn a_binding_with_a_button_of_the_mouse_is_not_bound() {
+    let bus = Bus::new();
+    let (_desktop, bound) = desktop(&bus, None).await;
+    let client = bus.connect().await;
+    let (wanted, watched) = watch::channel(None);
+    let task = tokio::spawn(run(client.clone(), watched, |_| {}));
+    let mut with_button = keys();
+    with_button
+        .bindings
+        .push((KeyAction::PushToMute, "mouse4".parse().unwrap()));
+    wanted.send(Some(with_button)).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while bound.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        bound.lock().unwrap()[0],
+        [
+            ("push_to_talk".to_owned(), "ALT".to_owned()),
+            ("toggle_mute".to_owned(), "CTRL+SHIFT+m".to_owned())
+        ]
+    );
+    // The same shortcuts without the button are the bound ones, and a call whose bindings
+    // all have a button binds nothing.
+    wanted.send(Some(keys())).unwrap();
+    wanted
+        .send(Some(CallKeys {
+            bindings: vec![(KeyAction::ToggleMute, "control+mouse5".parse().unwrap())],
+        }))
+        .unwrap();
+    drop(wanted);
+    tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_refused_binding_ends_the_client_with_its_reason() {
     let bus = Bus::new();
