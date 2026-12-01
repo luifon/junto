@@ -144,9 +144,11 @@ class LinuxPackageTests(unittest.TestCase):
             root = pathlib.Path(temporary)
             (root / "client").write_bytes(b"client")
             (root / "recover").write_bytes(b"recover")
+            (root / "host").write_bytes(b"host")
             with mock.patch.object(linux, "libraries", return_value={}), \
                     mock.patch.object(linux, "icon_theme"):
-                linux.tree(root / "junto", root / "client", root / "recover", "1.2.3", "x86_64", {}, "junto-icon")
+                linux.tree(root / "junto", root / "client", root / "recover", root / "host", "1.2.3", "x86_64", {},
+                           "junto-icon")
             model = root / "junto/models" / NOISE_MODEL.name
             self.assertEqual(model.read_bytes(), NOISE_MODEL.read_bytes())
             self.assertEqual(model.stat().st_mode & 0o777, 0o644)
