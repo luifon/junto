@@ -23,6 +23,7 @@ import release_tools
 import check_lifecycle
 import window_frame
 import windows
+from configuration import NOISE_MODEL
 from programs import outcome
 
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", release_tools.REPOSITORY / "target")) / "debug"
@@ -97,7 +98,8 @@ class Check:
         expect((self.packages / "Junto-1.0.0-windows-x86_64.pdb").is_file(), "no file of the symbols")
         expect({"Junto/junto.exe", "Junto/junto-recover.exe", "Junto/junto-browser-host.exe", "Junto/uninstall.exe",
                 "Junto/junto-package.json",
-                "Junto/licences/Junto-LICENSE.txt", f"Junto/licences/{licences.NAME}"} <= set(names),
+                "Junto/licences/Junto-LICENSE.txt", f"Junto/licences/{licences.NAME}",
+                f"Junto/models/{NOISE_MODEL.name}"} <= set(names),
                f"ZIP entries: {names}")
         with zipfile.ZipFile(self.zip) as archive:
             text = archive.read(f"Junto/licences/{licences.NAME}").decode()

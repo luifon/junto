@@ -22,7 +22,7 @@ pub mod recent;
 pub mod synthetic;
 
 pub use host::{AudioError, AudioHost, DeviceId, DeviceInfo, Devices, Format, OpenStream};
-pub use processing::Processing;
+pub use processing::{NoiseSuppression, Processing};
 
 pub(crate) fn system() -> std::sync::Arc<dyn AudioHost> {
     #[cfg(target_os = "linux")]

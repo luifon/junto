@@ -1031,6 +1031,7 @@ fn in_call(phase: Phase) -> MediaSnapshot {
             deafened: false,
             joining: None,
             input_test_failed: None,
+            strong_paused: false,
             call: Some(ActiveCall {
                 camera: junto_media::camera::CameraState::Off,
                 cameras: Vec::new(),
@@ -1088,6 +1089,7 @@ fn in_call(phase: Phase) -> MediaSnapshot {
         access: Some(MicrophoneAccess::Allowed),
         now: Some(at() + time::Duration::seconds(42 * 60 + 17)),
         can_share: true,
+        strong_noise_model: true,
         muted_speech: Default::default(),
     }
 }
@@ -1097,6 +1099,7 @@ fn no_call() -> MediaSnapshot {
     MediaSnapshot {
         access: Some(MicrophoneAccess::Allowed),
         can_share: true,
+        strong_noise_model: true,
         ..MediaSnapshot::default()
     }
 }
@@ -2894,7 +2897,49 @@ fn draw_calls(studio: &mut Studio) -> Result<(), String> {
 
 /// The section of the sounds of the settings: all sounds on with one kind off, and all
 /// sounds off (ADR 0707).
+/// Scrolls the settings to the processing of the microphone.
+fn show_noise_suppression(shell: &mut Shell) {
+    shell
+        .settings_scroll_handle()
+        .set_offset(gpui::point(gpui::px(0.0), gpui::px(-760.0)));
+}
+
 fn draw_sound_settings(studio: &mut Studio) -> Result<(), String> {
+    // Strong noise suppression, and the notice of an installation without its model file
+    // (ADR 0733).
+    let mut strong = no_call();
+    strong.voice.strong_noise_suppression = true;
+    studio.draw(
+        Screen::new("settings-noise-suppression-strong", two_servers()).media(strong.clone()),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
+    let mut paused = strong.clone();
+    paused.calls.strong_paused = true;
+    studio.draw(
+        Screen::new("settings-noise-suppression-strong-paused", two_servers()).media(paused),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
+    strong.strong_noise_model = false;
+    studio.draw(
+        Screen::new(
+            "settings-noise-suppression-strong-without-model",
+            two_servers(),
+        )
+        .media(strong),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
     let mut one_off = no_call();
     one_off
         .voice

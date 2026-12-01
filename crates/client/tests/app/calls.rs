@@ -351,6 +351,111 @@ fn the_sound_settings_of_the_application_are_kept_over_a_restart(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn strong_noise_suppression_is_chosen_under_its_switch_and_kept(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let voice = |window: &mut Window| -> VoiceSettings {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.voice().clone())
+    };
+    window.click("app-settings");
+    window.click("settings-section-voice-and-video");
+    // The choice is under the switch of noise suppression, with the cost of the strong
+    // suppressor; the standard suppressor at first.
+    assert!(window.shows("noise-strength-0") && window.shows("noise-strong-cost"));
+    assert!(!voice(&mut window).strong_noise_suppression);
+    window.click_in_settings("noise-strength-1");
+    window.until("the strong suppressor is chosen", |window| {
+        voice(window).strong_noise_suppression
+    });
+    // The program of the tests has no model file beside it unless JUNTO_NOISE_MODEL names one:
+    // the settings state that the standard suppressor is used then.
+    let model = junto_media::audio::denoise::model_file().is_some();
+    assert_eq!(window.shows("noise-strong-missing"), !model);
+    // Without noise suppression there is no choice; the choice is kept for the next time.
+    window.click_in_settings("noise-suppression");
+    window.until("noise suppression is off", |window| {
+        !voice(window).noise_suppression && !window.shows("noise-strength-0")
+    });
+    assert!(voice(&mut window).strong_noise_suppression);
+    window.click_in_settings("noise-suppression");
+    window.until("the choice is shown again", |window| {
+        voice(window).noise_suppression && window.shows("noise-strength-1")
+    });
+    assert!(!window.shows("voice-settings-error"));
+    window.press("escape");
+    window.close();
+    let text = std::fs::read_to_string(voice_file(directory.path())).unwrap();
+    assert!(
+        text.contains("\"strong_noise_suppression\": true"),
+        "{text}"
+    );
+    let mut window = open(cx, directory.path());
+    assert!(voice(&mut window).strong_noise_suppression);
+}
+
+/// A pause of strong noise suppression is a line in the sound settings and in the menu of the
+/// own person in the call, while it lasts (ADR 0733).
+#[gpui::test]
+fn a_pause_of_strong_noise_suppression_is_stated_in_the_settings_and_in_the_call(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    voice_channel(&world, &admin, &mut window, "Daily");
+    window.click_channel("Daily");
+    let own = window.view().person.account_id.unwrap();
+    let call = connected_call(&mut window, "Daily");
+    show_call_with_people(&mut window, &world, call.clone(), &[own]);
+    let show = |window: &mut Window, strong: bool, paused: bool| {
+        let calls = junto_media::calls::CallsView {
+            call: Some(call.clone()),
+            strong_paused: paused,
+            ..Default::default()
+        };
+        // The menu also reads the call of the calls themselves.
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().clone())
+            .show_view_for_test(calls.clone());
+        let media = junto_client::state::view::MediaSnapshot {
+            calls,
+            voice: VoiceSettings {
+                strong_noise_suppression: strong,
+                ..Default::default()
+            },
+            strong_noise_model: true,
+            ..Default::default()
+        };
+        let state = window.state.clone();
+        window.cx.update(|_, cx| {
+            state.update(cx, |state, cx| state.show_media_fixture(media, cx));
+        });
+        window.settle();
+    };
+    for paused in [false, true, false] {
+        show(&mut window, true, paused);
+        window.right_click_named(format!("call-tile:{own}"));
+        assert!(window.shows("call-menu-microphone"));
+        assert_eq!(window.shows("call-menu-microphone-detail"), paused);
+        window.press("escape");
+    }
+    window.click("app-settings");
+    window.click("settings-section-voice-and-video");
+    for (strong, paused) in [(true, false), (true, true), (false, true), (true, false)] {
+        show(&mut window, strong, paused);
+        window.until("the settings state the pause", |window| {
+            window.shows("noise-strong-paused") == (strong && paused)
+        });
+    }
+}
+
+#[gpui::test]
 fn drawing_camera_choices_does_not_enumerate_hardware(cx: &mut gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let window = crate::harness::open(cx, &directory.path().join("client"));

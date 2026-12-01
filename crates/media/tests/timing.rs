@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use junto_media::audio::processing::{Processing, Processor};
+use junto_media::audio::processing::{NoiseSuppression, Processing, Processor};
 use junto_media::audio::{FRAME_SAMPLES, PLAYOUT_CHANNELS};
 use junto_media::share::picture::VideoPicture;
 use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer};
@@ -31,7 +31,7 @@ fn the_processing_of_one_frame_of_each_direction() {
     const FRAMES: u32 = 3_000;
     let processor = Processor::new(Processing {
         echo_cancellation: true,
-        noise_suppression: true,
+        noise_suppression: NoiseSuppression::Standard,
         automatic_gain: true,
     });
     let (median, rounds) = median(|| {
@@ -56,14 +56,14 @@ fn the_processing_of_one_frame_of_each_direction() {
 }
 
 /// One frame of the microphone through `Processor::capture` with the default settings of the
-/// client, with the noise suppressor and without it, in microseconds and in milliseconds of
+/// client, with the standard noise suppressor and without it, in microseconds and in milliseconds of
 /// processor time per second of sound (ADR 0733, `docs/client-performance.md`). The frames
 /// are a tone with noise, so that the network runs as on speech.
 #[test]
 #[ignore = "a timing: run it by name"]
 fn the_capture_of_one_frame_with_and_without_the_noise_suppressor() {
     const FRAMES: u32 = 3_000;
-    for noise_suppression in [true, false] {
+    for noise_suppression in [NoiseSuppression::Standard, NoiseSuppression::Off] {
         let processor = Processor::new(Processing {
             noise_suppression,
             ..Processing::default()
@@ -86,7 +86,7 @@ fn the_capture_of_one_frame_with_and_without_the_noise_suppressor() {
             started.elapsed().as_secs_f64() * 1e6 / f64::from(FRAMES)
         });
         println!(
-            "the capture of one frame, noise suppression {noise_suppression}: median {median:.1} µs \
+            "the capture of one frame, noise suppression {noise_suppression:?}: median {median:.1} µs \
              ({:.1} ms per second of sound), rounds {rounds:.1?}",
             median / 10.0
         );

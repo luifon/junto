@@ -1,6 +1,6 @@
 # Corrected copies of dependencies
 
-The copies of the sound library (`cpal`; ADR 0733), of the call library (`webrtc-sys`, `webrtc-sys-build`, `livekit`; ADR 0733) and of the window library (`gpui-pre`, `gpui-pre-scheduler`; ADR 0757), and of the component library (`gpui-base`; ADR 0757).
+The copies of the sound library (`cpal`; ADR 0733), of the call library (`webrtc-sys`, `webrtc-sys-build`, `livekit`; ADR 0733) and of the window library (`gpui-pre`, `gpui-pre-scheduler`; ADR 0757), and of the component library (`gpui-base`; ADR 0757), and of the library of strong noise suppression (`deep_filter`; ADR 0733).
 
 ## `webrtc-sys` 0.3.48
 
@@ -101,3 +101,18 @@ The retained inputs are `Cargo.toml`, `src/`, `README.md` (the manifest names it
 Only `src/input/base/kind.rs` and `src/input/editor/decorations.rs` differ from the published version; each states that in its header and carries a `Modified:` comment. The textarea mode keeps one collection of text decorations (`TextareaExtras`, `TextareaState::set_text_decorations` and `TextareaState::text_decorations`), which follow the edits as the decorations of the editor mode do; the published textarea mode kept none. The composer shows the formatting of its text with it. ADR 0757 explains the correction and ADR 0740 its use.
 
 Remove this copy when a pinned upstream version gives a textarea text decorations. Run `formatting_marks::`, `composer_preview::`, `composing::`, `drafts::`, `emoji_completion::` and `channel_references::` of the window tests, the whole window suite, and the screens `messages-composer-formatting` in the light and the dark theme against a new version first.
+
+## `deep_filter` 0.5.7-pre
+
+`deep_filter-0.5.7-pre` contains the library of DeepFilterNet (`libDF`) at commit `7b14b895fe7fc42cab72b4a4c1e49c982bd6404b` of the upstream repository of DeepFilterNet: the network of strong noise suppression of the microphone (ADR 0733). No release holds this library with its tract inference: crates.io has only 0.2.5, without it, and the last tag, v0.5.6, uses tract 0.19, which has RUSTSEC-2026-0217. The upstream files have SHA-256 `716b6274c60344b25b7824a55d06d0fac0e58603faedbb86b3f3bd1ea6a256d3` (`libDF/src/lib.rs`), `0f080a766955cf037a1642ebfe6de645b9161985379d5c7cc790a21a04f1e580` (`libDF/src/tract.rs`), `24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e` (`LICENSE-MIT`), `1eaee808c5fb6b4e895ba30425285a5cdc5dd25bba2cd230f264c2200c331aec` (`LICENSE-APACHE`) and `5998e58e8ba0e09bb76986ef97b84afa065a571ef282d4a1222f341e3251cf3a` (`models/DeepFilterNet3_ll_onnx.tar.gz`). The media crate uses this copy as a path dependency; the workspace excludes it.
+
+The retained inputs are `src/lib.rs`, `src/tract.rs`, `LICENSE-MIT`, `LICENSE-APACHE` and `models/DeepFilterNet3_ll_onnx.tar.gz`, the model of DeepFilterNet 3 with low latency. The code and the model are licensed under MIT or Apache-2.0; the copyright notice in `LICENSE-MIT` is unchanged. The data sets, the C and WebAssembly interfaces, the transforms, the logging, the programs, the Python packages and the other models are not required and are omitted. `Cargo.toml` is written for the copy: the library alone, without features, with tract 0.23.11 in the place of 0.21 and with `bytemuck`; it names no person.
+
+Each changed file states that in its header and carries `Modified:` comments:
+
+- `src/lib.rs` declares only the module `tract`, without the tests of the source, and forbids unsafe code.
+- `src/tract.rs` uses the interface of tract 0.23 (`SimpleState`, `symbols`, `with_outputs_by_name`, plain tensor views). Its pointer casts between real and complex slices are casts of `bytemuck`, its uninitialised tensors are zeroed ones, its buffers of the encoder are owned tensors that the encoder gets as copies (the source wrote through a shared `TValue`), and `s!` of ndarray, which expands to unsafe code, is `slice_axis_mut`. It compiles in no model (no `Default` of `DfParams` and `DfTract`): the client reads the model file of its installation. `process_mono` processes one channel of slices.
+
+tract 0.21 and 0.22 build `tract-linalg` with `liquid`, which depends on `anymap2` (RUSTSEC-2026-0319, unmaintained); tract 0.23 does not.
+
+Remove this copy when a release of DeepFilterNet on crates.io has the tract inference on a tract version without an advisory and without unsafe code of its own, or replace it when a later tract version is needed. Run the tests `audio::denoise::` of `junto-media`, the measurement `noise_quality` with the clips of `tools/noise_clips.py` (ADR 0733), `cargo deny check`, and the media live tier against a new version first.

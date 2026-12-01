@@ -90,7 +90,7 @@ use junto_client_core::voice::{
 };
 use junto_client_core::{Client, ServerHandle};
 use junto_client_core::{EntryKey, Owner};
-use junto_media::audio::{DeviceId, Processing, level};
+use junto_media::audio::{DeviceId, NoiseSuppression, Processing, level};
 use junto_media::calls::{ActiveCall, CallTarget, Calls, MediaOptions, Seat};
 use junto_media::engine::{Levels, MicrophoneState, ShareId, VoiceConfig};
 use junto_media::permission::MicrophoneAccess;
@@ -184,7 +184,11 @@ fn voice_config(voice: &VoiceSettings) -> VoiceConfig {
         output_device: voice.output_device.clone().map(DeviceId),
         processing: Processing {
             echo_cancellation: voice.echo_cancellation,
-            noise_suppression: voice.noise_suppression,
+            noise_suppression: match (voice.noise_suppression, voice.strong_noise_suppression) {
+                (false, _) => NoiseSuppression::Off,
+                (true, false) => NoiseSuppression::Standard,
+                (true, true) => NoiseSuppression::Strong,
+            },
             automatic_gain: voice.automatic_gain,
         },
         push_to_talk: voice.input_mode == InputMode::PushToTalk,
@@ -1075,6 +1079,7 @@ impl AppState {
                 calls: calls.view(),
                 voice,
                 can_share: calls.can_share(),
+                strong_noise_model: junto_media::audio::denoise::model_file().is_some(),
                 ..MediaSnapshot::default()
             },
             ..Known::default()
@@ -1342,6 +1347,15 @@ impl AppState {
             return &media.levels;
         }
         &self.known.media.levels
+    }
+
+    /// Whether this installation has the model file of strong noise suppression.
+    pub fn strong_noise_model(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(media) = &self.media_fixture {
+            return media.strong_noise_model;
+        }
+        self.known.media.strong_noise_model
     }
 
     /// The sound settings as the window uses them.
@@ -2965,6 +2979,15 @@ impl AppState {
             ProcessingPart::NoiseSuppression => voice.noise_suppression = on,
             ProcessingPart::AutomaticGain => voice.automatic_gain = on,
         });
+    }
+
+    /// Chooses the strong noise suppressor or the standard one (ADR 0733).
+    pub fn set_strong_noise_suppression(&mut self, strong: bool, cx: &mut Context<Self>) {
+        if strong && self.known.media.voice.strong_noise_suppression {
+            // The choice did not change: it ends a pause of the strong one.
+            self.calls.resume_strong_noise_suppression();
+        }
+        self.change_voice(cx, move |voice| voice.strong_noise_suppression = strong);
     }
 
     pub fn set_input_mode(&mut self, mode: InputMode, cx: &mut Context<Self>) {

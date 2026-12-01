@@ -1576,6 +1576,44 @@ async fn a_closed_setting_is_shown_together_with_its_reason() {
     }
 }
 
+/// The engine tells a pause of strong noise suppression, the view shows it, and the choice of the
+/// person ends it (ADR 0733).
+#[tokio::test]
+async fn a_pause_of_strong_noise_suppression_is_shown_until_the_person_chooses_it_again() {
+    async fn told(f: &mut Fixture, paused: bool) {
+        let mut state = f.session.engine.state();
+        let told = state.wait_for(|state| state.strong_paused == paused);
+        let state = tokio::time::timeout(Duration::from_secs(10), told)
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+        f.session.engine_changed(&state);
+        assert_eq!(f.session.inner.view.borrow().strong_paused, paused);
+    }
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let (commands, mut asked) = mpsc::unbounded_channel();
+    f.session.inner.shared().start(ActiveHandle {
+        key: f.session.key,
+        target: f.session.target,
+        commands,
+        gate: Arc::default(),
+        identity: "seat".into(),
+    });
+    told(&mut f, false).await;
+    let processor = f.session.engine.processor();
+    processor.pause_strong_noise_suppression_for_test();
+    told(&mut f, true).await;
+    Calls {
+        inner: f.session.inner.clone(),
+    }
+    .resume_strong_noise_suppression();
+    f.session.command(asked.recv().await.unwrap());
+    told(&mut f, false).await;
+    f.session.engine.close().await;
+}
+
 #[test]
 fn a_close_from_outside_the_engine_task_stops_the_frames_until_the_engine_has_taken_it() {
     let link = CaptureLink::default();
