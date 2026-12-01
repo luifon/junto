@@ -252,7 +252,7 @@ impl Shell {
         }
         let comment = dialog.comment.clone();
         let theme = theme(cx);
-        let height = (window.viewport_size().height - u(360.0).to_pixels(window.rem_size())).clamp(
+        let height = (window.viewport_size().height - u(376.0).to_pixels(window.rem_size())).clamp(
             u(80.0).to_pixels(window.rem_size()),
             u(260.0).to_pixels(window.rem_size()),
         );
@@ -319,7 +319,17 @@ impl Shell {
                 this.close_layer(window, cx)
             }))
             .child(Field::new(&find, text::FORWARD_FIND).selector("forward-find"))
-            .child(div().h(height).flex().flex_col().child(choices))
+            .child(
+                div()
+                    .h(height)
+                    .my(u(8.0))
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(gpui::Hsla::from(theme.colors.rule))
+                    .bg(gpui::Hsla::from(theme.colors.travertine_hi))
+                    .child(choices),
+            )
             .child(
                 div()
                     .id("forward-comment")
