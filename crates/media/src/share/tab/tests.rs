@@ -276,6 +276,43 @@ fn a_refusal_of_the_extension_and_a_missing_extension_end_the_start() {
     });
 }
 
+/// A system that states all system sound without its sources, as macOS does before the
+/// permission is given.
+#[derive(Default)]
+struct SoundWithoutSources {
+    sources_read: AtomicUsize,
+}
+
+impl ScreenCapture for SoundWithoutSources {
+    fn access(&self) -> ScreenAccess {
+        ScreenAccess::NotAllowed
+    }
+    fn request_access(&self) {}
+    fn open_settings(&self) {}
+    fn sources(&self) -> Pending<Result<ShareSources, CaptureError>> {
+        self.sources_read.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Err(CaptureError::NotAllowed) })
+    }
+    fn system_sound(&self) -> Pending<bool> {
+        Box::pin(async { true })
+    }
+    fn start(
+        &self,
+        _request: CaptureRequest,
+        _sink: Arc<dyn CaptureSink>,
+    ) -> Pending<Result<CaptureStream, CaptureError>> {
+        Box::pin(async { Err(CaptureError::NotAllowed) })
+    }
+}
+
+#[test]
+fn the_system_sound_is_the_answer_of_the_system_and_reads_no_sources() {
+    let system = Arc::new(SoundWithoutSources::default());
+    let capture = WithTabs::new(system.clone(), None);
+    assert!(runtime().block_on(capture.system_sound()));
+    assert_eq!(system.sources_read.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn a_start_that_is_dropped_while_the_picker_is_open_cancels_its_request() {
     let runtime = runtime();

@@ -67,6 +67,10 @@ impl ScreenCapture for WithTabs {
         self.system.sources()
     }
 
+    fn system_sound(&self) -> Pending<bool> {
+        self.system.system_sound()
+    }
+
     fn preview(
         &self,
         source: PictureSource,
