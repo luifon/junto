@@ -30,10 +30,12 @@ const BOUND_KIB: u64 = 8 * 1024;
 const GROWTH_KIB: u64 = 2 * 1024;
 
 /// The same bound with the arenas of the client. The thread that loads the model has an arena
-/// of its own, and `malloc_trim` returns the free memory at the top of such an arena only while
-/// it is above the threshold of glibc, which the load raises. Measured: 1 to 23 MB more after a
-/// drop, without growth over the cycles. A network that stays would add 41 MB in one cycle.
-const ARENAS_BOUND_KIB: u64 = 32 * 1024;
+/// of its own, whose free memory at the top `malloc_trim` does not return. A later free returns it
+/// only above the trim threshold of glibc, which is twice the largest block with a mapping of its
+/// own that was freed, at most twice 32 MiB: the load frees such blocks. Measured: 0 to 33 MB more
+/// after a drop, without growth, and 1 MB with a fixed threshold. A network that stays in each
+/// cycle would add 41 MB in each; one that stays once is found with one arena.
+const ARENAS_BOUND_KIB: u64 = 64 * 1024;
 
 /// Set in the processes that measure: `one` arena, or the arenas of the `client`.
 const ARENAS: &str = "JUNTO_STRONG_MEMORY_ARENAS";
