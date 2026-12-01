@@ -68,6 +68,12 @@ pub(crate) enum Preview {
     Absent,
 }
 
+/// The height of the list of sources, and what the rest of the dialog and its margins need
+/// under the top of the dialog, in design pixels (ADR 0738).
+const LIST_HEIGHT: f32 = 220.0;
+const LIST_HEIGHT_LEAST: f32 = 100.0;
+const REST_HEIGHT: f32 = 350.0;
+
 /// The size in which the dialog draws the picture of a source, in design pixels.
 const PREVIEW_SIZE: (f32, f32) = (96.0, 54.0);
 
@@ -1743,6 +1749,14 @@ impl Shell {
             }
         }
         let tab_row = self.share_tab_row(tab, &tabs, cx);
+        // The list gives no height to the rest of the dialog, which scrolls instead.
+        let rem = window.rem_size();
+        let list_height = (window.viewport_size().height
+            - u(super::title_bar::cover_top(window, cx) + REST_HEIGHT).to_pixels(rem))
+        .clamp(
+            u(LIST_HEIGHT_LEAST).to_pixels(rem),
+            u(LIST_HEIGHT).to_pixels(rem),
+        );
 
         // The sound: the kind, and with a screen the application.
         let window_application = picker
@@ -1844,7 +1858,8 @@ impl Shell {
                     .debug_selector(|| "share-tab-panel".to_owned())
                     .flex()
                     .flex_col()
-                    .h(u(220.0))
+                    .flex_none()
+                    .h(list_height)
                     .overflow_hidden()
                     .rounded(u(theme.metrics.radius))
                     .border_1()

@@ -1434,6 +1434,15 @@ fn recording(change: impl FnOnce(&mut Recording)) -> Recording {
     recording
 }
 
+/// The drawn screen holds the blue half of the synthetic picture of a source.
+fn shows_a_source(image: &image::RgbaImage) -> Option<String> {
+    let blue = image
+        .pixels()
+        .filter(|pixel| pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 150)
+        .count();
+    (blue < 1_000).then(|| format!("no picture of a source is drawn ({blue} blue pixels)"))
+}
+
 /// The shares of a call, the dialog of a share, the settings of a share, and the recording
 /// of a call (ADR 0738; views B, E and F of the design).
 fn draw_shares(studio: &mut Studio) -> Result<(), String> {
@@ -1816,6 +1825,25 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
             started_with(ChosenShareSound::System),
         )
         .capture(without_system_sound()),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    // The least window of the application (ADR 0738).
+    studio.draw_after(
+        Screen::call("share-dialog-least-window", in_call(Phase::Connected))
+            .size(720.0, 480.0)
+            .check(shows_a_source),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-least-window-no-system-sound",
+            in_call(Phase::Connected),
+        )
+        .size(720.0, 480.0)
+        .capture(without_system_sound())
+        .check(shows_a_source),
         picker(|_, _| {}),
         Shell::share_picker_is_listed,
     )?;

@@ -24,7 +24,7 @@ fn player() -> ChosenShareSound {
 }
 
 /// Opens the dialog of a share in a call, with the settings of the person.
-fn open_dialog(window: &mut Window, voice: VoiceSettings) {
+pub(crate) fn open_dialog(window: &mut Window, voice: VoiceSettings) {
     let call = connected_call(window, "Daily");
     let media = junto_client::state::view::MediaSnapshot {
         calls: junto_media::calls::CallsView {
