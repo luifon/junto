@@ -30,7 +30,7 @@ webrtc-sys = { path = "vendor/webrtc-sys-0.3.48" }
 webrtc-sys-build = { path = "vendor/webrtc-sys-build-0.3.19" }
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.94"
 license = "Apache-2.0"
