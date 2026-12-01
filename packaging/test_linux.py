@@ -104,6 +104,7 @@ class LinuxPackageTests(unittest.TestCase):
             (directory / "junto").write_bytes(b"program")
             (directory / "junto").chmod(0o755)
             (directory / "junto-recover").write_bytes(b"recover")
+            (directory / linux.HOST_PROGRAM).write_bytes(b"host")
             (directory / "install-menu-entry").write_bytes(b"script")
             (directory / "lib/libxkbcommon.so.0").write_bytes(b"library")
             (directory / "licences/Junto-LICENSE.txt").write_text("licence")
@@ -128,6 +129,10 @@ class LinuxPackageTests(unittest.TestCase):
             subprocess.run(["dpkg-deb", "-x", str(output), str(extracted)], check=True)
             self.assertEqual(json.loads((extracted / "usr/lib/junto/junto-package.json").read_text())["package"],
                              "deb")
+            # The native messaging host of the browser extension (ADR 0738).
+            host = extracted / "usr/lib/junto/junto-browser-host"
+            self.assertEqual(host.read_bytes(), b"host")
+            self.assertEqual(host.stat().st_mode & 0o777, 0o755)
             self.assertFalse((root / "junto_1.2.3_amd64.deb.root").exists())
 
     def test_the_description_names_the_package_and_its_target(self):

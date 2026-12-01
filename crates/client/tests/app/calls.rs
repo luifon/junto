@@ -1446,8 +1446,8 @@ fn the_share_dialog_shows_a_picture_of_each_screen_and_window(cx: &mut TestAppCo
     assert!(window.capture.started().is_empty());
 }
 
-/// The dialog of a share lists its sources in the tabs Screen, Window and Application
-/// (ADR 0738). The Tab key reaches the open tab, the arrow keys move the focus between the
+/// The dialog of a share lists its sources in the tabs Screen, Window and Application, and
+/// has the tab Browser tab (ADR 0738). The Tab key reaches the open tab, the arrow keys move the focus between the
 /// tabs and round the row, and Enter or Space opens the focused tab; a press opens a tab
 /// too. An application that is shared has its own sound unless the person chose another.
 #[gpui::test]
@@ -1514,13 +1514,15 @@ fn the_tabs_of_the_share_dialog_are_opened_by_the_keyboard_and_the_pointer(
     assert_eq!(tab_of(&mut window), Some(ShareTab::Application));
     assert!(window.shows("share-application-picture:4001"));
     window.press("right");
+    assert!(focused_on(&mut window, "share-tab-browser"));
+    window.press("right");
     assert!(focused_on(&mut window, "share-tab-screen"));
     window.press("left");
-    assert!(focused_on(&mut window, "share-tab-application"));
+    assert!(focused_on(&mut window, "share-tab-browser"));
     window.press("home");
     assert!(focused_on(&mut window, "share-tab-screen"));
     window.press("end");
-    assert!(focused_on(&mut window, "share-tab-application"));
+    assert!(focused_on(&mut window, "share-tab-browser"));
     // The closed tabs are not in the order of the Tab key: from the first tab, which is
     // closed, Tab leaves the row past the other closed tab and the open one, and Shift+Tab
     // from the list returns to the open tab.
@@ -1530,6 +1532,7 @@ fn the_tabs_of_the_share_dialog_are_opened_by_the_keyboard_and_the_pointer(
     assert!(!focused_on(&mut window, "share-tab-screen"));
     assert!(!focused_on(&mut window, "share-tab-window"));
     assert!(!focused_on(&mut window, "share-tab-application"));
+    assert!(!focused_on(&mut window, "share-tab-browser"));
     window.press("shift-tab");
     assert!(focused_on(&mut window, "share-tab-application"));
     window.press("tab");

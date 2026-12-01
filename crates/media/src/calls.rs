@@ -2011,6 +2011,7 @@ fn reported_kind(kind: ShareKind) -> ReportedKind {
         ShareKind::Screen => ReportedKind::Screen,
         ShareKind::Window => ReportedKind::Window,
         ShareKind::Application => ReportedKind::Application,
+        ShareKind::Tab => ReportedKind::Tab,
     }
 }
 

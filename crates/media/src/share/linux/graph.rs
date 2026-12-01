@@ -190,7 +190,7 @@ impl Graph {
                 continue;
             };
             let selected = match choice {
-                SoundChoice::None => false,
+                SoundChoice::None | SoundChoice::Tab => false,
                 SoundChoice::System => true,
                 SoundChoice::Application(chosen) => client.identity().as_ref() == Some(chosen),
             };

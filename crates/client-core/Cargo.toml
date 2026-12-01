@@ -33,6 +33,8 @@ ed25519-dalek = { workspace = true }
 emojis = "0.8"
 futures-util = { workspace = true }
 getrandom = { workspace = true }
+# The proofs of the link of the browser host (ADR 0738).
+hmac = { workspace = true }
 # HKDF and ChaCha20-Poly1305 of the relay of a device link (ADR 0104). The TLS library of
 # the client already uses this crate.
 ring = "0.17"

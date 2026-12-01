@@ -9,7 +9,7 @@ from keychains import run, session
 
 
 def sign(bundle):
-    """Signs `Junto.app` and its recovery program, or a disk image of the release (ADR 0728),
+    """Signs `Junto.app` with its recovery program and the host of the browser extension, or a disk image of the release (ADR 0728),
     with the project certificate, and requires the certificate in the designated requirement."""
     identity = os.environ.get("JUNTO_CODESIGN_IDENTITY", "")
     if identity in ("", "-"):
@@ -20,9 +20,11 @@ def sign(bundle):
     keychain = str(pathlib.Path(os.environ["JUNTO_CODESIGN_KEYCHAIN"]).resolve(strict=True))
     with session() as before:
         run("security", "list-keychains", "-d", "user", "-s", *dict.fromkeys([*before, keychain]))
-        recovery = pathlib.Path(bundle) / "Contents/MacOS/junto-recover"
-        if recovery.is_file():
-            run("/usr/bin/codesign", "--force", "--timestamp=none", "--keychain", keychain, "--sign", identity, str(recovery))
+        for name in ["junto-recover", "junto-browser-host"]:
+            program = pathlib.Path(bundle) / "Contents/MacOS" / name
+            if program.is_file():
+                run("/usr/bin/codesign", "--force", "--timestamp=none", "--keychain", keychain, "--sign", identity,
+                    str(program))
         run("/usr/bin/codesign", "--force", "--timestamp=none", "--keychain", keychain, "--sign", identity, bundle)
         if str(bundle).endswith(".dmg"):
             run("/usr/bin/codesign", "--verify", "--strict", bundle)

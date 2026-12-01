@@ -2,7 +2,7 @@
 //! share and its sound, and the stage of a call with a share: the bar of shares, the line
 //! about the watched share, its picture, and the strip of the people.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use gpui::{
     deferred, div, prelude::FluentBuilder,
 };
 use gpui_base::slider::{SliderEvent, SliderState};
+use junto_client_core::browser::link::LinkState;
 use junto_client_core::protocol::call::ShareAudio;
 use junto_media::calls::{ActiveCall, CallsView, Seat};
 use junto_media::engine::{Person, ShareId};
@@ -75,6 +76,8 @@ pub enum ShareTab {
     Screen,
     Window,
     Application,
+    /// One tab of Chrome, through the browser extension.
+    Browser,
 }
 
 impl ShareTab {
@@ -86,6 +89,7 @@ impl ShareTab {
             PictureSource::Application(_) | PictureSource::Portal(ShareKind::Application) => {
                 Self::Application
             }
+            PictureSource::Tab | PictureSource::Portal(ShareKind::Tab) => Self::Browser,
         }
     }
 }
@@ -96,6 +100,27 @@ pub(crate) enum Listed {
     Reading,
     Sources(ShareSources),
     Failed(CaptureError),
+}
+
+/// What the Browser tab of the dialog of a share knows, as a test reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserTabView {
+    pub link: LinkState,
+    pub installed: bool,
+    /// A share of a tab waits for the picker of Chrome.
+    pub waiting: bool,
+    /// Why the last share of a tab from the dialog did not start.
+    pub error: Option<SharedString>,
+}
+
+/// A share of a tab that the dialog started, while the person chooses the tab in the picker
+/// of Chrome (ADR 0738).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrowserWait {
+    /// The slots of the own shares when Share was pressed.
+    pub slots: BTreeSet<u8>,
+    /// The statement of an ended own share at that moment.
+    pub ended: Option<u64>,
 }
 
 /// The dialog in which a person chooses what to share. "No sound" is chosen at its start,
@@ -122,6 +147,15 @@ pub(crate) struct SharePicker {
     /// The pictures of the listed screens and windows. They are released from the GPU when
     /// the dialog closes or is replaced (`Shell::release_share_previews`).
     previews: HashMap<PictureSource, Preview>,
+    /// What the client knows of the browser extension, as the state of the application
+    /// states it.
+    pub browser: LinkState,
+    /// A profile of Chrome holds the folder of the extension.
+    pub extension_installed: bool,
+    /// A share of a tab started from the dialog and waits for the picker of Chrome.
+    pub waiting: Option<BrowserWait>,
+    /// Why the last share of a tab from the dialog did not start.
+    pub browser_error: Option<SharedString>,
 }
 
 impl SharePicker {
@@ -138,6 +172,10 @@ impl SharePicker {
             read,
             seat,
             previews: HashMap::new(),
+            browser: LinkState::NoHost,
+            extension_installed: false,
+            waiting: None,
+            browser_error: None,
         }
     }
 
@@ -218,10 +256,11 @@ impl SharePicker {
     /// Shows another tab. The chosen picture belongs to the tab that was shown, so it ends,
     /// with a sound of one application that it named.
     pub(crate) fn pick_tab(&mut self, tab: ShareTab) {
-        if self.tab == tab {
+        if self.tab == tab || self.waiting.is_some() {
             return;
         }
         self.tab = tab;
+        self.browser_error = None;
         if self
             .picture
             .is_some_and(|picture| ShareTab::of(picture) != tab)
@@ -231,18 +270,26 @@ impl SharePicker {
             }
             self.picture = None;
         }
+        if tab == ShareTab::Browser {
+            self.picture = Some(PictureSource::Tab);
+        }
     }
 
     /// The tabs that the dialog offers: an application on a system that captures the windows
-    /// of one application together.
+    /// of one application together, and a tab of Chrome on every system.
     pub(crate) fn tabs(&self) -> Vec<ShareTab> {
         let applications = self
             .sources()
             .is_some_and(|sources| sources.application_capture);
-        [ShareTab::Screen, ShareTab::Window, ShareTab::Application]
-            .into_iter()
-            .filter(|tab| *tab != ShareTab::Application || applications)
-            .collect()
+        [
+            ShareTab::Screen,
+            ShareTab::Window,
+            ShareTab::Application,
+            ShareTab::Browser,
+        ]
+        .into_iter()
+        .filter(|tab| *tab != ShareTab::Application || applications)
+        .collect()
     }
 
     /// The application whose sound "this application" names with the chosen picture: the
@@ -314,6 +361,13 @@ impl SharePicker {
     /// sound of one application is the application of a shared window, and the chosen
     /// application with a shared screen.
     pub(crate) fn chosen(&self) -> Option<(PictureSource, SoundChoice)> {
+        // Chrome asks for the tab and its sound; the extension must be ready (ADR 0738).
+        if self.tab == ShareTab::Browser {
+            return (self.picture == Some(PictureSource::Tab)
+                && self.browser == LinkState::Ready
+                && self.waiting.is_none())
+            .then_some((PictureSource::Tab, SoundChoice::Tab));
+        }
         let sources = self.sources()?;
         let picture = self.picture?;
         let listed = match picture {
@@ -327,6 +381,7 @@ impl SharePicker {
                         .iter()
                         .any(|held| held.application.process_id == process_id)
             }
+            PictureSource::Tab => false,
         };
         if !listed || ShareTab::of(picture) != self.tab {
             return None;
@@ -347,6 +402,7 @@ impl SharePicker {
                 }
                 SoundChoice::Application(application.clone())
             }
+            (SoundKind::Application, PictureSource::Tab) => return None,
             (SoundKind::Application, PictureSource::Display(_) | PictureSource::Portal(_)) => {
                 let application = self.application.as_ref()?;
                 sources
@@ -778,12 +834,15 @@ impl Shell {
         let read = self.share_reads;
         if !calls.can_share() {
             let listed = Listed::Failed(CaptureError::Unsupported);
-            let picker = SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat);
+            let picker = self.with_browser(
+                SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat),
+                cx,
+            );
             self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
             return;
         }
         let access = calls.screen_access();
-        let picker = SharePicker::new(access, Listed::Reading, read, seat);
+        let picker = self.with_browser(SharePicker::new(access, Listed::Reading, read, seat), cx);
         self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
         if access == ScreenAccess::NotAllowed {
             return;
@@ -895,6 +954,7 @@ impl Shell {
             PictureSource::Window(id) => format!("window:{id}"),
             PictureSource::Application(process_id) => format!("application:{process_id}"),
             PictureSource::Portal(_) => "portal".to_owned(),
+            PictureSource::Tab => "tab".to_owned(),
         };
         let (label, shown) = match &preview {
             Some(Preview::Shown(_)) => (text::share_preview(name), true),
@@ -989,6 +1049,38 @@ impl Shell {
     pub fn share_picker_tabs(&self) -> Option<(ShareTab, Vec<ShareTab>)> {
         match &self.layer {
             Layer::SharePicker(picker) => Some((picker.tab, picker.tabs())),
+            _ => None,
+        }
+    }
+
+    /// Draws the Browser tab of an open dialog of a share waiting for the picker of Chrome, or
+    /// with the statement of a share that did not start. The screen tool uses it.
+    #[cfg(feature = "test-support")]
+    pub fn show_browser_tab_fixture(
+        &mut self,
+        waiting: bool,
+        error: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = self.picker() {
+            picker.waiting = waiting.then(|| BrowserWait {
+                slots: BTreeSet::new(),
+                ended: None,
+            });
+            picker.browser_error = error;
+            cx.notify();
+        }
+    }
+
+    /// The Browser tab of an open dialog of a share (ADR 0738).
+    pub fn share_picker_browser(&self) -> Option<BrowserTabView> {
+        match &self.layer {
+            Layer::SharePicker(picker) => Some(BrowserTabView {
+                link: picker.browser,
+                installed: picker.extension_installed,
+                waiting: picker.waiting.is_some(),
+                error: picker.browser_error.clone(),
+            }),
             _ => None,
         }
     }
@@ -1102,6 +1194,7 @@ impl Shell {
     /// Starts the share that the dialog describes at the seat that the dialog was opened
     /// for, and closes the dialog, as a click on its button does.
     pub fn start_chosen_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let call = self.state.read(cx).media_calls().call;
         let Some(picker) = self.picker() else {
             return;
         };
@@ -1109,6 +1202,24 @@ impl Shell {
             return;
         };
         let seat = picker.seat.clone();
+        // The dialog stays while the person chooses the tab in the picker of Chrome, and
+        // states a refusal itself (ADR 0738).
+        if picture == PictureSource::Tab {
+            picker.waiting = Some(BrowserWait {
+                slots: call
+                    .as_ref()
+                    .map(|call| call.own_shares.keys().copied().collect())
+                    .unwrap_or_default(),
+                ended: call
+                    .as_ref()
+                    .and_then(|call| call.share_ended.as_ref())
+                    .map(|notice| notice.generation),
+            });
+            picker.browser_error = None;
+            self.start_share_over(&seat, picture, sound, None, cx);
+            cx.notify();
+            return;
+        }
         // The portal of Linux shows its own dialog, over the window that asked for it.
         let parent = match picture {
             PictureSource::Portal(_) => crate::dialog_parent::DialogParent::of(window),
@@ -1146,6 +1257,97 @@ impl Shell {
         self.state.update(cx, |state, _| {
             state.start_share(seat, picture, sound, identifier);
         });
+    }
+
+    /// The dialog with what the state of the application knows of the browser extension.
+    fn with_browser(&self, mut picker: SharePicker, cx: &Context<Self>) -> SharePicker {
+        let state = self.state.read(cx);
+        picker.browser = state.browser_state();
+        picker.extension_installed = state.browser_extension_installed();
+        picker
+    }
+
+    /// The slots of the own shares that the dialog started while it waits for the picker of
+    /// Chrome, with their states.
+    fn browser_wait_shares(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<Vec<(u8, junto_media::engine::ShareState)>> {
+        let Layer::SharePicker(picker) = &self.layer else {
+            return None;
+        };
+        let wait = picker.waiting.as_ref()?;
+        let call = self.state.read(cx).media_calls().call?;
+        Some(
+            call.own_shares
+                .iter()
+                .filter(|(slot, _)| !wait.slots.contains(slot))
+                .map(|(slot, state)| (*slot, state.clone()))
+                .collect(),
+        )
+    }
+
+    /// Follows the state of the application in the dialog of a share: the state of the
+    /// browser extension, and the share of a tab that waits for the picker of Chrome. A
+    /// share that runs closes the dialog; a share that ended without running is stated in
+    /// the dialog, and its statement in the call is put away.
+    pub(crate) fn follow_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.state.read(cx).browser_state();
+        let started = self.browser_wait_shares(cx);
+        let ended = self
+            .state
+            .read(cx)
+            .media_calls()
+            .call
+            .and_then(|call| call.share_ended);
+        let Some(picker) = self.picker() else {
+            return;
+        };
+        if picker.browser != browser {
+            picker.browser = browser;
+            cx.notify();
+        }
+        let Some(wait) = picker.waiting.clone() else {
+            return;
+        };
+        let runs = started.as_ref().is_some_and(|started| {
+            started
+                .iter()
+                .any(|(_, state)| matches!(state, junto_media::engine::ShareState::Running(_)))
+        });
+        if runs {
+            self.close_layer(window, cx);
+            return;
+        }
+        let Some(notice) = ended.filter(|notice| Some(notice.generation) != wait.ended) else {
+            return;
+        };
+        picker.waiting = None;
+        picker.browser_error = Some(
+            match notice.error {
+                CaptureError::Cancelled => text::BROWSER_TAB_NOT_CHOSEN.to_owned(),
+                ref error => text::capture_error(error),
+            }
+            .into(),
+        );
+        self.state.update(cx, |state, cx| {
+            state.dismiss_share_notice(notice.generation, cx);
+        });
+        cx.notify();
+    }
+
+    /// The dialog closes while it waits for the picker of Chrome: the share that it started
+    /// is stopped, and the extension is told (ADR 0738).
+    pub(crate) fn abandon_browser_wait(&mut self, cx: &mut Context<Self>) {
+        let Some(started) = self.browser_wait_shares(cx) else {
+            return;
+        };
+        for (slot, state) in started {
+            if matches!(state, junto_media::engine::ShareState::Starting) {
+                self.state
+                    .update(cx, |state, _| state.stop_share(Some(slot)));
+            }
+        }
     }
 
     /// Closes the dialog of a share when the device is not in the call, at the seat, that
@@ -1187,6 +1389,9 @@ impl Shell {
                         text::SHARE_TAB_APPLICATION,
                         "share-tab-application",
                     ),
+                    ShareTab::Browser => {
+                        (Icon::Layers, text::SHARE_TAB_BROWSER, "share-tab-browser")
+                    }
                 };
                 let (tab, seat) = (*tab, seat.clone());
                 Tab::new(selector, icon, label)
@@ -1204,6 +1409,109 @@ impl Shell {
             })
             .collect();
         TabRow::new("share-tabs", text::SHARE_TABS, tabs)
+    }
+
+    /// The state of the browser extension in the Browser tab of the dialog of a share: ready,
+    /// connecting, not connected, not installed with a link to install it, another version,
+    /// or the wait for the picker of Chrome (ADR 0738).
+    fn browser_state_block(
+        &self,
+        picker: &SharePicker,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = theme.colors;
+        let (shown, title, help, install): (Icon, &'static str, SharedString, bool) =
+            if picker.waiting.is_some() {
+                (
+                    Icon::Layers,
+                    text::BROWSER_CHOOSING_TITLE,
+                    text::BROWSER_CHOOSING_HELP.into(),
+                    false,
+                )
+            } else {
+                match picker.browser {
+                    LinkState::Ready => (
+                        Icon::Check,
+                        text::BROWSER_READY_TITLE,
+                        text::BROWSER_READY_HELP.into(),
+                        false,
+                    ),
+                    LinkState::Waiting => (Icon::Plug, text::BROWSER_CONNECTING, "".into(), false),
+                    LinkState::OtherVersion(theirs) => (
+                        Icon::Warning,
+                        text::BROWSER_OTHER_VERSION_TITLE,
+                        text::browser_other_version(
+                            theirs,
+                            junto_client_core::browser::messages::PROTOCOL_VERSION,
+                        )
+                        .into(),
+                        false,
+                    ),
+                    LinkState::NoHost if picker.extension_installed => (
+                        Icon::Plug,
+                        text::BROWSER_NOT_CONNECTED_TITLE,
+                        text::BROWSER_NOT_CONNECTED_HELP.into(),
+                        false,
+                    ),
+                    LinkState::NoHost => (
+                        Icon::Plug,
+                        text::BROWSER_NOT_INSTALLED_TITLE,
+                        text::BROWSER_NOT_INSTALLED_HELP.into(),
+                        true,
+                    ),
+                }
+            };
+        div()
+            .id("browser-state")
+            .role(Role::Status)
+            .aria_label(title)
+            .debug_selector(|| "browser-state".to_owned())
+            .flex()
+            .gap(u(10.0))
+            .child(
+                div()
+                    .mt(u(2.0))
+                    .child(icon(shown, 17.0, colors.terracotta_deep)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .typeface(theme.types.heading, theme)
+                            .ink(colors.ink)
+                            .child(title),
+                    )
+                    .when(!help.is_empty(), |block| {
+                        block.child(
+                            div()
+                                .mt(u(3.0))
+                                .typeface(theme.types.notice, theme)
+                                .ink(colors.ink_2)
+                                .child(help),
+                        )
+                    })
+                    .when(install, |block| {
+                        block.child(
+                            div().mt(u(10.0)).flex().child(
+                                Button::new("get-the-extension")
+                                    .label(text::GET_THE_EXTENSION)
+                                    .icon(Icon::Open)
+                                    .selector("get-the-extension")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        if let Some(page) = junto_client_core::link::Link::parse(
+                                            junto_client_core::browser::EXTENSION_PAGE,
+                                        ) {
+                                            crate::opening::open_link(&page, cx);
+                                        }
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn share_source_choice(
@@ -1285,14 +1593,82 @@ impl Shell {
                 .child(dialog_footer([cancel(cx)]))
                 .into_any_element();
         }
+        let (tab, tabs) = (picker.tab, picker.tabs());
+        if tab == ShareTab::Browser {
+            let ready = picker.chosen().is_some();
+            let error = picker.browser_error.clone();
+            let state = self.browser_state_block(picker, &theme, cx);
+            return dialog
+                .child(label(text::WHAT_TO_SHARE))
+                .child(self.share_tab_row(tab, &tabs, cx))
+                .child(
+                    div()
+                        .id("share-tab-panel")
+                        .role(Role::TabPanel)
+                        .aria_label(text::SHARE_TAB_BROWSER)
+                        .debug_selector(|| "share-tab-panel".to_owned())
+                        .flex()
+                        .flex_col()
+                        .gap(u(10.0))
+                        .h(u(220.0))
+                        .p(u(14.0))
+                        .overflow_hidden()
+                        .rounded(u(theme.metrics.radius))
+                        .border_1()
+                        .border_color(Hsla::from(colors.rule))
+                        .bg(Hsla::from(colors.travertine_hi))
+                        .children(error.map(|error| {
+                            Notice::error(error)
+                                .selector("browser-error")
+                                .into_any_element()
+                        }))
+                        .child(state),
+                )
+                .child(div().mt(u(14.0)).child(label(text::SHARE_SOUND)))
+                .child(
+                    div()
+                        .id("share-sound-help")
+                        .debug_selector(|| "share-sound-help".to_owned())
+                        .child(note(text::BROWSER_SOUND_HELP.into())),
+                )
+                .child(div().mt(u(14.0)).child(label(text::SHARE_QUALITY)))
+                .child(
+                    div()
+                        .id("share-quality")
+                        .debug_selector(|| "share-quality".to_owned())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(8.0))
+                        .child(quality.0)
+                        .child(quality.1),
+                )
+                .child(dialog_footer([
+                    cancel(cx),
+                    Button::new("start-share")
+                        .kind(ButtonKind::Primary)
+                        .icon(Icon::Screen)
+                        .label(text::SHARE)
+                        .disabled(!ready)
+                        .selector("start-share")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_chosen_share(window, cx);
+                        }))
+                        .into_any_element(),
+                ]))
+                .into_any_element();
+        }
         if picker.access == ScreenAccess::NotAllowed {
             return dialog
+                .child(label(text::WHAT_TO_SHARE))
+                .child(self.share_tab_row(tab, &tabs, cx))
                 .child(
                     div()
                         .id("screen-access")
                         .role(Role::Status)
                         .aria_label(text::SCREEN_ACCESS_TITLE)
                         .debug_selector(|| "screen-access".to_owned())
+                        .mt(u(10.0))
                         .flex()
                         .gap(u(10.0))
                         .child(div().mt(u(2.0)).child(icon(
@@ -1344,12 +1720,15 @@ impl Shell {
         let sources = match &picker.listed {
             Listed::Reading => {
                 return dialog
+                    .child(label(text::WHAT_TO_SHARE))
+                    .child(self.share_tab_row(tab, &tabs, cx))
                     .child(
                         div()
                             .id("share-reading")
                             .role(Role::Status)
                             .aria_label(text::SHARE_READING)
                             .debug_selector(|| "share-reading".to_owned())
+                            .mt(u(10.0))
                             .child(note(text::SHARE_READING.into())),
                     )
                     .child(dialog_footer([cancel(cx)]))
@@ -1357,7 +1736,11 @@ impl Shell {
             }
             Listed::Failed(error) => {
                 return dialog
-                    .child(Notice::error(text::capture_error(error)).selector("share-list-error"))
+                    .child(label(text::WHAT_TO_SHARE))
+                    .child(self.share_tab_row(tab, &tabs, cx))
+                    .child(div().mt(u(10.0)).child(
+                        Notice::error(text::capture_error(error)).selector("share-list-error"),
+                    ))
                     .child(dialog_footer([
                         cancel(cx),
                         Button::new("share-read-again")
@@ -1444,8 +1827,6 @@ impl Shell {
                         ),
                 )
         };
-        let tab = picker.tab;
-        let tabs = picker.tabs();
         let mut rows: Vec<AnyElement> = Vec::new();
         let empty = |sentence: &'static str| {
             div()
@@ -1542,6 +1923,7 @@ impl Shell {
                     );
                 }
             }
+            ShareTab::Browser => {}
             ShareTab::Application => {
                 if sources.application_pictures.is_empty() {
                     rows.push(empty(text::NO_APPLICATION_WINDOWS));
@@ -1671,6 +2053,7 @@ impl Shell {
             ShareTab::Screen => text::SHARE_TAB_SCREEN,
             ShareTab::Window => text::SHARE_TAB_WINDOW,
             ShareTab::Application => text::SHARE_TAB_APPLICATION,
+            ShareTab::Browser => text::SHARE_TAB_BROWSER,
         };
         dialog
             .child(label(text::WHAT_TO_SHARE))
@@ -2847,7 +3230,12 @@ mod tests {
         assert_eq!(picker.tab, ShareTab::Screen);
         assert_eq!(
             picker.tabs(),
-            [ShareTab::Screen, ShareTab::Window, ShareTab::Application]
+            [
+                ShareTab::Screen,
+                ShareTab::Window,
+                ShareTab::Application,
+                ShareTab::Browser
+            ]
         );
         picker.pick_picture(PictureSource::Window(11));
         assert_eq!(picker.tab, ShareTab::Window);
@@ -2868,10 +3256,51 @@ mod tests {
         if let Listed::Sources(sources) = &mut picker.listed {
             sources.application_capture = false;
         }
-        assert_eq!(picker.tabs(), [ShareTab::Screen, ShareTab::Window]);
+        assert_eq!(
+            picker.tabs(),
+            [ShareTab::Screen, ShareTab::Window, ShareTab::Browser]
+        );
         picker.pick_picture(PictureSource::Application(7));
         picker.pick_sound(SoundKind::None);
         assert_eq!(picker.chosen(), None);
+    }
+
+    /// The Browser tab shares a tab of Chrome when the extension is ready, with the sound
+    /// that the person chooses in Chrome; while the picker of Chrome is open the dialog
+    /// shares nothing more and keeps its tab (ADR 0738).
+    #[test]
+    fn the_browser_tab_shares_a_tab_when_the_extension_is_ready() {
+        let mut picker = picker();
+        picker.pick_picture(PictureSource::Display(1));
+        picker.pick_sound(SoundKind::System);
+        picker.pick_tab(ShareTab::Browser);
+        assert_eq!(picker.picture, Some(PictureSource::Tab));
+        for state in [
+            LinkState::NoHost,
+            LinkState::Waiting,
+            LinkState::OtherVersion(1),
+        ] {
+            picker.browser = state;
+            assert_eq!(picker.chosen(), None, "{state:?}");
+        }
+        picker.browser = LinkState::Ready;
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Tab, SoundChoice::Tab))
+        );
+        picker.waiting = Some(BrowserWait {
+            slots: BTreeSet::new(),
+            ended: None,
+        });
+        assert_eq!(picker.chosen(), None);
+        picker.pick_tab(ShareTab::Screen);
+        assert_eq!(picker.tab, ShareTab::Browser);
+        picker.waiting = None;
+        picker.browser_error = Some("refused".into());
+        picker.pick_tab(ShareTab::Screen);
+        assert_eq!((picker.tab, picker.picture), (ShareTab::Screen, None));
+        assert_eq!(picker.browser_error, None);
+        assert_eq!(picker.sound, SoundKind::System);
     }
 
     /// An application that is shared has the sound of that application when the person has

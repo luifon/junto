@@ -59,6 +59,7 @@ def listing(directory):
 class Check:
     def __init__(self, root):
         self.root = root
+        self.hosts = []
 
     @step("build the client and the release tools")
     def build(self):
@@ -94,7 +95,8 @@ class Check:
             names = sorted(archive.namelist())
         expect(not any(name.endswith(".pdb") for name in names), f"the ZIP holds symbols: {names}")
         expect((self.packages / "Junto-1.0.0-windows-x86_64.pdb").is_file(), "no file of the symbols")
-        expect({"Junto/junto.exe", "Junto/junto-recover.exe", "Junto/uninstall.exe", "Junto/junto-package.json",
+        expect({"Junto/junto.exe", "Junto/junto-recover.exe", "Junto/junto-browser-host.exe", "Junto/uninstall.exe",
+                "Junto/junto-package.json",
                 "Junto/licences/Junto-LICENSE.txt", f"Junto/licences/{licences.NAME}"} <= set(names),
                f"ZIP entries: {names}")
         with zipfile.ZipFile(self.zip) as archive:
@@ -117,11 +119,12 @@ class Check:
                 expect(picture == icons.png(icons.rendering(TARGET / "junto-icon.exe", size)),
                        f"the icon of {size} pixels of {program} is not the rendering of the source")
 
-    @step("the client is a program of the Windows subsystem and the recovery program a console program")
+    @step("the client is a program of the Windows subsystem, the recovery program and the host console programs")
     def subsystems(self):
         # Windows opens a console beside a program of the console subsystem that Explorer starts.
         for program, expected in [("junto.exe", windows.WINDOWS_SUBSYSTEM),
                                   ("junto-recover.exe", windows.CONSOLE_SUBSYSTEM),
+                                  ("junto-browser-host.exe", windows.CONSOLE_SUBSYSTEM),
                                   ("uninstall.exe", windows.WINDOWS_SUBSYSTEM)]:
             with zipfile.ZipFile(self.zip) as archive:
                 found = windows.subsystem(archive.read(f"Junto/{program}"))
@@ -260,6 +263,20 @@ class Check:
                 expect(result.returncode != 0, "a damaged setup program accepted removal", result)
                 expect(sentinel.read_text() == "keep", "the containing folder was removed")
 
+    def connected_host(self, folder, environment):
+        """The installed host of the browser extension with the pipes of a Chrome that stays open,
+        named to Chrome by the manifest and the registry value of the client (ADR 0738)."""
+        manifest = pathlib.Path(environment["LOCALAPPDATA"]) / "Junto/junto.browser.json"
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_text(json.dumps({"name": "junto.browser", "path": str(folder / "junto-browser-host.exe")}))
+        with window_frame.winreg.CreateKey(window_frame.winreg.HKEY_CURRENT_USER,
+                                           window_frame.BROWSER_HOST_KEY) as key:
+            window_frame.winreg.SetValueEx(key, "", 0, window_frame.winreg.REG_SZ, str(manifest))
+        host = subprocess.Popen([str(folder / "junto-browser-host.exe")], env=environment, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.hosts.append(host)
+        return manifest
+
     @step("the setup program installs for the account, and its uninstall program removes it (ADR 0728)")
     def setup_program(self):
         expect(windows.subsystem(self.setup.read_bytes()) == windows.WINDOWS_SUBSYSTEM,
@@ -274,7 +291,8 @@ class Check:
         folder = local / "Programs/Junto"
         shortcut = roaming / "Microsoft/Windows/Start Menu/Programs/Junto.lnk"
         expected = self.packages / "package-directory/Junto"
-        with window_frame.kept_uninstall_entry(), window_frame.kept_scheme():
+        environment.pop("JUNTO_DATA_DIR", None)
+        with window_frame.kept_uninstall_entry(), window_frame.kept_scheme(), window_frame.kept_browser_host():
             for remove_data in (False, True):
                 began = time.monotonic()
                 result = ran([self.setup, "--quiet", "--no-start"], env=environment, timeout=300)
@@ -297,13 +315,17 @@ class Check:
                 result = ran([folder / "junto.exe", "--version"], env=environment)
                 expect(result.returncode == 0 and result.stdout.strip() == self.stated,
                        "the installed program did not start", result)
-                # A second run of the setup program replaces the folder.
+                # A second run of the setup program replaces the folder, also while Chrome keeps the
+                # host of the replaced one open.
+                self.connected_host(folder, environment)
                 result = ran([self.setup, "--quiet", "--no-start"], env=environment, timeout=300)
                 expect(result.returncode == 0, "a second run of the setup program failed", result)
                 check_lifecycle.compare(folder.parent, folder, expected)
                 data = local / "Junto"
                 data.mkdir(exist_ok=True)
                 (data / "kept.txt").write_text("data")
+                manifest = self.connected_host(folder, environment)
+                expect(all(host.poll() is None for host in self.hosts), "a host of the browser extension ended early")
                 arguments = [folder / "uninstall.exe", "--uninstall", "--quiet"] + (["--remove-data"] if remove_data else [])
                 result = ran(arguments, env=environment, timeout=60)
                 expect(result.returncode == 0, "the uninstall program failed", result)
@@ -314,6 +336,13 @@ class Check:
                     and not any(temporary.iterdir()), 60)
                 expect(removed, f"the removal did not end: folder {folder.exists()}, entry "
                                 f"{window_frame.uninstall_entry()}, left {listing(temporary)}")
+                for host in self.hosts:
+                    expect(host.wait(timeout=30) == 0, f"a host of the browser extension ended with {host.returncode}")
+                    host.communicate()
+                self.hosts.clear()
+                expect(not manifest.exists(), "the manifest of the browser host is still there")
+                expect(window_frame.registry_tree(window_frame.BROWSER_HOST_KEY) is None,
+                       "the registry value of the browser host is still there")
                 expect(not shortcut.exists(), "the Start menu entry is still there")
                 expect(window_frame.registry_tree(window_frame.SCHEME_KEY) is None, "the URL scheme was not removed")
                 expect(not (local / "Programs/.Junto.junto-update").exists(), "the update directory is still there")
@@ -348,6 +377,10 @@ def main():
         if running is not None and running.poll() is None:
             running.kill()
             running.wait()
+        for host in check.hosts:
+            if host.poll() is None:
+                host.kill()
+            host.communicate()
         check_lifecycle.remove_tree(temporary)
 
 

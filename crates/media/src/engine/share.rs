@@ -830,7 +830,11 @@ impl Actor {
             .map(|(slot, share)| {
                 let state = match (&share.stream, &share.picture) {
                     (Some(stream), Publication::Published(_)) => {
-                        let sound = share.request.sound.reported();
+                        let sound = if stream.has_sound {
+                            share.request.sound.reported()
+                        } else {
+                            ShareAudio::None
+                        };
                         ShareState::Running(ShareInfo {
                             id: share.id,
                             kind: share.request.picture.kind(),
@@ -1775,7 +1779,7 @@ impl Actor {
             // The condition of the picture holds only for a new publication of the sound: a
             // sound track that the call library returns before the picture track after a new
             // connection stays published.
-            let wanted = share.stream.is_some()
+            let wanted = share.stream.as_ref().is_some_and(|stream| stream.has_sound)
                 && share.cleared_by.is_none()
                 && share.request.sound.reported() != ShareAudio::None
                 && may_send;

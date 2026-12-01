@@ -52,11 +52,12 @@ impl StoredText for ShareShows {
             Self::Screen => "screen",
             Self::Window | Self::Unknown => "window",
             Self::Application => "application",
+            Self::Tab => "tab",
         }
     }
 
     fn from_stored(text: &str) -> Option<Self> {
-        [Self::Screen, Self::Window, Self::Application]
+        [Self::Screen, Self::Window, Self::Application, Self::Tab]
             .into_iter()
             .find(|kind| kind.stored() == text)
     }

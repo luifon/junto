@@ -1755,6 +1755,7 @@ impl Shell {
         let state = self.state.clone();
         // A share that is being chosen belongs to one call, in both windows.
         self.drop_stale_share_picker(window, cx);
+        self.follow_share_picker(window, cx);
         // The call window shows the place of the call, with its chat (ADR 0772).
         let view = if self.detached {
             state.read(cx).call_view()
@@ -2012,6 +2013,7 @@ impl Shell {
     }
 
     pub(crate) fn close_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.abandon_browser_wait(cx);
         self.menu_arranging = false;
         if matches!(self.layer, Layer::GroupMemberships) {
             self.memberships.reset();

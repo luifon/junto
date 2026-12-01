@@ -355,3 +355,23 @@ def kept_scheme():
     finally:
         remove_registry_tree(SCHEME_KEY)
         restore_registry_tree(SCHEME_KEY, saved)
+
+
+BROWSER_HOST_KEY = r"Software\Google\Chrome\NativeMessagingHosts\junto.browser"
+
+
+@contextmanager
+def kept_browser_host():
+    """Restores the registry value that names the host of the browser extension to Chrome
+    (ADR 0738) as it was, and removes the parent keys that the account did not have (ADR 0915)."""
+    saved = registry_tree(BROWSER_HOST_KEY)
+    parents = [BROWSER_HOST_KEY.rsplit("\\", count)[0] for count in (1, 2, 3)]
+    absent = [parent for parent in parents if registry_tree(parent) is None]
+    try:
+        yield saved
+    finally:
+        remove_registry_tree(BROWSER_HOST_KEY)
+        restore_registry_tree(BROWSER_HOST_KEY, saved)
+        for parent in absent:
+            with contextlib.suppress(OSError):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, parent)

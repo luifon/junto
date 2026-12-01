@@ -138,6 +138,8 @@ junto-media = { path = ".", features = ["test-support"] }
 livekit-protocol = "=0.8.0"
 log = { version = "0.4", features = ["std"] }
 prost = "0.14"
+# The messages of the stand-in of the browser extension in the tests of the share of a tab.
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "test-util"] }

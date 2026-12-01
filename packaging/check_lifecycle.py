@@ -423,7 +423,7 @@ def check(parent, system, files, *, signing=None):
         environment["JUNTO_TEST_BUILD_VERSION"] = version
         command(["cargo", "build", "--locked", "-p", "junto-client", "--bin", "junto", "-p",
                  "junto-client-core", "--bin", "junto-release", "--bin", "junto-recover",
-                 "--bin", "junto-installer", "-p", "junto-icon", "--bin", "junto-icon"],
+                 "--bin", "junto-browser-host", "--bin", "junto-installer", "-p", "junto-icon", "--bin", "junto-icon"],
                 cwd=ROOT, env=environment, timeout=7200)
         output = root / f"build-{index}"
         if system == "macos":

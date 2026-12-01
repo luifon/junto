@@ -27,7 +27,7 @@ fn source_type(kind: ShareKind) -> Option<u32> {
     match kind {
         ShareKind::Screen => Some(1),
         ShareKind::Window => Some(2),
-        ShareKind::Application => None,
+        ShareKind::Application | ShareKind::Tab => None,
     }
 }
 

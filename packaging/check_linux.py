@@ -5,10 +5,12 @@ update and a rollback of the directory package with the recovery program.
 
 Run it in the build image: tools/linux-container.sh python3 packaging/check_linux.py
 It builds the client and the release tools in the target directory of the container."""
+import contextlib
 import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -60,6 +62,34 @@ def started(program, backend, data, environment=None):
            f"{program} did not draw its first frame on {backend}", result)
 
 
+def names_host(program, home):
+    """Starts a program of a package with the normal profile of an empty home that has a data
+    folder of Chrome, until it has named its host to Chrome, and checks that the manifest names
+    the host beside the program (ADR 0738)."""
+    chrome = home / ".config/google-chrome"
+    chrome.mkdir(parents=True)
+    environment = {name: value for name, value in os.environ.items()
+                   if not name.startswith("XDG_") or name == "XDG_RUNTIME_DIR"}
+    environment.pop("JUNTO_DATA_DIR", None)
+    environment["HOME"] = str(home)
+    manifest = chrome / "NativeMessagingHosts/junto.browser.json"
+    log = home / "start.log"
+    with log.open("wb") as output:
+        client = subprocess.Popen([str(DISPLAY), "x11", str(program), "--no-activate"], env=environment,
+                                  stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            written = check_lifecycle.wait_until(lambda: manifest.is_file() or client.poll() is not None, 300)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(client.pid, signal.SIGTERM)
+            client.wait(timeout=60)
+    expect(written and manifest.is_file(), f"{program} did not name its host to Chrome:\n{log.read_text()}")
+    named = json.loads(manifest.read_text())["path"]
+    expected = program.resolve().with_name(linux.HOST_PROGRAM)
+    expect(named == str(expected), f"the manifest names {named}, not {expected}")
+    expect(os.access(named, os.X_OK), f"{named} cannot be started")
+
+
 class Check:
     def __init__(self, root):
         self.root = root
@@ -97,7 +127,8 @@ class Check:
             installed = self.root / "installed"
             # The filter of extraction exists from Python 3.11.4; the build image has 3.11.2.
             archive.extractall(installed, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
-        expected = {"junto", "junto/junto", "junto/junto-recover", "junto/junto-package.json", "junto/install-menu-entry",
+        expected = {"junto", "junto/junto", "junto/junto-recover", "junto/junto-browser-host",
+                    "junto/junto-package.json", "junto/install-menu-entry",
                     "junto/lib", f"junto/share/applications/{linux.APPLICATION_ID}.desktop"}
         expect(expected <= names, f"missing entries: {sorted(expected - names)}")
         libraries = {name.split("/")[-1] for name in names if name.startswith("junto/lib/")}
@@ -199,6 +230,10 @@ class Check:
         expect(os.readlink(extracted / "usr/bin/junto") == "../lib/junto/junto", "the link of the program")
         expect((program / "junto").read_bytes() == (self.installed / "junto").read_bytes(),
                "the program of the Debian package differs from the one of the tarball")
+        host = program / linux.HOST_PROGRAM
+        expect(host.is_file() and host.read_bytes() == (self.installed / linux.HOST_PROGRAM).read_bytes(),
+               "the Debian package has not the host of the browser extension of the tarball")
+        expect(host.stat().st_mode & 0o777 == 0o755, "the host of the Debian package cannot be started by each user")
         libraries = {path.name for path in (program / "lib").iterdir()}
         expect(libraries == linux.BUNDLED, f"bundled libraries: {sorted(libraries)}")
         entry = (extracted / f"usr/share/applications/{linux.APPLICATION_ID}.desktop").read_text()
@@ -209,6 +244,9 @@ class Check:
                "the Debian package holds the update tools of the directory package")
         for backend in ["x11", "wayland"]:
             started(extracted / "usr/bin/junto", backend, self.root / f"data-deb-{backend}")
+        home = self.root / "home-deb"
+        home.mkdir()
+        names_host(extracted / "usr/bin/junto", home)
 
     @step("the AppImage holds the same program and libraries, the menu entry and the icon")
     def appimage_contents(self):
@@ -221,7 +259,7 @@ class Check:
         squashfs = extracted / "squashfs-root"
         expect(os.readlink(squashfs / "AppRun") == "junto", "AppRun does not start the program")
         for name in [f"{linux.APPLICATION_ID}.desktop", f"{linux.APPLICATION_ID}.svg", ".DirIcon", "junto-recover",
-                     "licences/Junto-LICENSE.txt"]:
+                     "junto-browser-host", "licences/Junto-LICENSE.txt"]:
             expect((squashfs / name).is_file(), f"the AppImage has no {name}")
         self.licence_file(squashfs, appimage=True)
         carried = squashfs / "licences/appimage-runtime"

@@ -1028,7 +1028,7 @@ impl Content {
         own: &Own,
     ) -> Result<(Retained<SCContentFilter>, (u32, u32)), CaptureError> {
         match picture {
-            PictureSource::Portal(_) => Err(CaptureError::Unsupported),
+            PictureSource::Portal(_) | PictureSource::Tab => Err(CaptureError::Unsupported),
             PictureSource::Display(id) => self.filter(Selection::Screen(Screen::Id(id)), own),
             PictureSource::Window(id) => self.filter(Selection::Window(id), own),
             PictureSource::Application(process_id) => {
@@ -1204,7 +1204,7 @@ impl Content {
         });
         let (filter, source) = self.picture_filter(request.picture, own)?;
         let sound_filter = match &request.sound {
-            SoundChoice::None => None,
+            SoundChoice::None | SoundChoice::Tab => None,
             SoundChoice::System => Some(self.filter(Selection::Screen(Screen::First), own)?.0),
             SoundChoice::Application(wanted) => Some(
                 self.filter(

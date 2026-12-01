@@ -132,7 +132,9 @@ impl ScreenCapture for SystemCapture {
             }
             tokio::task::spawn_blocking(move || {
                 let still = match source {
-                    PictureSource::Portal(_) => return Err(CaptureError::Unsupported),
+                    PictureSource::Portal(_) | PictureSource::Tab => {
+                        return Err(CaptureError::Unsupported);
+                    }
                     PictureSource::Application(process_id) => {
                         return application::preview(process_id, bound);
                     }
@@ -189,7 +191,7 @@ fn resolve(
 ) -> Result<(Picture, Option<Loopback>, bool), CaptureError> {
     let is_client = |(id, name): (&ApplicationId, &str)| own.is(id.process_id, &id.bundle_id, name);
     let (picture, shows_the_client) = match request.picture {
-        PictureSource::Portal(_) => return Err(CaptureError::Unsupported),
+        PictureSource::Portal(_) | PictureSource::Tab => return Err(CaptureError::Unsupported),
         PictureSource::Display(id) => (
             Picture::One(Target::Monitor(
                 sources::displays()
@@ -219,7 +221,7 @@ fn resolve(
         }
     };
     let loopback = match &request.sound {
-        SoundChoice::None => None,
+        SoundChoice::None | SoundChoice::Tab => None,
         SoundChoice::System => Some(Loopback::Exclude(own.process_id as u32)),
         SoundChoice::Application(wanted) => {
             // The process must still run the same program: a number of an ended process

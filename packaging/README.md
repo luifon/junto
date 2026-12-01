@@ -79,7 +79,7 @@ target/release/junto-release publish linux appimage x86_64 target/linux-release/
 On a Windows machine with the Rust toolchain of `rust-toolchain.toml` and the MSVC build tools, with `JUNTO_UPDATE_SOURCE` set:
 
 ```sh
-CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-recover --bin junto-installer --bin junto-release
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-recover --bin junto-browser-host --bin junto-installer --bin junto-release
 python packaging/windows.py target/release/junto.exe target/release/junto-recover.exe <version> <new output directory> \
     --installer target/release/junto-installer.exe --release-tool target/release/junto-release.exe
 ```

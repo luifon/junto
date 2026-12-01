@@ -7,6 +7,8 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use junto_client_core::releases;
 use junto_client_core::releases::setup::{self, Places, SetupSystem, UninstallEntry};
@@ -20,6 +22,17 @@ struct Recorded {
     unregistered: RefCell<u32>,
     startup: RefCell<Option<PathBuf>>,
     scheme: RefCell<Option<PathBuf>>,
+    browser_host: RefCell<Option<PathBuf>>,
+    hosts: RefCell<Vec<Child>>,
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        for mut host in self.hosts.take() {
+            let _ = host.kill();
+            let _ = host.wait();
+        }
+    }
 }
 
 impl SetupSystem for Recorded {
@@ -69,6 +82,71 @@ impl SetupSystem for Recorded {
         }
         Ok(())
     }
+    fn unregister_browser_host(&self, manifest: &Path) -> std::io::Result<()> {
+        if self.browser_host.borrow().as_deref() == Some(manifest) {
+            self.browser_host.borrow_mut().take();
+        }
+        Ok(())
+    }
+    fn wait_for_browser_hosts(&self, folders: &[PathBuf], limit: Duration) -> bool {
+        assert_eq!(folders.len(), 2);
+        // Chrome starts no further host while this waits.
+        assert!(self.browser_host.borrow().is_none());
+        let until = Instant::now() + limit;
+        for host in self.hosts.borrow_mut().iter_mut() {
+            while host.try_wait().unwrap().is_none() {
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        true
+    }
+}
+
+/// Starts the program `host` with the pipes of a Chrome that stays open.
+fn connected_host(system: &Recorded, host: &Path, data: &Path) {
+    let child = Command::new(host)
+        .env("JUNTO_DATA_DIR", data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    system.hosts.borrow_mut().push(child);
+}
+
+/// An installation whose folder holds the real host, named to Chrome.
+fn installed_with_host(root: &Path, system: &Recorded) -> (Places, PathBuf, PathBuf) {
+    let places = places(root);
+    let archive = setup::payload(&setup_program(root, "0.1.0")).unwrap();
+    setup::install(&archive, &places, false, system).unwrap();
+    let host = places
+        .folder()
+        .join(junto_client_core::browser::HOST_PROGRAM);
+    fs::copy(env!("CARGO_BIN_EXE_junto-browser-host"), &host).unwrap();
+    let manifest = name_browser_host(&places, system);
+    (places, host, manifest)
+}
+
+/// The manifest of the host of the browser extension that a start of the client of
+/// `places` writes on Windows, with its registry value.
+fn name_browser_host(places: &Places, system: &Recorded) -> PathBuf {
+    let manifest = places
+        .data
+        .join(junto_client_core::browser::install::MANIFEST_FILE);
+    fs::create_dir_all(&places.data).unwrap();
+    fs::write(
+        &manifest,
+        junto_client_core::browser::install::manifest(
+            &places
+                .folder()
+                .join(junto_client_core::browser::HOST_PROGRAM),
+        ),
+    )
+    .unwrap();
+    *system.browser_host.borrow_mut() = Some(manifest.clone());
+    manifest
 }
 
 /// A package directory of the Windows folder of `version`, with an uninstall program.
@@ -229,7 +307,10 @@ fn the_removal_takes_away_every_part_and_keeps_the_data_unless_asked() {
     fs::create_dir_all(&places.data).unwrap();
     fs::write(places.data.join("book.json"), "{}").unwrap();
     *system.startup.borrow_mut() = Some(places.program());
+    let manifest = name_browser_host(&places, &system);
     setup::uninstall(&places, false, &system).unwrap();
+    assert!(!manifest.exists());
+    assert!(system.browser_host.borrow().is_none());
     assert!(!places.folder().exists());
     assert!(!places.updates().exists());
     assert!(!places.shortcut().exists());
@@ -246,6 +327,49 @@ fn the_removal_takes_away_every_part_and_keeps_the_data_unless_asked() {
 }
 
 #[test]
+fn the_removal_ends_the_browser_host_that_chrome_keeps_running() {
+    let root = tempfile::tempdir().unwrap();
+    let system = Recorded::default();
+    let (places, host, manifest) = installed_with_host(root.path(), &system);
+    connected_host(&system, &host, &places.data);
+    assert!(setup::stop_browser_hosts(&places, &system, Duration::from_secs(30)).unwrap());
+    assert!(system.hosts.borrow_mut()[0].wait().unwrap().success());
+    assert!(!manifest.exists());
+    assert!(host.is_file());
+    // Chrome read the manifest before it was removed: a host that starts now ends as well.
+    connected_host(&system, &host, &places.data);
+    assert!(setup::stop_browser_hosts(&places, &system, Duration::from_secs(30)).unwrap());
+    assert!(setup::stop_browser_hosts(&places, &system, Duration::ZERO).unwrap());
+
+    setup::uninstall(&places, false, &system).unwrap();
+    assert!(!places.folder().exists());
+}
+
+#[test]
+fn a_browser_host_that_does_not_end_leaves_the_installation_and_a_cancel_lets_hosts_start() {
+    let root = tempfile::tempdir().unwrap();
+    let system = Recorded::default();
+    let (places, host, _manifest) = installed_with_host(root.path(), &system);
+    connected_host(&system, &host, &places.data);
+    let mark = places.folder().join(junto_client_core::browser::STOP_MARK);
+    assert!(!setup::stop_browser_hosts(&places, &system, Duration::ZERO).unwrap());
+    assert!(mark.is_file());
+    for name in ["junto.exe", "uninstall.exe", "junto-package.json"] {
+        assert!(places.folder().join(name).is_file(), "{name}");
+    }
+    assert!(places.shortcut().exists());
+    assert!(system.entry.borrow().is_some());
+    setup::keep_browser_hosts(&places).unwrap();
+    assert!(!mark.exists());
+    setup::keep_browser_hosts(&places).unwrap();
+
+    // A folder that is not an installation gets no mark.
+    fs::remove_file(places.folder().join("uninstall.exe")).unwrap();
+    assert!(setup::stop_browser_hosts(&places, &system, Duration::ZERO).is_err());
+    assert!(!mark.exists());
+}
+
+#[test]
 fn a_copy_extracted_elsewhere_keeps_the_entries_of_the_installation_of_the_setup_program() {
     let root = tempfile::tempdir().unwrap();
     let installed = places(root.path());
@@ -254,6 +378,7 @@ fn a_copy_extracted_elsewhere_keeps_the_entries_of_the_installation_of_the_setup
     setup::install(&archive, &installed, false, &system).unwrap();
     *system.startup.borrow_mut() = Some(installed.program());
     *system.scheme.borrow_mut() = Some(installed.program());
+    let manifest = name_browser_host(&installed, &system);
     // A person extracted the ZIP file into another folder and runs its uninstall program.
     let other = Places::of_folder(
         &root.path().join("Apps/Junto"),
@@ -269,6 +394,8 @@ fn a_copy_extracted_elsewhere_keeps_the_entries_of_the_installation_of_the_setup
     assert!(installed.folder().join("junto.exe").exists());
     assert_eq!(*system.startup.borrow(), Some(installed.program()));
     assert_eq!(*system.scheme.borrow(), Some(installed.program()));
+    assert!(manifest.is_file());
+    assert_eq!(*system.browser_host.borrow(), Some(manifest));
 }
 
 #[test]
