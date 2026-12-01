@@ -482,6 +482,12 @@ pub trait ScreenCapture: Send + Sync + 'static {
     /// The screens, windows and applications that can be shared now.
     fn sources(&self) -> Pending<Result<ShareSources, CaptureError>>;
 
+    /// Whether the system can capture all system sound now. It asks the person for nothing.
+    fn system_sound(&self) -> Pending<bool> {
+        let sources = self.sources();
+        Box::pin(async move { sources.await.is_ok_and(|sources| sources.system_sound) })
+    }
+
     /// One still picture of a listed screen or window for the dialog in which the person
     /// chooses what to share, at most `bound` pixels with the proportions of the source.
     /// A system without such a picture answers [`CaptureError::Unsupported`]: on Linux the

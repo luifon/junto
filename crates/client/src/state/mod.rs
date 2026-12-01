@@ -85,7 +85,9 @@ use junto_client_core::protocol::ids::{
 use junto_client_core::settings::{InterfaceSettings, Panel, ThemeChoice};
 use junto_client_core::transfers::{Download, RecordingDownload, Upload};
 use junto_client_core::updates::Version;
-use junto_client_core::voice::{InputMode, ShareResolution, VoiceSettings};
+use junto_client_core::voice::{
+    ChosenShareSound, InputMode, ShareResolution, ShareStartSound, VoiceSettings,
+};
 use junto_client_core::{Client, ServerHandle};
 use junto_client_core::{EntryKey, Owner};
 use junto_media::audio::{DeviceId, Processing, level};
@@ -531,6 +533,8 @@ pub struct AppState {
     chrome_data: Option<std::path::PathBuf>,
     /// Why the sound settings are not in their file.
     voice_failed: Option<String>,
+    /// Whether the system can capture all system sound. Absent before the first read.
+    system_sound: Option<bool>,
     /// The release notes of the versions (ADR 0727), and those that the window shows once
     /// after an update.
     release_notes: crate::release_notes::ReleaseNotes,
@@ -1140,6 +1144,7 @@ impl AppState {
                 |name| std::env::var_os(name),
             ),
             voice_failed,
+            system_sound: None,
             release_notes: Default::default(),
             release_notes_due: Vec::new(),
             camera_devices: Vec::new(),
@@ -1632,6 +1637,47 @@ impl AppState {
 
     pub fn set_share_frame_rate(&mut self, frame_rate: u32, cx: &mut Context<Self>) {
         self.change_voice(cx, move |voice| voice.share_frame_rate = frame_rate);
+    }
+
+    /// The sound that a new share of this device starts with (ADR 0502).
+    pub fn set_share_start_sound(&mut self, sound: ShareStartSound, cx: &mut Context<Self>) {
+        self.change_share_sound(cx, move |voice| voice.share_start_sound = sound);
+    }
+
+    /// Keeps the sound that the person chose for a share of this device.
+    pub(crate) fn keep_share_sound(&mut self, sound: ChosenShareSound, cx: &mut Context<Self>) {
+        self.change_share_sound(cx, move |voice| {
+            voice.last_share_sound = Some(sound.clone());
+        });
+    }
+
+    /// Changes a setting that the media engine does not use: its sound goes on as it is.
+    fn change_share_sound(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut VoiceSettings) + Send + 'static,
+    ) {
+        change(&mut self.known.media.voice);
+        self.write_voice(cx, change);
+    }
+
+    /// Whether the system can capture all system sound, as the last read answered.
+    pub fn system_sound(&self) -> Option<bool> {
+        self.system_sound
+    }
+
+    pub(crate) fn read_system_sound(&mut self, cx: &mut Context<Self>) {
+        let reading = self.calls.system_sound();
+        cx.spawn(async move |this, cx| {
+            let available = reading.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.system_sound != Some(available) {
+                    this.system_sound = Some(available);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether the main window shows the devices of the person while a call runs; the camera

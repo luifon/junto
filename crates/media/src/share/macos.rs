@@ -1319,6 +1319,12 @@ impl ScreenCapture for SystemCapture {
         })
     }
 
+    /// ScreenCaptureKit captures all system sound on every supported version. The answer
+    /// needs no permission.
+    fn system_sound(&self) -> Pending<bool> {
+        Box::pin(async { true })
+    }
+
     fn preview(
         &self,
         source: PictureSource,

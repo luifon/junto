@@ -1113,6 +1113,16 @@ impl Calls {
         })
     }
 
+    /// Whether the system can capture all system sound now. It runs in a task of the runtime
+    /// of the client, as the reading of the sources does.
+    pub fn system_sound(&self) -> Pending<bool> {
+        let capture = self.inner.options.capture.clone();
+        let reading = crate::executor::on_runtime(&self.inner.runtime, async move {
+            capture.system_sound().await
+        });
+        Box::pin(async move { reading.await.unwrap_or(false) })
+    }
+
     /// A still picture of a listed screen or window for the dialog of a share, at most
     /// `bound` pixels. The capture makes it in a task of the runtime of the client, as it
     /// reads the sources.
@@ -4572,6 +4582,7 @@ mod tests {
         without_runtime(move || {
             use futures_executor::block_on;
             assert_eq!(block_on(calls.share_sources()), Ok(ShareSources::default()));
+            assert!(!block_on(calls.system_sound()));
             let joined = block_on(calls.join(target));
             assert!(matches!(joined, Err(JoinError::Refused(_))), "{joined:?}");
             let joined = block_on(calls.join_invited(target, CallInvitationId::generate()));
@@ -4636,6 +4647,7 @@ mod tests {
                     "{result:?}"
                 );
             }
+            assert!(!block_on(calls.system_sound()));
         });
     }
 

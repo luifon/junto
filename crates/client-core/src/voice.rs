@@ -26,6 +26,9 @@ pub const VOLUME_MAX_PERCENT: u16 = 200;
 pub const VOLUMES_STORED: usize = 2048;
 /// The longest identifier of a device that is stored.
 const DEVICE_ID_BYTES: usize = 512;
+/// The longest identity of a program that is stored: a program path of Windows can be long.
+const APPLICATION_IDENTITY_BYTES: usize = 4096;
+const APPLICATION_NAME_BYTES: usize = 512;
 
 const VOICE: Versioned = Versioned {
     name: VOICE_FILE,
@@ -284,6 +287,35 @@ pub enum ShareResolution {
     Source,
 }
 
+/// The sound that a new share starts with (ADR 0502).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareStartSound {
+    /// The sound that the person chose for their last share.
+    #[default]
+    LastChoice,
+    NoSound,
+    SystemSound,
+}
+
+/// An application whose sound a person shared. The process is another one at the next start
+/// of the application; the identity of the program and the name are the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SharedApplication {
+    pub process_id: i32,
+    pub identity: String,
+    pub name: String,
+}
+
+/// The sound that a person chose for a share.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChosenShareSound {
+    None,
+    System,
+    Application(SharedApplication),
+}
+
 /// When the microphone is sent (ADR 0507).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -375,6 +407,10 @@ pub struct VoiceSettings {
     pub sound_off_mutes: bool,
     /// A notice tells the person who talks while the microphone is muted.
     pub muted_speech_notice: bool,
+    /// The sound that a new share starts with.
+    pub share_start_sound: ShareStartSound,
+    /// The sound that the person chose for their last share on this device.
+    pub last_share_sound: Option<ChosenShareSound>,
 }
 
 /// The levels that the sensitivity of voice activation can have, in dBFS: the range of the
@@ -405,6 +441,8 @@ impl Default for VoiceSettings {
             voice_threshold: None,
             sound_off_mutes: true,
             muted_speech_notice: true,
+            share_start_sound: ShareStartSound::default(),
+            last_share_sound: None,
         }
     }
 }
@@ -491,6 +529,13 @@ impl VoiceSettings {
         self.voice_threshold = self
             .voice_threshold
             .map(|threshold| threshold.clamp(THRESHOLD_RANGE.0, THRESHOLD_RANGE.1));
+        self.last_share_sound = self.last_share_sound.filter(|sound| match sound {
+            ChosenShareSound::Application(application) => {
+                application.identity.len() <= APPLICATION_IDENTITY_BYTES
+                    && application.name.len() <= APPLICATION_NAME_BYTES
+            }
+            ChosenShareSound::None | ChosenShareSound::System => true,
+        });
         self
     }
 }
@@ -528,10 +573,27 @@ struct VoiceFile {
     /// Absent from the files of 0.2 and earlier, which ignore it.
     #[serde(default = "turned_on")]
     muted_speech_notice: bool,
+    /// Absent from the files of 0.3 and earlier, which ignore it.
+    #[serde(default, deserialize_with = "known_or_default")]
+    share_start_sound: ShareStartSound,
+    /// Absent from the files of 0.3 and earlier, which ignore it.
+    #[serde(default, deserialize_with = "known_or_default")]
+    last_share_sound: Option<ChosenShareSound>,
 }
 
 fn turned_on() -> bool {
     true
+}
+
+/// A value that this client does not know reads as the default, so that it does not make the
+/// other settings of the file unreadable.
+fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +631,8 @@ impl VoiceStore {
             voice_threshold: file.voice_threshold,
             sound_off_mutes: file.sound_off_mutes,
             muted_speech_notice: file.muted_speech_notice,
+            share_start_sound: file.share_start_sound,
+            last_share_sound: file.last_share_sound,
         }
         .bounded())
     }
@@ -613,6 +677,8 @@ impl VoiceStore {
                 voice_threshold: settings.voice_threshold,
                 sound_off_mutes: settings.sound_off_mutes,
                 muted_speech_notice: settings.muted_speech_notice,
+                share_start_sound: settings.share_start_sound,
+                last_share_sound: settings.last_share_sound.clone(),
             },
         )?;
         Ok(settings)
@@ -663,7 +729,15 @@ mod tests {
             .filter(|key| !known_to_0_1_0.contains(&key.as_str()))
             .collect();
         new.sort();
-        assert_eq!(new, ["muted_speech_notice", "sound_off_mutes"]);
+        assert_eq!(
+            new,
+            [
+                "last_share_sound",
+                "muted_speech_notice",
+                "share_start_sound",
+                "sound_off_mutes"
+            ]
+        );
         // A file of 0.1.0 has no such field: the setting is on.
         let mut older = value.clone();
         older.as_object_mut().unwrap().remove("sound_off_mutes");
@@ -686,6 +760,70 @@ mod tests {
         value.as_object_mut().unwrap().remove("muted_speech_notice");
         fs::write(&file, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(store.load().unwrap().muted_speech_notice);
+    }
+
+    #[test]
+    fn the_sound_of_the_last_share_is_kept_and_an_unknown_one_leaves_the_rest_of_the_file() {
+        let (_directory, data, store) = store();
+        let first = store.load().unwrap();
+        assert_eq!(
+            (first.share_start_sound, first.last_share_sound),
+            (ShareStartSound::LastChoice, None)
+        );
+        let player = ChosenShareSound::Application(SharedApplication {
+            process_id: 7,
+            identity: "native:player\0Player".to_owned(),
+            name: "Player".to_owned(),
+        });
+        for sound in [
+            ChosenShareSound::None,
+            ChosenShareSound::System,
+            player.clone(),
+        ] {
+            store
+                .update(|voice| {
+                    voice.share_start_sound = ShareStartSound::SystemSound;
+                    voice.last_share_sound = Some(sound.clone());
+                })
+                .unwrap();
+            let read = store.load().unwrap();
+            assert_eq!(read.share_start_sound, ShareStartSound::SystemSound);
+            assert_eq!(read.last_share_sound, Some(sound));
+        }
+
+        // A file of 0.3 has neither field, and a later client can write other values.
+        let file = data.root().join(VOICE_FILE);
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(value["format_version"], 8);
+        let mut older = value.clone();
+        let fields = older.as_object_mut().unwrap();
+        fields.remove("share_start_sound");
+        fields.remove("last_share_sound");
+        fields["share_frame_rate"] = 60.into();
+        let mut later = value;
+        later["share_start_sound"] = "window_sound".into();
+        later["last_share_sound"] = serde_json::json!({"window": {"id": 4}});
+        later["share_frame_rate"] = 60.into();
+        for written in [older, later] {
+            fs::write(&file, serde_json::to_vec(&written).unwrap()).unwrap();
+            let read = store.load().unwrap();
+            assert_eq!(
+                (read.share_start_sound, read.last_share_sound),
+                (ShareStartSound::LastChoice, None)
+            );
+            assert_eq!(read.share_frame_rate, 60);
+        }
+
+        let written = store
+            .update(|voice| {
+                voice.last_share_sound = Some(ChosenShareSound::Application(SharedApplication {
+                    process_id: 7,
+                    identity: "x".repeat(APPLICATION_IDENTITY_BYTES + 1),
+                    name: "Player".to_owned(),
+                }));
+            })
+            .unwrap();
+        assert_eq!(written.last_share_sound, None);
     }
 
     #[test]

@@ -74,6 +74,8 @@ mod message_links;
 mod review_headers;
 mod review_identity;
 mod rule_changes;
+mod share_dialog;
+mod share_sound;
 mod target_links;
 mod typing;
 mod voice_status;
