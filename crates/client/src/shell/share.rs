@@ -1765,6 +1765,15 @@ impl Shell {
                 .child(dialog_footer([cancel(cx)]))
                 .into_any_element();
         }
+        // The list, and the panel of the Browser tab, give no height to the rest of the dialog,
+        // which scrolls instead.
+        let rem = window.rem_size();
+        let list_height = (window.viewport_size().height
+            - u(super::title_bar::cover_top(window, cx) + REST_HEIGHT).to_pixels(rem))
+        .clamp(
+            u(LIST_HEIGHT_LEAST).to_pixels(rem),
+            u(LIST_HEIGHT).to_pixels(rem),
+        );
         let (tab, tabs) = (picker.tab, picker.tabs());
         if tab == ShareTab::Browser {
             let ready = picker.chosen().is_some();
@@ -1781,8 +1790,9 @@ impl Shell {
                         .debug_selector(|| "share-tab-panel".to_owned())
                         .flex()
                         .flex_col()
+                        .flex_none()
                         .gap(u(10.0))
-                        .h(u(220.0))
+                        .min_h(list_height)
                         .p(u(14.0))
                         .overflow_hidden()
                         .rounded(u(theme.metrics.radius))
@@ -2136,15 +2146,6 @@ impl Shell {
             }
         }
         let tab_row = self.share_tab_row(tab, &tabs, cx);
-        // The list gives no height to the rest of the dialog, which scrolls instead.
-        let rem = window.rem_size();
-        let list_height = (window.viewport_size().height
-            - u(super::title_bar::cover_top(window, cx) + REST_HEIGHT).to_pixels(rem))
-        .clamp(
-            u(LIST_HEIGHT_LEAST).to_pixels(rem),
-            u(LIST_HEIGHT).to_pixels(rem),
-        );
-
         // The sound: the kind, and with a screen the application.
         let window_application = picker
             .picture_application(&sources)

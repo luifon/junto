@@ -2,6 +2,7 @@
 
 use gpui::{Bounds, Pixels, TestAppContext, px};
 use junto_client::shell::share::ShareTab;
+use junto_client_core::browser::link::LinkState;
 use junto_client_core::voice::VoiceSettings;
 use junto_media::share::synthetic::PLAYER;
 
@@ -80,4 +81,32 @@ fn a_longer_share_dialog_scrolls_and_keeps_its_list(cx: &mut TestAppContext) {
     assert!(window.shows("share-system-sound-missing"));
     inside(&mut window, "share-display:1", "share-sources");
     inside(&mut window, "share-tab-panel", "dialog-content");
+}
+
+/// In the least window the panel of the Browser tab shows its whole text, also with the notice
+/// of a window that was chosen in Chrome.
+#[gpui::test]
+fn the_browser_tab_shows_its_whole_state_in_the_least_window(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    voice_channel(&world, &admin, &mut window, "Daily");
+    window.click_channel("Daily");
+    window.simulate(|cx| cx.simulate_resize(gpui::size(px(720.0), px(480.0))));
+    open_dialog(&mut window, VoiceSettings::default());
+    for (link, error) in [
+        (LinkState::NoHost, None),
+        (LinkState::Ready, Some(junto_client::text::NOT_A_TAB)),
+    ] {
+        let state = window.state.clone();
+        window.cx.update(|_, cx| {
+            state.update(cx, |state, cx| state.show_browser_fixture(link, false, cx));
+        });
+        window.in_shell(|shell, _, cx| {
+            shell.pick_share_tab(ShareTab::Browser, cx);
+            shell.show_browser_tab_fixture(false, error.map(Into::into), cx);
+        });
+        inside(&mut window, "browser-state", "share-tab-panel");
+    }
 }
