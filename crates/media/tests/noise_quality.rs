@@ -29,6 +29,14 @@
 //!   not run: the median, the 99th of 100 and the longest one, and the frames that took longer
 //!   than 10 ms, which is the time that the device gives.
 //!
+//! `the_capture_path_of_strong` measures the whole path of the client with Strong instead:
+//! `Processor::speech` and `Processor::capture`, with the processing module, RNNoise, the
+//! detection of the bandwidth, the guard and the network. First frame after frame, with the playout of a silent or speaking far
+//! end; the processor time of each frame is stated beside the time that passed (on Windows the
+//! clock of a thread is too coarse for one frame). Then as devices do it: the microphone and the
+//! playout each on a thread of its own with a frame every 10 ms, while a third thread turns
+//! Strong off and on.
+//!
 //! `strong_keeps_the_generated_voices` checks the guard of strong noise suppression on the voices
 //! of those clips (`voice-*.wav`): the voice in fan, typing and street noise, with a far end that
 //! speaks and no echo of it, and with a microphone at 8 kHz. It needs the voice of 904 speakers
@@ -41,13 +49,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cpu_time::ThreadTime;
 
-use junto_media::audio::FRAME_SAMPLES;
 use junto_media::audio::denoise::{DeepFilter, Denoiser, MODEL_FILE, load_model};
 use junto_media::audio::processing::{NoiseSuppression, Processing, Processor};
+use junto_media::audio::{FRAME_SAMPLES, PLAYOUT_CHANNELS};
 use livekit::webrtc::native::audio_resampler::AudioResampler;
 
 /// The gate that the client does not run, which the unit tests of the media crate run as well.
@@ -503,6 +512,329 @@ fn the_suppressor_through_the_capture_chain() {
     }
 }
 
+/// The processor of the client with Strong, once its network waits for the first frame.
+fn strong_processor(automatic_gain: bool) -> Processor {
+    let processor = Processor::with_model_file(
+        processing(NoiseSuppression::Strong, automatic_gain),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(MODEL)
+            .join(MODEL_FILE),
+    );
+    let started = Instant::now();
+    while !processor.strong_noise_suppression_waits() {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        std::thread::yield_now();
+    }
+    processor
+}
+
+fn processing(noise_suppression: NoiseSuppression, automatic_gain: bool) -> Processing {
+    Processing {
+        echo_cancellation: true,
+        noise_suppression,
+        automatic_gain,
+    }
+}
+
+/// One frame of the playout of this far end.
+fn played(far: Option<&[i16]>, index: usize) -> Vec<i16> {
+    far.map_or_else(
+        || vec![0; FRAME_SAMPLES * PLAYOUT_CHANNELS],
+        |far| {
+            let at = index * FRAME_SAMPLES % (far.len() - FRAME_SAMPLES);
+            far[at..at + FRAME_SAMPLES]
+                .iter()
+                .flat_map(|x| [*x; PLAYOUT_CHANNELS])
+                .collect()
+        },
+    )
+}
+
+/// The median, the 99th of 100 and the longest of these times in ms, and those over 10 ms.
+fn summary(times: impl Iterator<Item = Duration>) -> String {
+    let mut times: Vec<f64> = times.map(|time| time.as_secs_f64() * 1000.0).collect();
+    if times.is_empty() {
+        return "none".to_owned();
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |share: usize| times[(times.len() * share / 100).min(times.len() - 1)];
+    let late = times.iter().filter(|time| **time > 10.0).count();
+    format!(
+        "{:.2} / {:.2} / {:.2} ms, {late} of {} late",
+        at(50),
+        at(99),
+        at(100),
+        times.len()
+    )
+}
+
+/// The time of one frame: what passed and what the thread used of the processor.
+struct Frame {
+    passed: Duration,
+    used: Duration,
+}
+
+fn timed(work: impl FnOnce()) -> Frame {
+    let (passed, used) = (Instant::now(), ThreadTime::now());
+    work();
+    Frame {
+        passed: passed.elapsed(),
+        used: used.elapsed(),
+    }
+}
+
+/// The same frames through the network alone, after the processing module, for comparison.
+fn network_of_clip(samples: &[i16], automatic_gain: bool) -> Vec<Frame> {
+    let module = Processor::new(processing(NoiseSuppression::Off, automatic_gain));
+    let mut network = Running::new(Suppressor::DeepFilter(None));
+    let mut frames = Vec::new();
+    for frame in samples.as_chunks::<FRAME_SAMPLES>().0 {
+        let mut frame = *frame;
+        module.capture(&mut frame);
+        frames.push(timed(|| network.process(&mut frame)));
+    }
+    frames
+}
+
+/// The size of the weights of the model, which the network reads in a frame with every stage.
+const WEIGHTS: usize = 39_000_000;
+
+/// The time of a read of `WEIGHTS` bytes of memory: much of the time of the network, which is
+/// the one that other programs on the machine change most.
+fn memory_reads() -> String {
+    let weights = vec![1u64; WEIGHTS / size_of::<u64>()];
+    let reads = (0..100).map(|_| {
+        timed(|| {
+            std::hint::black_box(weights.iter().copied().fold(0, u64::wrapping_add));
+        })
+        .passed
+    });
+    summary(reads)
+}
+
+/// The frames of a clip through the whole path, one after the other, without those before the
+/// network is heard.
+fn path_of_clip(samples: &[i16], automatic_gain: bool, far: Option<&[i16]>) -> Vec<Frame> {
+    let processor = strong_processor(automatic_gain);
+    let mut frames = Vec::new();
+    for (index, frame) in samples.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
+        processor.render(&mut played(far, index));
+        let heard = processor.strong_noise_suppression_runs();
+        let time = timed(|| captured(&processor, *frame));
+        if heard {
+            frames.push(time);
+        }
+    }
+    frames
+}
+
+/// Waits until `index` frames of 10 ms and `offset` have passed since `start`.
+fn wait_for_frame(start: Instant, index: u32, offset: Duration) {
+    let at = start + Duration::from_millis(10) * index + offset;
+    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+}
+
+/// What the thread of the input device does with a frame: the filter for the notice of muted
+/// speech takes a copy of it, then the capture.
+fn captured(processor: &Processor, mut frame: [i16; FRAME_SAMPLES]) {
+    processor.speech(&mut frame.clone());
+    processor.capture(&mut frame);
+}
+
+/// The start and the end of a step.
+type Span = (Instant, Instant);
+
+fn spanned(work: impl FnOnce()) -> Span {
+    let start = Instant::now();
+    work();
+    (start, Instant::now())
+}
+
+fn passed(spans: &[Span]) -> impl Iterator<Item = Duration> {
+    spans.iter().map(|(start, end)| *end - *start)
+}
+
+/// The microphone and the playout on their threads for `seconds`, with or without changes of the
+/// strength. Prints the times.
+fn paced(name: &str, microphone: &[i16], far: &[i16], seconds: u32, strong: bool, changes: bool) {
+    let processor = strong_processor(true);
+    if !strong {
+        processor.set(processing(NoiseSuppression::Standard, true));
+    }
+    let end = AtomicBool::new(false);
+    let start = Instant::now();
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    let (captures, renders) = std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            let mut spans = Vec::new();
+            for (index, frame) in microphone
+                .as_chunks::<FRAME_SAMPLES>()
+                .0
+                .iter()
+                .cycle()
+                .enumerate()
+            {
+                if end.load(Ordering::Relaxed) {
+                    break;
+                }
+                wait_for_frame(start, index as u32, Duration::ZERO);
+                let heard = processor.strong_noise_suppression_runs();
+                spans.push((spanned(|| captured(&processor, *frame)), heard));
+            }
+            spans
+        });
+        let render = scope.spawn(|| {
+            let mut spans = Vec::new();
+            for index in 0.. {
+                if end.load(Ordering::Relaxed) {
+                    break;
+                }
+                // The playout moves against the microphone by 0.1 ms per frame.
+                let offset = Duration::from_micros(u64::from(index % 100) * 100);
+                wait_for_frame(start, index, offset);
+                let mut frame = played(Some(far), index as usize);
+                spans.push(spanned(|| processor.render(&mut frame)));
+            }
+            spans
+        });
+        let mut round = 0;
+        while start.elapsed() < Duration::from_secs(u64::from(seconds)) {
+            if !changes {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            // Strong is heard for 1 s, then each change off comes at another place of a frame.
+            let waits = Instant::now();
+            while !processor.strong_noise_suppression_runs() {
+                assert!(waits.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(1000) + Duration::from_micros(700 * round));
+            round += 1;
+            off.push(spanned(|| {
+                processor.set(processing(NoiseSuppression::Standard, true));
+            }));
+            std::thread::sleep(Duration::from_millis(200));
+            on.push(spanned(|| {
+                processor.set(processing(NoiseSuppression::Strong, true));
+            }));
+        }
+        end.store(true, Ordering::Relaxed);
+        (capture.join().unwrap(), render.join().unwrap())
+    });
+    println!("  {name}");
+    let spans = |heard: bool| -> Vec<Span> {
+        captures
+            .iter()
+            .filter(|(_, runs)| *runs == heard)
+            .map(|(span, _)| *span)
+            .collect()
+    };
+    println!(
+        "    frames of the microphone with the network heard: {}",
+        summary(passed(&spans(true)))
+    );
+    println!(
+        "    frames of the microphone with RNNoise heard:     {}",
+        summary(passed(&spans(false)))
+    );
+    println!(
+        "    frames of the playout:                           {}",
+        summary(passed(&renders))
+    );
+    if !changes {
+        return;
+    }
+    // The frames that run or start during a change, or are the first one after it.
+    let near = |spans: &[Span]| -> Vec<Span> {
+        off.iter()
+            .flat_map(|change| {
+                let during = spans
+                    .iter()
+                    .filter(|frame| frame.1 > change.0 && frame.0 < change.1);
+                let next = spans.iter().find(|frame| frame.0 >= change.1);
+                during.chain(next).copied().collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let microphone: Vec<Span> = captures.iter().map(|(span, _)| *span).collect();
+    println!(
+        "    changes off:                                     {}",
+        summary(passed(&off))
+    );
+    println!(
+        "    frames of the microphone at a change off:        {}",
+        summary(passed(&near(&microphone)))
+    );
+    println!(
+        "    frames of the playout at a change off:           {}",
+        summary(passed(&near(&renders)))
+    );
+    println!(
+        "    changes on:                                      {}",
+        summary(passed(&on))
+    );
+}
+
+#[test]
+#[ignore = "a measurement: run it by name with JUNTO_NOISE_CLIPS"]
+fn the_capture_path_of_strong() {
+    let Some(folder) = std::env::var_os("JUNTO_NOISE_CLIPS") else {
+        println!("skipped: JUNTO_NOISE_CLIPS names no folder of the clips of tools/noise_clips.py");
+        return;
+    };
+    let folder = Path::new(&folder);
+    let speech = read(&folder.join("speech.wav"));
+    let mix = |name: &str| read(&folder.join(format!("mix-{name}.wav")));
+    let far = read(&folder.join("noise-voice.wav"));
+    let inputs = [
+        ("speech", speech.clone(), true),
+        ("speech -20 dB, gain off", scaled(&speech, -20.0), false),
+        ("8 kHz microphone", through_rate(&speech, 8_000), true),
+        ("typing", mix("typing"), true),
+        ("clicks", mix("clicks"), true),
+        ("fan", mix("fan"), true),
+        ("street", mix("street"), true),
+        ("voice", mix("voice"), true),
+    ];
+    println!("one frame after the other: what passed, and what the thread used");
+    for (name, samples, gain) in &inputs {
+        println!("  a read of the size of the weights: {}", memory_reads());
+        let frames = network_of_clip(samples, *gain);
+        println!(
+            "  {name:<24} the network alone: passed {}",
+            summary(frames.iter().map(|frame| frame.passed))
+        );
+        for (end, far) in [("silent", None), ("speaks", Some(&far[..]))] {
+            let frames = path_of_clip(samples, *gain, far);
+            let used: Duration = frames.iter().map(|frame| frame.used).sum();
+            println!(
+                "  {name:<24} far end {end}: {:>5.1} ms/s  passed {}  used {}",
+                used.as_secs_f64() * 100_000.0 / frames.len() as f64,
+                summary(frames.iter().map(|frame| frame.passed)),
+                summary(frames.iter().map(|frame| frame.used))
+            );
+        }
+    }
+    println!("a frame every 10 ms on the threads of the microphone and of the playout");
+    for (name, samples, _) in inputs
+        .iter()
+        .filter(|(name, _, _)| ["fan", "voice"].contains(name))
+    {
+        paced(
+            &format!("{name}, Standard"),
+            samples,
+            &far,
+            40,
+            false,
+            false,
+        );
+        paced(&format!("{name}, Strong"), samples, &far, 40, true, false);
+        let changes = format!("{name}, Strong turned off and on");
+        paced(&changes, samples, &far, 120, true, true);
+    }
+}
+
 /// The share of the frames of the voice, in percent, that are lowered by more than 15 dB against
 /// RNNoise, which keeps them, of the frames that the processing module kept: by the network alone
 /// and by the processor of the client. Also the energy of the pauses without a suppressor, with
@@ -522,23 +854,8 @@ impl Muted {
 }
 
 fn muted(clean: &[i16], microphone: &[i16], far: Option<&[i16]>) -> Muted {
-    let settings = |noise_suppression| Processing {
-        echo_cancellation: true,
-        noise_suppression,
-        automatic_gain: true,
-    };
-    let guarded = Processor::with_model_file(
-        settings(NoiseSuppression::Strong),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(MODEL)
-            .join(MODEL_FILE),
-    );
-    let started = Instant::now();
-    while !guarded.strong_noise_suppression_waits() {
-        assert!(started.elapsed() < Duration::from_secs(60));
-        std::thread::yield_now();
-    }
-    let module = Processor::new(settings(NoiseSuppression::Off));
+    let guarded = strong_processor(true);
+    let module = Processor::new(processing(NoiseSuppression::Off, true));
     let mut network = load_model(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(MODEL)
@@ -562,14 +879,9 @@ fn muted(clean: &[i16], microphone: &[i16], far: Option<&[i16]>) -> Muted {
         .zip(clean.as_chunks::<FRAME_SAMPLES>().0)
         .enumerate()
     {
-        if let Some(far) = far {
-            let at = index * FRAME_SAMPLES % (far.len() - FRAME_SAMPLES);
-            let mut played: Vec<i16> = far[at..at + FRAME_SAMPLES]
-                .iter()
-                .flat_map(|x| [*x, *x])
-                .collect();
-            guarded.render(&mut played.clone());
-            module.render(&mut played);
+        if far.is_some() {
+            guarded.render(&mut played(far, index));
+            module.render(&mut played(far, index));
         }
         let (mut output, mut strong) = (*frame, *frame);
         guarded.capture(&mut output);

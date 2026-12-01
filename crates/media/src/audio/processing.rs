@@ -73,10 +73,6 @@ struct Module {
     settings: Processing,
     /// Absent while every part is off: the frames pass unchanged.
     apm: Option<AudioProcessingModule>,
-    /// The noise suppressor, while noise suppression is on.
-    denoiser: Option<Suppressor>,
-    /// The bandwidth of the microphone, for the guard of strong noise suppression.
-    bandwidth: Bandwidth,
     /// The frames for which the guard still counts the far end as speaking.
     far_end: usize,
     /// A failure of the module is logged once per module.
@@ -88,12 +84,18 @@ impl Module {
         Self {
             settings,
             apm: apm(settings),
-            denoiser: None,
-            bandwidth: Bandwidth::default(),
             far_end: 0,
             failed: false,
         }
     }
+}
+
+/// What only the microphone side uses.
+struct Noise {
+    /// The noise suppressor, while noise suppression is on.
+    denoiser: Option<Suppressor>,
+    /// The bandwidth of the microphone, for the guard of strong noise suppression.
+    bandwidth: Bandwidth,
 }
 
 fn apm(settings: Processing) -> Option<AudioProcessingModule> {
@@ -121,6 +123,10 @@ fn suppressor(settings: Processing, load: &ModelLoad) -> Option<Suppressor> {
 }
 
 pub struct Processor {
+    /// Held for a whole frame of the microphone, which takes some milliseconds while the network
+    /// of strong noise suppression runs. It is taken before `module`.
+    noise: Mutex<Noise>,
+    /// Shared with the playout, so it is not held while a noise suppressor runs.
     module: Mutex<Module>,
     speech: Mutex<Module>,
     load: ModelLoad,
@@ -144,10 +150,11 @@ impl Processor {
     /// A processor whose network of strong noise suppression comes from this load.
     pub(super) fn with_load(settings: Processing, load: ModelLoad) -> Self {
         Self {
-            module: Mutex::new(Module {
+            noise: Mutex::new(Noise {
                 denoiser: suppressor(settings, &load),
-                ..Module::new(settings)
+                bandwidth: Bandwidth::default(),
             }),
+            module: Mutex::new(Module::new(settings)),
             speech: Mutex::new(Module::new(Processing {
                 echo_cancellation: true,
                 noise_suppression: NoiseSuppression::Off,
@@ -166,7 +173,7 @@ impl Processor {
     /// Whether the network of strong noise suppression processes the frames of the microphone.
     #[cfg(any(test, feature = "test-support"))]
     pub fn strong_noise_suppression_runs(&self) -> bool {
-        self.lock()
+        self.noise()
             .denoiser
             .as_ref()
             .is_some_and(Suppressor::strong)
@@ -191,9 +198,10 @@ impl Processor {
     /// Applies changed settings. A part whose settings did not change goes on with its history:
     /// the module of the call library starts again without it when echo cancellation or the
     /// gain control changes, and the suppressor stays while noise suppression is on. What is
-    /// replaced is dropped after the lock is released, so that the frames of the microphone do
+    /// replaced is dropped after the locks are released, so that the frames of the microphone do
     /// not wait while the network of strong noise suppression is freed.
     pub fn set(&self, settings: Processing) {
+        let mut noise = self.noise();
         let mut module = self.lock();
         let before = std::mem::replace(&mut module.settings, settings);
         if before == settings {
@@ -204,9 +212,10 @@ impl Processor {
             replaced = std::mem::replace(&mut module.apm, apm(settings));
             module.failed = false;
         }
+        drop(module);
         let strong = settings.noise_suppression == NoiseSuppression::Strong;
         let (mut suppressor_off, mut network) = (None, None);
-        match &mut module.denoiser {
+        match &mut noise.denoiser {
             denoiser if settings.noise_suppression == NoiseSuppression::Off => {
                 suppressor_off = denoiser.take();
                 network = self.load.leave();
@@ -214,24 +223,28 @@ impl Processor {
             Some(denoiser) => network = denoiser.choose(strong),
             denoiser => *denoiser = suppressor(settings, &self.load),
         }
-        drop(module);
+        drop(noise);
         drop((replaced, suppressor_off, network));
     }
 
     /// Processes one mono frame of 10 ms of the microphone in place: the echo canceller, the
     /// high-pass filter and the gain control of the module, then the noise suppressor.
     pub fn capture(&self, frame: &mut [i16]) {
+        let mut noise = self.noise();
+        let Noise {
+            denoiser,
+            bandwidth,
+        } = &mut *noise;
+        // The guard of strong noise suppression follows the microphone while it runs.
+        let narrow = denoiser.is_some() && bandwidth.narrow(frame);
         let mut module = self.lock();
         let Module {
             apm,
-            denoiser,
-            bandwidth,
             far_end,
             failed,
             ..
         } = &mut *module;
-        // The guard of strong noise suppression follows the microphone while it runs.
-        let guarded = denoiser.is_some() && (bandwidth.narrow(frame) | (*far_end > 0));
+        let guarded = narrow || *far_end > 0;
         *far_end = far_end.saturating_sub(1);
         if let Some(apm) = apm
             && let Err(error) = apm.process_stream(frame, SAMPLE_RATE as i32, 1)
@@ -240,6 +253,7 @@ impl Processor {
             *failed = true;
             tracing::warn!(error = %error.message, "the audio processing of the microphone failed");
         }
+        drop(module);
         if let (Some(denoiser), Ok(frame)) =
             (denoiser, <&mut [i16; FRAME_SAMPLES]>::try_from(frame))
         {
@@ -314,8 +328,17 @@ impl Processor {
     }
 
     #[cfg(test)]
+    pub(crate) fn hold_noise_for_test(&self) -> impl Sized + '_ {
+        self.noise()
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_speech_for_test(&self) -> impl Sized + '_ {
         self.speech.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn noise(&self) -> std::sync::MutexGuard<'_, Noise> {
+        self.noise.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Module> {
@@ -410,6 +433,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A frame of the playout does not wait while a frame of the microphone is in the noise
+    /// suppressor: the network of strong noise suppression takes several milliseconds.
+    #[test]
+    fn the_playout_does_not_wait_for_the_noise_suppressor() {
+        let processor = std::sync::Arc::new(Processor::new(Processing::default()));
+        let (done, played) = std::sync::mpsc::channel();
+        let held = processor.hold_noise_for_test();
+        let playout = std::thread::spawn({
+            let processor = processor.clone();
+            move || {
+                processor.render(&mut [0; FRAME_SAMPLES * PLAYOUT_CHANNELS]);
+                done.send(()).unwrap();
+            }
+        });
+        let result = played.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        playout.join().unwrap();
+        assert!(result.is_ok(), "the playout waited");
     }
 
     #[test]

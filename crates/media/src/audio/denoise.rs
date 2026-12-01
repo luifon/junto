@@ -283,10 +283,12 @@ impl Suppressor {
         }
         let given = *frame;
         let voice = self.standard.process(frame);
-        if let Some(tail) = self.tail.take() {
+        if let Some(mut tail) = self.tail.take() {
+            self.guard.process(&mut tail, frame, voice, guarded);
             fade(&tail, frame);
         }
         let Some(strong) = &mut self.strong else {
+            self.guard.pass(voice);
             return;
         };
         let mut output = given;
@@ -1163,6 +1165,69 @@ mod tests {
                 "{name}: {processed:.1}% of the voice was lowered by more than 15 dB"
             );
         }
+    }
+
+    /// The guard also holds the last sound of a network that is turned off while it lowers a
+    /// voice: the sound before the fade to RNNoise is not the one of the network alone.
+    #[test]
+    fn the_guard_keeps_the_voice_while_strong_is_turned_off() {
+        let (frames, _) = voice_frames(0x5eed_1234_abcd_0007);
+        let module = Processor::new(Processing {
+            automatic_gain: true,
+            ..echo_canceller(NoiseSuppression::Off)
+        });
+        let load = ModelLoad::new(|_| load_model(&model_in_tree()).map(Some));
+        let mut suppressor = Suppressor::new(load, true);
+        let started = std::time::Instant::now();
+        while !suppressor.load.waits() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        let mut network = load_model(&model_in_tree()).unwrap();
+        let mut rnnoise = Denoiser::default();
+        let mut lowered = 0;
+        for frame in at_rate(&frames, 8_000) {
+            let mut given = frame;
+            module.capture(&mut given);
+            let (mut output, mut strong, mut standard) = (given, given, given);
+            if lowered == 3 {
+                drop(suppressor.choose(false));
+            }
+            suppressor.process(&mut output, true);
+            network.process(&mut strong).unwrap();
+            let voice = rnnoise.process(&mut standard);
+            // Against RNNoise over the first 2 ms of the frame, in which it fades in.
+            let level = |frame: &[i16; FRAME_SAMPLES]| {
+                let part = |frame: &[i16; FRAME_SAMPLES]| {
+                    rms(&frame[..FRAME_SAMPLES / 5]
+                        .iter()
+                        .map(|x| f64::from(*x))
+                        .collect::<Vec<_>>())
+                };
+                20.0 * (part(frame).max(1e-3) / part(&standard).max(1e-3)).log10()
+            };
+            if lowered == 3 {
+                assert!(!suppressor.strong());
+                println!(
+                    "{:.1} dB, the network {:.1} dB",
+                    level(&output),
+                    level(&strong)
+                );
+                assert!(level(&output) > -14.0, "{:.1} dB", level(&output));
+                return;
+            }
+            // Frames of the voice that the network lowers far below the floor of the guard.
+            lowered = if suppressor.strong()
+                && voice > 0.9
+                && 20.0 * rms(&standard.map(f64::from)).log10() > 45.0
+                && rms(&strong.map(f64::from)) < rms(&standard.map(f64::from)) / 16.0
+            {
+                lowered + 1
+            } else {
+                0
+            };
+        }
+        panic!("the network lowered no voice");
     }
 
     /// A microphone counts as narrow until it has shown sound above the 8 kHz of a telephone
