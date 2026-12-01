@@ -1026,6 +1026,17 @@ impl Shell {
             )
             .into_any_element(),
         ];
+        if strong {
+            let paused = self.state.read(cx).shown_calls().strong_paused;
+            rows.push(
+                crate::ui::notice_slot("noise-strong-paused-slot")
+                    .children(paused.then(|| {
+                        Notice::new(text::NOISE_SUPPRESSION_STRONG_PAUSED)
+                            .selector("noise-strong-paused")
+                    }))
+                    .into_any_element(),
+            );
+        }
         if strong && !model {
             rows.push(
                 div()

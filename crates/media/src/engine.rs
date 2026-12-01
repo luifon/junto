@@ -190,6 +190,9 @@ pub struct EngineState {
     /// device than before. It sends nothing from it until the person's own setting was
     /// closed once: the person did not choose that device for the call (ADR 0794).
     pub input_replaced: bool,
+    /// Strong noise suppression is paused because this computer did not keep up with it, and
+    /// the standard one is used (ADR 0733).
+    pub strong_paused: bool,
     pub output: OutputState,
     pub output_device: Option<DeviceInfo>,
     /// The shares of this device by their slots.
@@ -269,6 +272,8 @@ enum Command {
     Config(VoiceConfig),
     Reconnect(MediaJoin),
     RetryMicrophone,
+    /// The person chose strong noise suppression again.
+    ResumeStrong,
     /// The numbers are the counts of the stops of each slot when the start was asked for.
     StartShare(CaptureRequest, [u64; MAX_SLOTS]),
     /// Ends the own share of a slot, or every own share, and puts away the statement that
@@ -404,6 +409,8 @@ pub struct Engine {
     stops: Arc<Stops>,
     #[cfg(test)]
     asked: Arc<Mutex<Vec<Asked>>>,
+    #[cfg(test)]
+    processor: Arc<Processor>,
     camera_pictures: watch::Receiver<HashMap<Person, Arc<VideoPicture>>>,
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<EngineState>,
@@ -475,6 +482,7 @@ impl Engine {
             published: false,
             input_device: None,
             input_replaced: false,
+            strong_paused: false,
             output: OutputState::Closed,
             output_device: None,
             own_shares: BTreeMap::new(),
@@ -506,6 +514,7 @@ impl Engine {
         let camera_seen = camera_pictures.subscribe();
         let permissions_held = Arc::new(watch::Sender::new(false));
         let encoder_rule = Arc::new(watch::Sender::new(sent::EncoderRule::default()));
+        let processor = Arc::new(Processor::new(config.processing));
         let actor = Actor {
             id: NEXT_ENGINE.fetch_add(1, Ordering::Relaxed),
             camera: None,
@@ -522,7 +531,7 @@ impl Engine {
             state,
             levels,
             internal,
-            processor: Arc::new(Processor::new(config.processing)),
+            processor: processor.clone(),
             mixer: Mixer::shared(),
             link: link.clone(),
             stops: stops.clone(),
@@ -584,6 +593,8 @@ impl Engine {
             stops,
             #[cfg(test)]
             asked: Arc::default(),
+            #[cfg(test)]
+            processor,
             camera_pictures: camera_seen,
             commands,
             state: state_seen,
@@ -768,6 +779,16 @@ impl Engine {
         #[cfg(test)]
         self.asked_for(Asked::Microphone);
         let _ = self.commands.send(Command::RetryMicrophone);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn processor(&self) -> Arc<Processor> {
+        self.processor.clone()
+    }
+
+    /// Ends a pause of strong noise suppression, because the person chose it again.
+    pub fn resume_strong(&self) {
+        let _ = self.commands.send(Command::ResumeStrong);
     }
 
     /// Leaves the room and closes the devices. Nothing of this device is sent from now on.
@@ -1028,7 +1049,10 @@ impl Actor {
                     Some(event) => self.event(event, &mut events).await,
                     None => self.lost(Lost::Failed, &mut events).await,
                 },
-                _ = tick.tick() => self.tell_levels(),
+                _ = tick.tick() => {
+                    self.tell_levels();
+                    self.tell_strong_paused();
+                }
                 _ = camera_tick.tick() => self.draw_cameras(),
                 _ = diagnostic_tick.tick() => {
                     if self.room.is_some() && tracing::enabled!(tracing::Level::INFO) {
@@ -1175,6 +1199,7 @@ impl Actor {
                     self.retry_capture();
                 }
             }
+            Command::ResumeStrong => self.processor.resume_strong_noise_suppression(),
             Command::StartShare(request, stops) => self.start_share(request, stops),
             Command::StopShare(slot) => self.end_share(slot, None),
             Command::ForgetShareEnd(generation) => self.forget_share_end(generation),
@@ -1944,6 +1969,13 @@ impl Actor {
                 tracing::debug!(%error, "the microphone track was not withdrawn");
             }
         });
+    }
+
+    fn tell_strong_paused(&self) {
+        let paused = self.processor.strong_noise_suppression_paused();
+        if self.state.borrow().strong_paused != paused {
+            self.change(|state| state.strong_paused = paused);
+        }
     }
 
     fn tell_levels(&self) {

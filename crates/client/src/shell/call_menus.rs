@@ -391,7 +391,12 @@ impl Shell {
         );
         microphone.detail = match controls.microphone {
             MicrophoneButton::Held => Some(text::MICROPHONE_HELD.to_owned()),
-            _ => None,
+            _ => self
+                .state
+                .read(cx)
+                .shown_calls()
+                .strong_paused
+                .then(|| text::NOISE_SUPPRESSION_STRONG_PAUSED.to_owned()),
         };
         let camera = make(
             "call-menu-camera",

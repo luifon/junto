@@ -1118,6 +1118,8 @@ pub const NOISE_SUPPRESSION_STRONG_HELP: &str =
 pub const NOISE_SUPPRESSION_STRONG_COST: &str = "Strong uses more memory and processor time.";
 pub const NOISE_SUPPRESSION_STRONG_MISSING: &str = "This installation has no model for strong \
      noise suppression, so standard noise suppression is used.";
+pub const NOISE_SUPPRESSION_STRONG_PAUSED: &str =
+    "Strong is paused: this computer is too busy. Standard is used.";
 pub const AUTOMATIC_GAIN: &str = "Automatic gain";
 pub const AUTOMATIC_GAIN_HELP: &str = "Keeps your voice at an even level.";
 /// The section of the settings with the switches of the sounds (ADR 0707).

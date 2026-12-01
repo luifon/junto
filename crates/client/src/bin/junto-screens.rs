@@ -1021,6 +1021,7 @@ fn in_call(phase: Phase) -> MediaSnapshot {
             deafened: false,
             joining: None,
             input_test_failed: None,
+            strong_paused: false,
             call: Some(ActiveCall {
                 camera: junto_media::camera::CameraState::Off,
                 cameras: Vec::new(),
@@ -2702,6 +2703,16 @@ fn draw_sound_settings(studio: &mut Studio) -> Result<(), String> {
     strong.voice.strong_noise_suppression = true;
     studio.draw(
         Screen::new("settings-noise-suppression-strong", two_servers()).media(strong.clone()),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
+    let mut paused = strong.clone();
+    paused.calls.strong_paused = true;
+    studio.draw(
+        Screen::new("settings-noise-suppression-strong-paused", two_servers()).media(paused),
         |shell, window, cx| {
             shell.open(Open::Settings, window, cx);
             shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);

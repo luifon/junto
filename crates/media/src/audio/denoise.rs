@@ -8,6 +8,7 @@
 //! setting is on.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nnnoiseless::DenoiseState;
 
@@ -17,10 +18,12 @@ use super::FRAME_SAMPLES;
 mod gate;
 mod guard;
 mod load;
+mod pace;
 
 pub(super) use guard::Bandwidth;
 use guard::Guard;
 pub(super) use load::{ModelLoad, Network};
+use pace::Pace;
 
 /// Returns the memory that the allocator keeps after a free to the system. The allocator of
 /// glibc raises its thresholds for that when the large buffers of a load of the model are
@@ -199,6 +202,7 @@ struct Strong {
     network: Network,
     /// The frames that the network processed, up to the first one that is heard alone.
     frames: usize,
+    pace: Pace,
     /// The frame that the network took last.
     last: [i16; FRAME_SAMPLES],
 }
@@ -222,7 +226,7 @@ impl Strong {
 /// also while the network of Strong is heard, so that it is ready when Strong is turned off.
 /// Both delay the sound by one frame, and a change from one to the other fades over one frame,
 /// so no sound is lost or repeated. Without a model file, or when the load fails, RNNoise is
-/// heard.
+/// heard, and also while the network is paused because the microphone did not keep up with it.
 pub(super) struct Suppressor {
     standard: Box<Denoiser>,
     strong: Option<Strong>,
@@ -265,6 +269,39 @@ impl Suppressor {
         Some(strong.network)
     }
 
+    /// Ends a pause of the network, whatever it followed, because the person chose Strong.
+    pub(super) fn resume(&mut self) {
+        if let Some(strong) = &mut self.strong {
+            strong.pace = Pace::default();
+        }
+    }
+
+    /// Whether the network is paused because the microphone did not keep up with it.
+    pub(super) fn paused(&self) -> bool {
+        self.strong
+            .as_ref()
+            .is_some_and(|strong| strong.pace.paused())
+    }
+
+    /// Takes the time that the last frame of the microphone took. When the frames come too late
+    /// the network is paused: it fades out over the next frame.
+    pub(super) fn took(&mut self, time: Duration) {
+        let Some(strong) = &mut self.strong else {
+            return;
+        };
+        if let Some(behind) = strong.pace.took(time) {
+            let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+            tracing::warn!(
+                behind_ms = ms(behind.time),
+                late_frames = behind.late_frames,
+                longest_ms = ms(behind.longest),
+                fallbacks = behind.fallbacks,
+                tried_again = !behind.last,
+                "the microphone did not keep up with strong noise suppression; RNNoise is used"
+            );
+        }
+    }
+
     /// Whether the network of strong noise suppression is heard.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn strong(&self) -> bool {
@@ -278,6 +315,7 @@ impl Suppressor {
             self.strong = self.load.take().map(|network| Strong {
                 network,
                 frames: 0,
+                pace: Pace::default(),
                 last: [0; FRAME_SAMPLES],
             });
         }
@@ -291,6 +329,19 @@ impl Suppressor {
             self.guard.pass(voice);
             return;
         };
+        let pauses = strong.pace.paused();
+        if pauses && strong.pace.rested() {
+            tracing::info!(
+                fallbacks = strong.pace.fallbacks(),
+                pause_seconds = pace::PAUSE / 100,
+                "strong noise suppression is tried again"
+            );
+        }
+        if pauses && !strong.heard() {
+            strong.frames = 0;
+            self.guard.pass(voice);
+            return;
+        }
         let mut output = given;
         strong.last = given;
         let processed = strong.network.network.process(&mut output).is_some();
@@ -301,7 +352,10 @@ impl Suppressor {
             return;
         }
         self.guard.process(&mut output, frame, voice, guarded);
-        if fades {
+        if pauses {
+            strong.frames = 0;
+            fade(&output, frame);
+        } else if fades {
             let standard = *frame;
             *frame = output;
             fade(&standard, frame);
@@ -845,6 +899,7 @@ mod tests {
                 load_model(&model_in_tree()).map(Some)
             });
             let changing = Processor::with_load(echo_canceller(NoiseSuppression::Standard), load);
+            changing.set_frame_time_for_test(Duration::ZERO);
             let mut rnnoise = Denoiser::default();
             let mut network: Option<DeepFilter> = None;
             for (index, frame) in frames.iter().enumerate() {
@@ -909,6 +964,119 @@ mod tests {
             errors.iter().all(|error| *error < -20.0),
             "the frame of the change off: {errors:.1?} dB"
         );
+    }
+
+    /// A microphone that does not keep up with the network: RNNoise is heard after a fade, the
+    /// network does not run for 30 s, and then it is heard again after its warm-up. No sound is
+    /// missing or repeated.
+    #[test]
+    fn a_network_that_is_too_slow_pauses_and_is_tried_again_without_a_break_of_the_sound() {
+        let (frames, _) = voice_frames(0x5eed_1234_abcd_0006);
+        let load = ModelLoad::new(|_| load_model(&model_in_tree()).map(Some));
+        let processor = Processor::with_load(echo_canceller(NoiseSuppression::Strong), load);
+        processor.set_frame_time_for_test(Duration::ZERO);
+        let started = std::time::Instant::now();
+        while !processor.strong_noise_suppression_waits() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::yield_now();
+        }
+        let module = Processor::new(echo_canceller(NoiseSuppression::Off));
+        let mut network = load_model(&model_in_tree()).unwrap();
+        let mut rnnoise = Denoiser::default();
+        // The network is late in these two frames, and fades out over the next one.
+        let late = 300..302;
+        let fades_out = late.end;
+        let again = fades_out + pace::PAUSE;
+        let heard_again = again + WARM_UP;
+        for (index, frame) in frames.iter().cycle().take(heard_again + 100).enumerate() {
+            let time = if late.contains(&index) { 70 } else { 9 };
+            processor.set_frame_time_for_test(Duration::from_millis(time));
+            let mut output = *frame;
+            processor.capture(&mut output);
+            let mut input = *frame;
+            module.capture(&mut input);
+            let mut standard = input;
+            rnnoise.process(&mut standard);
+            let mut strong = input;
+            if index <= fades_out || index >= again {
+                network.process(&mut strong).unwrap();
+            }
+            let mut expected = standard;
+            if index == fades_out {
+                fade(&strong, &mut expected);
+            } else if index == WARM_UP || index == heard_again {
+                expected = strong;
+                fade(&standard, &mut expected);
+            } else if (index > WARM_UP && index < fades_out) || index > heard_again {
+                expected = strong;
+            }
+            assert!(
+                output == expected,
+                "the sound of frame {index} is another one"
+            );
+            assert_eq!(
+                processor.strong_noise_suppression_paused(),
+                (late.end - 1..again - 1).contains(&index),
+                "the pause at frame {index}"
+            );
+        }
+    }
+
+    /// The pause lasts over changes of other settings, and ends when the person chooses Strong
+    /// again or another strength.
+    #[test]
+    fn a_pause_of_the_network_ends_when_the_person_chooses_a_strength() {
+        let processor =
+            Processor::with_model_file(echo_canceller(NoiseSuppression::Strong), model_in_tree());
+        let fall_back = || {
+            processor.set_frame_time_for_test(Duration::from_millis(70));
+            let started = std::time::Instant::now();
+            while !processor.strong_noise_suppression_paused() {
+                processor.capture(&mut [1000; FRAME_SAMPLES]);
+                assert!(started.elapsed() < Duration::from_secs(60));
+            }
+            processor.set_frame_time_for_test(Duration::ZERO);
+            processor.capture(&mut [1000; FRAME_SAMPLES]);
+            assert!(!processor.strong_noise_suppression_runs());
+        };
+        let heard = || {
+            (0..WARM_UP + 1).any(|_| {
+                processor.capture(&mut [1000; FRAME_SAMPLES]);
+                processor.strong_noise_suppression_runs()
+            })
+        };
+        // The third pause does not end by itself; the person ends it.
+        for fallback in 1..=3 {
+            fall_back();
+            for _ in 0..pace::PAUSE - 2 {
+                processor.capture(&mut [1000; FRAME_SAMPLES]);
+            }
+            assert!(processor.strong_noise_suppression_paused());
+            processor.capture(&mut [1000; FRAME_SAMPLES]);
+            processor.capture(&mut [1000; FRAME_SAMPLES]);
+            assert_eq!(processor.strong_noise_suppression_paused(), fallback == 3);
+        }
+        let gain = Processing {
+            automatic_gain: true,
+            ..echo_canceller(NoiseSuppression::Strong)
+        };
+        processor.set(gain);
+        assert!(processor.strong_noise_suppression_paused());
+        processor.resume_strong_noise_suppression();
+        assert!(!processor.strong_noise_suppression_paused());
+        assert!(heard(), "the network is not heard after the choice");
+        // It has the three fallbacks again.
+        fall_back();
+        for _ in 0..pace::PAUSE {
+            processor.capture(&mut [1000; FRAME_SAMPLES]);
+        }
+        assert!(!processor.strong_noise_suppression_paused());
+        fall_back();
+        processor.set(Processing {
+            noise_suppression: NoiseSuppression::Standard,
+            ..gain
+        });
+        assert!(!processor.strong_noise_suppression_paused());
     }
 
     /// A change of echo cancellation or of the gain control keeps the network that is heard.
@@ -1104,6 +1272,7 @@ mod tests {
         };
         let load = ModelLoad::new(|_| load_model(&model_in_tree()).map(Some));
         let guarded = Processor::with_load(settings(NoiseSuppression::Strong), load);
+        guarded.set_frame_time_for_test(Duration::ZERO);
         let started = std::time::Instant::now();
         while !guarded.strong_noise_suppression_waits() {
             assert!(started.elapsed() < std::time::Duration::from_secs(60));

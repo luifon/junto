@@ -329,6 +329,10 @@ pub struct CallsView {
     /// Why the level test of the sound settings could not open the microphone. It stays
     /// until a test opens one or the test stops.
     pub input_test_failed: Option<AudioError>,
+    /// Strong noise suppression of the microphone that is open, in a call or for the level test,
+    /// is paused because this computer did not keep up with it, and the standard one is used
+    /// (ADR 0733).
+    pub strong_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -355,6 +359,7 @@ enum SessionCommand {
     Talking(bool, u64),
     Volume(AccountId, f32),
     Config(VoiceConfig),
+    ResumeStrong,
     RetryMicrophone(Seat),
     StartShare(Seat, CaptureRequest),
     StopShare(Option<u8>),
@@ -454,6 +459,26 @@ struct Shared {
     /// How often the level test was started or stopped: an open that finishes after a
     /// later start or stop is closed again.
     input_tests: u64,
+}
+
+/// Tells in the view whether strong noise suppression of a level test is paused, until a later
+/// start or stop of the test.
+fn tell_strong_paused(
+    inner: &Arc<Inner>,
+    generation: u64,
+) -> impl Fn(bool) + Send + 'static + use<> {
+    let inner = Arc::downgrade(inner);
+    move |paused| {
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let shared = inner.shared();
+        if shared.input_tests == generation {
+            inner.view.send_if_modified(|view| {
+                std::mem::replace(&mut view.strong_paused, paused) != paused
+            });
+        }
+    }
 }
 
 /// One piece of work that asks a server for a place, or gives one up.
@@ -875,6 +900,12 @@ impl Calls {
         self.inner.tell(SessionCommand::Config(voice));
     }
 
+    /// Ends a pause of strong noise suppression in the call, because the person chose it again
+    /// (ADR 0733). A level test starts anew with the choice.
+    pub fn resume_strong_noise_suppression(&self) {
+        self.inner.tell(SessionCommand::ResumeStrong);
+    }
+
     pub fn device_check_view(&self) -> crate::device_check::DeviceCheckView {
         self.inner.device_checks.view()
     }
@@ -943,6 +974,7 @@ impl Calls {
                 voice.input_device.as_ref(),
                 voice.processing,
                 inner.levels.clone(),
+                tell_strong_paused(&inner, generation),
                 &inner.runtime,
             );
             let test = match opened {
@@ -963,9 +995,10 @@ impl Calls {
                     tracing::warn!(%error, "the microphone of the level test did not open");
                     drop(ended);
                     inner.levels.send_modify(|levels| levels.input = 0.0);
-                    inner
-                        .view
-                        .send_modify(|view| view.input_test_failed = Some(error));
+                    inner.view.send_modify(|view| {
+                        view.input_test_failed = Some(error);
+                        view.strong_paused = false;
+                    });
                     return;
                 }
             };
@@ -997,6 +1030,9 @@ impl Calls {
         if let Some(test) = test {
             self.inner.runtime.spawn_blocking(move || drop(test));
             self.inner.levels.send_modify(|levels| levels.input = 0.0);
+            self.inner
+                .view
+                .send_if_modified(|view| std::mem::take(&mut view.strong_paused));
         }
         self.inner
             .view
@@ -2995,6 +3031,7 @@ impl Session {
         inner.view.send_modify(|view| {
             if view.call.as_ref().is_some_and(|call| call.target == target) {
                 view.call = None;
+                view.strong_paused = false;
             }
             if let Some(reason) = reason {
                 view.outcome = Some(Outcome::Ended { target, reason });
@@ -3281,6 +3318,7 @@ impl Session {
             }
             SessionCommand::Volume(account_id, gain) => self.engine.set_volume(account_id, gain),
             SessionCommand::Config(config) => self.engine.set_config(config),
+            SessionCommand::ResumeStrong => self.engine.resume_strong(),
             SessionCommand::RetryMicrophone(seat) => {
                 if self.holds(&seat, Unused::Microphone) {
                     self.engine.retry_microphone();
@@ -4175,11 +4213,13 @@ impl Session {
         if !current {
             return;
         }
+        let strong_paused = state.strong_paused;
         self.inner.view.send_if_modified(|view| {
-            if view.call.as_ref() == Some(&call) {
+            if view.call.as_ref() == Some(&call) && view.strong_paused == strong_paused {
                 false
             } else {
                 view.call = Some(call);
+                view.strong_paused = strong_paused;
                 true
             }
         });

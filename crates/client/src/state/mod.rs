@@ -2837,6 +2837,10 @@ impl AppState {
 
     /// Chooses the strong noise suppressor or the standard one (ADR 0733).
     pub fn set_strong_noise_suppression(&mut self, strong: bool, cx: &mut Context<Self>) {
+        if strong && self.known.media.voice.strong_noise_suppression {
+            // The choice did not change: it ends a pause of the strong one.
+            self.calls.resume_strong_noise_suppression();
+        }
         self.change_voice(cx, move |voice| voice.strong_noise_suppression = strong);
     }
 

@@ -4,7 +4,9 @@
 //! A separate echo filter receives copies of both sides for the muted-speech notice.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use livekit::webrtc::native::apm::AudioProcessingModule;
 
@@ -96,6 +98,23 @@ struct Noise {
     denoiser: Option<Suppressor>,
     /// The bandwidth of the microphone, for the guard of strong noise suppression.
     bandwidth: Bandwidth,
+    /// What each frame counts as, in the place of the time that it took.
+    #[cfg(any(test, feature = "test-support"))]
+    frame_time: Option<Duration>,
+}
+
+impl Noise {
+    fn frame_time(&self, start: Instant) -> Duration {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(time) = self.frame_time {
+            return time;
+        }
+        start.elapsed()
+    }
+
+    fn paused(&self) -> bool {
+        self.denoiser.as_ref().is_some_and(Suppressor::paused)
+    }
 }
 
 fn apm(settings: Processing) -> Option<AudioProcessingModule> {
@@ -130,6 +149,8 @@ pub struct Processor {
     module: Mutex<Module>,
     speech: Mutex<Module>,
     load: ModelLoad,
+    /// Strong noise suppression is paused because the microphone did not keep up with it.
+    paused: AtomicBool,
 }
 
 impl Drop for Processor {
@@ -153,6 +174,8 @@ impl Processor {
             noise: Mutex::new(Noise {
                 denoiser: suppressor(settings, &load),
                 bandwidth: Bandwidth::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                frame_time: None,
             }),
             module: Mutex::new(Module::new(settings)),
             speech: Mutex::new(Module::new(Processing {
@@ -161,13 +184,48 @@ impl Processor {
                 automatic_gain: false,
             })),
             load,
+            paused: AtomicBool::default(),
         }
     }
 
-    /// A processor whose strong noise suppression reads this model file.
+    /// A processor whose strong noise suppression reads this model file. It never pauses the
+    /// network unless [`Processor::set_frame_time_for_test`] says so: the time of a frame of a
+    /// test depends on the machine.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_model_file(settings: Processing, model: PathBuf) -> Self {
-        Self::with_model(settings, Some(model))
+        let processor = Self::with_model(settings, Some(model));
+        processor.set_frame_time_for_test(Duration::ZERO);
+        processor
+    }
+
+    /// Each frame of the microphone counts as one that took this time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_frame_time_for_test(&self, time: Duration) {
+        self.noise().frame_time = Some(time);
+    }
+
+    /// Whether strong noise suppression is paused because the microphone did not keep up with
+    /// it. It does not wait for a frame of the microphone.
+    pub fn strong_noise_suppression_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_strong_noise_suppression_for_test(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends a pause of strong noise suppression, because the person chose it again.
+    pub fn resume_strong_noise_suppression(&self) {
+        let mut noise = self.noise();
+        if let Some(denoiser) = &mut noise.denoiser {
+            denoiser.resume();
+        }
+        self.tell_paused(&noise);
+    }
+
+    fn tell_paused(&self, noise: &Noise) {
+        self.paused.store(noise.paused(), Ordering::Relaxed);
     }
 
     /// Whether the network of strong noise suppression processes the frames of the microphone.
@@ -223,6 +281,7 @@ impl Processor {
             Some(denoiser) => network = denoiser.choose(strong),
             denoiser => *denoiser = suppressor(settings, &self.load),
         }
+        self.tell_paused(&noise);
         drop(noise);
         drop((replaced, suppressor_off, network));
     }
@@ -231,9 +290,11 @@ impl Processor {
     /// high-pass filter and the gain control of the module, then the noise suppressor.
     pub fn capture(&self, frame: &mut [i16]) {
         let mut noise = self.noise();
+        let start = Instant::now();
         let Noise {
             denoiser,
             bandwidth,
+            ..
         } = &mut *noise;
         // The guard of strong noise suppression follows the microphone while it runs.
         let narrow = denoiser.is_some() && bandwidth.narrow(frame);
@@ -259,6 +320,11 @@ impl Processor {
         {
             denoiser.process(frame, guarded);
         }
+        let time = noise.frame_time(start);
+        if let Some(denoiser) = &mut noise.denoiser {
+            denoiser.took(time);
+        }
+        self.tell_paused(&noise);
     }
 
     /// Filters a copy of the local input for the muted-speech notice, independently of
