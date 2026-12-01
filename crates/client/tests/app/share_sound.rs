@@ -184,6 +184,15 @@ fn the_share_dialog_starts_with_the_sound_of_the_setting_or_of_the_last_choice(
         assert!(window.shows("share-system-sound-missing"));
         // "No sound" and "One application".
         assert!(window.shows("share-sound-1") && !window.shows("share-sound-2"));
+        // Nor does a shared application bring its sound in the place of the missing one.
+        window.in_shell(|shell, _, cx| {
+            shell.pick_share_tab(ShareTab::Application, cx);
+            shell.pick_share_picture(PictureSource::Application(PLAYER), cx);
+        });
+        assert_eq!(
+            choice(&mut window),
+            Some((PictureSource::Application(PLAYER), SoundChoice::None))
+        );
         close_dialog(&mut window);
     }
 }

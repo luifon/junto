@@ -106,38 +106,42 @@ pub(crate) enum Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WantedStart {
     sound: ChosenShareSound,
-    /// The setting is "No sound".
-    always_none: bool,
+    /// The setting is "No sound", or the start is all system sound: without it a shared
+    /// application has no sound either.
+    none_holds: bool,
 }
 
 impl WantedStart {
     pub(crate) fn of(voice: &VoiceSettings) -> Self {
+        let sound = match voice.share_start_sound {
+            ShareStartSound::LastChoice => voice
+                .last_share_sound
+                .clone()
+                .unwrap_or(ChosenShareSound::None),
+            ShareStartSound::NoSound => ChosenShareSound::None,
+            ShareStartSound::SystemSound => ChosenShareSound::System,
+        };
         Self {
-            sound: match voice.share_start_sound {
-                ShareStartSound::LastChoice => voice
-                    .last_share_sound
-                    .clone()
-                    .unwrap_or(ChosenShareSound::None),
-                ShareStartSound::NoSound => ChosenShareSound::None,
-                ShareStartSound::SystemSound => ChosenShareSound::System,
-            },
-            always_none: voice.share_start_sound == ShareStartSound::NoSound,
+            none_holds: voice.share_start_sound == ShareStartSound::NoSound
+                || sound == ChosenShareSound::System,
+            sound,
+        }
+    }
+
+    fn none(&self) -> StartSound {
+        StartSound::None {
+            holds: self.none_holds,
         }
     }
 
     /// The start sound with what the system offers now: a sound that it does not offer, and
     /// the sound of an application that is not listed, become no sound.
     fn offered(&self, sources: &ShareSources) -> StartSound {
-        let none = StartSound::None {
-            holds: self.always_none,
-        };
         match &self.sound {
-            ChosenShareSound::None => none,
             ChosenShareSound::System if sources.system_sound => StartSound::System,
-            ChosenShareSound::System => none,
-            ChosenShareSound::Application(stored) => {
-                listed_application(stored, sources).map_or(none, StartSound::Application)
-            }
+            ChosenShareSound::None | ChosenShareSound::System => self.none(),
+            ChosenShareSound::Application(stored) => listed_application(stored, sources)
+                .map_or_else(|| self.none(), StartSound::Application),
         }
     }
 }
@@ -220,9 +224,7 @@ impl SharePicker {
             picture: None,
             sound: SoundKind::None,
             sound_chosen: false,
-            start: StartSound::None {
-                holds: wanted.always_none,
-            },
+            start: wanted.none(),
             wanted,
             application: None,
             scroll: ScrollHandle::new(),
@@ -271,9 +273,7 @@ impl SharePicker {
             self.sound = SoundKind::None;
             self.sound_chosen = false;
             self.application = None;
-            self.start = StartSound::None {
-                holds: self.wanted.always_none,
-            };
+            self.start = self.wanted.none();
         }
     }
 
@@ -3099,7 +3099,18 @@ mod tests {
     }
 
     fn starting(start: ShareStartSound, last: Option<ChosenShareSound>) -> SharePicker {
+        starting_on(start, last, |_| {})
+    }
+
+    fn starting_on(
+        start: ShareStartSound,
+        last: Option<ChosenShareSound>,
+        change: impl FnOnce(&mut ShareSources),
+    ) -> SharePicker {
         let mut picker = picker();
+        if let Listed::Sources(sources) = &mut picker.listed {
+            change(sources);
+        }
         picker.wanted = WantedStart::of(&VoiceSettings {
             share_start_sound: start,
             last_share_sound: last,
@@ -3145,6 +3156,43 @@ mod tests {
                 "{start:?} {last:?}"
             );
             assert_eq!(picker.sound_to_keep(), None);
+        }
+    }
+
+    /// A start of system sound that the system cannot capture is "No sound" for a shared
+    /// application too: the person chose neither its sound nor a start with "No sound".
+    #[test]
+    fn a_missing_system_sound_gives_a_shared_application_no_sound() {
+        for (start, last) in [
+            (ShareStartSound::SystemSound, None),
+            (ShareStartSound::SystemSound, Some(stored(7))),
+            (ShareStartSound::LastChoice, Some(ChosenShareSound::System)),
+        ] {
+            let mut picker = starting_on(start, last.clone(), |sources| {
+                sources.system_sound = false;
+            });
+            let silent = Some((PictureSource::Application(7), SoundChoice::None));
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(picker.chosen(), silent, "{start:?} {last:?}");
+            assert_eq!(picker.sound_to_keep(), None);
+
+            // The person chose the sound of an application for another picture.
+            picker.pick_tab(ShareTab::Window);
+            picker.pick_picture(PictureSource::Window(11));
+            picker.pick_sound(SoundKind::Application);
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(picker.chosen(), silent, "{start:?} {last:?}");
+
+            picker.pick_sound(SoundKind::Application);
+            assert_eq!(
+                picker.chosen(),
+                Some((
+                    PictureSource::Application(7),
+                    SoundChoice::Application(player())
+                ))
+            );
         }
     }
 
@@ -3197,6 +3245,13 @@ mod tests {
         assert_eq!(
             picker.chosen(),
             Some((PictureSource::Window(11), SoundChoice::None))
+        );
+        // The start of system sound holds for a shared application after that choice too.
+        picker.pick_sound(SoundKind::Application);
+        picker.pick_picture(PictureSource::Application(7));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Application(7), SoundChoice::None))
         );
     }
 
