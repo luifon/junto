@@ -16,7 +16,7 @@ use junto_client_core::api::ErrorCategory;
 use junto_client_core::protocol::account::AccountStatus;
 use junto_client_core::protocol::ids::{AccountId, ServerRoleId, WorkspaceId, WorkspaceRoleId};
 use junto_client_core::protocol::roles::{
-    CreateServerRole, CreateWorkspaceRole, ServerRolePosition, WorkspaceRole,
+    CreateServerRole, CreateWorkspaceRole, ServerRolePosition, UpdateWorkspaceRole, WorkspaceRole,
 };
 use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 
@@ -120,6 +120,11 @@ fn create_workspace_role(
         )
         .unwrap()
         .id
+}
+
+/// The text of the colour and the group that the form of the appearance holds.
+fn appearance_form(window: &mut Window) -> Option<(String, bool)> {
+    window.in_shell(|shell, _, cx| shell.role_appearance_form(cx))
 }
 
 /// Types a name into the open form of the roles page and sends it.
@@ -1187,7 +1192,7 @@ fn role_appearance_editor_validates_saves_and_resets_without_changing_permission
         |window| {
             window
                 .cx
-                .debug_bounds("role-form-send")
+                .debug_bounds("role-appearance-save")
                 .zip(window.cx.debug_bounds("admin-page"))
                 .is_some_and(|(save, page)| {
                     save.top() >= page.top() && save.bottom() <= page.bottom()
@@ -1196,16 +1201,20 @@ fn role_appearance_editor_validates_saves_and_resets_without_changing_permission
     );
     assert!(window.shows("role-color-preview"));
     window.in_shell(|shell, window, cx| shell.type_role_color("#123", window, cx));
-    click_in_page(&mut window, "role-form-send");
-    assert!(window.shows("role-form-invalid"));
+    click_in_page(&mut window, "role-appearance-save");
+    assert!(window.shows("role-appearance-invalid"));
     window.in_shell(|shell, window, cx| shell.type_role_color("#336699", window, cx));
     click_in_page(&mut window, "role-hoist");
-    click_in_page(&mut window, "role-form-send");
+    click_in_page(&mut window, "role-appearance-save");
     window.until("the new appearance is shown", |window| {
-        !window.shows("role-color")
+        window.shows("role-appearance-saved")
             && role_row(window, target)
                 .is_some_and(|row| row.color == Some("#336699".parse().unwrap()) && row.hoist)
     });
+    assert_eq!(
+        appearance_form(&mut window),
+        Some(("#336699".to_owned(), true))
+    );
     let stored = world
         .run(owner.api().workspace_roles(workspace))
         .unwrap()
@@ -1213,14 +1222,15 @@ fn role_appearance_editor_validates_saves_and_resets_without_changing_permission
         .find(|row| row.id == role.id)
         .unwrap();
     assert_eq!(stored.permissions, role.permissions);
-    click_in_page(&mut window, "role-tab-appearance");
     click_in_page(&mut window, "role-color-default");
+    assert!(!window.shows("role-appearance-saved"));
     click_in_page(&mut window, "role-hoist");
-    click_in_page(&mut window, "role-form-send");
+    click_in_page(&mut window, "role-appearance-save");
     window.until("reset keeps the default appearance", |window| {
-        !window.shows("role-color")
+        window.shows("role-appearance-saved")
             && role_row(window, target).is_some_and(|row| row.color.is_none() && !row.hoist)
     });
+    assert_eq!(appearance_form(&mut window), Some((String::new(), false)));
 }
 
 #[gpui::test]
@@ -1421,6 +1431,360 @@ fn the_keyboard_shows_a_role_with_its_tabs(cx: &mut TestAppContext) {
     window.until("the role shows its tabs", |window| {
         window.shows(sel("role-detail", chiefs)) && window.shows("role-tab-members")
     });
+}
+
+/// Each tab of a role draws its own content under the row of tabs, and no content of
+/// another tab (ADR 0791).
+#[gpui::test]
+fn each_tab_of_a_role_shows_only_its_content_under_the_row_of_tabs(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let (_directory, mut window, owner) = owner_window_at(cx, &server, &server.address());
+    let workspace_id = default_workspace(&world, &owner);
+    let chiefs = world
+        .run(owner.api().create_workspace_role(
+            workspace_id,
+            &CreateWorkspaceRole {
+                color: None,
+                hoist: false,
+                name: "Chiefs".to_owned(),
+                permissions: Vec::new(),
+            },
+        ))
+        .unwrap()
+        .id;
+    window.open_administration();
+    open_page(&mut window, "admin-nav-roles", |window| {
+        roles_page(window).is_some()
+    });
+    click_in_page(&mut window, sel("role-select", chiefs));
+    let tabs = [
+        ("role-tab-permissions", "role-permission-view_channel"),
+        ("role-tab-appearance", "role-color"),
+        ("role-tab-members", "role-member-search"),
+    ];
+    let steps = [0, 1, 0, 2, 1, 2, 0];
+    for (step, at) in steps.into_iter().chain(steps).enumerate() {
+        if step == steps.len() {
+            let least = gpui::size(px(720.0), px(480.0));
+            window.simulate(|cx| cx.simulate_resize(least));
+        }
+        let (tab, content) = tabs[at];
+        click_in_page(&mut window, tab);
+        window.until("the content of the tab is drawn", |window| {
+            window.shows(content)
+        });
+        window.until("the content of the other tabs is gone", |window| {
+            tabs.iter()
+                .all(|(_, other)| *other == content || !window.shows(other))
+        });
+        let row = window.cx.debug_bounds(tab).expect("the tab is drawn");
+        let drawn = window
+            .cx
+            .debug_bounds(content)
+            .expect("the content is drawn");
+        assert!(
+            drawn.top() >= row.bottom(),
+            "{content} at {drawn:?} is not under {tab} at {row:?}"
+        );
+        if content == "role-color" {
+            window.until("the role with its whole form is in view", |window| {
+                let page = window.cx.debug_bounds("admin-page").unwrap();
+                [tab, "role-appearance-save"].into_iter().all(|name| {
+                    window.cx.debug_bounds(name).is_some_and(|part| {
+                        part.top() >= page.top() && part.bottom() <= page.bottom()
+                    })
+                })
+            });
+        }
+    }
+}
+
+/// The values that a person typed into the tab "Appearance" stay while the role stays
+/// shown; Cancel, another role and the hiding of the role put them away, and the values that
+/// the person did not change follow the state (ADR 0761, ADR 0791).
+#[gpui::test]
+fn the_typed_appearance_of_a_role_stays_while_the_role_is_shown(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let (_directory, mut window, owner) = owner_window_at(cx, &server, &server.address());
+    let workspace_id = default_workspace(&world, &owner);
+    let create = |name: &str| {
+        let role = CreateWorkspaceRole {
+            color: Some("#112233".parse().unwrap()),
+            hoist: false,
+            name: name.to_owned(),
+            permissions: Vec::new(),
+        };
+        world
+            .run(owner.api().create_workspace_role(workspace_id, &role))
+            .unwrap()
+            .id
+    };
+    let chiefs = create("Chiefs");
+    let leads = create("Leads");
+    let stored = Some(("#112233".to_owned(), false));
+    let typed = Some(("#445566".to_owned(), true));
+    window.open_administration();
+    open_page(&mut window, "admin-nav-roles", |window| {
+        roles_page(window).is_some()
+    });
+    window.until("the roles are listed", |window| {
+        role_names(window) == ["Chiefs", "Leads", "everyone"]
+    });
+    let fill = |window: &mut Window| {
+        click_in_page(window, "role-tab-appearance");
+        window.until("the form is drawn", |window| window.shows("role-color"));
+        assert_eq!(appearance_form(window), stored);
+        window.in_shell(|shell, window, cx| shell.type_role_color("#445566", window, cx));
+        click_in_page(window, "role-hoist");
+        assert_eq!(appearance_form(window), typed);
+    };
+    click_in_page(&mut window, sel("role-select", chiefs));
+    fill(&mut window);
+
+    // Another tab and back.
+    for tab in ["role-tab-permissions", "role-tab-members"] {
+        click_in_page(&mut window, tab);
+        window.until("the form is not drawn", |window| {
+            !window.shows("role-color")
+        });
+        click_in_page(&mut window, "role-tab-appearance");
+        window.until("the form is drawn again", |window| {
+            window.shows("role-color")
+        });
+        assert_eq!(appearance_form(&mut window), typed);
+    }
+
+    // Cancel.
+    click_in_page(&mut window, "role-appearance-cancel");
+    assert!(window.shows("role-color"));
+    assert_eq!(appearance_form(&mut window), stored);
+
+    // The role is hidden and shown again.
+    fill(&mut window);
+    click_in_page(&mut window, sel("role-select", chiefs));
+    window.until("the role is hidden", |window| {
+        !window.shows(sel("role-detail", chiefs))
+    });
+    click_in_page(&mut window, sel("role-select", chiefs));
+    fill(&mut window);
+
+    // Another role.
+    click_in_page(&mut window, sel("role-select", leads));
+    window.until("the other role is shown", |window| {
+        window.shows(sel("role-detail", leads)) && !window.shows(sel("role-detail", chiefs))
+    });
+    click_in_page(&mut window, sel("role-select", chiefs));
+    fill(&mut window);
+
+    // Another page.
+    open_page(&mut window, "admin-nav-members", |window| {
+        roles_page(window).is_none()
+    });
+    open_page(&mut window, "admin-nav-roles", |window| {
+        roles_page(window).is_some()
+    });
+    click_in_page(&mut window, sel("role-select", chiefs));
+    fill(&mut window);
+
+    // Another device changes the role: typed values stay, and unchanged ones follow.
+    let update = |color: &str| {
+        world
+            .run(owner.api().update_workspace_role(
+                workspace_id,
+                chiefs,
+                &UpdateWorkspaceRole {
+                    name: None,
+                    permissions: None,
+                    color: Some(Some(color.parse().unwrap())),
+                    hoist: None,
+                },
+            ))
+            .unwrap();
+    };
+    let role = RoleRef::Workspace(workspace_id, chiefs);
+    update("#778899");
+    window.until("the state holds the change", |window| {
+        role_row(window, role).is_some_and(|row| row.color == Some("#778899".parse().unwrap()))
+    });
+    window.settle();
+    assert_eq!(appearance_form(&mut window), typed);
+    click_in_page(&mut window, "role-appearance-cancel");
+    update("#AABBCC");
+    window.until("the form follows the state", |window| {
+        appearance_form(window) == Some(("#AABBCC".to_owned(), false))
+    });
+}
+
+/// The answer to the form of the appearance moves nothing, a request goes on after a change
+/// of the tab and after Cancel, and its refusal is told at the role (ADR 0791).
+#[gpui::test]
+fn a_sent_appearance_of_a_role_goes_on_and_its_answer_moves_nothing(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let proxy = world.run(FaultProxy::start(&server));
+    let (_directory, mut window, owner) = owner_window_at(cx, &server, &proxy.address());
+    let workspace_id = default_workspace(&world, &owner);
+    let chiefs = world
+        .run(owner.api().create_workspace_role(
+            workspace_id,
+            &CreateWorkspaceRole {
+                color: None,
+                hoist: false,
+                name: "Chiefs".to_owned(),
+                permissions: Vec::new(),
+            },
+        ))
+        .unwrap()
+        .id;
+    let role = RoleRef::Workspace(workspace_id, chiefs);
+    let path = format!("/api/v1/workspaces/{workspace_id}/roles/{chiefs}");
+    let everyone = |window: &mut Window| {
+        let id = role_rows(window)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.is_everyone)
+            .unwrap()
+            .role
+            .written();
+        selector(format!("role-row-{id}"))
+    };
+    window.open_administration();
+    open_page(&mut window, "admin-nav-roles", |window| {
+        roles_page(window).is_some()
+    });
+    click_in_page(&mut window, sel("role-select", chiefs));
+    click_in_page(&mut window, "role-tab-appearance");
+    window.until("the form is drawn", |window| window.shows("role-color"));
+    let below = everyone(&mut window);
+    let places = |window: &mut Window| {
+        window.settle();
+        ["role-color", "role-appearance-save", below].map(|name| window.cx.debug_bounds(name))
+    };
+
+    // The answer.
+    window.in_shell(|shell, window, cx| shell.type_role_color("#336699", window, cx));
+    let before = places(&mut window);
+    proxy.hold_request("PATCH", &format!("/roles/{chiefs}"));
+    click_in_page(&mut window, "role-appearance-save");
+    window.until("the appearance is on its way", |_| {
+        !proxy.seen(&path).is_empty()
+    });
+    assert_eq!(places(&mut window), before);
+    click_in_page(&mut window, "role-appearance-save");
+    proxy.release();
+    window.until("the answer is told", |window| {
+        window.shows("role-appearance-saved")
+    });
+    assert_eq!(places(&mut window), before);
+    assert_eq!(proxy.seen(&path).len(), 1, "the form was sent twice");
+    assert_eq!(
+        appearance_form(&mut window),
+        Some(("#336699".to_owned(), false))
+    );
+
+    // Cancel while the request is on its way: the form follows the saved values.
+    proxy.hold_request("PATCH", &format!("/roles/{chiefs}"));
+    window.in_shell(|shell, window, cx| shell.type_role_color("#227744", window, cx));
+    click_in_page(&mut window, "role-appearance-save");
+    window.until("the second appearance is on its way", |_| {
+        proxy.seen(&path).len() == 2
+    });
+    click_in_page(&mut window, "role-appearance-cancel");
+    assert_eq!(
+        appearance_form(&mut window),
+        Some(("#336699".to_owned(), false))
+    );
+    proxy.release();
+    window.until("the saved values are in the form", |window| {
+        appearance_form(window) == Some(("#227744".to_owned(), false))
+    });
+
+    // A refusal while another tab is shown: it is told at the role, and the typed values
+    // are in the form.
+    let attempts = junto_client_core::api::RetryPolicy::default().attempts as usize;
+    proxy.fail(&path, std::iter::repeat_n(Fault::Busy, attempts));
+    proxy.hold_request("PATCH", &format!("/roles/{chiefs}"));
+    window.in_shell(|shell, window, cx| shell.type_role_color("#BB6622", window, cx));
+    click_in_page(&mut window, "role-appearance-save");
+    window.until("the third appearance is on its way", |_| {
+        proxy.seen(&path).len() == 3
+    });
+    click_in_page(&mut window, "role-tab-permissions");
+    proxy.release();
+    window.until("the refusal is told at the role", |window| {
+        window.shows("role-refused") && !window.shows("role-color")
+    });
+    click_in_page(&mut window, "role-tab-appearance");
+    window.until("the form is drawn again", |window| {
+        window.shows("role-color")
+    });
+    assert!(!window.shows("role-appearance-saved"));
+    assert_eq!(
+        appearance_form(&mut window),
+        Some(("#BB6622".to_owned(), false))
+    );
+    assert!(
+        role_row(&mut window, role)
+            .is_some_and(|row| row.color == Some("#227744".parse().unwrap()))
+    );
+}
+
+/// A role that becomes locked puts the form of its appearance away: the tab states why and
+/// keeps its height, and the form is there again with the stored values when the role can
+/// be changed again (ADR 0730, ADR 0791).
+#[gpui::test]
+fn a_role_that_becomes_locked_puts_the_form_of_its_appearance_away(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let ada = world.owner(&server);
+    let workspace_id = default_workspace(&world, &ada.handle);
+    let create =
+        |name, permissions| create_workspace_role(&world, &ada, workspace_id, name, permissions);
+    let chiefs = create("Chiefs", &[]);
+    let guides = create("Guides", &[]);
+    let leads = create("Leads", &[WorkspacePermission::ManageRoles]);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &ada, "Bruno");
+    let bruno = logged_in(&handle_of(&mut window));
+    let api = ada.handle.api();
+    for role in [chiefs, leads] {
+        world
+            .run(api.assign_workspace_role(workspace_id, bruno, role))
+            .unwrap();
+    }
+    let role = RoleRef::Workspace(workspace_id, guides);
+    let locked = |window: &mut Window| role_row(window, role).map(|row| row.locked);
+    window.open_administration();
+    open_page(&mut window, "admin-nav-roles", |window| {
+        locked(window) == Some(None)
+    });
+    click_in_page(&mut window, sel("role-select", guides));
+    click_in_page(&mut window, "role-tab-appearance");
+    window.until("the form is drawn", |window| window.shows("role-color"));
+    window.in_shell(|shell, window, cx| shell.type_role_color("#445566", window, cx));
+    window.settle();
+    let detail = sel("role-detail", guides);
+    let height = |window: &mut Window| window.cx.debug_bounds(detail).unwrap().size.height;
+    let before = height(&mut window);
+
+    // "Guides" stands above "Leads", the highest role that is left.
+    world
+        .run(api.unassign_workspace_role(workspace_id, bruno, chiefs))
+        .unwrap();
+    window.until("the form is put away", |window| {
+        locked(window) == Some(Some(Locked::Above)) && !window.shows("role-color")
+    });
+    assert!(window.shows("kept-result"));
+    assert_eq!(height(&mut window), before);
+
+    world
+        .run(api.assign_workspace_role(workspace_id, bruno, chiefs))
+        .unwrap();
+    window.until("the form is there again", |window| {
+        window.shows("role-color") && !window.shows("kept-result")
+    });
+    assert_eq!(appearance_form(&mut window), Some((String::new(), false)));
 }
 
 /// The tab "Members" gives the role to a person found by name, tells a refused addition at

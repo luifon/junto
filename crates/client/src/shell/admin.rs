@@ -916,6 +916,7 @@ impl Shell {
         if let Some(open) = self.admin.roles.open.take() {
             self.admin.roles.space.keep(open, open.done());
         }
+        self.answer_role_appearance();
         if let Some(export_id) = self.admin.records.removing.take() {
             self.admin.records.space.keep(
                 records::Open::RemoveExport(export_id),

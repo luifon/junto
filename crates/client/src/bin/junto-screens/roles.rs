@@ -161,6 +161,16 @@ fn roles_page(shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Conte
     open_page(shell, AdminPage::Roles, window, cx);
 }
 
+fn shown_role(shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>) {
+    roles_page(shell, window, cx);
+    shell.show_role_permissions(Some(workspace_role(ENGINEERS)), cx);
+}
+
+/// The tab "Appearance" brings its role to the top of a list that is drawn.
+fn appearance_tab(shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>) {
+    shell.show_role_tab(RoleTab::Appearance, window, cx);
+}
+
 fn coloured() -> Vec<ServerSnapshot> {
     servers(|model| {
         with_roles(model, &[LEADS]);
@@ -195,16 +205,13 @@ fn coloured() -> Vec<ServerSnapshot> {
 }
 
 pub(crate) fn draw_appearance(studio: &mut Studio) -> Result<(), String> {
-    studio.draw(
-        Screen::new("role-appearance-editor", coloured()),
+    studio.draw_answered(
+        Screen::new("role-appearance-invalid", coloured()),
+        shown_role,
         |shell, window, cx| {
-            roles_page(shell, window, cx);
-            shell.set_roles_open(
-                Some(Open::Appearance(workspace_role(ENGINEERS))),
-                "",
-                window,
-                cx,
-            );
+            appearance_tab(shell, window, cx);
+            shell.type_role_color("#3366", window, cx);
+            shell.submit_role_appearance(cx);
         },
     )?;
     studio.draw(
@@ -233,26 +240,42 @@ pub(crate) fn draw(studio: &mut Studio) -> Result<(), String> {
         },
     )?;
     // The tab "Members" of a role: who holds it, and the search that adds more.
-    studio.draw(
+    studio.draw_answered(
         Screen::new("roles-workspace-members", coloured()),
+        shown_role,
         |shell, window, cx| {
-            roles_page(shell, window, cx);
-            shell.show_role_permissions(Some(workspace_role(ENGINEERS)), cx);
+            appearance_tab(shell, window, cx);
             shell.show_role_tab(RoleTab::Members, window, cx);
         },
     )?;
-    studio.draw(
+    // The tab "Permissions" after the tab "Appearance": only its content is drawn.
+    studio.draw_answered(
+        Screen::new("roles-workspace-permissions-tab", coloured()),
+        shown_role,
+        |shell, window, cx| {
+            appearance_tab(shell, window, cx);
+            shell.show_role_tab(RoleTab::Permissions, window, cx);
+        },
+    )?;
+    studio.draw_answered(
         Screen::new("roles-workspace-appearance-tab", coloured()),
+        shown_role,
+        appearance_tab,
+    )?;
+    studio.draw_answered(
+        Screen::new("roles-workspace-appearance-saved", coloured()),
+        shown_role,
+        |shell, window, cx| {
+            appearance_tab(shell, window, cx);
+            shell.answer_open_admin_form(cx);
+        },
+    )?;
+    studio.draw(
+        Screen::new("roles-workspace-appearance-locked", as_lead()),
         |shell, window, cx| {
             roles_page(shell, window, cx);
-            shell.show_role_permissions(Some(workspace_role(ENGINEERS)), cx);
+            shell.show_role_permissions(Some(workspace_role(OWNERS_CIRCLE)), cx);
             shell.show_role_tab(RoleTab::Appearance, window, cx);
-            shell.set_roles_open(
-                Some(Open::Appearance(workspace_role(ENGINEERS))),
-                "Engineers",
-                window,
-                cx,
-            );
         },
     )?;
     studio.draw(

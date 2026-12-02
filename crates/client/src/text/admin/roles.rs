@@ -338,8 +338,6 @@ pub const ADD_MEMBERS_HELP: &str = "Type a name";
 pub const ADD_MEMBER: &str = "Add";
 pub const NO_MEMBER_FOUND: &str = "Nobody without the role has this name.";
 pub const NO_HOLDER: &str = "Nobody holds the role.";
-pub const APPEARANCE_IN_ROW: &str =
-    "The name colour and the separate group of the role are set in its row above.";
 
 pub fn member_count(count: usize) -> String {
     match count {

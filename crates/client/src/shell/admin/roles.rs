@@ -7,12 +7,13 @@ use super::list::Row;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     div, prelude::FluentBuilder,
 };
 use gpui_base::input::InputState;
 use junto_client_core::model::AdminPart;
+use junto_client_core::protocol::appearance::RoleColor;
 use junto_client_core::protocol::ids::{AccountId, ServerId};
 
 use super::{line, line_text, menu_action, named, page_title, refusal, row_action, sentence};
@@ -37,7 +38,6 @@ pub enum Open {
     Create,
     /// The form of a new name.
     Rename(RoleRef),
-    Appearance(RoleRef),
     /// The question before a deletion.
     Delete(RoleRef),
 }
@@ -47,7 +47,6 @@ impl Open {
     pub(crate) fn done(self) -> &'static str {
         match self {
             Self::Create => text::admin::done::ROLE_CREATED,
-            Self::Appearance(_) => txt::APPEARANCE_SAVED,
             Self::Rename(_) => text::admin::done::NAME_SAVED,
             Self::Delete(_) => text::admin::done::ROLE_DELETED,
         }
@@ -59,7 +58,10 @@ pub(crate) struct Ui {
     /// The name of a new role, or the new name of a role.
     pub(crate) name: Entity<InputState>,
     color: Entity<InputState>,
-    hoist: bool,
+    /// The form of the tab "Appearance" of the role that the page shows.
+    appearance: Option<AppearanceForm>,
+    /// The space of that form when a change of the state puts it away (ADR 0730).
+    appearance_space: FormSpace<RoleRef>,
     pub(crate) open: Option<Open>,
     /// The role that the page shows with its tabs.
     pub(crate) expanded: Option<RoleRef>,
@@ -97,12 +99,9 @@ impl Ui {
             &color,
             window,
             cx,
-            |this: &mut Shell, event, window, cx| match event {
-                FieldEvent::Changed => {
-                    this.admin.roles.invalid = None;
-                    cx.notify();
-                }
-                FieldEvent::Submitted => this.submit_role_form(window, cx),
+            |this: &mut Shell, event, _, cx| match event {
+                FieldEvent::Changed => this.role_appearance_changed(cx),
+                FieldEvent::Submitted => this.submit_role_appearance(cx),
             },
         ));
         let member_search = Field::state(txt::ADD_MEMBERS_HELP, window, cx);
@@ -119,7 +118,8 @@ impl Ui {
         let ui = Self {
             name,
             color,
-            hoist: false,
+            appearance: None,
+            appearance_space: FormSpace::default(),
             open: None,
             expanded: None,
             tab: RoleTab::Permissions,
@@ -131,6 +131,44 @@ impl Ui {
         };
         (ui, subscriptions)
     }
+}
+
+/// The colour and the separate group of a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Appearance {
+    color: Option<RoleColor>,
+    hoist: bool,
+}
+
+impl Appearance {
+    fn of(row: &RoleRow) -> Self {
+        Self {
+            color: row.color,
+            hoist: row.hoist,
+        }
+    }
+}
+
+/// The form of the tab "Appearance", whose colour is in the field of [`Ui`].
+struct AppearanceForm {
+    role: RoleRef,
+    hoist: bool,
+    /// The values that the form was filled with, or that the server saved from it. A form
+    /// that still holds them follows the state.
+    filled: Appearance,
+    /// The values that the state held at the last drawing.
+    stored: Appearance,
+    sent: Option<SentAppearance>,
+    /// The server saved the values that the form holds.
+    saved: bool,
+    /// Why the colour of the field was not sent.
+    invalid: Option<&'static str>,
+}
+
+struct SentAppearance {
+    values: Appearance,
+    /// The values that the state held when they were sent.
+    over: Appearance,
 }
 
 /// A tab of the role that the page shows (ADR 0791).
@@ -187,6 +225,8 @@ impl Shell {
         ui.invalid = None;
         ui.sent = None;
         ui.space.release();
+        ui.appearance = None;
+        ui.appearance_space.release();
         self.admin.list.state.remeasure();
         let field = ui.name.clone();
         field.update(cx, |field, cx| field.set_value("", window, cx));
@@ -205,40 +245,12 @@ impl Shell {
         self.admin.roles.invalid = None;
         self.admin.roles.sent = None;
         self.admin.roles.space.release();
+        self.admin.roles.appearance_space.release();
         self.admin.list.state.remeasure();
         let name = name.to_owned();
         let field = self.admin.roles.name.clone();
         field.update(cx, |field, cx| field.set_value(name, window, cx));
-        self.state
-            .update(cx, |state, cx| state.dismiss_admin_ask(cx));
-        if let Some(Open::Appearance(role)) = open {
-            let appearance = self.state.read(cx).admin_view().and_then(|view| {
-                roles_page(&view).and_then(|page| {
-                    page.roles
-                        .loaded()?
-                        .iter()
-                        .enumerate()
-                        .find(|(_, row)| row.role == role)
-                        .map(|(index, row)| (row.color, row.hoist, index + 1))
-                })
-            });
-            if let Some((color, hoist, index)) = appearance {
-                self.admin.list.state.scroll_to(gpui::ListOffset {
-                    item_ix: index,
-                    offset_in_item: gpui::px(0.),
-                });
-                self.admin.roles.hoist = hoist;
-                let field = self.admin.roles.color.clone();
-                field.update(cx, |field, cx| {
-                    field.set_value(
-                        color.map_or_else(String::new, |color| color.to_string()),
-                        window,
-                        cx,
-                    )
-                });
-                self.focus_field(&field, window, cx);
-            }
-        }
+        self.dismiss_role_refusals(cx);
         if matches!(open, Some(Open::Create | Open::Rename(_))) {
             self.focus_field(&field, window, cx);
         }
@@ -258,6 +270,8 @@ impl Shell {
     pub fn show_role_permissions(&mut self, role: Option<RoleRef>, cx: &mut Context<Self>) {
         if self.admin.roles.expanded != role {
             self.admin.roles.tab = RoleTab::Permissions;
+            self.admin.roles.appearance = None;
+            self.admin.roles.appearance_space.release();
         }
         self.admin.roles.expanded = role;
         cx.notify();
@@ -266,6 +280,14 @@ impl Shell {
     /// Shows a tab of the role that the page shows.
     pub fn show_role_tab(&mut self, tab: RoleTab, window: &mut Window, cx: &mut Context<Self>) {
         self.admin.roles.tab = tab;
+        self.admin.roles.appearance_space.release();
+        self.admin.list.state.remeasure();
+        if let Some(form) = &mut self.admin.roles.appearance {
+            form.saved = false;
+        }
+        if tab == RoleTab::Appearance {
+            self.open_role_appearance(window, cx);
+        }
         if tab == RoleTab::Members {
             self.admin
                 .roles
@@ -316,7 +338,7 @@ impl Shell {
                 let Some(row) = page.row(role) else {
                     return;
                 };
-                if row.locked.is_some() || !row.named {
+                if row.locked.is_some() || !row.named || view.sending(AskKind::UpdateRole(role)) {
                     return;
                 }
                 if name.is_empty() {
@@ -329,33 +351,6 @@ impl Shell {
                 self.state
                     .update(cx, |state, cx| state.rename_role(server_id, role, name, cx));
             }
-            Some(Open::Appearance(role)) => {
-                let Some(row) = page.row(role) else {
-                    return;
-                };
-                if row.locked.is_some() || (row.is_everyone && self.admin.roles.hoist) {
-                    return;
-                }
-                let value = self.admin.roles.color.read(cx).value();
-                let color = if value.trim().is_empty() {
-                    None
-                } else {
-                    match value.trim().parse() {
-                        Ok(color) => Some(color),
-                        Err(_) => {
-                            self.admin.roles.invalid = Some(txt::COLOR_INVALID);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                };
-                let hoist = self.admin.roles.hoist;
-                self.admin.roles.sent = Some(AskKind::UpdateRole(role));
-                self.await_admin_form(AskKind::UpdateRole(role));
-                self.state.update(cx, |state, cx| {
-                    state.set_role_appearance(server_id, role, color, hoist, cx)
-                });
-            }
             Some(Open::Delete(_)) | None => {}
         }
         cx.notify();
@@ -364,6 +359,7 @@ impl Shell {
     /// The form or the question that was sent goes when the server did the request. A
     /// refusal keeps it, with the reason.
     fn settle_roles(&mut self, view: &AdminView, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_role_appearance(view, window, cx);
         let Some(what) = self.admin.roles.sent else {
             return;
         };
@@ -381,6 +377,233 @@ impl Shell {
                 let field = self.admin.roles.name.clone();
                 field.update(cx, |field, cx| field.set_value("", window, cx));
             }
+        }
+    }
+
+    /// Puts away the refusals that the page tells. A refused form is not sent any more,
+    /// also when no drawing has read its refusal.
+    fn dismiss_role_refusals(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.state.read(cx).admin_view() {
+            let ui = &mut self.admin.roles;
+            if let Some(form) = &mut ui.appearance
+                && view.refused(AskKind::UpdateRole(form.role)).is_some()
+            {
+                form.sent = None;
+            }
+            if ui.sent.is_some_and(|what| view.refused(what).is_some()) {
+                ui.sent = None;
+            }
+        }
+        self.state
+            .update(cx, |state, cx| state.dismiss_admin_ask(cx));
+    }
+
+    /// The colour and the group that the form of the appearance holds, or None while its
+    /// text is no colour.
+    fn typed_appearance(&self, cx: &App) -> Option<Appearance> {
+        let form = self.admin.roles.appearance.as_ref()?;
+        let value = self.admin.roles.color.read(cx).value();
+        let color = match value.trim() {
+            "" => None,
+            value => Some(value.parse().ok()?),
+        };
+        Some(Appearance {
+            color,
+            hoist: form.hoist,
+        })
+    }
+
+    /// The server saved what the form of the appearance holds. The screen tool uses it.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn answer_role_appearance(&mut self) {
+        if let Some(form) = &mut self.admin.roles.appearance {
+            form.saved = true;
+        }
+    }
+
+    /// The text of the colour and the group in the form of the appearance.
+    #[cfg(feature = "test-support")]
+    pub fn role_appearance_form(&self, cx: &App) -> Option<(String, bool)> {
+        let form = self.admin.roles.appearance.as_ref()?;
+        let color = self.admin.roles.color.read(cx).value().to_string();
+        Some((color, form.hoist))
+    }
+
+    fn role_appearance_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.admin.roles.appearance {
+            form.saved = false;
+            form.invalid = None;
+        }
+        cx.notify();
+    }
+
+    /// Fills the form of the appearance with the values of the state.
+    fn fill_role_appearance(
+        &mut self,
+        role: RoleRef,
+        stored: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.admin.roles.appearance = Some(AppearanceForm {
+            role,
+            hoist: stored.hoist,
+            filled: stored,
+            stored,
+            sent: None,
+            saved: false,
+            invalid: None,
+        });
+        let text = stored
+            .color
+            .map_or_else(String::new, |color| color.to_string());
+        self.admin
+            .roles
+            .color
+            .update(cx, |field, cx| field.set_value(text, window, cx));
+    }
+
+    /// Cancel of the form of the appearance. A request of the form goes on.
+    fn restore_role_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &self.admin.roles.appearance {
+            let (role, stored) = (form.role, form.stored);
+            self.fill_role_appearance(role, stored, window, cx);
+        }
+        self.dismiss_role_refusals(cx);
+        cx.notify();
+    }
+
+    /// The tab "Appearance" was opened: its form has the focus, and the role is at the top
+    /// of the list, so that the form fits when the height of the page allows.
+    fn open_role_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.state.read(cx).admin_view() else {
+            return;
+        };
+        self.settle_role_appearance(&view, window, cx);
+        let Some(role) = self.admin.roles.appearance.as_ref().map(|form| form.role) else {
+            return;
+        };
+        let index = roles_page(&view)
+            .and_then(|page| page.roles.loaded()?.iter().position(|row| row.role == role));
+        if let Some(index) = index {
+            self.admin.list.state.scroll_to(gpui::ListOffset {
+                item_ix: index + 1,
+                offset_in_item: gpui::px(0.),
+            });
+        }
+        let field = self.admin.roles.color.clone();
+        self.focus_field(&field, window, cx);
+    }
+
+    /// Sends the form of the appearance.
+    pub fn submit_role_appearance(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.state.read(cx).admin_view() else {
+            return;
+        };
+        let Some(role) = self.admin.roles.appearance.as_ref().map(|form| form.role) else {
+            return;
+        };
+        let what = AskKind::UpdateRole(role);
+        let Some(row) = roles_page(&view).and_then(|page| page.row(role)) else {
+            return;
+        };
+        if row.locked.is_some() || view.sending(what) {
+            return;
+        }
+        let values = self.typed_appearance(cx);
+        let Some(form) = &mut self.admin.roles.appearance else {
+            return;
+        };
+        form.saved = false;
+        let Some(values) = values else {
+            form.invalid = Some(txt::COLOR_INVALID);
+            cx.notify();
+            return;
+        };
+        if row.is_everyone && values.hoist {
+            return;
+        }
+        form.sent = Some(SentAppearance {
+            values,
+            over: Appearance::of(row),
+        });
+        self.await_admin_form(what);
+        let server_id = view.server_id;
+        self.state.update(cx, |state, cx| {
+            state.set_role_appearance(server_id, role, values.color, values.hoist, cx)
+        });
+        cx.notify();
+    }
+
+    /// Keeps the form of the appearance in step with the role that the page shows: the tab
+    /// has its form while the role can be changed, the form takes the answer to its
+    /// request, and values that the person did not change follow the state.
+    fn settle_role_appearance(
+        &mut self,
+        view: &AdminView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = roles_page(view) else {
+            return;
+        };
+        let expanded = self.admin.roles.expanded;
+        let row = expanded
+            .and_then(|role| page.row(role))
+            .filter(|row| row.locked.is_none());
+        let Some(row) = row else {
+            // A role that became locked puts its form away: the tab keeps its height. While
+            // the roles are read again, the form stays.
+            if page.roles.loaded().is_some()
+                && let Some(form) = self.admin.roles.appearance.take()
+            {
+                self.admin
+                    .roles
+                    .appearance_space
+                    .keep(form.role, text::admin::done::ROLE_CHANGED_ELSEWHERE);
+            }
+            return;
+        };
+        let stored = Appearance::of(row);
+        let Some(form) = &mut self.admin.roles.appearance else {
+            if self.admin.roles.tab == RoleTab::Appearance {
+                self.admin.roles.appearance_space.release();
+                self.fill_role_appearance(row.role, stored, window, cx);
+            }
+            return;
+        };
+        let changed = form.stored != stored;
+        form.stored = stored;
+        let mut newer = false;
+        if let Some(sent) = &form.sent {
+            match view.asked(AskKind::UpdateRole(form.role)) {
+                Some(AskState::Sending) => {}
+                Some(AskState::Refused(_)) => form.sent = None,
+                None => {
+                    let values = sent.values;
+                    // Another change can be in the state before this answer arrives.
+                    newer = stored != values && stored != sent.over;
+                    form.sent = None;
+                    form.filled = values;
+                    let saved = self.typed_appearance(cx) == Some(values);
+                    if let Some(form) = &mut self.admin.roles.appearance {
+                        form.saved = saved;
+                    }
+                }
+            }
+        }
+        let Some(form) = &self.admin.roles.appearance else {
+            return;
+        };
+        let typed = self.typed_appearance(cx);
+        // A form that is sent waits for its answer.
+        if (changed || newer)
+            && form.sent.is_none()
+            && typed == Some(form.filled)
+            && form.filled != stored
+        {
+            let role = form.role;
+            self.fill_role_appearance(role, stored, window, cx);
         }
     }
 
@@ -465,19 +688,21 @@ impl Shell {
         self.admin.roles.color.update(cx, |field, cx| {
             field.set_value(value.to_owned(), window, cx)
         });
-        self.admin.roles.invalid = None;
-        cx.notify();
+        self.role_appearance_changed(cx);
     }
 
+    /// The form of the tab "Appearance". A line under its buttons states that the values
+    /// are saved; it always has its height, so the answer moves nothing (ADR 0730).
     fn render_role_appearance(
         &mut self,
         row: &RoleRow,
+        form: &AppearanceForm,
         sending: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let field = self.admin.roles.color.clone();
-        let on = self.admin.roles.hoist;
+        let (on, saved, invalid) = (form.hoist, form.saved, form.invalid);
         let preview = field.read(cx).value().trim().parse().ok();
         let default = Button::new("role-color-default")
             .label(txt::DEFAULT_COLOR)
@@ -492,14 +717,16 @@ impl Shell {
                 text::admin::SENDING
             }))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.admin.roles.hoist = !this.admin.roles.hoist;
-                cx.notify();
+                if let Some(form) = &mut this.admin.roles.appearance {
+                    form.hoist = !form.hoist;
+                }
+                this.role_appearance_changed(cx);
             }));
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
+            .mt(u(8.))
             .gap(u(8.))
             .child(
                 div()
@@ -546,35 +773,53 @@ impl Shell {
             )
             .child(sentence(txt::APPEARANCE_HELP, theme))
             .child(
-                crate::ui::notice_slot("role-appearance-invalid-slot").children(
-                    self.admin
-                        .roles
-                        .invalid
-                        .map(|invalid| Notice::error(invalid).selector("role-form-invalid")),
-                ),
-            )
-            .child(
                 div()
                     .flex()
-                    .gap(u(8.))
+                    .flex_col()
+                    .flex_none()
+                    .gap(u(4.))
                     .child(
-                        Button::new("role-form-cancel")
-                            .label(text::CANCEL)
-                            .selector("role-form-cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_roles_open(None, "", window, cx)
-                            })),
+                        div()
+                            .flex()
+                            .gap(u(8.))
+                            .child(
+                                Button::new("role-appearance-cancel")
+                                    .label(text::CANCEL)
+                                    .selector("role-appearance-cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.restore_role_appearance(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("role-appearance-save")
+                                    .kind(ButtonKind::Primary)
+                                    .label(text::SAVE)
+                                    .selector("role-appearance-save")
+                                    .disabled(sending)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_role_appearance(cx);
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new("role-form-send")
-                            .kind(ButtonKind::Primary)
-                            .label(text::SAVE)
-                            .selector("role-form-send")
-                            .disabled(sending)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.submit_role_form(window, cx)
-                                }),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .min_h(u(20.))
+                            .when(saved, |place| {
+                                place.child(
+                                    sentence(txt::APPEARANCE_SAVED, theme)
+                                        .ink(theme.colors.cypress_ink)
+                                        .debug_selector(|| "role-appearance-saved".to_owned()),
+                                )
+                            })
+                            .child(
+                                crate::ui::notice_slot("role-appearance-invalid-slot").children(
+                                    invalid.map(|invalid| {
+                                        Notice::error(invalid).selector("role-appearance-invalid")
+                                    }),
+                                ),
                             ),
                     ),
             )
@@ -750,7 +995,6 @@ impl Shell {
         let role = row.role;
         let written = role.written();
         let open = self.admin.roles.tab;
-        let name = row.name.clone();
         let tabs: Vec<crate::ui::Tab> = [
             (
                 RoleTab::Appearance,
@@ -774,15 +1018,11 @@ impl Shell {
         .into_iter()
         .filter(|(tab, ..)| *tab != RoleTab::Members || !row.is_everyone)
         .map(|(tab, icon, label, selector)| {
-            let name = name.clone();
             crate::ui::Tab::new(selector, icon, label)
                 .on(open == tab)
                 .selector(selector)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_role_tab(tab, window, cx);
-                    if tab == RoleTab::Appearance {
-                        this.set_roles_open(Some(Open::Appearance(role)), &name, window, cx);
-                    }
                 }))
         })
         .collect();
@@ -791,7 +1031,8 @@ impl Shell {
             .flex_col()
             .flex_none()
             .pl(u(28.0))
-            .pb(u(6.0))
+            // The form of the appearance ends with the place of its result.
+            .when(open != RoleTab::Appearance, |column| column.pb(u(6.0)))
             .debug_selector(move || format!("role-detail-{written}"))
             .child(div().flex_none().mt(u(4.0)).child(crate::ui::TabRow::new(
                 "role-tabs",
@@ -800,12 +1041,31 @@ impl Shell {
             )));
         match open {
             RoleTab::Appearance => {
-                if row.locked.is_some() {
-                    let reason = row.locked.unwrap_or(Locked::Above);
-                    column = column.child(sentence(txt::locked(reason), theme));
-                } else {
-                    column = column.child(sentence(txt::APPEARANCE_IN_ROW, theme).mt(u(6.0)));
+                let form = self
+                    .admin
+                    .roles
+                    .appearance
+                    .take_if(|form| form.role == role);
+                let content = match &form {
+                    Some(form) => {
+                        let sending = view.sending(AskKind::UpdateRole(role));
+                        self.render_role_appearance(row, form, sending, theme, cx)
+                            .into_any_element()
+                    }
+                    None => sentence(txt::locked(row.locked.unwrap_or(Locked::Above)), theme)
+                        .mt(u(6.0))
+                        .pb(u(6.0))
+                        .into_any_element(),
+                };
+                let shown = form.is_some().then_some(role);
+                if form.is_some() {
+                    self.admin.roles.appearance = form;
                 }
+                column = column.child(self.admin.roles.appearance_space.row(
+                    shown,
+                    &[role],
+                    content,
+                ));
             }
             RoleTab::Permissions => {
                 let mut permissions = div().flex().flex_col().flex_none().mt(u(4.0));
@@ -951,7 +1211,6 @@ impl Shell {
         // A form or a question of a role that the person cannot change any more is put
         // away for good: it does not return when the role can be changed again.
         let stale = match self.admin.roles.open {
-            Some(Open::Appearance(of)) if of == role => row.locked.is_some(),
             Some(Open::Rename(of)) if of == role => row.locked.is_some() || !row.named,
             Some(Open::Delete(of)) if of == role => {
                 !row.named
@@ -975,9 +1234,6 @@ impl Shell {
         let content: AnyElement = match self.admin.roles.open {
             // A role that became locked while its form or its question was open shows
             // its row again: nothing is asked about a role that the person cannot change.
-            Some(Open::Appearance(of)) if of == role && row.locked.is_none() => self
-                .render_role_appearance(row, view.sending(AskKind::UpdateRole(role)), theme, cx)
-                .into_any_element(),
             Some(Open::Rename(of)) if of == role && row.locked.is_none() && row.named => self
                 .render_role_form(
                     text::admin::RENAME,
@@ -1172,11 +1428,7 @@ impl Shell {
             }))
             .child(self.admin.roles.space.row(
                 self.admin.roles.open,
-                &[
-                    Open::Rename(role),
-                    Open::Appearance(role),
-                    Open::Delete(role),
-                ],
+                &[Open::Rename(role), Open::Delete(role)],
                 named(format!("role-row-{written}"), line(theme).child(content)).flex_1(),
             ));
         if let Some(reason) = row.locked {
