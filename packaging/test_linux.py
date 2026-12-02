@@ -151,7 +151,9 @@ class LinuxPackageTests(unittest.TestCase):
                            "junto-icon")
             model = root / "junto/models" / NOISE_MODEL.name
             self.assertEqual(model.read_bytes(), NOISE_MODEL.read_bytes())
-            self.assertEqual(model.stat().st_mode & 0o777, 0o644)
+            # Windows has no file modes; the Linux packages are made on Linux.
+            if os.name != "nt":
+                self.assertEqual(model.stat().st_mode & 0o777, 0o644)
 
     def test_the_description_names_the_package_and_its_target(self):
         self.assertEqual(linux.description("1.2.3", "appimage", "x86_64"),
