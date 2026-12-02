@@ -7,9 +7,9 @@ use super::list::Row;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use gpui_base::input::InputState;
 use junto_client_core::model::AdminPart;
@@ -62,6 +62,8 @@ pub(crate) struct Ui {
     appearance: Option<AppearanceForm>,
     /// The space of that form when a change of the state puts it away (ADR 0730).
     appearance_space: FormSpace<RoleRef>,
+    /// The role whose tab "Appearance" was opened and whose form was not drawn since.
+    reveal: Option<RoleRef>,
     pub(crate) open: Option<Open>,
     /// The role that the page shows with its tabs.
     pub(crate) expanded: Option<RoleRef>,
@@ -120,6 +122,7 @@ impl Ui {
             color,
             appearance: None,
             appearance_space: FormSpace::default(),
+            reveal: None,
             open: None,
             expanded: None,
             tab: RoleTab::Permissions,
@@ -280,6 +283,7 @@ impl Shell {
     /// Shows a tab of the role that the page shows.
     pub fn show_role_tab(&mut self, tab: RoleTab, window: &mut Window, cx: &mut Context<Self>) {
         self.admin.roles.tab = tab;
+        self.admin.roles.reveal = None;
         self.admin.roles.appearance_space.release();
         self.admin.list.state.remeasure();
         if let Some(form) = &mut self.admin.roles.appearance {
@@ -490,9 +494,22 @@ impl Shell {
                 item_ix: index + 1,
                 offset_in_item: gpui::px(0.),
             });
+            self.admin.roles.reveal = Some(role);
         }
         let field = self.admin.roles.color.clone();
         self.focus_field(&field, window, cx);
+    }
+
+    /// After the first drawing of the form of the appearance, whose tabs and form are
+    /// `detail`: a form that ends under the page comes into view, as far as the row of tabs
+    /// stays in view (ADR 0791).
+    fn reveal_role_appearance(&mut self, detail: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let viewport = self.admin.list.state.viewport_bounds();
+        let distance = (detail.bottom() - viewport.bottom()).min(detail.top() - viewport.top());
+        if distance > px(0.) {
+            self.admin.list.state.scroll_by(distance);
+            cx.notify();
+        }
     }
 
     /// Sends the form of the appearance.
@@ -1058,8 +1075,26 @@ impl Shell {
                         .into_any_element(),
                 };
                 let shown = form.is_some().then_some(role);
+                let reveal = self.admin.roles.reveal.take_if(|reveal| *reveal == role);
                 if form.is_some() {
                     self.admin.roles.appearance = form;
+                    if reveal.is_some() {
+                        let shell = cx.entity().downgrade();
+                        column = column.child(
+                            canvas(
+                                |_, _, _| {},
+                                move |detail, (), window, _| {
+                                    window.on_next_frame(move |_, cx| {
+                                        let _ = shell.update(cx, |this, cx| {
+                                            this.reveal_role_appearance(detail, cx)
+                                        });
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        );
+                    }
                 }
                 column = column.child(self.admin.roles.appearance_space.row(
                     shown,

@@ -4,6 +4,7 @@
 //! be banned before trying.
 
 use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
+use junto_client::shell::title_bar::DrawnFrameInTests;
 use junto_client::state::admin::view::people::{Blocked, MemberList};
 use junto_client::state::admin::view::roles::{
     Fixed, Locked, NoAssignment, RoleChoice, RoleRow, RolesPage, Standing,
@@ -1434,7 +1435,8 @@ fn the_keyboard_shows_a_role_with_its_tabs(cx: &mut TestAppContext) {
 }
 
 /// Each tab of a role draws its own content under the row of tabs, and no content of
-/// another tab (ADR 0791).
+/// another tab, also under the strip of the window buttons that the client draws on Windows
+/// (ADR 0791).
 #[gpui::test]
 fn each_tab_of_a_role_shows_only_its_content_under_the_row_of_tabs(cx: &mut TestAppContext) {
     let world = World::new();
@@ -1464,38 +1466,46 @@ fn each_tab_of_a_role_shows_only_its_content_under_the_row_of_tabs(cx: &mut Test
         ("role-tab-members", "role-member-search"),
     ];
     let steps = [0, 1, 0, 2, 1, 2, 0];
-    for (step, at) in steps.into_iter().chain(steps).enumerate() {
-        if step == steps.len() {
-            let least = gpui::size(px(720.0), px(480.0));
-            window.simulate(|cx| cx.simulate_resize(least));
-        }
-        let (tab, content) = tabs[at];
-        click_in_page(&mut window, tab);
-        window.until("the content of the tab is drawn", |window| {
-            window.shows(content)
+    let first = window.cx.update(|window, _| window.viewport_size());
+    for frame in [false, true] {
+        window.cx.update(|_, cx| {
+            cx.set_global(DrawnFrameInTests {
+                drawn: frame,
+                ..DrawnFrameInTests::default()
+            })
         });
-        window.until("the content of the other tabs is gone", |window| {
-            tabs.iter()
-                .all(|(_, other)| *other == content || !window.shows(other))
-        });
-        let row = window.cx.debug_bounds(tab).expect("the tab is drawn");
-        let drawn = window
-            .cx
-            .debug_bounds(content)
-            .expect("the content is drawn");
-        assert!(
-            drawn.top() >= row.bottom(),
-            "{content} at {drawn:?} is not under {tab} at {row:?}"
-        );
-        if content == "role-color" {
-            window.until("the role with its whole form is in view", |window| {
-                let page = window.cx.debug_bounds("admin-page").unwrap();
-                [tab, "role-appearance-save"].into_iter().all(|name| {
-                    window.cx.debug_bounds(name).is_some_and(|part| {
-                        part.top() >= page.top() && part.bottom() <= page.bottom()
-                    })
-                })
-            });
+        for size in [first, gpui::size(px(720.0), px(480.0))] {
+            window.simulate(|cx| cx.simulate_resize(size));
+            for at in steps {
+                let (tab, content) = tabs[at];
+                click_in_page(&mut window, tab);
+                window.until("the content of the tab is drawn", |window| {
+                    window.shows(content)
+                });
+                window.until("the content of the other tabs is gone", |window| {
+                    tabs.iter()
+                        .all(|(_, other)| *other == content || !window.shows(other))
+                });
+                let row = window.cx.debug_bounds(tab).expect("the tab is drawn");
+                let drawn = window
+                    .cx
+                    .debug_bounds(content)
+                    .expect("the content is drawn");
+                assert!(
+                    drawn.top() >= row.bottom(),
+                    "{content} at {drawn:?} is not under {tab} at {row:?}"
+                );
+                if content == "role-color" {
+                    window.until("the role with its whole form is in view", |window| {
+                        let page = window.cx.debug_bounds("admin-page").unwrap();
+                        [tab, "role-appearance-save"].into_iter().all(|name| {
+                            window.cx.debug_bounds(name).is_some_and(|part| {
+                                part.top() >= page.top() && part.bottom() <= page.bottom()
+                            })
+                        })
+                    });
+                }
+            }
         }
     }
 }
