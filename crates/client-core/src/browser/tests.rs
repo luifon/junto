@@ -10,8 +10,8 @@ use super::frames::{MAX_FRAME, read_frame, write_frame};
 use super::greeting::{Side, prove, proves};
 use super::host::{ReachError, reach, run};
 use super::install::{
-    Installed, NoRegistration, Placement, Registration, chrome_data, extension_installed, host_of,
-    install, manifest, manifest_file, remove,
+    Installed, Placement, Registration, chrome_data, extension_installed, host_of, install,
+    manifest, manifest_file, remove,
 };
 use super::link::{ANOTHER_HOST, BrowserLink, LINK_FILE, LinkEvent, LinkState, remove_file};
 use super::messages::{
@@ -637,43 +637,57 @@ fn the_manifest_names_the_host_and_the_extension() {
 
 #[test]
 fn the_manifest_is_written_once_and_again_when_the_installation_moves() {
-    let root = tempfile::tempdir().unwrap();
-    let mut placement = placement(root.path(), System::current());
-    let none = NoRegistration;
-    assert_eq!(install(&placement, &none).unwrap(), Installed::NoChrome);
-    std::fs::create_dir_all(placement.chrome_data.as_ref().unwrap()).unwrap();
-    let Installed::Written(file) = install(&placement, &none).unwrap() else {
-        panic!("the manifest was not written");
-    };
-    assert_eq!(
-        file,
-        manifest_file(
-            System::current(),
-            placement.chrome_data.as_ref().unwrap(),
-            &placement.data_dir
-        )
-    );
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        manifest(&placement.host)
-    );
-    assert_eq!(
-        install(&placement, &none).unwrap(),
-        Installed::Unchanged(file.clone())
-    );
+    for system in [System::Linux, System::MacOs, System::Windows] {
+        let root = tempfile::tempdir().unwrap();
+        let mut placement = placement(root.path(), system);
+        let registration = FakeRegistration::default();
+        assert_eq!(
+            install(&placement, &registration).unwrap(),
+            Installed::NoChrome
+        );
+        std::fs::create_dir_all(placement.chrome_data.as_ref().unwrap()).unwrap();
+        let Installed::Written(file) = install(&placement, &registration).unwrap() else {
+            panic!("the manifest was not written on {system:?}");
+        };
+        assert_eq!(
+            file,
+            manifest_file(
+                system,
+                placement.chrome_data.as_ref().unwrap(),
+                &placement.data_dir
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            manifest(&placement.host)
+        );
+        assert_eq!(
+            install(&placement, &registration).unwrap(),
+            Installed::Unchanged(file.clone()),
+            "{system:?}"
+        );
 
-    let moved = root.path().join("moved").join(HOST_PROGRAM);
-    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
-    std::fs::write(&moved, b"host").unwrap();
-    placement.host = moved.clone();
-    assert_eq!(
-        install(&placement, &none).unwrap(),
-        Installed::Written(file.clone())
-    );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest(&moved));
+        let moved = root.path().join("moved").join(HOST_PROGRAM);
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::write(&moved, b"host").unwrap();
+        placement.host = moved.clone();
+        assert_eq!(
+            install(&placement, &registration).unwrap(),
+            Installed::Written(file.clone())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest(&moved));
+        assert_eq!(
+            install(&placement, &registration).unwrap(),
+            Installed::Unchanged(file.clone()),
+            "{system:?}"
+        );
 
-    placement.host = root.path().join("missing").join(HOST_PROGRAM);
-    assert_eq!(install(&placement, &none).unwrap(), Installed::NoHost);
+        placement.host = root.path().join("missing").join(HOST_PROGRAM);
+        assert_eq!(
+            install(&placement, &registration).unwrap(),
+            Installed::NoHost
+        );
+    }
 }
 
 #[test]
