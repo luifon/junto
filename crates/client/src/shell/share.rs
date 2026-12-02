@@ -2,7 +2,7 @@
 //! share and its sound, and the stage of a call with a share: the bar of shares, the line
 //! about the watched share, its picture, and the strip of the people.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -13,7 +13,11 @@ use gpui::{
     deferred, div, prelude::FluentBuilder,
 };
 use gpui_base::slider::{SliderEvent, SliderState};
+use junto_client_core::browser::link::LinkState;
 use junto_client_core::protocol::call::ShareAudio;
+use junto_client_core::voice::{
+    ChosenShareSound, ShareStartSound, SharedApplication, VoiceSettings,
+};
 use junto_media::calls::{ActiveCall, CallsView, Seat};
 use junto_media::engine::{Person, ShareId};
 use junto_media::share::picture::PictureFrame;
@@ -65,6 +69,12 @@ pub(crate) enum Preview {
     Absent,
 }
 
+/// The height of the list of sources, and what the rest of the dialog and its margins need
+/// under the top of the dialog, in design pixels (ADR 0738).
+const LIST_HEIGHT: f32 = 220.0;
+const LIST_HEIGHT_LEAST: f32 = 100.0;
+const REST_HEIGHT: f32 = 350.0;
+
 /// The size in which the dialog draws the picture of a source, in design pixels.
 const PREVIEW_SIZE: (f32, f32) = (96.0, 54.0);
 
@@ -75,6 +85,8 @@ pub enum ShareTab {
     Screen,
     Window,
     Application,
+    /// One tab of Chrome, through the browser extension.
+    Browser,
 }
 
 impl ShareTab {
@@ -86,6 +98,7 @@ impl ShareTab {
             PictureSource::Application(_) | PictureSource::Portal(ShareKind::Application) => {
                 Self::Application
             }
+            PictureSource::Tab | PictureSource::Portal(ShareKind::Tab) => Self::Browser,
         }
     }
 }
@@ -98,9 +111,110 @@ pub(crate) enum Listed {
     Failed(CaptureError),
 }
 
-/// The dialog in which a person chooses what to share. "No sound" is chosen at its start,
-/// and the screen when the system lists one screen, so that one screen is shared with two
-/// clicks; a sound that can hold something private is chosen by the person (ADR 0502).
+/// What the Browser tab of the dialog of a share knows, as a test reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserTabView {
+    pub link: LinkState,
+    pub installed: bool,
+    /// A share of a tab waits for the picker of Chrome.
+    pub waiting: bool,
+    /// Why the last share of a tab from the dialog did not start.
+    pub error: Option<SharedString>,
+}
+
+/// A share of a tab that the dialog started, while the person chooses the tab in the picker
+/// of Chrome (ADR 0738).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrowserWait {
+    /// The slots of the own shares when Share was pressed.
+    pub slots: BTreeSet<u8>,
+    /// The statement of an ended own share at that moment.
+    pub ended: Option<u64>,
+}
+
+/// The sound that the settings of the person give a new share, before the system has listed
+/// what it offers (ADR 0502).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WantedStart {
+    sound: ChosenShareSound,
+    /// The setting is "No sound", or the start is all system sound: without it a shared
+    /// application has no sound either.
+    none_holds: bool,
+}
+
+impl WantedStart {
+    pub(crate) fn of(voice: &VoiceSettings) -> Self {
+        let sound = match voice.share_start_sound {
+            ShareStartSound::LastChoice => voice
+                .last_share_sound
+                .clone()
+                .unwrap_or(ChosenShareSound::None),
+            ShareStartSound::NoSound => ChosenShareSound::None,
+            ShareStartSound::SystemSound => ChosenShareSound::System,
+        };
+        Self {
+            none_holds: voice.share_start_sound == ShareStartSound::NoSound
+                || sound == ChosenShareSound::System,
+            sound,
+        }
+    }
+
+    fn none(&self) -> StartSound {
+        StartSound::None {
+            holds: self.none_holds,
+        }
+    }
+
+    /// The start sound with what the system offers now: a sound that it does not offer, and
+    /// the sound of an application that is not listed, become no sound.
+    fn offered(&self, sources: &ShareSources) -> StartSound {
+        match &self.sound {
+            ChosenShareSound::System if sources.system_sound => StartSound::System,
+            ChosenShareSound::None | ChosenShareSound::System => self.none(),
+            ChosenShareSound::Application(stored) => listed_application(stored, sources)
+                .map_or_else(|| self.none(), StartSound::Application),
+        }
+    }
+}
+
+/// The sound that the dialog has while the person has not chosen one in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartSound {
+    /// `holds`: also for a shared application, which has its own sound otherwise.
+    None {
+        holds: bool,
+    },
+    System,
+    Application(ApplicationId),
+}
+
+/// The listed application that a stored choice names: the same process, or else the only one
+/// with the identity and the name. Of several the client does not choose one, and the sound
+/// of an application that holds the sound of the call is not offered (ADR 0502, ADR 0706).
+fn listed_application(stored: &SharedApplication, sources: &ShareSources) -> Option<ApplicationId> {
+    if sources.creators_unknown {
+        return None;
+    }
+    let mut same = sources
+        .applications
+        .iter()
+        .filter(|listed| {
+            listed.id.bundle_id == stored.identity
+                && listed.name == stored.name
+                && !sources.clients.contains(&listed.id)
+                && !sources.started_the_client.contains(&listed.id)
+        })
+        .map(|listed| &listed.id);
+    if let Some(id) = same.clone().find(|id| id.process_id == stored.process_id) {
+        return Some(id.clone());
+    }
+    let only = same.next()?;
+    same.next().is_none().then(|| only.clone())
+}
+
+/// The dialog in which a person chooses what to share. It starts with the sound that the
+/// settings give a new share, and with the screen when the system lists one screen, so that
+/// one screen is shared with two clicks (ADR 0502).
 pub(crate) struct SharePicker {
     pub access: ScreenAccess,
     pub listed: Listed,
@@ -108,9 +222,11 @@ pub(crate) struct SharePicker {
     pub tab: ShareTab,
     pub picture: Option<PictureSource>,
     pub sound: SoundKind,
-    /// The person chose the sound. A sound that the dialog chose follows the picture: the
-    /// sound of a shared application, and "No sound" for every other picture.
+    /// The person chose the sound. Until then the sound follows the start sound and the
+    /// picture (`follow_start`).
     pub sound_chosen: bool,
+    wanted: WantedStart,
+    start: StartSound,
     /// The application whose sound is shared with a screen.
     pub application: Option<ApplicationId>,
     scroll: ScrollHandle,
@@ -122,10 +238,25 @@ pub(crate) struct SharePicker {
     /// The pictures of the listed screens and windows. They are released from the GPU when
     /// the dialog closes or is replaced (`Shell::release_share_previews`).
     previews: HashMap<PictureSource, Preview>,
+    /// What the client knows of the browser extension, as the state of the application
+    /// states it.
+    pub browser: LinkState,
+    /// A profile of Chrome holds the folder of the extension.
+    pub extension_installed: bool,
+    /// A share of a tab started from the dialog and waits for the picker of Chrome.
+    pub waiting: Option<BrowserWait>,
+    /// Why the last share of a tab from the dialog did not start.
+    pub browser_error: Option<SharedString>,
 }
 
 impl SharePicker {
-    fn new(access: ScreenAccess, listed: Listed, read: u64, seat: Seat) -> Self {
+    fn new(
+        access: ScreenAccess,
+        listed: Listed,
+        read: u64,
+        seat: Seat,
+        wanted: WantedStart,
+    ) -> Self {
         Self {
             access,
             listed,
@@ -133,11 +264,17 @@ impl SharePicker {
             picture: None,
             sound: SoundKind::None,
             sound_chosen: false,
+            start: wanted.none(),
+            wanted,
             application: None,
             scroll: ScrollHandle::new(),
             read,
             seat,
             previews: HashMap::new(),
+            browser: LinkState::NoHost,
+            extension_installed: false,
+            waiting: None,
+            browser_error: None,
         }
     }
 
@@ -164,26 +301,88 @@ impl SharePicker {
     /// (ADR 0502). An application that is shared has the sound of that application when the
     /// person has chosen no sound yet.
     pub(crate) fn pick_picture(&mut self, picture: PictureSource) {
-        if self.picture != Some(picture) && self.sound == SoundKind::Application {
+        if self.picture != Some(picture) {
             self.forget_application_sound();
         }
         self.tab = ShareTab::of(picture);
         self.picture = Some(picture);
-        // Junto itself has no sound to share, so its application gets none by default.
-        if matches!(picture, PictureSource::Application(_))
-            && !self.sound_chosen
-            && !self.shows_the_client()
-        {
-            self.sound = SoundKind::Application;
+        self.follow_start();
+    }
+
+    /// The sound of one application that the person chose named the application of the
+    /// picture that ends: the dialog returns to "No sound" until the person chooses again. It
+    /// does not return to a start sound that holds more than the person chose.
+    fn forget_application_sound(&mut self) {
+        if self.sound_chosen && self.sound == SoundKind::Application {
+            self.sound = SoundKind::None;
+            self.sound_chosen = false;
+            self.application = None;
+            self.start = self.wanted.none();
         }
     }
 
-    /// The sound of one application named the application of the picture that ends: the
-    /// dialog returns to "No sound" until the person chooses again.
-    fn forget_application_sound(&mut self) {
-        self.sound = SoundKind::None;
-        self.sound_chosen = false;
-        self.application = None;
+    /// Gives the chosen picture the start sound while the person has chosen no sound. The
+    /// start sound of one application holds for a screen and for the pictures of that
+    /// application. A shared application has its own sound in the place of no sound and of
+    /// the sound of another application; Junto itself has none to share.
+    fn follow_start(&mut self) {
+        if self.sound_chosen {
+            return;
+        }
+        let shown = self.picture.and_then(|picture| {
+            let (application, _) = self.sources()?.application_of(picture)?;
+            Some(application.clone())
+        });
+        let own_sound =
+            matches!(self.picture, Some(PictureSource::Application(_))) && !self.shows_the_client();
+        (self.sound, self.application) = match &self.start {
+            StartSound::System => (SoundKind::System, None),
+            StartSound::Application(named)
+                if shown.as_ref().is_none_or(|shown| shown == named)
+                    && (shown.is_some() || !own_sound) =>
+            {
+                (SoundKind::Application, Some(named.clone()))
+            }
+            StartSound::None { holds: true } => (SoundKind::None, None),
+            StartSound::Application(_) | StartSound::None { .. } if own_sound => {
+                (SoundKind::Application, None)
+            }
+            StartSound::Application(_) | StartSound::None { .. } => (SoundKind::None, None),
+        };
+    }
+
+    /// The person chose the application whose sound goes with a screen.
+    pub(crate) fn pick_application(&mut self, application: ApplicationId) {
+        self.application = Some(application);
+        self.sound_chosen = true;
+    }
+
+    /// The sound that the person chose in the dialog, as it is kept for the next share. A
+    /// sound that the dialog gave is not a choice of the person.
+    fn sound_to_keep(&self) -> Option<ChosenShareSound> {
+        if !self.sound_chosen {
+            return None;
+        }
+        Some(match self.chosen()?.1 {
+            SoundChoice::None => ChosenShareSound::None,
+            SoundChoice::System => ChosenShareSound::System,
+            // Chrome asks for the sound of a tab (ADR 0738).
+            SoundChoice::Tab => return None,
+            SoundChoice::Application(id) => {
+                let sources = self.sources()?;
+                let name = sources
+                    .applications
+                    .iter()
+                    .find(|listed| listed.id == id)
+                    .map(|listed| listed.name.as_str())
+                    .or_else(|| Some(self.picture_application(sources)?.1))?;
+                ChosenShareSound::Application(SharedApplication {
+                    process_id: id.process_id,
+                    name: name.to_owned(),
+                    identity: id.bundle_id,
+                })
+            }
+        })
     }
 
     /// The person chose a sound.
@@ -196,6 +395,10 @@ impl SharePicker {
     /// nothing else of the tab of the screens.
     pub(crate) fn take_listed(&mut self, listed: Listed) {
         self.listed = listed;
+        if let Some(start) = self.sources().map(|sources| self.wanted.offered(sources)) {
+            self.start = start;
+        }
+        self.follow_start();
         let only = self
             .sources()
             .and_then(|sources| match sources.displays.as_slice() {
@@ -218,31 +421,39 @@ impl SharePicker {
     /// Shows another tab. The chosen picture belongs to the tab that was shown, so it ends,
     /// with a sound of one application that it named.
     pub(crate) fn pick_tab(&mut self, tab: ShareTab) {
-        if self.tab == tab {
+        if self.tab == tab || self.waiting.is_some() {
             return;
         }
         self.tab = tab;
+        self.browser_error = None;
         if self
             .picture
             .is_some_and(|picture| ShareTab::of(picture) != tab)
         {
-            if self.sound == SoundKind::Application {
-                self.forget_application_sound();
-            }
+            self.forget_application_sound();
             self.picture = None;
+            self.follow_start();
+        }
+        if tab == ShareTab::Browser {
+            self.picture = Some(PictureSource::Tab);
         }
     }
 
     /// The tabs that the dialog offers: an application on a system that captures the windows
-    /// of one application together.
+    /// of one application together, and a tab of Chrome on every system.
     pub(crate) fn tabs(&self) -> Vec<ShareTab> {
         let applications = self
             .sources()
             .is_some_and(|sources| sources.application_capture);
-        [ShareTab::Screen, ShareTab::Window, ShareTab::Application]
-            .into_iter()
-            .filter(|tab| *tab != ShareTab::Application || applications)
-            .collect()
+        [
+            ShareTab::Screen,
+            ShareTab::Window,
+            ShareTab::Application,
+            ShareTab::Browser,
+        ]
+        .into_iter()
+        .filter(|tab| *tab != ShareTab::Application || applications)
+        .collect()
     }
 
     /// The application whose sound "this application" names with the chosen picture: the
@@ -314,6 +525,13 @@ impl SharePicker {
     /// sound of one application is the application of a shared window, and the chosen
     /// application with a shared screen.
     pub(crate) fn chosen(&self) -> Option<(PictureSource, SoundChoice)> {
+        // Chrome asks for the tab and its sound; the extension must be ready (ADR 0738).
+        if self.tab == ShareTab::Browser {
+            return (self.picture == Some(PictureSource::Tab)
+                && self.browser == LinkState::Ready
+                && self.waiting.is_none())
+            .then_some((PictureSource::Tab, SoundChoice::Tab));
+        }
         let sources = self.sources()?;
         let picture = self.picture?;
         let listed = match picture {
@@ -327,6 +545,7 @@ impl SharePicker {
                         .iter()
                         .any(|held| held.application.process_id == process_id)
             }
+            PictureSource::Tab => false,
         };
         if !listed || ShareTab::of(picture) != self.tab {
             return None;
@@ -347,6 +566,7 @@ impl SharePicker {
                 }
                 SoundChoice::Application(application.clone())
             }
+            (SoundKind::Application, PictureSource::Tab) => return None,
             (SoundKind::Application, PictureSource::Display(_) | PictureSource::Portal(_)) => {
                 let application = self.application.as_ref()?;
                 sources
@@ -773,17 +993,24 @@ impl Shell {
             }
             return;
         }
+        let wanted = WantedStart::of(self.state.read(cx).voice());
         let calls = self.state.read(cx).calls().clone();
         self.share_reads += 1;
         let read = self.share_reads;
         if !calls.can_share() {
             let listed = Listed::Failed(CaptureError::Unsupported);
-            let picker = SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat);
+            let picker = self.with_browser(
+                SharePicker::new(ScreenAccess::NotAllowed, listed, read, seat, wanted),
+                cx,
+            );
             self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
             return;
         }
         let access = calls.screen_access();
-        let picker = SharePicker::new(access, Listed::Reading, read, seat);
+        let picker = self.with_browser(
+            SharePicker::new(access, Listed::Reading, read, seat, wanted),
+            cx,
+        );
         self.open_layer(Layer::SharePicker(Box::new(picker)), window, cx);
         if access == ScreenAccess::NotAllowed {
             return;
@@ -895,6 +1122,7 @@ impl Shell {
             PictureSource::Window(id) => format!("window:{id}"),
             PictureSource::Application(process_id) => format!("application:{process_id}"),
             PictureSource::Portal(_) => "portal".to_owned(),
+            PictureSource::Tab => "tab".to_owned(),
         };
         let (label, shown) = match &preview {
             Some(Preview::Shown(_)) => (text::share_preview(name), true),
@@ -993,6 +1221,38 @@ impl Shell {
         }
     }
 
+    /// Draws the Browser tab of an open dialog of a share waiting for the picker of Chrome, or
+    /// with the statement of a share that did not start. The screen tool uses it.
+    #[cfg(feature = "test-support")]
+    pub fn show_browser_tab_fixture(
+        &mut self,
+        waiting: bool,
+        error: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = self.picker() {
+            picker.waiting = waiting.then(|| BrowserWait {
+                slots: BTreeSet::new(),
+                ended: None,
+            });
+            picker.browser_error = error;
+            cx.notify();
+        }
+    }
+
+    /// The Browser tab of an open dialog of a share (ADR 0738).
+    pub fn share_picker_browser(&self) -> Option<BrowserTabView> {
+        match &self.layer {
+            Layer::SharePicker(picker) => Some(BrowserTabView {
+                link: picker.browser,
+                installed: picker.extension_installed,
+                waiting: picker.waiting.is_some(),
+                error: picker.browser_error.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     /// Chooses the sound of the share in its dialog, as a click on its control does.
     pub fn pick_share_sound(&mut self, sound: SoundKind, cx: &mut Context<Self>) {
         if let Some(picker) = self.picker() {
@@ -1004,7 +1264,7 @@ impl Shell {
     /// Chooses the application whose sound is shared with a screen.
     pub fn pick_share_application(&mut self, application: ApplicationId, cx: &mut Context<Self>) {
         if let Some(picker) = self.picker() {
-            picker.application = Some(application);
+            picker.pick_application(application);
             cx.notify();
         }
     }
@@ -1102,6 +1362,7 @@ impl Shell {
     /// Starts the share that the dialog describes at the seat that the dialog was opened
     /// for, and closes the dialog, as a click on its button does.
     pub fn start_chosen_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let call = self.state.read(cx).media_calls().call;
         let Some(picker) = self.picker() else {
             return;
         };
@@ -1109,6 +1370,28 @@ impl Shell {
             return;
         };
         let seat = picker.seat.clone();
+        // The dialog stays while the person chooses the tab in the picker of Chrome, and
+        // states a refusal itself (ADR 0738).
+        if picture == PictureSource::Tab {
+            picker.waiting = Some(BrowserWait {
+                slots: call
+                    .as_ref()
+                    .map(|call| call.own_shares.keys().copied().collect())
+                    .unwrap_or_default(),
+                ended: call
+                    .as_ref()
+                    .and_then(|call| call.share_ended.as_ref())
+                    .map(|notice| notice.generation),
+            });
+            picker.browser_error = None;
+            self.start_share_over(&seat, picture, sound, None, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(kept) = picker.sound_to_keep() {
+            self.state
+                .update(cx, |state, cx| state.keep_share_sound(kept, cx));
+        }
         // The portal of Linux shows its own dialog, over the window that asked for it.
         let parent = match picture {
             PictureSource::Portal(_) => crate::dialog_parent::DialogParent::of(window),
@@ -1146,6 +1429,97 @@ impl Shell {
         self.state.update(cx, |state, _| {
             state.start_share(seat, picture, sound, identifier);
         });
+    }
+
+    /// The dialog with what the state of the application knows of the browser extension.
+    fn with_browser(&self, mut picker: SharePicker, cx: &Context<Self>) -> SharePicker {
+        let state = self.state.read(cx);
+        picker.browser = state.browser_state();
+        picker.extension_installed = state.browser_extension_installed();
+        picker
+    }
+
+    /// The slots of the own shares that the dialog started while it waits for the picker of
+    /// Chrome, with their states.
+    fn browser_wait_shares(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<Vec<(u8, junto_media::engine::ShareState)>> {
+        let Layer::SharePicker(picker) = &self.layer else {
+            return None;
+        };
+        let wait = picker.waiting.as_ref()?;
+        let call = self.state.read(cx).media_calls().call?;
+        Some(
+            call.own_shares
+                .iter()
+                .filter(|(slot, _)| !wait.slots.contains(slot))
+                .map(|(slot, state)| (*slot, state.clone()))
+                .collect(),
+        )
+    }
+
+    /// Follows the state of the application in the dialog of a share: the state of the
+    /// browser extension, and the share of a tab that waits for the picker of Chrome. A
+    /// share that runs closes the dialog; a share that ended without running is stated in
+    /// the dialog, and its statement in the call is put away.
+    pub(crate) fn follow_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let browser = self.state.read(cx).browser_state();
+        let started = self.browser_wait_shares(cx);
+        let ended = self
+            .state
+            .read(cx)
+            .media_calls()
+            .call
+            .and_then(|call| call.share_ended);
+        let Some(picker) = self.picker() else {
+            return;
+        };
+        if picker.browser != browser {
+            picker.browser = browser;
+            cx.notify();
+        }
+        let Some(wait) = picker.waiting.clone() else {
+            return;
+        };
+        let runs = started.as_ref().is_some_and(|started| {
+            started
+                .iter()
+                .any(|(_, state)| matches!(state, junto_media::engine::ShareState::Running(_)))
+        });
+        if runs {
+            self.close_layer(window, cx);
+            return;
+        }
+        let Some(notice) = ended.filter(|notice| Some(notice.generation) != wait.ended) else {
+            return;
+        };
+        picker.waiting = None;
+        picker.browser_error = Some(
+            match notice.error {
+                CaptureError::Cancelled => text::BROWSER_TAB_NOT_CHOSEN.to_owned(),
+                ref error => text::capture_error(error),
+            }
+            .into(),
+        );
+        self.state.update(cx, |state, cx| {
+            state.dismiss_share_notice(notice.generation, cx);
+        });
+        cx.notify();
+    }
+
+    /// The dialog closes while it waits for the picker of Chrome: the share that it started
+    /// is stopped, and the extension is told (ADR 0738).
+    pub(crate) fn abandon_browser_wait(&mut self, cx: &mut Context<Self>) {
+        let Some(started) = self.browser_wait_shares(cx) else {
+            return;
+        };
+        for (slot, state) in started {
+            if matches!(state, junto_media::engine::ShareState::Starting) {
+                self.state
+                    .update(cx, |state, _| state.stop_share(Some(slot)));
+            }
+        }
     }
 
     /// Closes the dialog of a share when the device is not in the call, at the seat, that
@@ -1187,6 +1561,9 @@ impl Shell {
                         text::SHARE_TAB_APPLICATION,
                         "share-tab-application",
                     ),
+                    ShareTab::Browser => {
+                        (Icon::Layers, text::SHARE_TAB_BROWSER, "share-tab-browser")
+                    }
                 };
                 let (tab, seat) = (*tab, seat.clone());
                 Tab::new(selector, icon, label)
@@ -1204,6 +1581,109 @@ impl Shell {
             })
             .collect();
         TabRow::new("share-tabs", text::SHARE_TABS, tabs)
+    }
+
+    /// The state of the browser extension in the Browser tab of the dialog of a share: ready,
+    /// connecting, not connected, not installed with a link to install it, another version,
+    /// or the wait for the picker of Chrome (ADR 0738).
+    fn browser_state_block(
+        &self,
+        picker: &SharePicker,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = theme.colors;
+        let (shown, title, help, install): (Icon, &'static str, SharedString, bool) =
+            if picker.waiting.is_some() {
+                (
+                    Icon::Layers,
+                    text::BROWSER_CHOOSING_TITLE,
+                    text::BROWSER_CHOOSING_HELP.into(),
+                    false,
+                )
+            } else {
+                match picker.browser {
+                    LinkState::Ready => (
+                        Icon::Check,
+                        text::BROWSER_READY_TITLE,
+                        text::BROWSER_READY_HELP.into(),
+                        false,
+                    ),
+                    LinkState::Waiting => (Icon::Plug, text::BROWSER_CONNECTING, "".into(), false),
+                    LinkState::OtherVersion(theirs) => (
+                        Icon::Warning,
+                        text::BROWSER_OTHER_VERSION_TITLE,
+                        text::browser_other_version(
+                            theirs,
+                            junto_client_core::browser::messages::PROTOCOL_VERSION,
+                        )
+                        .into(),
+                        false,
+                    ),
+                    LinkState::NoHost if picker.extension_installed => (
+                        Icon::Plug,
+                        text::BROWSER_NOT_CONNECTED_TITLE,
+                        text::BROWSER_NOT_CONNECTED_HELP.into(),
+                        false,
+                    ),
+                    LinkState::NoHost => (
+                        Icon::Plug,
+                        text::BROWSER_NOT_INSTALLED_TITLE,
+                        text::BROWSER_NOT_INSTALLED_HELP.into(),
+                        true,
+                    ),
+                }
+            };
+        div()
+            .id("browser-state")
+            .role(Role::Status)
+            .aria_label(title)
+            .debug_selector(|| "browser-state".to_owned())
+            .flex()
+            .gap(u(10.0))
+            .child(
+                div()
+                    .mt(u(2.0))
+                    .child(icon(shown, 17.0, colors.terracotta_deep)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .typeface(theme.types.heading, theme)
+                            .ink(colors.ink)
+                            .child(title),
+                    )
+                    .when(!help.is_empty(), |block| {
+                        block.child(
+                            div()
+                                .mt(u(3.0))
+                                .typeface(theme.types.notice, theme)
+                                .ink(colors.ink_2)
+                                .child(help),
+                        )
+                    })
+                    .when(install, |block| {
+                        block.child(
+                            div().mt(u(10.0)).flex().child(
+                                Button::new("get-the-extension")
+                                    .label(text::GET_THE_EXTENSION)
+                                    .icon(Icon::Open)
+                                    .selector("get-the-extension")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        if let Some(page) = junto_client_core::link::Link::parse(
+                                            junto_client_core::browser::EXTENSION_PAGE,
+                                        ) {
+                                            crate::opening::open_link(&page, cx);
+                                        }
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     fn share_source_choice(
@@ -1285,14 +1765,92 @@ impl Shell {
                 .child(dialog_footer([cancel(cx)]))
                 .into_any_element();
         }
+        // The list, and the panel of the Browser tab, give no height to the rest of the dialog,
+        // which scrolls instead.
+        let rem = window.rem_size();
+        let list_height = (self.layer_height(window, cx)
+            - u(super::title_bar::cover_top(window, cx) + REST_HEIGHT).to_pixels(rem))
+        .clamp(
+            u(LIST_HEIGHT_LEAST).to_pixels(rem),
+            u(LIST_HEIGHT).to_pixels(rem),
+        );
+        let (tab, tabs) = (picker.tab, picker.tabs());
+        if tab == ShareTab::Browser {
+            let ready = picker.chosen().is_some();
+            let error = picker.browser_error.clone();
+            let state = self.browser_state_block(picker, &theme, cx);
+            return dialog
+                .child(label(text::WHAT_TO_SHARE))
+                .child(self.share_tab_row(tab, &tabs, cx))
+                .child(
+                    div()
+                        .id("share-tab-panel")
+                        .role(Role::TabPanel)
+                        .aria_label(text::SHARE_TAB_BROWSER)
+                        .debug_selector(|| "share-tab-panel".to_owned())
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap(u(10.0))
+                        .min_h(list_height)
+                        .p(u(14.0))
+                        .overflow_hidden()
+                        .rounded(u(theme.metrics.radius))
+                        .border_1()
+                        .border_color(Hsla::from(colors.rule))
+                        .bg(Hsla::from(colors.travertine_hi))
+                        .children(error.map(|error| {
+                            Notice::error(error)
+                                .selector("browser-error")
+                                .into_any_element()
+                        }))
+                        .child(state),
+                )
+                .child(div().mt(u(14.0)).child(label(text::SHARE_SOUND)))
+                .child(
+                    div()
+                        .id("share-sound-help")
+                        .debug_selector(|| "share-sound-help".to_owned())
+                        .child(note(text::BROWSER_SOUND_HELP.into())),
+                )
+                .child(div().mt(u(14.0)).child(label(text::SHARE_QUALITY)))
+                .child(
+                    div()
+                        .id("share-quality")
+                        .debug_selector(|| "share-quality".to_owned())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(8.0))
+                        .child(quality.0)
+                        .child(quality.1),
+                )
+                .child(dialog_footer([
+                    cancel(cx),
+                    Button::new("start-share")
+                        .kind(ButtonKind::Primary)
+                        .icon(Icon::Screen)
+                        .label(text::SHARE)
+                        .disabled(!ready)
+                        .selector("start-share")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_chosen_share(window, cx);
+                        }))
+                        .into_any_element(),
+                ]))
+                .into_any_element();
+        }
         if picker.access == ScreenAccess::NotAllowed {
             return dialog
+                .child(label(text::WHAT_TO_SHARE))
+                .child(self.share_tab_row(tab, &tabs, cx))
                 .child(
                     div()
                         .id("screen-access")
                         .role(Role::Status)
                         .aria_label(text::SCREEN_ACCESS_TITLE)
                         .debug_selector(|| "screen-access".to_owned())
+                        .mt(u(10.0))
                         .flex()
                         .gap(u(10.0))
                         .child(div().mt(u(2.0)).child(icon(
@@ -1344,12 +1902,15 @@ impl Shell {
         let sources = match &picker.listed {
             Listed::Reading => {
                 return dialog
+                    .child(label(text::WHAT_TO_SHARE))
+                    .child(self.share_tab_row(tab, &tabs, cx))
                     .child(
                         div()
                             .id("share-reading")
                             .role(Role::Status)
                             .aria_label(text::SHARE_READING)
                             .debug_selector(|| "share-reading".to_owned())
+                            .mt(u(10.0))
                             .child(note(text::SHARE_READING.into())),
                     )
                     .child(dialog_footer([cancel(cx)]))
@@ -1357,7 +1918,11 @@ impl Shell {
             }
             Listed::Failed(error) => {
                 return dialog
-                    .child(Notice::error(text::capture_error(error)).selector("share-list-error"))
+                    .child(label(text::WHAT_TO_SHARE))
+                    .child(self.share_tab_row(tab, &tabs, cx))
+                    .child(div().mt(u(10.0)).child(
+                        Notice::error(text::capture_error(error)).selector("share-list-error"),
+                    ))
                     .child(dialog_footer([
                         cancel(cx),
                         Button::new("share-read-again")
@@ -1444,8 +2009,6 @@ impl Shell {
                         ),
                 )
         };
-        let tab = picker.tab;
-        let tabs = picker.tabs();
         let mut rows: Vec<AnyElement> = Vec::new();
         let empty = |sentence: &'static str| {
             div()
@@ -1542,6 +2105,7 @@ impl Shell {
                     );
                 }
             }
+            ShareTab::Browser => {}
             ShareTab::Application => {
                 if sources.application_pictures.is_empty() {
                     rows.push(empty(text::NO_APPLICATION_WINDOWS));
@@ -1582,7 +2146,6 @@ impl Shell {
             }
         }
         let tab_row = self.share_tab_row(tab, &tabs, cx);
-
         // The sound: the kind, and with a screen the application.
         let window_application = picker
             .picture_application(&sources)
@@ -1637,7 +2200,7 @@ impl Shell {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(picker) = this.picker() {
-                                picker.application = Some(id.clone());
+                                picker.pick_application(id.clone());
                                 cx.notify();
                             }
                         }))
@@ -1671,6 +2234,7 @@ impl Shell {
             ShareTab::Screen => text::SHARE_TAB_SCREEN,
             ShareTab::Window => text::SHARE_TAB_WINDOW,
             ShareTab::Application => text::SHARE_TAB_APPLICATION,
+            ShareTab::Browser => text::SHARE_TAB_BROWSER,
         };
         dialog
             .child(label(text::WHAT_TO_SHARE))
@@ -1683,7 +2247,8 @@ impl Shell {
                     .debug_selector(|| "share-tab-panel".to_owned())
                     .flex()
                     .flex_col()
-                    .h(u(220.0))
+                    .flex_none()
+                    .h(list_height)
                     .overflow_hidden()
                     .rounded(u(theme.metrics.radius))
                     .border_1()
@@ -1722,6 +2287,15 @@ impl Shell {
                     .mt(u(5.0))
                     .child(note(sound_help)),
             )
+            .when(!sources.system_sound, |dialog| {
+                dialog.child(
+                    div()
+                        .id("share-system-sound-missing")
+                        .debug_selector(|| "share-system-sound-missing".to_owned())
+                        .mt(u(5.0))
+                        .child(note(text::SOUND_SYSTEM_MISSING.into())),
+                )
+            })
             .when(!applications.is_empty(), |dialog| {
                 dialog.child(div().mt(u(8.0)).child(list_frame(applications)))
             })
@@ -2603,7 +3177,13 @@ mod tests {
                 name: "Player".to_owned(),
             }],
         };
-        SharePicker::new(ScreenAccess::Allowed, Listed::Sources(sources), 1, seat())
+        SharePicker::new(
+            ScreenAccess::Allowed,
+            Listed::Sources(sources),
+            1,
+            seat(),
+            WantedStart::of(&VoiceSettings::default()),
+        )
     }
 
     fn seat() -> Seat {
@@ -2847,7 +3427,12 @@ mod tests {
         assert_eq!(picker.tab, ShareTab::Screen);
         assert_eq!(
             picker.tabs(),
-            [ShareTab::Screen, ShareTab::Window, ShareTab::Application]
+            [
+                ShareTab::Screen,
+                ShareTab::Window,
+                ShareTab::Application,
+                ShareTab::Browser
+            ]
         );
         picker.pick_picture(PictureSource::Window(11));
         assert_eq!(picker.tab, ShareTab::Window);
@@ -2868,10 +3453,53 @@ mod tests {
         if let Listed::Sources(sources) = &mut picker.listed {
             sources.application_capture = false;
         }
-        assert_eq!(picker.tabs(), [ShareTab::Screen, ShareTab::Window]);
+        assert_eq!(
+            picker.tabs(),
+            [ShareTab::Screen, ShareTab::Window, ShareTab::Browser]
+        );
         picker.pick_picture(PictureSource::Application(7));
         picker.pick_sound(SoundKind::None);
         assert_eq!(picker.chosen(), None);
+    }
+
+    /// The Browser tab shares a tab of Chrome when the extension is ready, with the sound
+    /// that the person chooses in Chrome; while the picker of Chrome is open the dialog
+    /// shares nothing more and keeps its tab (ADR 0738).
+    #[test]
+    fn the_browser_tab_shares_a_tab_when_the_extension_is_ready() {
+        let mut picker = picker();
+        picker.pick_picture(PictureSource::Display(1));
+        picker.pick_sound(SoundKind::System);
+        picker.pick_tab(ShareTab::Browser);
+        assert_eq!(picker.picture, Some(PictureSource::Tab));
+        for state in [
+            LinkState::NoHost,
+            LinkState::Waiting,
+            LinkState::OtherVersion(1),
+        ] {
+            picker.browser = state;
+            assert_eq!(picker.chosen(), None, "{state:?}");
+        }
+        picker.browser = LinkState::Ready;
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Tab, SoundChoice::Tab))
+        );
+        // A tab has its own sound, so the choice of another picture is not kept (ADR 0502).
+        assert_eq!(picker.sound_to_keep(), None);
+        picker.waiting = Some(BrowserWait {
+            slots: BTreeSet::new(),
+            ended: None,
+        });
+        assert_eq!(picker.chosen(), None);
+        picker.pick_tab(ShareTab::Screen);
+        assert_eq!(picker.tab, ShareTab::Browser);
+        picker.waiting = None;
+        picker.browser_error = Some("refused".into());
+        picker.pick_tab(ShareTab::Screen);
+        assert_eq!((picker.tab, picker.picture), (ShareTab::Screen, None));
+        assert_eq!(picker.browser_error, None);
+        assert_eq!(picker.sound, SoundKind::System);
     }
 
     /// An application that is shared has the sound of that application when the person has
@@ -2920,6 +3548,199 @@ mod tests {
         // An application that is not listed any more is not shared.
         picker.pick_picture(PictureSource::Application(8));
         assert_eq!(picker.chosen(), None);
+    }
+
+    fn starting(start: ShareStartSound, last: Option<ChosenShareSound>) -> SharePicker {
+        starting_on(start, last, |_| {})
+    }
+
+    fn starting_on(
+        start: ShareStartSound,
+        last: Option<ChosenShareSound>,
+        change: impl FnOnce(&mut ShareSources),
+    ) -> SharePicker {
+        let mut picker = picker();
+        if let Listed::Sources(sources) = &mut picker.listed {
+            change(sources);
+        }
+        picker.wanted = WantedStart::of(&VoiceSettings {
+            share_start_sound: start,
+            last_share_sound: last,
+            ..VoiceSettings::default()
+        });
+        let listed = std::mem::replace(&mut picker.listed, Listed::Reading);
+        picker.take_listed(listed);
+        picker
+    }
+
+    fn stored(process_id: i32) -> ChosenShareSound {
+        ChosenShareSound::Application(SharedApplication {
+            process_id,
+            identity: "example.player".to_owned(),
+            name: "Player".to_owned(),
+        })
+    }
+
+    /// A start of system sound and the setting "No sound" hold for a shared application; the
+    /// other starts give it its own sound.
+    #[test]
+    fn the_start_sound_of_a_shared_application_follows_the_setting() {
+        use ShareStartSound::{LastChoice, NoSound, SystemSound};
+        let own = || SoundChoice::Application(player());
+        for (start, last, expected) in [
+            (LastChoice, None, own()),
+            (LastChoice, Some(ChosenShareSound::None), own()),
+            (
+                LastChoice,
+                Some(ChosenShareSound::System),
+                SoundChoice::System,
+            ),
+            (LastChoice, Some(stored(7)), own()),
+            (NoSound, Some(stored(7)), SoundChoice::None),
+            (SystemSound, None, SoundChoice::System),
+        ] {
+            let mut picker = starting(start, last.clone());
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(
+                picker.chosen(),
+                Some((PictureSource::Application(7), expected)),
+                "{start:?} {last:?}"
+            );
+            assert_eq!(picker.sound_to_keep(), None);
+        }
+    }
+
+    /// A start of system sound that the system cannot capture is "No sound" for a shared
+    /// application too: the person chose neither its sound nor a start with "No sound".
+    #[test]
+    fn a_missing_system_sound_gives_a_shared_application_no_sound() {
+        for (start, last) in [
+            (ShareStartSound::SystemSound, None),
+            (ShareStartSound::SystemSound, Some(stored(7))),
+            (ShareStartSound::LastChoice, Some(ChosenShareSound::System)),
+        ] {
+            let mut picker = starting_on(start, last.clone(), |sources| {
+                sources.system_sound = false;
+            });
+            let silent = Some((PictureSource::Application(7), SoundChoice::None));
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(picker.chosen(), silent, "{start:?} {last:?}");
+            assert_eq!(picker.sound_to_keep(), None);
+
+            // The person chose the sound of an application for another picture.
+            picker.pick_tab(ShareTab::Window);
+            picker.pick_picture(PictureSource::Window(11));
+            picker.pick_sound(SoundKind::Application);
+            picker.pick_tab(ShareTab::Application);
+            picker.pick_picture(PictureSource::Application(7));
+            assert_eq!(picker.chosen(), silent, "{start:?} {last:?}");
+
+            picker.pick_sound(SoundKind::Application);
+            assert_eq!(
+                picker.chosen(),
+                Some((
+                    PictureSource::Application(7),
+                    SoundChoice::Application(player())
+                ))
+            );
+        }
+    }
+
+    /// The start sound of one application holds for a screen and for a window of that
+    /// application, and not for a window of another one (ADR 0738).
+    #[test]
+    fn the_start_sound_of_an_application_ends_with_a_picture_of_another_application() {
+        let other = ApplicationId {
+            process_id: 9,
+            bundle_id: "example.other".to_owned(),
+        };
+        let mut picker = starting(ShareStartSound::LastChoice, Some(stored(7)));
+        if let Listed::Sources(sources) = &mut picker.listed {
+            sources.windows.push(WindowSource {
+                id: 12,
+                title: "Notes".to_owned(),
+                application: other,
+                application_name: "Other".to_owned(),
+                width: 800,
+                height: 600,
+            });
+        }
+        let own = || SoundChoice::Application(player());
+        for (picture, expected) in [
+            (PictureSource::Display(1), own()),
+            (PictureSource::Window(11), own()),
+            (PictureSource::Window(12), SoundChoice::None),
+            (PictureSource::Display(1), own()),
+        ] {
+            picker.pick_picture(picture);
+            assert_eq!(picker.chosen(), Some((picture, expected)));
+        }
+    }
+
+    /// A person who chose one application does not get all system sound with another
+    /// picture, also when the share started with it.
+    #[test]
+    fn a_choice_of_one_application_does_not_return_to_system_sound() {
+        let mut picker = starting(ShareStartSound::SystemSound, None);
+        picker.pick_picture(PictureSource::Window(11));
+        picker.pick_sound(SoundKind::Application);
+        assert_eq!(picker.sound_to_keep(), Some(stored(7)));
+        picker.pick_picture(PictureSource::Display(1));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Display(1), SoundChoice::None))
+        );
+        picker.pick_tab(ShareTab::Window);
+        picker.pick_picture(PictureSource::Window(11));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Window(11), SoundChoice::None))
+        );
+        // The start of system sound holds for a shared application after that choice too.
+        picker.pick_sound(SoundKind::Application);
+        picker.pick_picture(PictureSource::Application(7));
+        assert_eq!(
+            picker.chosen(),
+            Some((PictureSource::Application(7), SoundChoice::None))
+        );
+    }
+
+    /// A stored application is the same process, or the only one with its identity and its
+    /// name; never Junto, and not an application that started Junto (ADR 0502, ADR 0706).
+    #[test]
+    fn a_stored_application_is_found_among_the_offered_ones() {
+        let found = |process_id: i32, change: fn(&mut ShareSources)| {
+            let mut picker = picker();
+            if let Listed::Sources(sources) = &mut picker.listed {
+                change(sources);
+            }
+            let ChosenShareSound::Application(stored) = stored(process_id) else {
+                unreachable!()
+            };
+            listed_application(&stored, picker.sources().unwrap()).map(|id| id.process_id)
+        };
+        let second = |sources: &mut ShareSources| {
+            let mut second = sources.applications[0].clone();
+            second.id.process_id = 8;
+            sources.applications.push(second);
+        };
+        assert_eq!(found(7, |_| {}), Some(7));
+        assert_eq!(found(3, |_| {}), Some(7));
+        assert_eq!(found(8, second), Some(8));
+        assert_eq!(found(3, second), None);
+        assert_eq!(
+            found(7, |sources| sources.applications[0].name = "Other".into()),
+            None
+        );
+        assert_eq!(found(7, |sources| sources.applications.clear()), None);
+        assert_eq!(found(7, |sources| sources.clients.push(player())), None);
+        assert_eq!(
+            found(7, |sources| sources.started_the_client.push(player())),
+            None
+        );
+        assert_eq!(found(7, |sources| sources.creators_unknown = true), None);
     }
 
     /// A window and the application of Junto itself, this start or another one, are offered
@@ -3037,6 +3858,7 @@ mod tests {
             Listed::Sources(sources),
             1,
             seat(),
+            WantedStart::of(&VoiceSettings::default()),
         );
         picker.pick_picture(PictureSource::Portal(ShareKind::Window));
         assert_eq!(

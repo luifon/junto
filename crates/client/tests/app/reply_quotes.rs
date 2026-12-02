@@ -104,6 +104,51 @@ fn reply_quotes_use_keyboard_activation_and_refuse_a_deleted_original(cx: &mut T
     assert!(!window.shows("message-menu"));
 }
 
+/// The bar of actions appears at the pointer over a message. The line of the quoted message
+/// of a reply takes a press, so the bar of that message leaves the line free (ADR 0740).
+#[gpui::test]
+fn the_action_bar_of_a_reply_leaves_the_line_of_the_quoted_message_free(cx: &mut TestAppContext) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let direct = window.open_conversation_with(admin.handle.account().unwrap(), "Ada");
+    let send = |document, reply_to| {
+        world
+            .run(admin.handle.api().send_message(
+                direct,
+                &SendMessage {
+                    document,
+                    reply_to,
+                    attachments: Vec::new(),
+                    comment: None,
+                },
+            ))
+            .unwrap()
+            .id
+    };
+    let original = send(document("the private original"), None);
+    let reply = send(document("the private answer"), Some(original));
+    window.until_message("the private answer");
+    let quote = crate::harness::selector(format!("reply-quote:{original}"));
+    let bar = crate::harness::selector(format!("message-actions:{reply}"));
+    window.hover_named(format!("reply-quote:{original}"));
+    let (quote, bar) = (
+        window
+            .cx
+            .debug_bounds(quote)
+            .expect("the quoted line is drawn"),
+        window
+            .cx
+            .debug_bounds(bar)
+            .expect("the bar is drawn under the pointer"),
+    );
+    assert!(
+        !bar.intersects(&quote),
+        "the bar at {bar:?} covers the quoted line at {quote:?}"
+    );
+}
+
 #[gpui::test]
 fn reply_quotes_open_originals_in_conversations_and_threads_without_sending_a_draft(
     cx: &mut TestAppContext,

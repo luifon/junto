@@ -85,10 +85,12 @@ use junto_client_core::protocol::ids::{
 use junto_client_core::settings::{InterfaceSettings, Panel, ThemeChoice};
 use junto_client_core::transfers::{Download, RecordingDownload, Upload};
 use junto_client_core::updates::Version;
-use junto_client_core::voice::{InputMode, ShareResolution, VoiceSettings};
+use junto_client_core::voice::{
+    ChosenShareSound, InputMode, ShareResolution, ShareStartSound, VoiceSettings,
+};
 use junto_client_core::{Client, ServerHandle};
 use junto_client_core::{EntryKey, Owner};
-use junto_media::audio::{DeviceId, Processing, level};
+use junto_media::audio::{DeviceId, NoiseSuppression, Processing, level};
 use junto_media::calls::{ActiveCall, CallTarget, Calls, MediaOptions, Seat};
 use junto_media::engine::{Levels, MicrophoneState, ShareId, VoiceConfig};
 use junto_media::permission::MicrophoneAccess;
@@ -182,7 +184,11 @@ fn voice_config(voice: &VoiceSettings) -> VoiceConfig {
         output_device: voice.output_device.clone().map(DeviceId),
         processing: Processing {
             echo_cancellation: voice.echo_cancellation,
-            noise_suppression: voice.noise_suppression,
+            noise_suppression: match (voice.noise_suppression, voice.strong_noise_suppression) {
+                (false, _) => NoiseSuppression::Off,
+                (true, false) => NoiseSuppression::Standard,
+                (true, true) => NoiseSuppression::Strong,
+            },
             automatic_gain: voice.automatic_gain,
         },
         push_to_talk: voice.input_mode == InputMode::PushToTalk,
@@ -460,6 +466,9 @@ pub struct AppState {
     talking_globally: bool,
     /// The keys of a call in every application, and what they were told last.
     global_keys: junto_client_core::global_keys::GlobalKeys,
+    /// For the screens of the settings: the state that they show.
+    #[cfg(feature = "test-support")]
+    global_keys_shown: Option<junto_client_core::global_keys::KeysState>,
     call_keys_told: Option<junto_client_core::global_keys::CallKeys>,
     /// The key bindings of the person (ADR 0777), and why their last change was not written.
     keybinds: junto_client_core::keybinds::Keybinds,
@@ -521,8 +530,15 @@ pub struct AppState {
     for_person: u64,
     client: Client,
     calls: Calls,
+    /// The link to the browser extension, absent when its port did not open (ADR 0738).
+    browser: Option<junto_client_core::browser::link::BrowserLink>,
+    /// The data folder of Chrome of the user, in which the dialog of a share looks for the
+    /// extension.
+    chrome_data: Option<std::path::PathBuf>,
     /// Why the sound settings are not in their file.
     voice_failed: Option<String>,
+    /// Whether the system can capture all system sound. Absent before the first read.
+    system_sound: Option<bool>,
     /// The release notes of the versions (ADR 0727), and those that the window shows once
     /// after an update.
     release_notes: crate::release_notes::ReleaseNotes,
@@ -537,6 +553,10 @@ pub struct AppState {
     /// The media snapshot that the view is derived from in place of the calls.
     #[cfg(feature = "test-support")]
     media_fixture: Option<MediaSnapshot>,
+    /// The state of the browser extension and whether it is installed, which the screen
+    /// tool draws in place of the link.
+    #[cfg(feature = "test-support")]
+    browser_fixture: Option<(junto_client_core::browser::link::LinkState, bool)>,
     timing: Timing,
     settings: InterfaceSettings,
     drafts: drafts::Drafts,
@@ -554,7 +574,7 @@ pub struct AppState {
     selection: Selection,
     known: Known,
     /// The time zone of the system as it was read last.
-    system_zone: chrono_tz::Tz,
+    system_zone: crate::zones::Tz,
     system_hour_cycle: junto_client_core::clock::HourCycle,
     clock_reader:
         Option<std::sync::Arc<dyn Fn() -> junto_client_core::clock::HourCycle + Send + Sync>>,
@@ -562,7 +582,7 @@ pub struct AppState {
     /// newest one is applied, because they run in parallel.
     zone_readings: u64,
     /// What a test reads in place of the zone of the system.
-    zone_reader: Option<std::sync::Arc<dyn Fn() -> chrono_tz::Tz + Send + Sync>>,
+    zone_reader: Option<std::sync::Arc<dyn Fn() -> crate::zones::Tz + Send + Sync>>,
     pending: Pending,
     /// What the administration holds: the open page and its requests (ADR 0761).
     admin: admin::AdminState,
@@ -766,7 +786,7 @@ pub struct AppState {
     panic_notice: Option<PanicNotice>,
     _changes: Task<()>,
     _retry: Task<()>,
-    _media: [Task<()>; 4],
+    _media: [Task<()>; 5],
     _panics: Task<()>,
 }
 
@@ -874,6 +894,21 @@ impl AppState {
         };
         let ringer = junto_media::audio::ring::RingPlayer::new(media.host.clone());
         let sounds = junto_media::audio::sounds::SoundPlayer::new(media.host.clone());
+        // The share of a Chrome tab goes through the browser extension; every other share
+        // through the capture of the system (ADR 0737).
+        let browser = junto_client_core::browser::link::BrowserLink::start(
+            client.data_dir(),
+            client.runtime().handle(),
+        )
+        .inspect_err(
+            |error| tracing::warn!(%error, "the link of the browser extension was not opened"),
+        )
+        .ok();
+        let mut media = media;
+        media.capture = std::sync::Arc::new(junto_media::share::tab::WithTabs::new(
+            media.capture,
+            browser.clone(),
+        ));
         let calls = Calls::new(client.clone(), media);
         if voice_failed.is_some() {
             // The settings of the person were not read, and the defaults send an open
@@ -902,6 +937,17 @@ impl AppState {
                         calls_watch.mark_changed();
                         cx.background_executor().timer(PAUSE_AFTER_A_PANIC).await;
                     }
+                }
+            }
+        });
+        let mut browser_states = browser.as_ref().map(|link| link.state());
+        let follow_browser = cx.spawn(async move |this, cx| {
+            let Some(states) = browser_states.as_mut() else {
+                return;
+            };
+            while states.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
                 }
             }
         });
@@ -1033,6 +1079,7 @@ impl AppState {
                 calls: calls.view(),
                 voice,
                 can_share: calls.can_share(),
+                strong_noise_model: junto_media::audio::denoise::model_file().is_some(),
                 ..MediaSnapshot::default()
             },
             ..Known::default()
@@ -1060,6 +1107,8 @@ impl AppState {
             talking_windows: HashSet::new(),
             talking_globally: false,
             global_keys: junto_client_core::global_keys::GlobalKeys::none(),
+            #[cfg(feature = "test-support")]
+            global_keys_shown: None,
             call_keys_told: None,
             keybinds,
             keybinds_error: None,
@@ -1094,7 +1143,13 @@ impl AppState {
             for_person: 0,
             client,
             calls,
+            browser,
+            chrome_data: junto_client_core::browser::install::chrome_data(
+                junto_client_core::paths::System::current(),
+                |name| std::env::var_os(name),
+            ),
             voice_failed,
+            system_sound: None,
             release_notes: Default::default(),
             release_notes_due: Vec::new(),
             camera_devices: Vec::new(),
@@ -1105,6 +1160,8 @@ impl AppState {
             recording: recording::RecordingTold::default(),
             #[cfg(feature = "test-support")]
             media_fixture: None,
+            #[cfg(feature = "test-support")]
+            browser_fixture: None,
             timing,
             settings,
             drafts,
@@ -1217,7 +1274,13 @@ impl AppState {
             panic_notice: None,
             _changes: follow,
             _retry: retry,
-            _media: [follow_calls, follow_levels, clock, follow_checks],
+            _media: [
+                follow_calls,
+                follow_levels,
+                clock,
+                follow_checks,
+                follow_browser,
+            ],
             _panics: panics,
         };
         if state.voice_failed.is_some() {
@@ -1284,6 +1347,15 @@ impl AppState {
             return &media.levels;
         }
         &self.known.media.levels
+    }
+
+    /// Whether this installation has the model file of strong noise suppression.
+    pub fn strong_noise_model(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(media) = &self.media_fixture {
+            return media.strong_noise_model;
+        }
+        self.known.media.strong_noise_model
     }
 
     /// The sound settings as the window uses them.
@@ -1404,6 +1476,53 @@ impl AppState {
             dialog_parent,
         };
         self.calls.start_share_in(seat, request);
+    }
+
+    /// What the client knows of the browser extension; no host without a link.
+    pub fn browser_state(&self) -> junto_client_core::browser::link::LinkState {
+        #[cfg(feature = "test-support")]
+        if let Some((link, _)) = self.browser_fixture {
+            return link;
+        }
+        self.browser.as_ref().map_or(
+            junto_client_core::browser::link::LinkState::NoHost,
+            junto_client_core::browser::link::BrowserLink::current,
+        )
+    }
+
+    /// Whether a profile of Chrome holds the folder of the extension.
+    pub fn browser_extension_installed(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some((_, installed)) = self.browser_fixture {
+            return installed;
+        }
+        self.chrome_data
+            .as_deref()
+            .is_some_and(junto_client_core::browser::install::extension_installed)
+    }
+
+    /// The link to the browser extension, for a test that plays the extension.
+    pub fn browser_link(&self) -> Option<&junto_client_core::browser::link::BrowserLink> {
+        self.browser.as_ref()
+    }
+
+    /// Draws this state of the browser extension in place of the link. The screen tool uses
+    /// it.
+    #[cfg(feature = "test-support")]
+    pub fn show_browser_fixture(
+        &mut self,
+        link: junto_client_core::browser::link::LinkState,
+        installed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser_fixture = Some((link, installed));
+        self.changed(cx);
+    }
+
+    /// Looks for the extension in another data folder of Chrome: a test and the screen tool
+    /// leave the folder of the person alone.
+    pub fn set_chrome_data(&mut self, chrome_data: Option<std::path::PathBuf>) {
+        self.chrome_data = chrome_data;
     }
 
     /// Ends the share of this device in `slot`, or every share without a slot, and puts
@@ -1532,6 +1651,47 @@ impl AppState {
 
     pub fn set_share_frame_rate(&mut self, frame_rate: u32, cx: &mut Context<Self>) {
         self.change_voice(cx, move |voice| voice.share_frame_rate = frame_rate);
+    }
+
+    /// The sound that a new share of this device starts with (ADR 0502).
+    pub fn set_share_start_sound(&mut self, sound: ShareStartSound, cx: &mut Context<Self>) {
+        self.change_share_sound(cx, move |voice| voice.share_start_sound = sound);
+    }
+
+    /// Keeps the sound that the person chose for a share of this device.
+    pub(crate) fn keep_share_sound(&mut self, sound: ChosenShareSound, cx: &mut Context<Self>) {
+        self.change_share_sound(cx, move |voice| {
+            voice.last_share_sound = Some(sound.clone());
+        });
+    }
+
+    /// Changes a setting that the media engine does not use: its sound goes on as it is.
+    fn change_share_sound(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut VoiceSettings) + Send + 'static,
+    ) {
+        change(&mut self.known.media.voice);
+        self.write_voice(cx, change);
+    }
+
+    /// Whether the system can capture all system sound, as the last read answered.
+    pub fn system_sound(&self) -> Option<bool> {
+        self.system_sound
+    }
+
+    pub(crate) fn read_system_sound(&mut self, cx: &mut Context<Self>) {
+        let reading = self.calls.system_sound();
+        cx.spawn(async move |this, cx| {
+            let available = reading.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.system_sound != Some(available) {
+                    this.system_sound = Some(available);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Whether the main window shows the devices of the person while a call runs; the camera
@@ -2819,6 +2979,15 @@ impl AppState {
             ProcessingPart::NoiseSuppression => voice.noise_suppression = on,
             ProcessingPart::AutomaticGain => voice.automatic_gain = on,
         });
+    }
+
+    /// Chooses the strong noise suppressor or the standard one (ADR 0733).
+    pub fn set_strong_noise_suppression(&mut self, strong: bool, cx: &mut Context<Self>) {
+        if strong && self.known.media.voice.strong_noise_suppression {
+            // The choice did not change: it ends a pause of the strong one.
+            self.calls.resume_strong_noise_suppression();
+        }
+        self.change_voice(cx, move |voice| voice.strong_noise_suppression = strong);
     }
 
     pub fn set_input_mode(&mut self, mode: InputMode, cx: &mut Context<Self>) {

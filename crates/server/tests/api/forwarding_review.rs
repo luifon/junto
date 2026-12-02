@@ -1,6 +1,11 @@
-use crate::messages_support::{channel, message, send, text, upload};
+use crate::messages_support::{channel, message, send, stored_forward, text, upload};
 use crate::support::{Scratch, TestServer, origin};
-use junto_protocol::{error::ErrorCode, ids::MessageId, message::Message};
+use junto_protocol::{
+    error::ErrorCode,
+    ids::MessageId,
+    message::{Message, MessagePage},
+    structure::Channel,
+};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -172,27 +177,113 @@ async fn an_unreadable_local_source_cannot_be_forwarded() {
         .error(ErrorCode::NotFound);
 }
 
+fn remote(id: MessageId, words: &str) -> Value {
+    let mut body = forwarded(id, words);
+    body["document"]["blocks"][0]["server"] = json!("https://remote.example.test");
+    body
+}
+
+async fn history(
+    server: &TestServer,
+    member: &crate::support::Member,
+    channel: &Channel,
+) -> Vec<Message> {
+    let page: MessagePage = server
+        .get(member, &format!("/api/v1/channels/{}/messages", channel.id))
+        .await
+        .ok(StatusCode::OK);
+    page.messages
+}
+
 #[tokio::test]
-async fn remote_origins_are_unverified_even_when_the_client_claims_verification() {
+async fn a_new_forward_from_another_server_is_refused() {
     let server = TestServer::start().await;
     let owner = server.owner().await;
     let channel = channel(&server, &owner, "text").await;
-    let mut body = forwarded(MessageId::generate(), "a cross-server copy");
-    body["document"]["blocks"][0]["server"] = json!("https://remote.example.test");
-    body["document"]["blocks"][0]["verified"] = json!(true);
-    let copy: Message = server
+    let before = history(&server, &owner, &channel).await;
+    for verified in [false, true] {
+        let mut body = remote(MessageId::generate(), "a cross-server copy");
+        body["document"]["blocks"][0]["verified"] = json!(verified);
+        let reply = server
+            .post(
+                &owner,
+                &format!("/api/v1/channels/{}/messages", channel.id),
+                &body,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        reply.error(ErrorCode::ForwardFromOtherServer);
+    }
+    assert_eq!(history(&server, &owner, &channel).await, before);
+}
+
+#[tokio::test]
+async fn an_edit_that_adds_a_forward_origin_of_another_server_is_refused() {
+    let server = TestServer::start().await;
+    let owner = server.owner().await;
+    let channel = channel(&server, &owner, "text").await;
+    let plain = send(&server, &owner, &channel, "a plain message").await;
+    let source = send(&server, &owner, &channel, "a local source").await;
+    let local: Message = server
         .post(
             &owner,
             &format!("/api/v1/channels/{}/messages", channel.id),
-            &body,
+            &forwarded(source.id, "ignored"),
         )
         .await
         .ok(StatusCode::CREATED);
-    let value = serde_json::to_value(&copy.document).unwrap();
+    for edited in [&plain, &local] {
+        server
+            .put(
+                &owner,
+                &message(edited.id),
+                &remote(MessageId::generate(), "an invented cross-server copy"),
+            )
+            .await
+            .error(ErrorCode::ForwardFromOtherServer);
+        let kept: Message = server
+            .get(&owner, &message(edited.id))
+            .await
+            .ok(StatusCode::OK);
+        assert_eq!(kept.document, edited.document);
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_a_stored_forward_of_another_server_keeps_its_origin() {
+    let server = TestServer::start().await;
+    let owner = server.owner().await;
+    let channel = channel(&server, &owner, "text").await;
+    let origin = MessageId::generate();
+    let stored = stored_forward(
+        &server,
+        &owner,
+        &channel,
+        remote(origin, "a cross-server copy")["document"].clone(),
+    )
+    .await;
+    let value = serde_json::to_value(&stored.document).unwrap();
     assert_eq!(value["blocks"][0]["verified"], false);
-    assert!(value.to_string().contains("a cross-server copy"));
+    let mut body = remote(origin, "an edited cross-server copy");
+    body["document"]["blocks"][0]["verified"] = json!(true);
+    let edited: Message = server
+        .put(&owner, &message(stored.id), &body)
+        .await
+        .ok(StatusCode::OK);
+    let value = serde_json::to_value(&edited.document).unwrap();
+    assert_eq!(value["blocks"][0]["server"], "https://remote.example.test");
+    assert_eq!(value["blocks"][0]["verified"], false);
+    assert!(value.to_string().contains("an edited cross-server copy"));
+    server
+        .put(
+            &owner,
+            &message(stored.id),
+            &remote(MessageId::generate(), "another origin"),
+        )
+        .await
+        .error(ErrorCode::ForwardFromOtherServer);
     let legacy: Value = reqwest::Client::new()
-        .get(format!("{}{}", server.base, message(copy.id)))
+        .get(format!("{}{}", server.base, message(stored.id)))
         .header("Junto-Event-Revision", 9)
         .bearer_auth(&owner.token)
         .send()

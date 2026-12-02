@@ -24,8 +24,8 @@ use crate::text;
 use crate::text::book as txt;
 use crate::theme::{Theme, u};
 use crate::ui::{
-    Badge, Button, ButtonKind, ContextMenuExt, CornerCount, Dialog, Field, Menu, MenuItem,
-    StyleExt, dialog_footer, focus_ring_inside, icon, menu_separator, selection_mark, tooltip,
+    Badge, Button, ButtonKind, ContextMenuExt, Corner, Dialog, Field, Menu, MenuItem, StyleExt,
+    dialog_footer, focus_ring_inside, icon, menu_separator, place_count, selection_mark, tooltip,
     unread_dot,
 };
 
@@ -555,35 +555,40 @@ impl Shell {
             })
             .child(face)
             .when(collapsed && group.unread.any(), |tile| {
-                tile.child(
-                    div()
-                        .absolute()
-                        .right(u(10.0))
-                        .top(u(2.0))
-                        .debug_selector(move || format!("group-unread-{index}"))
-                        .child(match group.unread.mentions {
-                            0 => div()
-                                .size(u(8.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(Hsla::from(colors.basalt))
-                                .bg(Hsla::from(colors.terracotta))
-                                .into_any_element(),
-                            mentions => {
-                                CornerCount::new(text::mention_badge(mentions)).into_any_element()
-                            }
-                        }),
-                )
+                match group.unread.mentions {
+                    0 => tile.child(
+                        div()
+                            .absolute()
+                            .right(u(10.0))
+                            .top(u(2.0))
+                            .debug_selector(move || format!("group-unread-{index}"))
+                            .size(u(8.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(Hsla::from(colors.basalt))
+                            .bg(Hsla::from(colors.terracotta)),
+                    ),
+                    mentions => place_count(
+                        tile,
+                        text::mention_badge(mentions),
+                        Corner::TopRight {
+                            top: 2.0,
+                            right: 10.0,
+                        },
+                        move || format!("group-unread-{index}"),
+                    ),
+                }
             })
             .when(collapsed && group.waiting_join_requests > 0, |tile| {
                 let waiting = group.waiting_join_requests;
-                tile.child(
-                    div()
-                        .absolute()
-                        .right(u(4.0))
-                        .bottom(u(1.0))
-                        .debug_selector(move || format!("group-waiting-{index}"))
-                        .child(CornerCount::new(text::unread_count(waiting as u64))),
+                place_count(
+                    tile,
+                    text::unread_count(waiting as u64),
+                    Corner::BottomRight {
+                        bottom: 1.0,
+                        right: 4.0,
+                    },
+                    move || format!("group-waiting-{index}"),
                 )
             });
         let tile = self.drop_target(tile, DropTarget::Group(id), theme, cx);

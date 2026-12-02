@@ -4,7 +4,8 @@ Windows runners is a directory with a sparse file named data, of the size of the
 program named docker in the PATH stands for the Docker daemon: its volumes are directories
 below FAKE_ROOT/volumes, the free space of its disk is FAKE_DISK KiB less the sizes of the files
 named data below FAKE_ROOT, and FAKE_BUILDER_KIB is the size of the BuildKit builder of the
-deployment job."""
+deployment job. With FAKE_DOCKER_DOWN every command fails as it does while the daemon does not
+run."""
 import importlib.util
 import os
 from pathlib import Path
@@ -34,6 +35,10 @@ with open(root / "docker.log", "a") as log:
     print(("locked " if marker and Path(marker).exists() else "") + " ".join(arguments), file=log)
 def used():
     return sum(data.stat().st_size for data in root.rglob("data")) // 1024
+if os.environ.get("FAKE_DOCKER_DOWN"):
+    print("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+          file=sys.stderr)
+    sys.exit(1)
 if arguments[:2] == ["volume", "inspect"]:
     sys.exit(0 if (root / "volumes" / arguments[2]).is_dir() else 1)
 if arguments[:1] == ["info"]:
@@ -245,6 +250,7 @@ class Fixture(unittest.TestCase):
                                 FAKE_DISK=str(200 * GIB), JUNTO_CI_PYTHON_IMAGE="python-image")
         self.environment.pop("FAKE_BUILDER_KIB", None)
         self.environment.pop("FAKE_BUILDER_STOPPED", None)
+        self.environment.pop("FAKE_DOCKER_DOWN", None)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -252,9 +258,10 @@ class Fixture(unittest.TestCase):
     def settings(self, text):
         (self.directory / "settings").write_text(text)
 
-    def caches(self, runner, phase, run="sample-run", **variables):
-        return subprocess.run([sys.executable, str(CI / "caches.py"), str(self.directory), runner, phase, run],
-                              env=dict(self.environment, **variables), capture_output=True, text=True, timeout=60)
+    def caches(self, runner, phase, run="sample-run", jobs=(), **variables):
+        return subprocess.run([sys.executable, str(CI / "caches.py"), str(self.directory), runner, phase, run,
+                               *jobs], env=dict(self.environment, **variables), capture_output=True, text=True,
+                              timeout=60)
 
     def log(self):
         return (self.root / "docker.log").read_text()
@@ -328,6 +335,37 @@ class Local(Fixture):
         self.assertIn("buildx prune --builder junto-ci-deployment --all --force", self.log())
         absent = self.caches("macos", "after")
         self.assertNotIn("builder", absent.stdout)
+
+    # The macOS runner ended every run with status 2 while Docker Desktop was not running, also a
+    # run of rust-macos alone, which does not use Docker.
+    def test_without_the_docker_daemon_a_run_without_a_docker_job_keeps_its_jobs(self):
+        self.settings("JUNTO_CI_RUN_GIB=0\nJUNTO_CI_COLD_RUN_GIB=0\nJUNTO_CI_FREE_GIB=0\n")
+        sparse(self.directory / "cargo-target", GIB)
+        stamped(self.directory / "cargo-target", self.directory / "checkout")
+        for phase in ("before", "after"):
+            result = self.caches("macos", phase, jobs=["rust-macos", "deployment:skip"], FAKE_DOCKER_DOWN="1",
+                                 FAKE_BUILDER_KIB=str(3 * GIB))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"{phase}: cache builder junto-ci-deployment: not measured, because the Docker daemon "
+                          "does not answer: docker info: exit status 1: Cannot connect", result.stdout)
+            self.assertIn(f"{phase}: cache cargo-target: {GIB} KiB", result.stdout)
+            self.assertFalse((self.directory / caches.REFUSED).exists(), phase)
+        self.assertEqual([line for line in self.log().splitlines() if not line.startswith("info")], [])
+
+    def test_without_the_docker_daemon_only_the_deployment_job_is_refused_with_its_reason(self):
+        self.settings("JUNTO_CI_RUN_GIB=0\nJUNTO_CI_COLD_RUN_GIB=0\nJUNTO_CI_FREE_GIB=0\n")
+        (self.directory / caches.REFUSED).write_text("rust-macos\tleft by an earlier run\n")
+        result = self.caches("macos", "before", jobs=["rust-macos", "deployment"], FAKE_DOCKER_DOWN="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.directory / caches.REFUSED).read_text(),
+                         "deployment\tthe Docker daemon does not answer, and the job uses it: docker info: "
+                         "exit status 1: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                         "Is the docker daemon running?\n")
+        self.assertIn("before: job deployment refused: the Docker daemon does not answer", result.stdout)
+        # With the daemon the next run refuses nothing.
+        again = self.caches("macos", "before", jobs=["rust-macos", "deployment"])
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertFalse((self.directory / caches.REFUSED).exists())
 
     # A builder whose container is stopped answers no buildx du or prune; the run went on to its
     # jobs only after the builder was started by hand.
@@ -493,7 +531,7 @@ class Runner(Fixture):
     tools/serial.sh that creates LOCK_MARKER, runs the locked part without a lock, and removes
     the marker."""
 
-    def run_jobs(self, runner, **variables):
+    def run_jobs(self, runner, jobs=("sample-job",), **variables):
         repository = self.root / "repository"
         (repository / "tools").mkdir(parents=True)
         shutil.copytree(CI, repository / "tools" / "ci", ignore=shutil.ignore_patterns("__pycache__"))
@@ -512,7 +550,7 @@ class Runner(Fixture):
         environment = dict(self.environment, LOCK_MARKER=str(self.root / "locked"), **variables)
         environment.pop("JUNTO_CI_LOCKED", None)
         return subprocess.run(["sh", str(CI / "run-jobs.sh"), str(self.directory), "sample-run", runner,
-                               str(repository), "sample-job"], env=environment, capture_output=True,
+                               str(repository), *jobs], env=environment, capture_output=True,
                               text=True, timeout=120)
 
     def test_a_run_whose_disk_is_too_full_starts_no_job(self):
@@ -544,6 +582,19 @@ class Runner(Fixture):
         # Before and after: the four volumes inspected, and the containers that read them.
         self.assertGreaterEqual(len(cache_calls), 2 * (4 + 2), cache_calls)
         self.assertEqual([call for call in cache_calls if not call.startswith("locked ")], [])
+
+    def test_a_job_that_the_check_refuses_is_recorded_as_failed_and_the_other_jobs_run(self):
+        self.settings("JUNTO_CI_RUN_GIB=0\nJUNTO_CI_COLD_RUN_GIB=0\nJUNTO_CI_FREE_GIB=0\n")
+        result = self.run_jobs("macos", jobs=("deployment", "sample-job"), FAKE_DOCKER_DOWN="1")
+        here = self.directory / "runs" / "sample-run"
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        records = [line.split("\t") for line in (here / "record.tsv").read_text().splitlines()]
+        self.assertEqual([(record[1], record[4]) for record in records], [("deployment", "1"), ("sample-job", "2")])
+        self.assertEqual((here / "logs" / "deployment.log").read_text(),
+                         "the job did not start: the Docker daemon does not answer, and the job uses it: "
+                         "docker info: exit status 1: Cannot connect to the Docker daemon at "
+                         "unix:///var/run/docker.sock. Is the docker daemon running?\n")
+        self.assertIn("no job sample-job on the macos runner", (here / "logs" / "sample-job.log").read_text())
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from unittest import mock, skipUnless
 
 import icons
 import linux
+from configuration import NOISE_MODEL
 
 # The sizes of the hicolor icon theme that the packages hold (ADR 0754).
 SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512]
@@ -104,9 +105,12 @@ class LinuxPackageTests(unittest.TestCase):
             (directory / "junto").write_bytes(b"program")
             (directory / "junto").chmod(0o755)
             (directory / "junto-recover").write_bytes(b"recover")
+            (directory / linux.HOST_PROGRAM).write_bytes(b"host")
             (directory / "install-menu-entry").write_bytes(b"script")
             (directory / "lib/libxkbcommon.so.0").write_bytes(b"library")
             (directory / "licences/Junto-LICENSE.txt").write_text("licence")
+            (directory / "models").mkdir()
+            (directory / "models" / NOISE_MODEL.name).write_bytes(b"model")
             (directory / f"share/applications/{linux.APPLICATION_ID}.desktop").write_text(linux.DESKTOP)
             (directory / f"share/icons/hicolor/48x48/apps/{linux.APPLICATION_ID}.png").write_bytes(b"png")
             output = root / "junto_1.2.3_amd64.deb"
@@ -116,6 +120,7 @@ class LinuxPackageTests(unittest.TestCase):
             names = {line.split()[5] for line in listed.splitlines()}
             self.assertIn("./usr/lib/junto/junto", names)
             self.assertIn("./usr/lib/junto/lib/libxkbcommon.so.0", names)
+            self.assertIn(f"./usr/lib/junto/models/{NOISE_MODEL.name}", names)
             self.assertIn(f"./usr/share/applications/{linux.APPLICATION_ID}.desktop", names)
             self.assertIn(f"./usr/share/icons/hicolor/48x48/apps/{linux.APPLICATION_ID}.png", names)
             self.assertIn("./usr/share/doc/junto/copyright", names)
@@ -128,7 +133,27 @@ class LinuxPackageTests(unittest.TestCase):
             subprocess.run(["dpkg-deb", "-x", str(output), str(extracted)], check=True)
             self.assertEqual(json.loads((extracted / "usr/lib/junto/junto-package.json").read_text())["package"],
                              "deb")
+            # The native messaging host of the browser extension (ADR 0738).
+            host = extracted / "usr/lib/junto/junto-browser-host"
+            self.assertEqual(host.read_bytes(), b"host")
+            self.assertEqual(host.stat().st_mode & 0o777, 0o755)
             self.assertFalse((root / "junto_1.2.3_amd64.deb.root").exists())
+
+    def test_the_program_directory_holds_the_model_of_strong_noise_suppression(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            (root / "client").write_bytes(b"client")
+            (root / "recover").write_bytes(b"recover")
+            (root / "host").write_bytes(b"host")
+            with mock.patch.object(linux, "libraries", return_value={}), \
+                    mock.patch.object(linux, "icon_theme"):
+                linux.tree(root / "junto", root / "client", root / "recover", root / "host", "1.2.3", "x86_64", {},
+                           "junto-icon")
+            model = root / "junto/models" / NOISE_MODEL.name
+            self.assertEqual(model.read_bytes(), NOISE_MODEL.read_bytes())
+            # Windows has no file modes; the Linux packages are made on Linux.
+            if os.name != "nt":
+                self.assertEqual(model.stat().st_mode & 0o777, 0o644)
 
     def test_the_description_names_the_package_and_its_target(self):
         self.assertEqual(linux.description("1.2.3", "appimage", "x86_64"),

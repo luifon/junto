@@ -67,7 +67,12 @@ pub use held::take_unsettled;
 pub use held::{Held, MOVED_GUARD, MovedControls, Moves, WAIT_BOUND, held};
 pub use input_menu::InputMenu;
 pub use link_menu::{CopyToClipboard, LinkMenu, OpenLink};
-pub use marks::{Badge, Chip, CornerCount, Flag, FlagKind, RecordingMark, StatusLine, unread_dot};
+pub use marks::{
+    Badge, CORNER_REACH, Chip, Corner, CornerCount, Flag, FlagKind, RecordingMark, StatusLine,
+    place_count, unread_dot,
+};
+#[cfg(feature = "test-support")]
+pub use marks::{DrawnCount, record_counts, take_counts};
 pub(crate) use menu::has_focused_menu;
 pub use menu::{
     BoundKeys, ContextMenuExt, Menu, MenuItem, MenuPlacement, menu_label, menu_separator,

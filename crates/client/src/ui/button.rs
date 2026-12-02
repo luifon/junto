@@ -54,7 +54,8 @@ pub struct Button {
     icon: Option<Icon>,
     icon_colour: Option<Rgba>,
     tag: Option<(SharedString, bool)>,
-    count: Option<SharedString>,
+    /// Present for a button that can show a count; the count, while there is one.
+    count: Option<Option<SharedString>>,
     disabled: bool,
     tooltip: Option<SharedString>,
     accessible_label: Option<SharedString>,
@@ -113,9 +114,11 @@ impl Button {
     }
 
     /// A count at the corner of the button, such as the notices that the person has not
-    /// read. The accessible label of the button states it too.
+    /// read. The accessible label of the button states it too. A button that can show a count
+    /// keeps the room for it also without one, so that the controls around it do not move when
+    /// a count comes (ADR 0703).
     pub fn count(mut self, count: Option<impl Into<SharedString>>) -> Self {
-        self.count = count.map(Into::into);
+        self.count = Some(count.map(Into::into));
         self
     }
 
@@ -481,7 +484,8 @@ impl RenderOnce for Button {
 
         let ring = focus_ring(look.ring, metrics.focus_ring);
         let selector = self.selector;
-        frame
+        let count = self.count;
+        let button = frame
             .when_some(label.clone(), |frame, label| frame.aria_label(label))
             .when_some(self.selected, |frame, selected| {
                 frame.aria_selected(selected)
@@ -514,18 +518,6 @@ impl RenderOnce for Button {
                     super::paint_text(text, label),
                 ))
             })
-            .when_some(self.count, |frame, count| {
-                frame.relative().child(
-                    div()
-                        .absolute()
-                        .top(u(-6.0))
-                        .right(u(-6.0))
-                        .when_some(selector, |corner, selector| {
-                            corner.debug_selector(move || format!("{selector}-count"))
-                        })
-                        .child(super::CornerCount::new(count)),
-                )
-            })
             .when_some(self.tag, |frame, (word, on)| {
                 let colors = theme.colors;
                 let (ground, edge, ink) = if on {
@@ -549,6 +541,31 @@ impl RenderOnce for Button {
                         .ink(ink)
                         .child(word),
                 )
-            })
+            });
+        // The count reaches past the corner of the frame, and the room around the frame
+        // holds it: above and below, so that the frame stays in line with its neighbours,
+        // and to the right.
+        let Some(count) = count else {
+            return button.into_any_element();
+        };
+        let room = div()
+            .flex()
+            .flex_none()
+            .py(u(super::CORNER_REACH))
+            .pr(u(super::CORNER_REACH))
+            .child(button);
+        match count {
+            Some(count) => super::place_count(
+                room,
+                count,
+                super::Corner::TopRight {
+                    top: 0.0,
+                    right: 0.0,
+                },
+                move || format!("{}-count", selector.unwrap_or("button")),
+            )
+            .into_any_element(),
+            None => room.into_any_element(),
+        }
     }
 }

@@ -54,6 +54,16 @@ impl ScreenCapture for SystemCapture {
         })
     }
 
+    /// The local sound graph alone, without the portal of the pictures.
+    fn system_sound(&self) -> Pending<bool> {
+        Box::pin(async {
+            matches!(
+                tokio::task::spawn_blocking(audio::sources).await,
+                Ok(Ok((true, _)))
+            )
+        })
+    }
+
     fn start(
         &self,
         request: CaptureRequest,

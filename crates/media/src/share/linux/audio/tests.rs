@@ -217,6 +217,8 @@ async fn selected_application_sound_and_system_sound_exclude_own_playback_and_ig
     tone(&other_file, 1000.0);
     let wanted = player("pw-play", &wanted_file);
     let _other = player("paplay", &other_file);
+    // The answer for the settings needs no portal, which this container does not have.
+    assert!(crate::share::system().system_sound().await);
     let host = MediaOptions::system().host;
     let output = host
         .devices()

@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "paths": {
     "/api/server": {
@@ -21200,6 +21200,7 @@
           "range_not_satisfiable",
           "method_not_allowed",
           "retired",
+          "forward_from_other_server",
           "timeout",
           "busy",
           "unavailable",
@@ -24736,7 +24737,8 @@
         "enum": [
           "screen",
           "window",
-          "application"
+          "application",
+          "tab"
         ]
       },
       "Signature": {

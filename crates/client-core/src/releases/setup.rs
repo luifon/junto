@@ -1,20 +1,23 @@
 //! The Windows setup program (ADR 0728): its file, which is the program `junto-installer`
-//! followed by the archive of the Windows folder, and the installation and the removal of
-//! Junto for one account without administrator rights. The decisions are portable; the
-//! operations of Windows are behind [`SetupSystem`].
+//! followed by the compressed archive of the Windows folder, and the installation and the
+//! removal of Junto for one account without administrator rights. The decisions are portable;
+//! the operations of Windows are behind [`SetupSystem`].
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use super::compression::{Decompressor, compress};
 use super::{Error, archive, install};
+use crate::browser::STOP_MARK;
 use crate::updates::Version;
 
-/// The end of a setup program: the length of the archive (eight bytes, big-endian), its
-/// SHA-256, and this mark.
-const MARK: &[u8; 16] = b"JUNTO-SETUP-1\0\0\0";
+/// The end of a setup program: the length of the compressed archive (eight bytes,
+/// big-endian), its SHA-256, and this mark.
+const MARK: &[u8; 16] = b"JUNTO-SETUP-2\0\0\0";
 const TRAILER: u64 = 8 + 32 + 16;
 
 /// The name of the installed folder and of the program in it (ADR 0755).
@@ -25,7 +28,7 @@ pub const UNINSTALLER: &str = "uninstall.exe";
 /// The Start menu entry.
 pub const SHORTCUT: &str = "Junto.lnk";
 
-/// Writes a setup program: `installer`, then the archive of the folder `Junto` of
+/// Writes a setup program: `installer`, then the compressed archive of the folder `Junto` of
 /// `package`, then the trailer. `output` must not exist.
 pub fn write(installer: &Path, package: &Path, output: &Path) -> Result<(), Error> {
     let stub = fs::read(installer)?;
@@ -39,15 +42,23 @@ pub fn write(installer: &Path, package: &Path, output: &Path) -> Result<(), Erro
     )?;
     let mut archive = Vec::new();
     archive::pack(package, &mut archive)?;
+    let compressed = compress(&archive)?;
+    let mut restored = Vec::new();
+    let mut decompressor = Decompressor::new(&compressed);
+    decompressor.read_to_end(&mut restored)?;
+    decompressor.finish()?;
+    if restored != archive {
+        return Err(Error::Invalid("the compressed archive differs"));
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output)?;
     let written = (|| -> std::io::Result<()> {
         file.write_all(&stub)?;
-        file.write_all(&archive)?;
-        file.write_all(&(archive.len() as u64).to_be_bytes())?;
-        file.write_all(&Sha256::digest(&archive))?;
+        file.write_all(&compressed)?;
+        file.write_all(&(compressed.len() as u64).to_be_bytes())?;
+        file.write_all(&Sha256::digest(&compressed))?;
         file.write_all(MARK)?;
         file.sync_all()
     })();
@@ -72,8 +83,8 @@ fn find_trailer(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((u64::from_be_bytes(length), digest))
 }
 
-/// The archive that a setup program holds, after the check of its length and SHA-256: a
-/// download that ended early or changed is refused before anything is written.
+/// The compressed archive that a setup program holds, after the check of its length and
+/// SHA-256: a download that ended early or changed is refused before anything is written.
 pub fn payload(setup: &Path) -> Result<Vec<u8>, Error> {
     let mut file = File::open(setup)?;
     let size = file.metadata()?.len();
@@ -260,6 +271,35 @@ pub trait SetupSystem {
     fn unregister_startup(&self, program: &Path) -> std::io::Result<()>;
     fn register_scheme(&self, program: &Path) -> std::io::Result<()>;
     fn unregister_scheme(&self, program: &Path) -> std::io::Result<()>;
+    /// Removes the registry value that names `manifest`, the manifest of the host of the
+    /// browser extension (ADR 0738). A value that names another file is kept.
+    fn unregister_browser_host(&self, manifest: &Path) -> std::io::Result<()>;
+    /// Waits, at most `limit`, until no host of the browser extension runs from a program file
+    /// below one of `folders`. False when one still runs.
+    fn wait_for_browser_hosts(&self, folders: &[PathBuf], limit: Duration) -> bool;
+}
+
+/// Whether the manifest of the host of the browser extension at `manifest` names a host in
+/// `folder`.
+fn names_a_host_in(manifest: &Path, folder: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Some(host) = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("path")
+                .and_then(|path| path.as_str())
+                .map(PathBuf::from)
+        })
+    else {
+        return false;
+    };
+    host.parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(folder.canonicalize().ok())
+        .is_some_and(|(parent, folder)| parent == folder)
 }
 
 /// What an installation did.
@@ -284,18 +324,18 @@ fn size_of(directory: &Path) -> u64 {
         .sum()
 }
 
-/// Installs the archive of a setup program for the account: the folder `Junto` in
+/// Installs the compressed archive of a setup program for the account: the folder `Junto` in
 /// `programs`, replaced entry by entry when it exists, as an update replaces it (ADR 0755),
 /// the Start menu entry and the entry of the list of installed programs. A newer installed
 /// version is kept unless `allow_older` is set.
 pub fn install(
-    archive: &[u8],
+    compressed: &[u8],
     places: &Places,
     allow_older: bool,
     system: &impl SetupSystem,
 ) -> Result<Installed, Error> {
     install_with(
-        archive,
+        compressed,
         places,
         allow_older,
         system,
@@ -304,7 +344,7 @@ pub fn install(
 }
 
 fn install_with(
-    archive: &[u8],
+    compressed: &[u8],
     places: &Places,
     allow_older: bool,
     system: &impl SetupSystem,
@@ -317,7 +357,7 @@ fn install_with(
     }
     let lock = updates_lock(&updates)?;
     let stage = updates.join(install::random_name("stage-")?);
-    archive::unpack(&mut &archive[..], &stage)?;
+    unpack(compressed, &stage)?;
     let result = install_from(&stage, places, allow_older, system, exchange);
     if matches!(result, Err(Error::ExchangeIncomplete)) {
         return Err(Error::SetupIncomplete(stage));
@@ -325,6 +365,17 @@ fn install_with(
     finish(&updates, &stage);
     drop(lock);
     result
+}
+
+/// Extracts the compressed archive into the new directory `stage`. Errors remove it.
+fn unpack(compressed: &[u8], stage: &Path) -> Result<(), Error> {
+    let mut decompressor = Decompressor::new(compressed);
+    archive::unpack(&mut decompressor, stage)?;
+    let finished = decompressor.finish();
+    if finished.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    finished
 }
 
 fn install_from(
@@ -404,22 +455,61 @@ pub fn validate_removal(places: &Places) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Makes the hosts of the browser extension of this installation end before its removal, at
+/// most in `limit` (ADR 0738): Chrome keeps a host running after Junto quit, and Windows does
+/// not delete a running program. The manifest and its registry value are removed first, so
+/// that Chrome starts no further host, then the mark makes each host end, also one of a
+/// replaced version, which runs from the update directory. False when a host still runs; no
+/// file of the installation is removed.
+pub fn stop_browser_hosts(
+    places: &Places,
+    system: &impl SetupSystem,
+    limit: Duration,
+) -> std::io::Result<bool> {
+    validate_removal(places)?;
+    unregister_browser_host(places, system)?;
+    fs::write(places.folder.join(STOP_MARK), b"")?;
+    Ok(system.wait_for_browser_hosts(&[places.folder(), places.updates()], limit))
+}
+
+/// The removal does not take place: a host of this installation can start again. The next
+/// start of Junto names it to Chrome again.
+pub fn keep_browser_hosts(places: &Places) -> std::io::Result<()> {
+    absent(fs::remove_file(places.folder.join(STOP_MARK)))
+}
+
+fn absent(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Removes the manifest of the host of the browser extension and its registry value when the
+/// manifest names the host of this folder.
+fn unregister_browser_host(places: &Places, system: &impl SetupSystem) -> std::io::Result<()> {
+    let manifest = places.data.join(crate::browser::install::MANIFEST_FILE);
+    if !names_a_host_in(&manifest, &places.folder()) {
+        return Ok(());
+    }
+    let unregistered = system.unregister_browser_host(&manifest);
+    absent(fs::remove_file(&manifest)).and(unregistered)
+}
+
 /// Removes Junto from the account: the registration of its notifications, the folder and
 /// the directory of its updates, and with `remove_data` the data directory. The Start menu
 /// entry and the entry of the list of installed programs are removed when the entry names
 /// this folder: a copy that a person extracted elsewhere does not remove those of an
-/// installation of the setup program. Each part is tried; the first failure is returned
-/// after the others.
+/// installation of the setup program. The manifest of the host of the browser extension and
+/// its registry value are removed when the manifest names the host of this folder; the caller
+/// has made its hosts end ([`stop_browser_hosts`]). Each part is tried; the first failure is
+/// returned after the others.
 pub fn uninstall(
     places: &Places,
     remove_data: bool,
     system: &impl SetupSystem,
 ) -> std::io::Result<()> {
     validate_removal(places)?;
-    let absent = |result: std::io::Result<()>| match result {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
     let same = |named: &Path| {
         named
             .canonicalize()
@@ -435,6 +525,7 @@ pub fn uninstall(
         system.unregister_startup(&places.program()),
         system.unregister_scheme(&places.program()),
     ];
+    results.push(unregister_browser_host(places, system));
     match owned {
         Ok(true) => {
             results.push(absent(fs::remove_file(places.shortcut())));
@@ -481,6 +572,12 @@ mod tests {
         fn unregister_startup(&self, _: &Path) -> std::io::Result<()> {
             panic!("unexpected registration")
         }
+        fn unregister_browser_host(&self, _: &Path) -> std::io::Result<()> {
+            panic!("unexpected registration")
+        }
+        fn wait_for_browser_hosts(&self, _: &[PathBuf], _: Duration) -> bool {
+            panic!("unexpected wait")
+        }
     }
 
     #[test]
@@ -496,15 +593,21 @@ mod tests {
             br#"{"format":1,"version":"0.1.0","system":"windows","package":"directory","architecture":"x86_64"}"#)?;
         let mut bytes = Vec::new();
         archive::pack(&package, &mut bytes)?;
-        let result = install_with(&bytes, &places, false, &Unused, |application, candidate| {
-            super::super::windows::exchange_entries_with(application, candidate, |from, to| {
-                if from.parent() == Some(application) {
-                    fs::rename(from, to)
-                } else {
-                    Err(std::io::Error::other("replacement and restoration refused"))
-                }
-            })
-        });
+        let result = install_with(
+            &compress(&bytes)?,
+            &places,
+            false,
+            &Unused,
+            |application, candidate| {
+                super::super::windows::exchange_entries_with(application, candidate, |from, to| {
+                    if from.parent() == Some(application) {
+                        fs::rename(from, to)
+                    } else {
+                        Err(std::io::Error::other("replacement and restoration refused"))
+                    }
+                })
+            },
+        );
         let error = result.err().ok_or("replacement succeeded")?;
         let entries = fs::read_dir(places.updates())?.collect::<Result<Vec<_>, _>>()?;
         assert!(
@@ -522,6 +625,123 @@ mod tests {
             b"old installation"
         );
         assert!(error.to_string().contains(&stage.display().to_string()));
+        Ok(())
+    }
+
+    /// The header of an archive entry that declares `size` bytes of content.
+    fn header(name: &str, size: u64) -> Vec<u8> {
+        let mut bytes = (name.len() as u16).to_be_bytes().to_vec();
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&size.to_be_bytes());
+        bytes
+    }
+
+    /// The part of a header that the reader has when it checks the name.
+    fn name_only(name: &str) -> Vec<u8> {
+        header(name, 0)[..2 + name.len()].to_vec()
+    }
+
+    /// Every path below a directory, with the content of the files.
+    fn tree(directory: &Path) -> std::io::Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                found.push((path.clone(), None));
+                found.extend(tree(&path)?);
+            } else {
+                found.push((path.clone(), Some(fs::read(&path)?)));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    #[test]
+    fn a_compressed_archive_beyond_the_limits_is_refused_at_the_header_that_shows_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let places = Places::of_account(&root.path().join("Local"), &root.path().join("Roaming"));
+        fs::create_dir_all(places.folder())?;
+        fs::write(places.program(), b"installed program")?;
+        fs::write(places.folder().join(install::DESCRIPTION),
+            br#"{"format":1,"version":"0.1.0","system":"windows","package":"directory","architecture":"x86_64"}"#)?;
+        super::super::create_private_directory(&places.updates())?;
+        fs::write(places.updates().join("lock"), b"")?;
+        let before = tree(root.path())?;
+
+        // Every archive starts with a valid file, so that a refusal has something to remove.
+        let mut start = b"JUNTO-ARCHIVE-1\n".to_vec();
+        start.extend(header("Junto/junto.exe", 11));
+        start.extend_from_slice(b"new program");
+        let mut many = start.clone();
+        for index in 1..10_000 {
+            many.extend(header(&format!("Junto/{index}"), 0));
+        }
+        // Each case: the bytes up to the header, the part of the header that shows the
+        // refusal, the rest of the entry, and the error.
+        let absolute = root.path().join("escaped.txt").display().to_string();
+        let escape = b"\0\0\0\0\0\0\0\0\x07escaped".to_vec();
+        let max = super::super::MAX_ARCHIVE;
+        let mut cases = vec![
+            (
+                "an oversized file",
+                &start,
+                header("Junto/large", max + 1),
+                Vec::new(),
+                "archive size",
+            ),
+            (
+                "files that are oversized together",
+                &start,
+                header("Junto/large", max - 10),
+                Vec::new(),
+                "archive size",
+            ),
+            (
+                "too many entries",
+                &many,
+                name_only("Junto/10000"),
+                header("", 0)[2..].to_vec(),
+                "archive path",
+            ),
+        ];
+        for name in [
+            "../escaped.txt",
+            "Junto/../../../../../escaped.txt",
+            "Junto\\..\\..\\escaped.txt",
+            absolute.as_str(),
+        ] {
+            cases.push((
+                "an escaping name",
+                &start,
+                name_only(name),
+                escape.clone(),
+                "archive path",
+            ));
+        }
+        let filler = vec![0; 1024 * 1024];
+        for (case, start, shown, rest, message) in cases {
+            let mut archive = [start.as_slice(), &shown, &rest].concat();
+            let refused_at = (start.len() + shown.len()) as u64;
+            archive.extend(header("Junto/filler", filler.len() as u64));
+            archive.extend_from_slice(&filler);
+            archive.extend_from_slice(&0u16.to_be_bytes());
+            let compressed = compress(&archive)?;
+            assert!(compressed.len() < archive.len() / 10, "{case}");
+
+            super::super::compression::DECODED.set(0);
+            let result = install(&compressed, &places, true, &Unused);
+            assert!(
+                matches!(&result, Err(Error::Invalid(error)) if *error == message),
+                "{case}: {result:?}"
+            );
+            let decoded = super::super::compression::DECODED.get();
+            assert_eq!(decoded, refused_at, "{case}: bytes decoded at the refusal");
+            assert!(tree(root.path())? == before, "{case} changed a file");
+        }
         Ok(())
     }
 }

@@ -1,8 +1,10 @@
 #!/bin/sh
 # Downloads the Piper voices of the model tests. Test data only: the voices and the generated
-# audio are not distributed with Junto. Usage: fetch-voices.sh <directory>
+# audio are not distributed with Junto. Usage: fetch-voices.sh <directory> [speakers]
+# `speakers` also downloads the voice of 904 speakers of the measurement of the noise suppressor
+# (tools/noise_clips.py), which the model tests do not need.
 set -eu
-dest="${1:?usage: fetch-voices.sh <directory>}"
+dest="${1:?usage: fetch-voices.sh <directory> [speakers]}"
 base="https://huggingface.co/rhasspy/piper-voices/resolve/c10ece1aade47bb51c153c893d14e5bf8e5b7117"
 mkdir -p "$dest"
 # Keeps a file only with its SHA-256 checksum. A file that is there with another content,
@@ -29,3 +31,7 @@ voice en/en_GB/cori/medium en_GB-cori-medium \
   1899f98e5fb8310154f3c2973f4b8a929ba7245e722b3d3a85680b833d95f10d e262c16d7f192f69d4edd6b4ef8a5915379e67495fcc402f1ab15eeb33da3d36
 voice pt/pt_BR/faber/medium pt_BR-faber-medium \
   858555e3a064209c57088fe6bd70c4c3dc54d03eaa00c45d5ecaf43a33f95aa7 7e694de195ae3fc36dd732c445eb04fb49b649854893cb5506b978f0d50a1d6f
+if [ "${2:-}" = speakers ]; then
+  voice en/en_US/libritts_r/medium en_US-libritts_r-medium \
+    10bb85e071d616fcf4071f369f1799d0491492ab3c5d552ec19fb548fac13195 b471dc60d2d8335e819c393d196d6fbf792817f40051257b269878505bc9afb3
+fi

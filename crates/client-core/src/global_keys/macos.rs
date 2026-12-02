@@ -1,9 +1,12 @@
-//! The reader of the keyboard of macOS (ADR 0776): the state of each key as the HID system
-//! holds it, which macOS gives a program with the permission Input Monitoring.
+//! The reader of the keyboard of macOS (ADR 0776): the state of each key and of the middle
+//! and side buttons of the mouse as the HID system holds it, which macOS gives a program with
+//! the permission Input Monitoring.
 
 #![allow(unsafe_code)]
 
-use super::{Key, KeyReader, Permission, ReadError};
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+
+use super::{Key, KeyReader, MouseButton, Permission, ReadError};
 
 /// `kCGEventSourceStateHIDSystemState`: the state of the keys of the hardware, whichever
 /// application is in front.
@@ -76,6 +79,17 @@ fn codes(key: Key) -> &'static [u16] {
         Key::Minus => &[0x1B],
         Key::BracketLeft => &[0x21],
         Key::BracketRight => &[0x1E],
+        Key::Mouse(_) => &[],
+    }
+}
+
+/// The number of a button of the mouse for `CGEventSourceButtonState`: 0 is the left button,
+/// 1 the right one.
+fn button(button: MouseButton) -> CGMouseButton {
+    match button {
+        MouseButton::Middle => CGMouseButton::Center,
+        MouseButton::Back => CGMouseButton(3),
+        MouseButton::Forward => CGMouseButton(4),
     }
 }
 
@@ -90,10 +104,14 @@ impl KeyReader for Reader {
         Ok(keys
             .iter()
             .copied()
-            .filter(|key| {
-                codes(*key)
+            .filter(|key| match key {
+                Key::Mouse(pressed) => CGEventSource::button_state(
+                    CGEventSourceStateID::HIDSystemState,
+                    button(*pressed),
+                ),
+                _ => codes(*key)
                     .iter()
-                    .any(|code| CGEventSourceKeyState(HID_SYSTEM_STATE, *code))
+                    .any(|code| CGEventSourceKeyState(HID_SYSTEM_STATE, *code)),
             })
             .collect())
     }

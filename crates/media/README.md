@@ -130,6 +130,8 @@ with synthetic sound and without physical sound devices.
 
 ## Screen capture
 
+A share of a Chrome tab comes from the Junto browser extension: `share::tab::WithTabs` gives a tab to the extension over the link of the native messaging host and every other picture to the capture of the system, and receives the tab over a WebRTC connection on the same computer. `share::tab::stand_in` (feature `test-support`) plays the extension in the tests. See ADRs 0737 and 0738.
+
 The common interface is `share::ScreenCapture`. A `CaptureStream` owns the running capture. On Windows dropping it cancels delivery without waiting for native workers; a supervisor has two seconds to finish cleanup or report a visible failure, and Leave remains available. `CaptureStream::stop` also awaits a bounded cleanup acknowledgement, which the native capture tests use before checking that delivery ended. Other platforms retain their existing drop behavior. The sink receives pictures, interleaved sound and an end notification. An end notification is terminal. Sound is separate from the microphone pipeline and has no microphone echo cancellation or noise suppression.
 
 macOS uses ScreenCaptureKit. Linux asks the desktop portal to choose and authorise a screen or window, then reads video from its restricted PipeWire connection. The Linux picker lists only the source kinds that the installed portal supports. The desktop owns its chooser; Junto cannot exclude its own window from that chooser. Application sound is an independent, explicit choice from the programs currently playing through the local PipeWire graph. No unavailable or failed application choice becomes system sound. The synthetic implementation remains available through `test-support` on both systems.

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Keeps the caches of a CI runner within their limits (ADR 0905):
 
-    caches.py <directory> <runner> before|after <run>
+    caches.py <directory> <runner> before|after <run> [<job>...]
 
 <directory> is the CI directory of the machine, <runner> "linux", "macos" or "windows", <run>
-the name of the run. tools/ci/run-jobs.sh runs it with the run lock held, before the first job
+the name of the run, and each <job> a job of the run as run-jobs.sh takes it (<name> or
+<name>:<part>). tools/ci/run-jobs.sh runs it with the run lock held, before the first job
 of a run and after the processes of its last job have ended. On the Linux host the environment
 gives JUNTO_CI_PYTHON_IMAGE, the image of the containers that measure the volumes.
 
@@ -37,6 +38,12 @@ Before a run:
 4. When the free space less that use is at least JUNTO_CI_FREE_GIB, the caches stay. Otherwise,
    when a run without caches would end with that much free space, every cache is emptied. Else
    the run starts no job (exit status 1).
+
+On macOS the builder is measured only while the Docker daemon answers. When it does not, the
+builder is left as it is, and before a run each job of DOCKER_JOBS among the jobs of the run is
+refused: caches.py writes its name and the reason, one job per line separated by a tab, into
+<directory>/cache-refused, and run-jobs.sh records the job as failed with that reason and runs the
+other jobs.
 
 After a run only the caps apply, and the stamp is written. The free space decides only before a
 run: a cache that the next run fills again releases no space for that run.
@@ -83,6 +90,10 @@ STAMP = ".junto-ci-runner"
 # The incremental directories of a target: <profile>/incremental and <triple>/<profile>/incremental.
 INCREMENTAL_DEPTH = 3
 BUILDER = "junto-ci-deployment"
+# The jobs of the macOS runner that use the Docker daemon.
+DOCKER_JOBS = {"deployment"}
+# The file in the CI directory that names the jobs that the check before a run refused.
+REFUSED = "cache-refused"
 LIMITS = {
     "JUNTO_CI_TARGET_CAP_GIB": 60,
     "JUNTO_CI_CARGO_CAP_GIB": 8,
@@ -97,6 +108,22 @@ LIMITS = {
 
 class Failed(Exception):
     """A setting, a size or the free space that cannot be read."""
+
+
+class NoDaemon(Failed):
+    """The Docker daemon does not answer, so a cache of Docker cannot be read."""
+
+
+def daemon_absence():
+    """Why the Docker daemon does not answer, or None when it answers."""
+    try:
+        done = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], capture_output=True,
+                              text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"docker info: {error}"
+    if done.returncode != 0:
+        return f"docker info: exit status {done.returncode}: {done.stderr.strip()[-300:]}"
+    return None
 
 
 def settings(directory):
@@ -277,6 +304,9 @@ class Local:
 
     def size(self, name):
         if name.startswith("builder "):
+            absence = daemon_absence()
+            if absence:
+                raise NoDaemon(absence)
             names = program(["docker", "buildx", "ls", "--format", "{{.Name}}"], "the list of BuildKit builders")
             if BUILDER not in names.split():
                 return None
@@ -465,13 +495,16 @@ def log(phase, message):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}  {phase}: {message}", flush=True)
 
 
-def check(directory, runner, phase, run):
+def check(directory, runner, phase, run, *jobs):
     limits = settings(directory)
     machine = Linux(limits) if runner == "linux" else Local(directory, runner, limits)
     examined = Path(directory) / EXAMINED
+    refused = Path(directory) / REFUSED
+    running = {job.partition(":")[0] for job in jobs if job.partition(":")[2] != "skip"}
     writers = machine.writers()
     if phase == "before":
         examined.unlink(missing_ok=True)
+        refused.unlink(missing_ok=True)
         if writers:
             print("the run starts no job: a process outside the run lock writes the target cache:\n  "
                   + "\n  ".join(writers), file=sys.stderr)
@@ -479,8 +512,15 @@ def check(directory, runner, phase, run):
     # The path at which the jobs build: the containers of the Linux host mount the checkout at /src.
     stamp = f"runner {RUNNER} checkout {'/src' if runner == 'linux' else Path(directory) / 'checkout'}"
     remaining = []
+    refusals = []
     for name, cap in machine.caches:
-        size = machine.size(name)
+        try:
+            size = machine.size(name)
+        except NoDaemon as error:
+            log(phase, f"cache {name}: not measured, because the Docker daemon does not answer: {error}")
+            refusals += [(job, f"the Docker daemon does not answer, and the job uses it: {error}")
+                         for job in sorted(running & DOCKER_JOBS)]
+            continue
         if size is None:
             continue
         if phase == "before" and name == machine.target:
@@ -536,13 +576,18 @@ def check(directory, runner, phase, run):
         return 1
     record(directory, run, phase, free, target)
     examined.write_text(run + "\n", encoding="utf-8")
+    if refusals:
+        refused.write_text("".join(f"{job}\t{reason}\n" for job, reason in refusals), encoding="utf-8")
+        for job, reason in refusals:
+            log(phase, f"job {job} refused: {reason}")
     return 0
 
 
 def main(arguments):
-    if len(arguments) != 4 or arguments[1] not in ("linux", "macos", "windows") \
+    if len(arguments) < 4 or arguments[1] not in ("linux", "macos", "windows") \
             or arguments[2] not in ("before", "after"):
-        print("usage: caches.py <directory> <linux|macos|windows> <before|after> <run>", file=sys.stderr)
+        print("usage: caches.py <directory> <linux|macos|windows> <before|after> <run> [<job>...]",
+              file=sys.stderr)
         return 2
     try:
         return check(*arguments)

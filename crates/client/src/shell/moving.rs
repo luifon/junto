@@ -58,6 +58,8 @@ pub(crate) struct Playback {
     wake: Rc<Cell<Option<Instant>>>,
     /// How often a timer of the animations drew the window.
     woken: Rc<Cell<usize>>,
+    /// When a timer of the animations drew the window last.
+    asked: Rc<Cell<Option<Instant>>>,
 }
 
 impl Playback {
@@ -129,15 +131,20 @@ impl Playback {
             .map_or(0, |play| play.frame)
     }
 
-    /// Draws the window again at `at`, but not before [`LEAST_INTERVAL`] from `now`, unless a
-    /// timer draws it earlier.
+    /// Draws the window again at `at`, but not before [`LEAST_INTERVAL`] from the last drawing
+    /// that the animations asked for, unless a timer draws it earlier. A drawing for another
+    /// cause does not move the next one of the animations.
     fn wake_at(&self, at: Instant, now: Instant, window: &mut Window, cx: &mut App) {
-        let at = at.max(now + LEAST_INTERVAL);
+        let at = match self.asked.get() {
+            Some(asked) => at.max(asked + LEAST_INTERVAL),
+            None => at,
+        };
         if self.wake.get().is_some_and(|waiting| waiting <= at) {
             return;
         }
         self.wake.set(Some(at));
         let (wake, woken) = (Rc::clone(&self.wake), Rc::clone(&self.woken));
+        let asked = Rc::clone(&self.asked);
         let wait = at.saturating_duration_since(now);
         window
             .spawn(cx, async move |cx| {
@@ -145,6 +152,7 @@ impl Playback {
                 if wake.get() == Some(at) {
                     wake.set(None);
                     woken.set(woken.get() + 1);
+                    asked.set(Some(cx.background_executor().now()));
                     let _ = cx.update(|window, _| window.refresh());
                 }
             })

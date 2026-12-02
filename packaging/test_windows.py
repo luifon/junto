@@ -13,6 +13,7 @@ import fixtures
 import icons
 import licences
 import windows
+from configuration import NOISE_MODEL
 
 # The pictures of the Windows icon (ADR 0755).
 SIZES = [16, 24, 32, 48, 64, 256]
@@ -67,6 +68,9 @@ class WindowsPackageTests(unittest.TestCase):
                 self.assertEqual(archive.read("Junto/uninstall.exe"), b"MZ installer")
                 self.assertTrue(all(name.startswith("Junto/") for name in names), names)
                 self.assertEqual(archive.read("Junto/junto.exe"), b"MZ client")
+                # The native messaging host of the browser extension (ADR 0738).
+                self.assertEqual(archive.read("Junto/junto-browser-host.exe"), b"MZ host")
+                self.assertEqual(archive.read(f"Junto/models/{NOISE_MODEL.name}"), NOISE_MODEL.read_bytes())
                 self.assertEqual(json.loads(archive.read("Junto/junto-package.json")),
                                  {"format": 1, "version": "1.2.3", "system": "windows", "package": "directory",
                                   "architecture": "x86_64"})

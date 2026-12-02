@@ -40,7 +40,16 @@ pub(crate) struct ForwardDialog {
     request: Option<Task<()>>,
     error: Option<String>,
     scroll: ScrollHandle,
+    /// The screen tool opened the dialog without a server of the client core.
+    fixture: bool,
     _find: Subscription,
+}
+
+impl ForwardDialog {
+    /// The dialog belongs to the saved account that opened it, or the screen tool drew it.
+    pub(super) fn is_current(&self, state: &crate::state::AppState) -> bool {
+        self.fixture || state.owner(self.server_id) == Some(self.owner)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +153,34 @@ impl Shell {
         let Some(owner) = server.owner() else {
             return;
         };
+        let origin = server.entry().address.origin().clone();
+        self.open_forward_dialog(owner, origin, message, false, window, cx);
+    }
+
+    /// Opens the forward dialog of a message of a server that the screen tool draws without
+    /// a server of the client core.
+    #[cfg(feature = "test-support")]
+    pub fn open_forward_fixture(
+        &mut self,
+        owner: Owner,
+        origin: Origin,
+        message: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_forward_dialog(owner, origin, message, true, window, cx);
+    }
+
+    fn open_forward_dialog(
+        &mut self,
+        owner: Owner,
+        origin: Origin,
+        message: MessageId,
+        fixture: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let server_id = owner.entry.server_id;
         let find = Field::state(text::FORWARD_FIND, window, cx);
         // A pasted message link chooses the thread or the place of that message at once.
         let subscription = Field::observe(&find, window, cx, |this: &mut Self, _, window, cx| {
@@ -158,7 +195,7 @@ impl Shell {
         let dialog = ForwardDialog {
             server_id,
             owner,
-            origin: server.entry().address.origin().clone(),
+            origin,
             message,
             find: find.clone(),
             comment,
@@ -167,6 +204,7 @@ impl Shell {
             request: None,
             error: None,
             scroll: ScrollHandle::new(),
+            fixture,
             _find: subscription,
         };
         self.open_layer(Layer::Forward(Box::new(dialog)), window, cx);
@@ -204,7 +242,7 @@ impl Shell {
         let threads_failed = self.state.read(cx).forward_threads_failure()
             == Some(crate::state::followed::ListFailure::Failed);
         let scroll = dialog.scroll.clone();
-        let mut targets = self.state.read(cx).forward_destinations();
+        let mut targets = self.state.read(cx).forward_destinations(dialog.owner);
         if let Some(target) = selected_target
             && !targets
                 .iter()
@@ -214,7 +252,7 @@ impl Shell {
         }
         let comment = dialog.comment.clone();
         let theme = theme(cx);
-        let height = (window.viewport_size().height - u(360.0).to_pixels(window.rem_size())).clamp(
+        let height = (self.layer_height(window, cx) - u(376.0).to_pixels(window.rem_size())).clamp(
             u(80.0).to_pixels(window.rem_size()),
             u(260.0).to_pixels(window.rem_size()),
         );
@@ -281,7 +319,17 @@ impl Shell {
                 this.close_layer(window, cx)
             }))
             .child(Field::new(&find, text::FORWARD_FIND).selector("forward-find"))
-            .child(div().h(height).flex().flex_col().child(choices))
+            .child(
+                div()
+                    .h(height)
+                    .my(u(8.0))
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(gpui::Hsla::from(theme.colors.rule))
+                    .bg(gpui::Hsla::from(theme.colors.travertine_hi))
+                    .child(choices),
+            )
             .child(
                 div()
                     .id("forward-comment")
@@ -362,6 +410,24 @@ impl Shell {
         );
     }
 
+    /// Shows the forward dialog after a link of another server was pasted into its find
+    /// field, for the screen tool.
+    #[cfg(feature = "test-support")]
+    pub fn forward_link_refused_fixture(
+        &mut self,
+        link: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Layer::Forward(dialog) = &mut self.layer else {
+            return;
+        };
+        dialog.resolved = Some(link.to_owned());
+        dialog.error = Some(text::FORWARD_OTHER_SERVER.to_owned());
+        let find = dialog.find.clone();
+        find.update(cx, |field, cx| field.set_value(link, window, cx));
+    }
+
     /// Resolves a message link that the find field holds, once per link: the thread of that
     /// message becomes the chosen destination.
     fn resolve_forward_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -378,9 +444,10 @@ impl Shell {
         dialog.resolved = Some(value);
         // A link that is pasted while another is resolved replaces it.
         dialog.request = None;
-        let receive = self
-            .state
-            .update(cx, |state, cx| state.resolve_forward_thread(server, id, cx));
+        let server_id = dialog.server_id;
+        let receive = self.state.update(cx, |state, cx| {
+            state.resolve_forward_thread(server_id, server, id, cx)
+        });
         self.forward_request(
             async move {
                 receive

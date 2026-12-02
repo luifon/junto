@@ -978,7 +978,10 @@ impl AppState {
     /// The readings of the zone of the system that start after this call return what
     /// `reader` returns. A test uses it.
     #[cfg(feature = "test-support")]
-    pub fn set_zone_reader(&mut self, reader: impl Fn() -> chrono_tz::Tz + Send + Sync + 'static) {
+    pub fn set_zone_reader(
+        &mut self,
+        reader: impl Fn() -> crate::zones::Tz + Send + Sync + 'static,
+    ) {
         self.zone_reader = Some(std::sync::Arc::new(reader));
     }
 

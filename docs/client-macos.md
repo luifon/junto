@@ -36,3 +36,7 @@ If verification refuses recovery, keep `.Junto.app.junto-update` and ask the ser
 An interruption can leave `stage-<random>` directories and `download-<random>` files in `.Junto.app.junto-update`. Keep a staging directory until the installed application and the record have been checked: it can contain the only recovery copy. Updates require writable space and never elevate privileges.
 
 GUI startup of this bundle, a downloaded copy with quarantine, a clean-system installation, real notifications and capture permissions after updating remain untested. Linux and Windows have their own instructions: [Linux](client-linux.md), [Windows](client-windows.md). [Release operator instructions](../packaging/README.md) describe certificate and key custody and release creation; no release command uploads anything.
+
+## The Chrome tab share
+
+The Browser tab of the share dialog shares one Chrome tab through the Junto extension for Chrome. The bundle holds its native messaging host, `junto-browser-host`, beside `junto` in `Junto.app/Contents/MacOS`. At each start Junto writes the file `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/junto.browser.json`, which names that host to Chrome, when the data folder of Chrome exists; a profile chosen with `JUNTO_DATA_DIR` or `--data-dir` writes nothing. Moving Junto.app to the Trash runs no program: delete that file as well.

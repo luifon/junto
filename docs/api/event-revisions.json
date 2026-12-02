@@ -78,5 +78,9 @@
   {
     "revision": 25,
     "sha256": "a39a5c2ec9dbfadadcfd6272612c7be83cee9dd97df4ece5295e5cb6c7bf7734"
+  },
+  {
+    "revision": 26,
+    "sha256": "15a4a6564246921dd4d0a4b827037f2ceba370eb18683718dcd3429fa1ab323d"
   }
 ]

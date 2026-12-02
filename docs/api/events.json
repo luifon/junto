@@ -6774,7 +6774,8 @@
         "enum": [
           "screen",
           "window",
-          "application"
+          "application",
+          "tab"
         ],
         "type": "string"
       },

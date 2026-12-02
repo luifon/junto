@@ -57,15 +57,132 @@ impl RenderOnce for Badge {
 }
 
 /// A count at the corner of a control, such as the notices that the person has not read
-/// on the button that opens them.
+/// on the button that opens them. A count at a corner is placed with [`place_count`], the one
+/// rule for every such count (ADR 0703): it lies inside the bounds of the element that places
+/// it, so that the control keeps room for it in the layout, no border or neighbour of the
+/// control is drawn over it, and no container that clips its children cuts it. A count in the
+/// flow of a row, such as the count of a tab, is inside its row. A test build records where
+/// each count is drawn ([`record_counts`]), and `junto-screens` checks every one.
 #[derive(IntoElement)]
 pub struct CornerCount {
     text: SharedString,
+    owner: Option<Owner>,
 }
 
+/// Where the element that places a count was drawn, for the record of a test build.
+type Owner = std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>;
+
+/// How far a count at the corner of a button reaches past the corner of the frame of the
+/// button, up and to the right.
+pub const CORNER_REACH: f32 = 6.0;
+
+/// A corner of the element that places a count, with the distances of the count from its two
+/// edges in pixels of the design, which are 0 or more.
+#[derive(Debug, Clone, Copy)]
+pub enum Corner {
+    TopRight { top: f32, right: f32 },
+    BottomRight { bottom: f32, right: f32 },
+}
+
+/// Places a count at a corner of `owner`, inside its bounds (ADR 0703). `selector` names the
+/// count for the window tests.
+pub fn place_count<E: ParentElement + Styled>(
+    owner: E,
+    text: impl Into<SharedString>,
+    corner: Corner,
+    selector: impl Fn() -> String + 'static,
+) -> E {
+    use gpui::InteractiveElement as _;
+    let place = std::rc::Rc::new(std::cell::Cell::new(None));
+    let at = match corner {
+        Corner::TopRight { top, right } => div().absolute().top(u(top)).right(u(right)),
+        Corner::BottomRight { bottom, right } => div().absolute().bottom(u(bottom)).right(u(right)),
+    };
+    owner
+        .relative()
+        .children(owner_record(&place))
+        .child(at.debug_selector(selector).child(CornerCount {
+            text: text.into(),
+            owner: Some(place),
+        }))
+}
+
+/// Records where the element that places a count was drawn, in a test build.
+fn owner_record(place: &Owner) -> Option<gpui::AnyElement> {
+    #[cfg(feature = "test-support")]
+    {
+        let place = place.clone();
+        Some(
+            gpui::canvas(
+                move |bounds, _, _| place.set(Some(bounds)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = place;
+        None
+    }
+}
+
+/// A count as a drawing placed it, with the part of the window in which it can be seen and
+/// the bounds of the element that placed it at its corner.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnCount {
+    pub text: SharedString,
+    pub bounds: gpui::Bounds<gpui::Pixels>,
+    pub clip: gpui::Bounds<gpui::Pixels>,
+    /// Absent for a count in the flow of a row.
+    pub owner: Option<gpui::Bounds<gpui::Pixels>>,
+    /// The colour of the circle and of its digits.
+    pub fill: gpui::Rgba,
+    pub ink: gpui::Rgba,
+}
+
+#[cfg(feature = "test-support")]
+mod record {
+    use std::cell::RefCell;
+
+    use super::DrawnCount;
+
+    thread_local! {
+        static COUNTS: RefCell<Option<Vec<DrawnCount>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn push(count: DrawnCount) {
+        COUNTS.with(|counts| {
+            if let Some(counts) = counts.borrow_mut().as_mut() {
+                counts.push(count);
+            }
+        });
+    }
+
+    /// From now on the drawings of this thread record their corner counts.
+    pub fn record_counts() {
+        COUNTS.with(|counts| *counts.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The counts that the drawings recorded since [`record_counts`]; the recording ends.
+    pub fn take_counts() -> Vec<DrawnCount> {
+        COUNTS.with(|counts| counts.borrow_mut().take().unwrap_or_default())
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use record::{record_counts, take_counts};
+
 impl CornerCount {
+    /// A count in the flow of a row; a count at a corner is placed with [`place_count`].
     pub fn new(text: impl Into<SharedString>) -> Self {
-        Self { text: text.into() }
+        Self {
+            text: text.into(),
+            owner: None,
+        }
     }
 }
 
@@ -73,6 +190,7 @@ impl RenderOnce for CornerCount {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = theme(cx);
         div()
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -86,7 +204,48 @@ impl RenderOnce for CornerCount {
             .text_size(u(11.0))
             .line_height(u(16.0))
             .ink(theme.colors.on_terracotta)
+            .children(drawn(&self.text, self.owner, &theme))
             .child(super::paint_text(self.text, None))
+    }
+}
+
+/// Records the place of the count that holds it, in a test build. The element that placed
+/// the count has recorded its own place before, since it is laid out first.
+fn drawn(
+    text: &SharedString,
+    owner: Option<Owner>,
+    theme: &crate::theme::Theme,
+) -> Option<gpui::AnyElement> {
+    #[cfg(feature = "test-support")]
+    {
+        let (text, fill, ink) = (
+            text.clone(),
+            Hsla::from(theme.colors.terracotta).to_rgb(),
+            Hsla::from(theme.colors.on_terracotta).to_rgb(),
+        );
+        Some(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    record::push(DrawnCount {
+                        text,
+                        bounds,
+                        clip: window.content_mask().bounds,
+                        owner: owner.as_ref().and_then(|owner| owner.get()),
+                        fill,
+                        ink,
+                    });
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = (text, owner, theme);
+        None
     }
 }
 

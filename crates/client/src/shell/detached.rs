@@ -376,6 +376,7 @@ impl Shell {
             })
             .children(invitations)
             .map(|body| Self::presses_and_escape(body, cx))
+            .child(super::mouse_buttons(cx.entity().downgrade()))
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, _, cx| {
                     this.modifiers_changed(event.modifiers, cx)

@@ -33,7 +33,9 @@
 # end the repository of the run and a bundle are removed, also after a failure. Every run of
 # the machine uses the one checkout <directory>/checkout. Before the first job and after
 # the last, tools/ci/caches.py keeps the caches within their limits; when the free space is too
-# low for the run, the run starts no job.
+# low for the run, the run starts no job. A job that caches.py refuses before the run (the
+# deployment job on macOS while the Docker daemon does not answer) is recorded as failed with
+# the reason in its log, and the other jobs run.
 set -eu
 if [ "$#" -lt 5 ]; then
     echo "usage: $0 <directory> <run> <runner> <repository> <job>..." >&2
@@ -41,6 +43,7 @@ if [ "$#" -lt 5 ]; then
 fi
 directory=$1 run=$2 runner=$3 repository=$4
 shift 4
+run_jobs=$*
 here=$directory/runs/$run
 # One checkout at one path for every run of the machine. Cargo keeps the output of a unit whose
 # source files are not newer than that output, and the compile-time paths of that output
@@ -188,7 +191,7 @@ end_job() {
 }
 caches_check() {
     JUNTO_CI_PYTHON_IMAGE=${JUNTO_CI_PYTHON_IMAGE:-} \
-        python3 "$checkout/tools/ci/caches.py" "$directory" "$runner" "$1" "$run" >>"$here/caches.log"
+        python3 "$checkout/tools/ci/caches.py" "$directory" "$runner" "$1" "$run" $run_jobs >>"$here/caches.log"
 }
 finish() {
     status=$?
@@ -414,6 +417,13 @@ for entry in "$@"; do
     start=$(now)
     if [ "$part" = skip ]; then
         printf '%s\t%s\t%s\t%s\t0\t-\t0\tskipped\n' "$commit" "$name" "$start" "$start" >>"$here/record.tsv"
+        continue
+    fi
+    refusal=$(awk -F '\t' -v job="$name" '$1 == job { print $2; exit }' "$directory/cache-refused" 2>/dev/null || true)
+    if [ -n "$refusal" ]; then
+        printf 'the job did not start: %s\n' "$refusal" >"$here/logs/$name.log"
+        printf '%s\t%s\t%s\t%s\t1\t%s\t0\n' "$commit" "$name" "$start" "$start" "logs/$name.log" >>"$here/record.tsv"
+        failed=1
         continue
     fi
     began=$(date +%s)

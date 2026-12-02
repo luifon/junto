@@ -72,11 +72,12 @@ Documents:
 
 Forwarded messages:
 
-- A forward is a snapshot of a source message that the sender can currently read. The destination stores the copied body and its own attachments, preceded by one typed origin block with the source server's canonical origin and message ID. Destination readers can read the copy without access to the source. Source edits, deletion or access changes do not alter the copy. The destination server validates the origin as a client server address and never requests it.
+- A forward is a snapshot of a source message that the sender can currently read, on the server of that message: a message is forwarded only to a channel, conversation or thread of its own server. The destination stores the copied body and its own attachments, preceded by one typed origin block with the server's canonical origin and the message ID. Destination readers can read the copy without access to the source. Source edits, deletion or access changes do not alter the copy.
+- A new forward whose origin is not one of the public origins of the server is refused with `forward_from_other_server` (HTTP 400), and nothing is stored. An edit that adds such an origin, to a plain message or in place of the origin of a forward, is refused with the same code; an edit of a stored forward of another server that keeps its origin (server and message ID) is accepted and stays unverified. The code is an addition within API version 1 (ADR 0205, ADR 0209): a client of release 0.3.0 that still offers a forward to another server reads `unknown` with the status 400; its row of the message states "Not sent. The server refused with an error that this version of Junto does not know (status 400)." Reason: a server cannot check a message of another server, so such a forward was shown as not verified and without its author, and a copied message link gives the reader the same without a copy that cannot be checked. Tests: `forwarding_review::a_new_forward_from_another_server_is_refused`, `forwarding_review::an_edit_that_adds_a_forward_origin_of_another_server_is_refused`, `forwarding_review::an_edit_of_a_stored_forward_of_another_server_keeps_its_origin`.
 - The client freshly reads the selected source under its captured account, copies its content blocks, and materializes account, role, channel and broadcast references as visible text. This keeps formatting and spoilers while avoiding foreign identifiers and new notifications. Forwarding an existing copy uses that readable copy as its immediate source and replaces its origin header; it does not chase private ancestors.
 - The normal document limit remains 16 KiB. A copied document allows 256 KiB so that materializing bounded mention labels can expand a valid source; it allows the same 100 content blocks and one origin header. An origin header alone is not message content. Inline count and depth bounds remain unchanged.
 - Each file is streamed through the client from its source API to a new destination upload, using the captured source account and a destination transfer handle restricted to its captured entry/account. One upload part is retained for retry; interrupted source reads resume at the consumed byte. Destination completion checks the original size and SHA-256. Cancelling or failing the forward cancels unclaimed uploads. The account is checked again before queuing, and the stream actor rejects a queued message for another account. Existing destination drafts are preserved.
-- A forward carries an optional comment of its sender: `comment` of `SendMessage`, a document of its own beside the forwarded `document`, accepted only with a document that holds a forward origin. It is an ordinary document of at most 16 KiB of compact JSON (`MAX_COMMENT_BYTES`) without an origin; a comment without content is no comment. The server stores it in `messages.comment` (migration 0064) apart from the forwarded content, so the copy of a local forward stays the snapshot of its source and keeps its verification. The search vector holds the words of the document and of the comment, and a search excerpt puts the comment first. The mentions and the thread followers of a forward are those of its comment: the forwarded content holds no reference of its own. Its author edits the comment like a message body: `EditMessage` with the stored document and `comment` changes the comment alone and keeps the forwarded content as stored, with its verification; an edit without `comment` keeps it, and a comment without blocks removes it. A comment is refused on a message without a forward origin; the kept comment of an edit without `comment` is checked against the new document too, so an edit that removes the origin and keeps the comment is refused. A forward of a forward carries the comment of its source above the forwarded content, with its references frozen as text, on the same server and between servers; the new sender's comment stays apart. "Has a link" of search reads the document and the comment. A deleted message loses its comment with its document. Exports write the comment above the forwarded content. The field came with event revision 25 (`FORWARD_COMMENT_REVISION`); a client of an earlier revision does not read it and shows the forwarded content without the comment, and the client sends a comment only to a server of that revision. Reason: a forward on the same server rebuilt its body from the source and dropped any text sent with it, and a comment inside the copied body would end its verification. Tests: `forward_comments::` of the server API tests.
+- A forward carries an optional comment of its sender: `comment` of `SendMessage`, a document of its own beside the forwarded `document`, accepted only with a document that holds a forward origin. It is an ordinary document of at most 16 KiB of compact JSON (`MAX_COMMENT_BYTES`) without an origin; a comment without content is no comment. The server stores it in `messages.comment` (migration 0064) apart from the forwarded content, so the copy of a local forward stays the snapshot of its source and keeps its verification. The search vector holds the words of the document and of the comment, and a search excerpt puts the comment first. The mentions and the thread followers of a forward are those of its comment: the forwarded content holds no reference of its own. Its author edits the comment like a message body: `EditMessage` with the stored document and `comment` changes the comment alone and keeps the forwarded content as stored, with its verification; an edit without `comment` keeps it, and a comment without blocks removes it. A comment is refused on a message without a forward origin; the kept comment of an edit without `comment` is checked against the new document too, so an edit that removes the origin and keeps the comment is refused. A forward of a forward carries the comment of its source above the forwarded content, with its references frozen as text; the new sender's comment stays apart. "Has a link" of search reads the document and the comment. A deleted message loses its comment with its document. Exports write the comment above the forwarded content. The field came with event revision 25 (`FORWARD_COMMENT_REVISION`); a client of an earlier revision does not read it and shows the forwarded content without the comment, and the client sends a comment only to a server of that revision. Reason: a forward on the same server rebuilt its body from the source and dropped any text sent with it, and a comment inside the copied body would end its verification. Tests: `forward_comments::` of the server API tests.
 - Only the origin caption, source navigation and explicit origin-link copy depend on the reader's own source access. Unknown servers and inaccessible or deleted sources show an unavailable origin while leaving the copied body and destination files readable. The bounded quote reader (ADR 0740), pinned to the saved entry/account, resolves that origin and is invalidated by source, permission and session boundaries. Plain copy, notices, CLI and exports include the stored body and a generic forwarding label, without exposing a source URI to a reader who cannot resolve it.
 
 Read positions and events:
@@ -297,20 +298,39 @@ Attachments:
   the file." with the download control of the file, where a server of 0.1.0 gave a file
   row. A larger reducible picture is not a picture for a client of 0.1.0 (its bound of the
   pixels), and stays a file row there.
-  HEIC files remain files: no HEVC decoder in Rust exists without a C library (libheif,
-  libde265) or a decoder of the system, and the client builds no C code for its decoders.
-  AVIF files remain files: the AV1 decoders were measured on 2026-11-05 against the
-  conditions of a decoder of the client (no C build step, no tool that the CI images lack,
-  no new unsafe code in the client, a licence that `cargo deny` accepts, a 12-megapixel
-  photo decoded off the window thread in a time of seconds). `rav1d` 1.1.0 builds without
-  nasm with its `asm` feature off, but offers only `unsafe extern "C"` functions;
-  `rav1d-safe` is under AGPL-3.0; `avif-rust` 0.1.2 describes itself as experimental;
-  `oxideav-avif` 0.0.16 with `oxideav-av1` 0.1.21 (MIT,
-  Rust only) decoded a 4000 × 3000 AVIF in 0.40 s and a noisy 10 MB one in 2.04 s on an
-  Apple M-series Mac with pixels within 1 of the dav1d decoder of ffmpeg, but the manifest
-  of `oxideav-av1` describes it as a scaffold pending a clean-room re-implementation, so the
-  origin of its code is not settled, and the licence and origin of each dependency must be
-  clear.
+  HEIC files remain files. Every HEIC decoder decodes HEVC, which is covered by patents that
+  are licensed through patent pools (Access Advance, Via LA), and no available decoder's
+  licence grants those rights.
+  AVIF files remain files until a corrected `rav1d` is published. The client was planned to
+  decode them with `avif-decode` 3.0.0 on `rav1d` 1.1.0 (the Rust port of dav1d; BSD-2-Clause,
+  BSD-3-Clause and MPL-2.0; no C library and no unsafe code in the crates of Junto). On
+  2026-11-29 a damaged file ended the process: a panic in the error path of `rav1d` 1.1.0
+  happens inside a function of its C interface, where a panic aborts, and no
+  `catch_unwind` of the client can stop it. In a release build on Linux x86-64, with one
+  process for each file, 827 of 3,000 randomly damaged files ended their process. A picture of
+  another account would then close the application of everyone whose window shows it.
+  `avif-decode` also leaves the frame size limit of `rav1d` at zero and offers no setting for
+  it, so the bound of 33,554,432 pixels of a decoded picture could not be kept for a frame
+  that is larger than its sequence header states (read in the code, not measured).
+  The main branch of `rav1d` (version 1.1.1 in its manifest, not published on that day) has
+  the correction, commit 6c6f463: of 6,000 such files none ended its process, 1,764 were
+  decoded and 4,236 refused. These were small files, changed at random, on one system. Its main branch also has
+  a Rust interface that 1.1.0 does not have, with the frame size limit and the number of
+  threads as settings. Planned once 1.1.1 is published: that interface, with the frame size
+  limit set, and `avif-parse` for the boxes, in place of `avif-decode`; the server then gives
+  `image/avif` its preview metadata from the `ispe` and `irot` properties. On x86-64 the build
+  of `rav1d` then needs nasm. A helper process for the decoding was not chosen: it needs
+  checks of the packages on three systems, and its memory has no bound without unsafe code.
+  Measured for `avif-decode` with the assembly of `rav1d` 1.1.0 on Linux x86-64, two
+  processors, in a program of its own (stripped release build): the program grew by
+  3,166,472 bytes, and a synthetic picture of 4000 × 3000 pixels was decoded in 283 to 327 ms
+  (8 bits, a file of 2,985,027 bytes, three decodings) and in 406 to 511 ms (12 bits, a file
+  of 3,073,994 bytes, six decodings). Not measured: the client binary itself, macOS, Windows,
+  and the photo of a phone.
+  Of the other AV1 decoders, `rav1d-safe` is under AGPL-3.0, the `dav1d` crate needs a C
+  library, and the manifest of `oxideav-av1` describes it as a scaffold pending a clean-room
+  re-implementation, so the origin of its code is not settled, and the licence and origin of
+  each dependency must be clear.
   Every other file, a file above a bound and an animation without frames remain downloads
   with `application/octet-stream`.
   Before, only still PNG, JPEG and WebP files up to 8 MiB and 16,777,216 pixels got the
@@ -422,13 +442,15 @@ back. The copy remains independent of later source edits, deletion or retention.
 The destination body remains readable without source access; origin navigation
 still requires that access.
 
-Across servers there is no federation verification. The body is a copy supplied
-by the destination sender, its source link is explicitly not verified, and it
-cannot carry the original author's attribution. The server always clears an
-incoming verification claim for a remote origin. Editing a copied document also
-clears verification; the unchanged source link is historical context only.
-Existing stored origins without the flag default to unverified. This avoids
-claiming that earlier client-supplied bodies were authenticated snapshots.
+Forwards between servers are refused (above). Those that a server stored before
+keep their body, which the sender's client supplied, and are shown as before: their
+source link is not verified and carries no attribution of the original author.
+Editing a copied document clears verification; the unchanged source link is
+historical context only. Existing stored origins without the flag default to
+unverified. This avoids claiming that earlier client-supplied bodies were
+authenticated snapshots. The server tests that need such a stored forward write its
+document into the database (`messages_support::stored_forward`), because the API
+takes none.
 
 ### Hiding a conversation
 

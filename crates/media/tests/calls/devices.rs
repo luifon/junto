@@ -115,10 +115,13 @@ async fn the_chosen_devices_are_opened_and_a_missing_one_gives_way_to_the_defaul
             .until("the setting of Ann is closed", |view| view.muted)
             .await;
         assert_eq!(view.closed, Some(MicrophoneClosed::DeviceChanged));
-        assert_eq!(
-            view.call.unwrap().input_device.unwrap().name,
-            "Tone microphone"
-        );
+        ann.until("the call shows the default microphone", |view| {
+            view.call
+                .as_ref()
+                .and_then(|call| call.input_device.as_ref())
+                .is_some_and(|device| device.name == "Tone microphone")
+        })
+        .await;
         // Nothing of the default microphone was sent, from the failure on.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let (played, rate) = ben.host.played_since_clear();

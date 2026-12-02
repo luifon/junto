@@ -13,7 +13,7 @@ use junto_client_core::protocol::account::Departure;
 use junto_client_core::protocol::call::{BlockReason, LeaveReason, ShareAudio};
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::version::Incompatibility;
-use junto_client_core::voice::ShareResolution;
+use junto_client_core::voice::{ShareResolution, ShareStartSound};
 use junto_media::calls::{EndReason, MicrophoneClosed, Unused};
 use junto_media::permission::MicrophoneAccess;
 use junto_media::share::{CaptureError, ShareKind};
@@ -559,6 +559,39 @@ pub const SHARE_TABS: &str = "What kind of thing to share";
 pub const SHARE_TAB_SCREEN: &str = "Screen";
 pub const SHARE_TAB_WINDOW: &str = "Window";
 pub const SHARE_TAB_APPLICATION: &str = "Application";
+pub const SHARE_TAB_BROWSER: &str = "Browser tab";
+/// The Browser tab of the dialog of a share: the state of the Junto extension of Chrome
+/// (ADR 0738).
+pub const BROWSER_READY_TITLE: &str = "Chrome is ready";
+pub const BROWSER_READY_HELP: &str = "When you press Share, Chrome shows its open tabs. \
+     Choose one there. The people in the call see that tab, also while you use other tabs.";
+pub const BROWSER_NOT_INSTALLED_TITLE: &str = "Add the Junto extension to Chrome";
+pub const BROWSER_NOT_INSTALLED_HELP: &str = "With the extension, Junto shares one Chrome \
+     tab with the sound of that tab only. After you add it, restart Chrome.";
+pub const GET_THE_EXTENSION: &str = "Get the extension";
+pub const BROWSER_NOT_CONNECTED_TITLE: &str = "The Junto extension is not connected";
+pub const BROWSER_NOT_CONNECTED_HELP: &str = "Open Chrome. If Chrome is open, restart it, so \
+     that the extension connects to Junto.";
+pub const BROWSER_CONNECTING: &str = "Connecting to Chrome…";
+pub const BROWSER_OTHER_VERSION_TITLE: &str = "The Junto extension needs an update";
+/// The extension and the client speak other versions of their messages.
+pub fn browser_other_version(theirs: u32, ours: u32) -> String {
+    let newer = if theirs < ours {
+        "the extension"
+    } else {
+        "Junto"
+    };
+    format!(
+        "The extension speaks version {theirs} of its messages and Junto speaks version \
+         {ours}. Update {newer}."
+    )
+}
+pub const BROWSER_CHOOSING_TITLE: &str = "Choose a tab in Chrome";
+pub const BROWSER_CHOOSING_HELP: &str = "Chrome shows its open tabs in its own window. Choose \
+     one there, and whether its sound is shared.";
+pub const BROWSER_TAB_NOT_CHOSEN: &str = "No tab was chosen in Chrome.";
+pub const BROWSER_SOUND_HELP: &str = "Chrome asks whether the sound of the tab is shared. \
+     Only the sound of that tab is shared.";
 pub const NO_WINDOWS: &str = "No window is open on a screen.";
 pub const NO_APPLICATION_WINDOWS: &str = "No application has a window on a screen.";
 /// The line under a window or the application of Junto itself in the dialog of a share: its
@@ -597,6 +630,8 @@ pub const SOUND_ONE_APPLICATION: &str = "One application";
 pub const SOUND_THIS_APPLICATION: &str = "This application";
 pub const SOUND_SYSTEM_HELP: &str = "The people in the call hear all sound of this computer. \
      Sound from another running copy of Junto may include the call.";
+pub const SOUND_SYSTEM_MISSING: &str =
+    "All system sound is not offered, because Junto cannot capture it on this system now.";
 pub const SOUND_NONE_HELP: &str = "The people in the call see the share without sound.";
 pub const SOUND_APPLICATION_HELP: &str = "The people in the call hear the chosen application. Its sound may include the sound of \
      this call.";
@@ -660,6 +695,10 @@ pub fn sound_includes_junto(application: &str) -> String {
 }
 
 /// Why a share did not start, or ended by itself.
+/// A window or a screen chosen in the picker of Chrome from the Browser tab (ADR 0738).
+pub const NOT_A_TAB: &str =
+    "Only a tab can be shared from the Browser tab. Share a window from the Window tab.";
+
 pub fn capture_error(error: &CaptureError) -> String {
     match error {
         CaptureError::Cancelled => "Screen sharing was cancelled.".to_owned(),
@@ -686,6 +725,8 @@ pub fn capture_error(error: &CaptureError) -> String {
             format!("The system reported: {}", sentence(reason))
         }
         CaptureError::StopFailed(_) => "Junto stopped sending a screen share, but could not confirm that its capture stopped. If you are still in the call, you can leave it. Restart Junto before sharing again.".to_owned(),
+        CaptureError::NotATab => NOT_A_TAB.to_owned(),
+        CaptureError::BrowserUnavailable => "The Junto extension of Chrome is not connected.".to_owned(),
     }
 }
 
@@ -716,6 +757,7 @@ pub const WATCH: &str = "Watch";
 pub const ENTIRE_SCREEN: &str = "Entire screen";
 pub const ONE_WINDOW: &str = "Window";
 pub const ONE_APPLICATION: &str = "Application";
+pub const ONE_TAB: &str = "Browser tab";
 pub const PICTURE_ARRIVES: &str = "Waiting for the picture…";
 pub const SHARE_SOUND_HELD: &str = "Its sound is not sent while your microphone is blocked";
 pub const SHARE_SOUND_OFF_FOR_YOU: &str = "You set its volume to 0 %";
@@ -755,6 +797,7 @@ fn share_what(kind: Option<ShareKind>, number: Option<usize>) -> String {
         Some(ShareKind::Screen) => "screen",
         Some(ShareKind::Window) => "window",
         Some(ShareKind::Application) => "application",
+        Some(ShareKind::Tab) => "browser tab",
         None => "share",
     };
     match number {
@@ -778,6 +821,7 @@ pub fn share_kind(kind: Option<ShareKind>) -> &'static str {
         Some(ShareKind::Screen) => ENTIRE_SCREEN,
         Some(ShareKind::Window) => ONE_WINDOW,
         Some(ShareKind::Application) => ONE_APPLICATION,
+        Some(ShareKind::Tab) => ONE_TAB,
         None => "",
     }
 }
@@ -834,6 +878,18 @@ pub fn people_hidden(count: usize) -> (String, &'static str) {
 pub const YOUR_SCREEN_SHARE: &str = "Your screen share";
 pub const RESOLUTION: &str = "Resolution";
 pub const FRAME_RATE: &str = "Frame rate";
+pub const SHARE_START_SOUND: &str = "Sound";
+pub const SHARE_START_SOUND_HELP: &str = "The sound that the share dialog starts with. You can \
+     change it there for each share.";
+
+pub fn share_start_sound(sound: ShareStartSound) -> &'static str {
+    match sound {
+        ShareStartSound::LastChoice => "The last choice",
+        ShareStartSound::NoSound => SOUND_NONE,
+        ShareStartSound::SystemSound => "System sound",
+    }
+}
+
 pub const SHARE_SETTINGS_HELP: &str = "Used the next time you start sharing. A share that is \
      running keeps its settings.";
 pub const YOUR_VIEW: &str = "Your view";
@@ -1106,8 +1162,20 @@ pub const ECHO_CANCELLATION: &str = "Echo cancellation";
 pub const ECHO_CANCELLATION_HELP: &str =
     "Removes the sound of the call that your microphone picks up from your loudspeakers.";
 pub const NOISE_SUPPRESSION: &str = "Noise suppression";
-pub const NOISE_SUPPRESSION_HELP: &str =
-    "Removes steady background noise, such as a fan, and lowers typing and clicks a little.";
+pub const NOISE_SUPPRESSION_HELP: &str = "Removes background noise from your microphone.";
+/// The choice of the noise suppressor (ADR 0733).
+pub const NOISE_SUPPRESSION_STRENGTH: &str = "Strength";
+pub const NOISE_SUPPRESSION_STANDARD: &str = "Standard";
+pub const NOISE_SUPPRESSION_STRONG: &str = "Strong";
+pub const NOISE_SUPPRESSION_STANDARD_HELP: &str =
+    "Standard removes steady noise, such as a fan, and lowers typing and clicks a little.";
+pub const NOISE_SUPPRESSION_STRONG_HELP: &str =
+    "Strong also removes typing, clicks and street noise.";
+pub const NOISE_SUPPRESSION_STRONG_COST: &str = "Strong uses more memory and processor time.";
+pub const NOISE_SUPPRESSION_STRONG_MISSING: &str = "This installation has no model for strong \
+     noise suppression, so standard noise suppression is used.";
+pub const NOISE_SUPPRESSION_STRONG_PAUSED: &str =
+    "Strong is paused: this computer is too busy. Standard is used.";
 pub const AUTOMATIC_GAIN: &str = "Automatic gain";
 pub const AUTOMATIC_GAIN_HELP: &str = "Keeps your voice at an even level.";
 /// The section of the settings with the switches of the sounds (ADR 0707).
@@ -1228,10 +1296,16 @@ pub fn push_to_talk_question(keys: &str) -> String {
 
 // The key bindings (ADR 0777) and how the keys of a call reach Junto (ADR 0776).
 pub const KEYBINDS: &str = "Keyboard shortcuts";
-pub const KEYBINDS_HELP: &str = "Each action can have a key combination. Set records the next keys \
-     that you press; Escape stops. Every binding works while Junto is in front.";
+pub const KEYBINDS_HELP: &str = "Each action can have a key combination, or the middle or a side \
+     button of the mouse, alone or with modifiers. Set records the next keys or button that you \
+     press; Escape stops. Every binding works while Junto is in front.";
 pub const RESET_ALL_KEYBINDS: &str = "Reset all";
-pub const PRESS_KEYS: &str = "Press the keys…";
+pub const PRESS_KEYS: &str = "Press the keys or a mouse button…";
+pub const PRIMARY_BUTTON_REFUSED: &str = "The left and right mouse buttons cannot be a binding, so \
+     that a click does not do an action. Use the middle button or a side button.";
+pub const SWIPE_REFUSED: &str = "A swipe cannot be held, so it cannot be the binding of an action \
+     that lasts while it is held. Press a key or a button of the mouse that the system reports as \
+     a button.";
 pub const NO_KEYS: &str = "None";
 pub const SET_KEYS: &str = "Set";
 pub const CHANGE_KEYS: &str = "Change";
@@ -1326,6 +1400,10 @@ pub fn keybind_refused(error: &junto_client_core::keybinds::KeybindError) -> Str
 }
 pub const KEYS_EVERYWHERE: &str =
     "The key of push to talk and the mute key work also while another application is in front.";
+pub const KEYS_WITHOUT_MOUSE: &str = "The key of push to talk and the mute key work also while \
+     another application is in front. A binding with a mouse button works only while a window of \
+     Junto is in front: the X server does not let Junto read the buttons, which needs its \
+     extension XInput 2.";
 pub const KEYS_NEED_PERMISSION: &str = "To use the key of push to talk and the mute key while \
      another application is in front, allow Junto under Input Monitoring in Privacy & Security of \
      the System Settings. Until then they work while Junto is in front.";
@@ -1335,7 +1413,8 @@ pub const ALLOW_INPUT_MONITORING: &str = "Allow";
 pub const OPEN_INPUT_MONITORING: &str = "Open System Settings";
 pub const KEYS_PORTAL: &str = "Your desktop gives Junto the key of push to talk and the mute key \
      while another application is in front. It asks you to confirm them the first time a call \
-     needs them, and you can change them in its settings.";
+     needs them, and you can change them in its settings. A binding with a mouse button works \
+     only while a window of Junto is in front: the desktop binds keys only.";
 pub const KEYS_WINDOW_ONLY: &str = "On this desktop the key of push to talk and the mute key work \
      only while a window of Junto is in front: it has no global shortcuts portal.";
 
@@ -1392,6 +1471,7 @@ pub fn key_combo(combo: &junto_client_core::global_keys::KeyCombo) -> String {
             Key::Minus => "-".to_owned(),
             Key::BracketLeft => "[".to_owned(),
             Key::BracketRight => "]".to_owned(),
+            Key::Mouse(button) => format!("Mouse {}", button.number()),
         })
         .collect::<Vec<_>>()
         .join("+")
@@ -2621,6 +2701,7 @@ pub fn send_failure(failure: junto_client_core::model::SendFailure) -> String {
                      is not one that it takes."
                         .to_owned()
                 }
+                ErrorCode::ForwardFromOtherServer => FORWARD_OTHER_SERVER.to_owned(),
                 ErrorCode::Unknown => format!(
                     "The server refused with an error that this version of Junto does not \
                      know (status {status})."
@@ -3624,6 +3705,8 @@ pub const FORWARD_LOADING: &str = "Loading original message…";
 pub const FORWARD_FIND: &str =
     "Find a channel, a conversation or a thread, or paste a message link";
 pub const FORWARD_NONE: &str = "No writable destinations match.";
+pub const FORWARD_OTHER_SERVER: &str =
+    "A message can be forwarded only to a place on its own server.";
 
 pub const VIEW_ORIGINAL: &str = "Go to message";
 

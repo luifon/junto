@@ -31,7 +31,7 @@ fn the_newest_system_clock_reading_wins_and_an_explicit_choice_stays(cx: &mut Te
     use junto_client_core::clock::{ClockFormat, HourCycle};
     let (_directory, mut window) = named(cx, "Member");
     window.state.update(&mut window.cx, |state, cx| {
-        state.set_zone_reader(|| chrono_tz::UTC);
+        state.set_zone_reader(|| junto_client::zones::Tz::UTC);
         for reading in 0..40 {
             state.set_clock_reader(move || {
                 if reading % 2 == 0 {

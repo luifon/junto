@@ -11,7 +11,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-release --bin junto-recover \
+cargo build --locked --release -p junto-client --bin junto -p junto-client-core --bin junto-release --bin junto-recover --bin junto-browser-host \
     -p junto-icon --bin junto-icon
 python3 packaging/bundle.py target/release/junto "$release_output/.bundle/Junto.app" target/release/junto-recover \
     target/release/junto-icon

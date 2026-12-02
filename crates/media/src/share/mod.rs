@@ -21,6 +21,7 @@ pub mod picture;
 pub mod sound;
 #[cfg(feature = "test-support")]
 pub mod synthetic;
+pub mod tab;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
 pub(crate) mod workers;
@@ -148,7 +149,7 @@ impl ShareSources {
                 .iter()
                 .find(|listed| listed.application.process_id == process_id)
                 .map(|listed| (&listed.application, listed.name.as_str())),
-            PictureSource::Display(_) | PictureSource::Portal(_) => None,
+            PictureSource::Display(_) | PictureSource::Portal(_) | PictureSource::Tab => None,
         }
     }
 
@@ -168,14 +169,19 @@ pub enum PictureSource {
     /// [`ShareSources::application_pictures`] lists it.
     Application(i32),
     Portal(ShareKind),
+    /// One tab of Chrome, which the person chooses in the picker of Chrome through the
+    /// browser extension (ADR 0737).
+    Tab,
 }
 
-/// What a share shows: a whole screen, one window, or every window of one application.
+/// What a share shows: a whole screen, one window, every window of one application, or one
+/// tab of a browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShareKind {
     Screen,
     Window,
     Application,
+    Tab,
 }
 
 impl PictureSource {
@@ -185,6 +191,7 @@ impl PictureSource {
             Self::Window(_) => ShareKind::Window,
             Self::Application(_) => ShareKind::Application,
             Self::Portal(kind) => kind,
+            Self::Tab => ShareKind::Tab,
         }
     }
 }
@@ -198,6 +205,8 @@ pub enum SoundChoice {
     System,
     /// The sound of one application.
     Application(ApplicationId),
+    /// The sound of the shared tab, when the person lets Chrome share it.
+    Tab,
 }
 
 impl SoundChoice {
@@ -206,7 +215,7 @@ impl SoundChoice {
         match self {
             Self::None => ShareAudio::None,
             Self::System => ShareAudio::System,
-            Self::Application(_) => ShareAudio::Application,
+            Self::Application(_) | Self::Tab => ShareAudio::Application,
         }
     }
 }
@@ -310,6 +319,13 @@ pub enum CaptureError {
     Failed(String),
     #[error("capture cleanup failed: {0}")]
     StopFailed(String),
+    /// The person chose a window or a screen in the picker of Chrome, which a share of a tab
+    /// does not take.
+    #[error("only a tab of Chrome is shared from the browser")]
+    NotATab,
+    /// The browser extension is not connected to the client.
+    #[error("the Junto extension of Chrome is not connected")]
+    BrowserUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +385,9 @@ pub struct CaptureStream {
     /// The picture shows a window or the windows of the client itself
     /// ([`ShareSources::clients`]). The system capture decides it at the start.
     pub shows_the_client: bool,
+    /// The capture gives sound. A share of a tab has sound only when the person lets
+    /// Chrome share it; its sound choice then counts as none.
+    pub has_sound: bool,
     _stream: Box<dyn Any + Send>,
     stopped: Option<tokio::sync::oneshot::Receiver<Result<(), CaptureError>>>,
 }
@@ -379,6 +398,7 @@ impl CaptureStream {
             width,
             height,
             shows_the_client: false,
+            has_sound: true,
             _stream: Box::new(stream),
             stopped: None,
         }
@@ -387,6 +407,12 @@ impl CaptureStream {
     /// States whether the picture shows the client itself.
     pub fn showing_the_client(mut self, shows: bool) -> Self {
         self.shows_the_client = shows;
+        self
+    }
+
+    /// States that the capture gives no sound, whatever the request chose.
+    pub fn without_sound(mut self) -> Self {
+        self.has_sound = false;
         self
     }
 
@@ -426,6 +452,7 @@ impl fmt::Debug for CaptureStream {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("shows_the_client", &self.shows_the_client)
+            .field("has_sound", &self.has_sound)
             .finish_non_exhaustive()
     }
 }
@@ -454,6 +481,12 @@ pub trait ScreenCapture: Send + Sync + 'static {
 
     /// The screens, windows and applications that can be shared now.
     fn sources(&self) -> Pending<Result<ShareSources, CaptureError>>;
+
+    /// Whether the system can capture all system sound now. It asks the person for nothing.
+    fn system_sound(&self) -> Pending<bool> {
+        let sources = self.sources();
+        Box::pin(async move { sources.await.is_ok_and(|sources| sources.system_sound) })
+    }
 
     /// One still picture of a listed screen or window for the dialog in which the person
     /// chooses what to share, at most `bound` pixels with the proportions of the source.
@@ -539,11 +572,12 @@ pub struct TrackName {
 /// rate and in which slot: `screen/30` for slot 0, which a client of one share reads, and
 /// `window/30/1` for slot 1 (ADR 0737). The server reads the slot from it (ADR 0510). A share
 /// of an application has the name of a window share, which a client and a server of 0.1.0
-/// read with its slot; the report to the server states the application.
+/// read with its slot; the report to the server states the application. A share of a tab
+/// has the name of a window share too.
 pub fn track_name(kind: ShareKind, frame_rate: u32, slot: u8) -> String {
     let kind = match kind {
         ShareKind::Screen => "screen",
-        ShareKind::Window | ShareKind::Application => "window",
+        ShareKind::Window | ShareKind::Application | ShareKind::Tab => "window",
     };
     match slot {
         0 => format!("{kind}/{frame_rate}"),
@@ -631,6 +665,7 @@ mod tests {
         assert_eq!(track_name(ShareKind::Window, 60, 2), "window/60/2");
         // A client and a server of 0.1.0 read the name of an application share with its slot.
         assert_eq!(track_name(ShareKind::Application, 30, 1), "window/30/1");
+        assert_eq!(track_name(ShareKind::Tab, 60, 2), "window/60/2");
         assert_eq!(
             read_track_name(&track_name(ShareKind::Application, 30, 1)),
             Some(named(ShareKind::Window, 30, 1))
@@ -671,6 +706,7 @@ mod tests {
             bundle_id: "example.player".to_owned(),
         };
         assert_eq!(SoundChoice::None.reported(), ShareAudio::None);
+        assert_eq!(SoundChoice::Tab.reported(), ShareAudio::Application);
         assert_eq!(SoundChoice::System.reported(), ShareAudio::System);
         assert_eq!(
             SoundChoice::Application(application).reported(),

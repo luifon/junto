@@ -14,7 +14,7 @@ use junto_protocol::roles::{ServerRole, WorkspaceRole};
 use junto_protocol::structure::{Channel, Workspace};
 use junto_server::events::connection;
 use junto_server::events::delivery::{self, Batch, Opened, Subscription};
-use junto_server::events::hub::Arrivals;
+use junto_server::events::hub::{Arrivals, ControlledRead};
 use junto_server::events::transport::{Violation, server_socket};
 use junto_server::extract::{Bearer, Credential};
 use junto_server::secrets::hash_session_token;
@@ -157,13 +157,22 @@ async fn queue_an_event_and_block_its_read_of(
     world: &Private,
     table: &str,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let lock = hold_an_event_and_lock(world, table).await;
+    world.server.state.streams.release();
+    world.server.until_blocked().await;
+    lock
+}
+
+/// Holds the deliveries, records an event about the private channel and locks `table`. The
+/// read of the batch of that event starts when the deliveries are released.
+async fn hold_an_event_and_lock(
+    world: &Private,
+    table: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let server = &world.server;
     server.state.streams.hold();
     rename(server, &world.owner, &world.channel, "secret-renamed").await;
-    let lock = block_reads_of(server, table).await;
-    server.state.streams.release();
-    server.until_blocked().await;
-    lock
+    block_reads_of(server, table).await
 }
 
 #[tokio::test]
@@ -328,15 +337,25 @@ async fn a_ban_closes_a_connection_that_waits_for_the_database() {
     lock.rollback().await.unwrap();
 }
 
-#[tokio::test]
-async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_responsive() {
+/// Blocks the reads of a connection in the database and lets the deadlines of `earlier` reads
+/// pass, one after the other, before the client sends a message. The message is sent while
+/// the next read waits, and is answered after that read is given up. Only the blocked reads
+/// have a deadline of the test; the check of the session and the read of the answer keep the
+/// deadline of the server.
+async fn a_message_is_answered_after_given_up_reads(earlier: usize) {
     let world = private_channel(|_| {}).await;
-    let server = &world.server;
+    let (server, account) = (&world.server, world.insider.account_id);
     let mut stream = server.subscribed(&world.insider, Level::Full).await;
-    server.tighten_streams(|limits| limits.read_deadline = milliseconds(300));
 
-    let lock = queue_an_event_and_block_its_read(&world).await;
-
+    let lock = hold_an_event_and_lock(&world, "channel_overrides").await;
+    let mut read = server.state.streams.control_next_batch(account);
+    server.state.streams.release();
+    for _ in 0..earlier {
+        until_blocked(server, &mut read).await;
+        let next = server.state.streams.control_next_batch(account);
+        give_up(std::mem::replace(&mut read, next)).await;
+    }
+    until_blocked(server, &mut read).await;
     stream
         .send(&ClientMessage::Subscribe {
             presence: false,
@@ -345,6 +364,8 @@ async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_respons
             cursor: None,
         })
         .await;
+    give_up(read).await;
+
     let answer = stream.within(Duration::from_millis(4_000)).await;
     assert!(
         matches!(
@@ -357,6 +378,29 @@ async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_respons
         "{answer:?}"
     );
     lock.rollback().await.unwrap();
+}
+
+async fn until_blocked(server: &TestServer, read: &mut ControlledRead) {
+    (&mut read.started).await.expect("the read did not start");
+    server.until_blocked().await;
+}
+
+/// Lets the deadline of the read pass, and waits until the connection has given it up.
+async fn give_up(read: ControlledRead) {
+    let ended = "the read ended before its deadline";
+    read.pass.send(()).expect(ended);
+    read.given_up.await.expect(ended);
+}
+
+#[tokio::test]
+async fn a_read_that_takes_too_long_is_given_up_and_the_connection_stays_responsive() {
+    a_message_is_answered_after_given_up_reads(0).await;
+}
+
+/// The client can be so late that the connection has given up a read and waits in its next.
+#[tokio::test]
+async fn a_message_that_comes_after_a_given_up_read_is_answered() {
+    a_message_is_answered_after_given_up_reads(1).await;
 }
 
 #[tokio::test]

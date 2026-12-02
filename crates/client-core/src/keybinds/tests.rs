@@ -156,3 +156,75 @@ fn zoom_defaults_use_the_main_modifier_and_are_window_actions() {
         }
     }
 }
+
+/// A button of the mouse is a binding alone or with modifiers, also for an action that happens
+/// once: typing does not press it (ADR 0777).
+#[test]
+fn a_button_of_the_mouse_is_a_binding_alone_or_with_modifiers() {
+    let mut keybinds = Keybinds::default();
+    keybinds
+        .set(KeyAction::ToggleMute, Some(combo("mouse4")))
+        .unwrap();
+    keybinds
+        .set(KeyAction::Search, Some(combo("control+mouse3")))
+        .unwrap();
+    keybinds
+        .set(KeyAction::PushToTalk, Some(combo("mouse5")))
+        .unwrap();
+    assert_eq!(
+        keybinds.action_for(&combo("mouse4")),
+        Some(KeyAction::ToggleMute)
+    );
+    assert_eq!(
+        keybinds.action_for(&combo("control+mouse3")),
+        Some(KeyAction::Search)
+    );
+    assert_eq!(keybinds.action_for(&combo("mouse3")), None);
+    assert_eq!(keybinds.clone().checked(), keybinds);
+}
+
+/// The settings file keeps a binding with a button of the mouse apart from the bindings of
+/// keys, which a client of 0.3.0 reads; there the action has no keys.
+#[test]
+fn a_binding_with_a_button_of_the_mouse_is_kept_apart() {
+    let mut keybinds = Keybinds::default();
+    keybinds
+        .set(KeyAction::ToggleMute, Some(combo("control+mouse4")))
+        .unwrap();
+    keybinds
+        .set(KeyAction::ToggleCamera, Some(combo("control+alt+c")))
+        .unwrap();
+    let (keys, mouse) = keybinds.split_mouse();
+    assert_eq!(
+        serde_json::to_string(&keys).unwrap(),
+        r#"{"toggle_mute":{"keys":null,"outside":true},"toggle_camera":{"keys":"control+alt+c","outside":false}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&mouse).unwrap(),
+        r#"{"toggle_mute":{"keys":"control+mouse4","outside":true}}"#
+    );
+    assert_eq!(keys.clone().with_mouse(mouse), keybinds);
+    // The part of the mouse holds only bindings with a button.
+    let edited: Keybinds =
+        serde_json::from_str(r#"{"toggle_camera":{"keys":"control+m","outside":false}}"#).unwrap();
+    assert_eq!(
+        keys.with_mouse(edited).get(KeyAction::ToggleCamera).keys,
+        Some(combo("control+alt+c"))
+    );
+}
+
+/// A binding that this client cannot read, such as one of an action or with a key of a later
+/// client, is left out, and the other bindings are read.
+#[test]
+fn a_binding_that_this_client_cannot_read_is_left_out() {
+    let read: Keybinds = serde_json::from_str(
+        r#"{"later_action":{"keys":"control+q","outside":false},
+            "search":{"keys":"control+hyper","outside":false},
+            "notices":{"keys":"control+n","outside":false},
+            "toggle_camera":{"keys":"control+alt+c","outside":"yes"}}"#,
+    )
+    .unwrap();
+    assert_eq!(read.get(KeyAction::Notices).keys, Some(combo("control+n")));
+    assert!(!read.is_changed(KeyAction::Search));
+    assert!(!read.is_changed(KeyAction::ToggleCamera));
+}

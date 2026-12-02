@@ -1099,7 +1099,16 @@ fn an_animation_plays_only_in_view_of_the_active_window_without_reduced_motion(
     // A menu of the message lies over a part of the window only: the animation plays on.
     window.in_shell(|shell, window, cx| shell.open_message_menu(Pane::Main, sent.id, window, cx));
     assert!(window.shows("message-menu"));
-    wait_for(&mut window, 100);
+    // A drawing for another cause within the frame does not move the end of the frame.
+    wait_for(&mut window, 90);
+    window.cx.update(|window, _| window.refresh());
+    window.settle();
+    assert_eq!(
+        frames(&mut window, id),
+        [1],
+        "a frame ended before its delay"
+    );
+    wait_for(&mut window, 10);
     assert_eq!(
         frames(&mut window, id),
         [2],

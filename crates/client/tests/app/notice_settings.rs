@@ -379,7 +379,7 @@ fn each_length_of_a_mute_is_stored_and_a_mute_ends_at_its_time(cx: &mut TestAppC
     let (_server, admin, _directory, mut window, general) = scene(cx, &world);
     let own = window.own_account();
     let handle = window.handle();
-    let zone = chrono_tz::Asia::Tokyo;
+    let zone = junto_client::zones::Tz::named("Asia/Tokyo").unwrap();
     // The zone of the system is read when the person comes back to the window. The window
     // stays inactive, so that a mention is told to the system.
     window.state.update(&mut window.cx, |state, cx| {
@@ -487,13 +487,8 @@ fn each_length_of_a_mute_is_stored_and_a_mute_ends_at_its_time(cx: &mut TestAppC
 }
 
 /// The offset of a zone at this moment.
-fn offset_in(zone: chrono_tz::Tz) -> time::UtcOffset {
-    use chrono::Offset as _;
-    use chrono::TimeZone as _;
-    let seconds = zone
-        .offset_from_utc_datetime(&chrono::Utc::now().naive_utc())
-        .fix()
-        .local_minus_utc();
+fn offset_in(zone: junto_client::zones::Tz) -> time::UtcOffset {
+    let seconds = zone.offset_at(time::OffsetDateTime::now_utc()).unwrap();
     time::UtcOffset::from_whole_seconds(seconds).unwrap()
 }
 

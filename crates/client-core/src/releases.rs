@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::updates::{NewestFuture, Release, UpdateError, UpdateSource, Version};
 
 pub mod archive;
+mod compression;
 pub mod install;
 #[cfg(target_os = "linux")]
 pub mod linux;

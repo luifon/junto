@@ -5619,7 +5619,10 @@ impl Window {
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // Modified: a swipe is an input of the pointer, as a press is.
+            PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::NavigationSwipe(_) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
@@ -5671,6 +5674,12 @@ impl Window {
                 self.mouse_position = pinch.position;
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
+            }
+            // Modified: added.
+            PlatformInput::NavigationSwipe(swipe) => {
+                self.mouse_position = swipe.position;
+                self.modifiers = swipe.modifiers;
+                PlatformInput::NavigationSwipe(swipe)
             }
             // Translate dragging and dropping of external files from the operating system
             // to internal drag and drop events.

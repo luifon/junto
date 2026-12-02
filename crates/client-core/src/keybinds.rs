@@ -317,7 +317,23 @@ pub struct Binding {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Keybinds {
+    #[serde(deserialize_with = "readable")]
     changed: BTreeMap<KeyAction, Binding>,
+}
+
+/// The bindings of a settings file that this client can read: a binding of an action or with a
+/// key that a later client knows is left out, and the others are kept.
+fn readable<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<KeyAction, Binding>, D::Error> {
+    let all = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(name, binding)| {
+            let action = serde_json::from_value(serde_json::Value::String(name)).ok()?;
+            Some((action, serde_json::from_value(binding).ok()?))
+        })
+        .collect())
 }
 
 /// The most bindings that a settings file holds: one per action.
@@ -444,6 +460,45 @@ impl Keybinds {
                     .map(|keys| (action, keys))
             })
             .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty()
+    }
+
+    /// The two parts of the bindings in the settings file (ADR 0777): the bindings of keys, and
+    /// the bindings with a button of the mouse. A client of 0.3.0 reads only the first part and
+    /// fails on the whole file at a key name that it does not know, so the first part holds an
+    /// action of the second without keys.
+    pub fn split_mouse(&self) -> (Keybinds, Keybinds) {
+        let (mut keys, mut mouse) = (Keybinds::default(), Keybinds::default());
+        for (action, binding) in &self.changed {
+            if binding.keys.as_ref().is_some_and(KeyCombo::has_mouse) {
+                keys.changed.insert(
+                    *action,
+                    Binding {
+                        keys: None,
+                        outside: binding.outside,
+                        inherited: false,
+                    },
+                );
+                mouse.changed.insert(*action, binding.clone());
+            } else {
+                keys.changed.insert(*action, binding.clone());
+            }
+        }
+        (keys, mouse)
+    }
+
+    /// The bindings of the two parts of the settings file: a binding with a button of the
+    /// mouse goes before the binding of the same action without keys.
+    pub fn with_mouse(mut self, mouse: Keybinds) -> Self {
+        for (action, binding) in mouse.changed {
+            if binding.keys.as_ref().is_some_and(KeyCombo::has_mouse) {
+                self.changed.insert(action, binding);
+            }
+        }
+        self
     }
 
     /// Drops what a settings file may not hold: an action that may not work outside marked

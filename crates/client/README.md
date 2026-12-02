@@ -190,6 +190,13 @@ Two instances on one machine share one microphone and one output:
 
 Echo cancellation, noise suppression, automatic gain and push-to-talk are in the app settings (the gear beside the name). Push-to-talk sends the microphone while the Option or the Control key is held and the window has the focus.
 
+Strong noise suppression reads its model file from `models/` beside the program of a package, which a build directory does not have. Name the file of the source tree for an instance that runs from `cargo run` (ADR 0733):
+
+```sh
+JUNTO_NOISE_MODEL=vendor/deep_filter-0.5.7-pre/models/DeepFilterNet3_ll_onnx.tar.gz \
+    cargo run -p junto-client -- --data-dir /tmp/junto-first
+```
+
 ## Cameras and the detached window
 
 The camera button starts and stops the chosen camera. The settings of the application at "Voice and video" choose the camera and store the choice for calls. Permission is requested only after the person starts a camera. Refused permission, a restricted system, a disconnected device and interrupted capture have separate notices. The local preview is mirrored; pictures sent to other people are not. Clicking a camera tile focuses it, and the view setting can hide people without video.
@@ -205,10 +212,10 @@ These permission and source-list steps describe macOS. Linux uses the desktop ch
 1. Press the share button of the call strip (the screen icon between the camera and the hand). The dialog "Share your screen" opens.
 2. Without the permission of macOS the dialog says "Junto may not record the screen yet". Press "Open System Settings": macOS lists the application that started Junto under Privacy & Security, Screen & System Audio Recording. That is the terminal while Junto runs from `cargo run`. Turn it on. macOS can ask to quit and reopen that application; start both instances again afterwards. A terminal that has the permission already skips this step. "Check again" reads the permission again.
 3. Choose a screen or a window under "What to share".
-4. Choose the sound under "Sound of this share": "No sound", "All system sound", or "This application" for a window ("One application" for a screen, with the application chosen from the list under it). Nothing is chosen for you, and "Share" works only after both choices.
+4. Choose the sound under "Sound of this share": "No sound", "All system sound", or "This application" for a window ("One application" for a screen, with the application chosen from the list under it). The dialog starts with the sound of the setting "Sound" of "Your screen share" in Settings, which is your last choice unless you change it, and with the screen when there is only one. "Share" works when a picture and a complete sound are chosen.
 5. Press "Share". The share button is lit while the share runs; a press on it ends the share.
 
-The second instance shows the picture in the stage of the call, with the line "… is sharing" and the sound choice, and plays the sound. When both instances share, a bar lists the two shares; a press on a card watches that share, and the sound follows the choice. The settings of the application at "Voice and video" have the resolution and the frame rate of the next share, and the line of the watched share has the volume of its sound (0 % keeps the picture without its sound).
+The second instance shows the picture in the stage of the call, with the line "… is sharing" and the sound choice, and plays the sound. When both instances share, a bar lists the two shares; a press on a card watches that share, and the sound follows the choice. The settings of the application at "Voice and video" have the resolution, the frame rate and the start sound of the next share, and the line of the watched share has the volume of its sound (0 % keeps the picture without its sound).
 
 What to expect on one machine:
 
@@ -295,7 +302,7 @@ The calls to ScreenCaptureKit are not run by a test. The parts of the macOS capt
 cargo run -p junto-client --features test-support --bin junto-screens -- <directory>
 ```
 
-The variable `JUNTO_SCREENS_ONLY` limits the run to one set: `shares`, `rules`, `messages`, `threads`, `discovery` (notices, notification settings, search) `recorded` (the card of a recording, the transcript, and the files of a recording on the page "Recordings"), `cameras` (camera states, direct calls and the detached window), or `permissions` (the controls that the permissions of using a channel refuse, and a category without channels that the person manages). The set `frames` writes no picture: it draws the window with 50 and with 10,000 messages and prints the time of a frame without a change, after a scroll, and after a new message (ADR 0740). Run it with `--release` for times that say something about the application. The set `audit-frames` measures frames of the audit log with 50 and 2,000 entries: without a change, after a wheel scroll, after a jump of the scroll bar and after a newer entry, with five warm-up frames and 60 measured frames per case (ADR 0761).
+The variable `JUNTO_SCREENS_ONLY` limits the run to one set: `shares`, `rules`, `messages`, `threads`, `discovery` (notices, notification settings, search) `recorded` (the card of a recording, the transcript, and the files of a recording on the page "Recordings"), `cameras` (camera states, direct calls and the detached window), `keybinds` (the section "Keyboard shortcuts" with bindings of mouse buttons, the wait for keys, a refused button, a refused swipe, the portal of a Wayland desktop and a reader without the buttons of the mouse), or `permissions` (the controls that the permissions of using a channel refuse, and a category without channels that the person manages). Every run checks the corner counts of each screen (ADR 0703): a count that reaches past the element that placed it, that a container cuts, or that a line crosses, is an error of the run. The set `frames` writes no picture: it draws the window with 50 and with 10,000 messages and prints the time of a frame without a change, after a scroll, and after a new message (ADR 0740). Run it with `--release` for times that say something about the application. The set `audit-frames` measures frames of the audit log with 50 and 2,000 entries: without a change, after a wheel scroll, after a jump of the scroll bar and after a newer entry, with five warm-up frames and 60 measured frames per case (ADR 0761).
 
 ## Layout of the crate
 

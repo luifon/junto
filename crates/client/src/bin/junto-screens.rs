@@ -72,7 +72,7 @@ use junto_client_core::protocol::transcript::TranscriptState;
 use junto_client_core::secret::SecretBytes;
 use junto_client_core::settings::ThemeChoice;
 use junto_client_core::version::{Incompatibility, ServerVersion, SupportedVersions};
-use junto_client_core::voice::{InputMode, VoiceSettings};
+use junto_client_core::voice::{ChosenShareSound, InputMode, SharedApplication, VoiceSettings};
 use junto_client_core::{Client, ClientOptions, Reach};
 use junto_media::audio::synthetic::SyntheticHost;
 use junto_media::audio::{AudioError, DeviceId, DeviceInfo, Devices};
@@ -100,6 +100,8 @@ mod admin;
 mod book;
 #[path = "junto-screens/cameras.rs"]
 mod cameras;
+#[path = "junto-screens/counts.rs"]
+mod counts;
 #[path = "junto-screens/direct.rs"]
 mod direct;
 #[path = "junto-screens/discovery.rs"]
@@ -824,18 +826,21 @@ impl Studio {
         junto_client::ui::take_unsettled();
         let mut areas = None;
         let mut controls = Vec::new();
+        let mut drawn_counts = Vec::new();
         let mut settled = false;
         // The areas of the frame before the last one, which an error states against the last.
         let mut before = Vec::new();
         for _ in 0..SETTLE_FRAMES {
             junto_client::ui::record_areas();
             junto_client::ui::record_controls();
+            junto_client::ui::record_counts();
             self.cx
                 .update_window(window.into(), |_, window, _| window.refresh())
                 .map_err(|error| format!("{error:#}"))?;
             self.cx.run_until_parked();
             let drawn = junto_client::ui::take_areas();
             controls = junto_client::ui::take_controls();
+            drawn_counts = junto_client::ui::take_counts();
             if areas.as_ref() == Some(&drawn) {
                 settled = true;
                 break;
@@ -873,6 +878,11 @@ impl Studio {
         if let Some(problem) = check.and_then(|check| check(&image)) {
             self.bands.push(format!("{name}: {problem}"));
         }
+        self.bands.extend(
+            counts::problems(&image, &drawn_counts, image.width() as f32 / width)
+                .into_iter()
+                .map(|problem| format!("{name}: {problem}")),
+        );
         self.bands.extend(
             junto_client::ui::outside(&controls, px(width))
                 .into_iter()
@@ -1021,6 +1031,7 @@ fn in_call(phase: Phase) -> MediaSnapshot {
             deafened: false,
             joining: None,
             input_test_failed: None,
+            strong_paused: false,
             call: Some(ActiveCall {
                 camera: junto_media::camera::CameraState::Off,
                 cameras: Vec::new(),
@@ -1078,6 +1089,7 @@ fn in_call(phase: Phase) -> MediaSnapshot {
         access: Some(MicrophoneAccess::Allowed),
         now: Some(at() + time::Duration::seconds(42 * 60 + 17)),
         can_share: true,
+        strong_noise_model: true,
         muted_speech: Default::default(),
     }
 }
@@ -1087,6 +1099,7 @@ fn no_call() -> MediaSnapshot {
     MediaSnapshot {
         access: Some(MicrophoneAccess::Allowed),
         can_share: true,
+        strong_noise_model: true,
         ..MediaSnapshot::default()
     }
 }
@@ -1434,6 +1447,15 @@ fn recording(change: impl FnOnce(&mut Recording)) -> Recording {
     recording
 }
 
+/// The drawn screen holds the blue half of the synthetic picture of a source.
+fn shows_a_source(image: &image::RgbaImage) -> Option<String> {
+    let blue = image
+        .pixels()
+        .filter(|pixel| pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 150)
+        .count();
+    (blue < 1_000).then(|| format!("no picture of a source is drawn ({blue} blue pixels)"))
+}
+
 /// The shares of a call, the dialog of a share, the settings of a share, and the recording
 /// of a call (ADR 0738; views B, E and F of the design).
 fn draw_shares(studio: &mut Studio) -> Result<(), String> {
@@ -1759,6 +1781,165 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
         }),
         Shell::share_picker_is_listed,
     )?;
+    // The Browser tab of the dialog: the state of the extension of Chrome (ADR 0738).
+    let browser = |name: &'static str,
+                   link: junto_client_core::browser::link::LinkState,
+                   installed: bool,
+                   waiting: bool,
+                   error: Option<&'static str>|
+     -> (Screen, Prepare) {
+        (
+            Screen::call(name, in_call(Phase::Connected)),
+            Box::new(move |shell, window, cx| {
+                select_channel(shell, "Daily", cx);
+                shell.state().clone().update(cx, |state, cx| {
+                    state.show_browser_fixture(link, installed, cx)
+                });
+                shell.open(Open::SharePicker, window, cx);
+                cx.spawn(async move |shell, cx| {
+                    loop {
+                        let listed = shell.update(cx, |shell, cx| {
+                            let listed = shell.share_picker_is_listed();
+                            if listed {
+                                shell.pick_share_tab(ShareTab::Browser, cx);
+                                shell.show_browser_tab_fixture(waiting, error.map(Into::into), cx);
+                            }
+                            listed
+                        });
+                        if !matches!(listed, Ok(false)) {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(5))
+                            .await;
+                    }
+                })
+                .detach();
+            }),
+        )
+    };
+    {
+        use junto_client_core::browser::link::LinkState;
+        for (name, link, installed, waiting, error) in [
+            (
+                "share-dialog-browser-not-installed",
+                LinkState::NoHost,
+                false,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-not-connected",
+                LinkState::NoHost,
+                true,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-ready",
+                LinkState::Ready,
+                true,
+                false,
+                None,
+            ),
+            (
+                "share-dialog-browser-choosing",
+                LinkState::Ready,
+                true,
+                true,
+                None,
+            ),
+            (
+                "share-dialog-browser-not-a-tab",
+                LinkState::Ready,
+                true,
+                false,
+                Some(junto_client::text::NOT_A_TAB),
+            ),
+        ] {
+            let (screen, prepare) = browser(name, link, installed, waiting, error);
+            studio.draw_after(screen, prepare, Shell::share_picker_is_listed)?;
+        }
+    }
+    // The dialog starts with the sound of the last share (ADR 0502).
+    let started_with = |last: ChosenShareSound| {
+        let mut media = in_call(Phase::Connected);
+        media.voice.last_share_sound = Some(last);
+        media
+    };
+    let editor_sound = || {
+        ChosenShareSound::Application(SharedApplication {
+            process_id: 1,
+            identity: "example.editor".to_owned(),
+            name: "Editor".to_owned(),
+        })
+    };
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-starts-with-system-sound",
+            started_with(ChosenShareSound::System),
+        ),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-starts-with-one-application",
+            started_with(editor_sound()),
+        ),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    let closed = capture();
+    let mut listed = closed.listed();
+    listed
+        .applications
+        .retain(|application| application.name != "Editor");
+    closed.set_sources(listed);
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-last-application-has-no-window",
+            started_with(editor_sound()),
+        )
+        .capture(Arc::new(closed)),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    let without_system_sound = || {
+        let silent = capture();
+        let mut listed = silent.listed();
+        listed.system_sound = false;
+        silent.set_sources(listed);
+        Arc::new(silent)
+    };
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-no-system-sound",
+            started_with(ChosenShareSound::System),
+        )
+        .capture(without_system_sound()),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    // The least window of the application (ADR 0738).
+    studio.draw_after(
+        Screen::call("share-dialog-least-window", in_call(Phase::Connected))
+            .size(720.0, 480.0)
+            .check(shows_a_source),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
+    studio.draw_after(
+        Screen::call(
+            "share-dialog-least-window-no-system-sound",
+            in_call(Phase::Connected),
+        )
+        .size(720.0, 480.0)
+        .capture(without_system_sound())
+        .check(shows_a_source),
+        picker(|_, _| {}),
+        Shell::share_picker_is_listed,
+    )?;
     let refused = capture();
     refused.set_access(ScreenAccess::NotAllowed);
     studio.draw(
@@ -1777,13 +1958,35 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
     )?;
 
     // The settings of a share and of the view.
-    studio.draw(
+    for screen in [
         Screen::call("call-settings-share-and-view", in_call(Phase::Connected)),
-        |shell, window, cx| {
-            show_daily_voice_settings(shell, window, cx);
-            shell.settings_scroll_handle().scroll_to_bottom();
-        },
-    )?;
+        Screen::call("call-settings-no-system-sound", in_call(Phase::Connected))
+            .capture(without_system_sound()),
+    ] {
+        // Whether system sound is offered arrives after the section is open.
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let arrived = read.clone();
+        studio.draw_after(
+            screen,
+            Box::new(move |shell, window, cx| {
+                show_daily_voice_settings(shell, window, cx);
+                shell.settings_scroll_handle().scroll_to_bottom();
+                cx.spawn(async move |shell, cx| {
+                    while matches!(
+                        shell.read_with(cx, |shell, cx| shell.system_sound_is_read(cx)),
+                        Ok(false)
+                    ) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(5))
+                            .await;
+                    }
+                    arrived.set(true);
+                })
+                .detach();
+            }),
+            move |_| read.get(),
+        )?;
+    }
 
     // The recording of the call (views B and F).
     let recording_screen = |name: &'static str, may_record: bool, change: fn(&mut Call)| {
@@ -2250,6 +2453,14 @@ fn draw_rules(studio: &mut Studio) -> Result<(), String> {
             .servers(vec![asked(), harbor()]),
         show_daily,
     )?;
+    // In a narrow window the buttons of the header open the panel of the call, with the count
+    // of the request on the button of the people, beside the borders of the header (ADR 0703).
+    studio.draw(
+        Screen::call("call-counts-narrow", in_call(Phase::Connected))
+            .servers(vec![asked(), harbor()])
+            .size(720.0, 480.0),
+        show_daily,
+    )?;
 
     // View F, locked: a person outside chooses the locked room. Another room is full.
     let outside = || {
@@ -2686,7 +2897,49 @@ fn draw_calls(studio: &mut Studio) -> Result<(), String> {
 
 /// The section of the sounds of the settings: all sounds on with one kind off, and all
 /// sounds off (ADR 0707).
+/// Scrolls the settings to the processing of the microphone.
+fn show_noise_suppression(shell: &mut Shell) {
+    shell
+        .settings_scroll_handle()
+        .set_offset(gpui::point(gpui::px(0.0), gpui::px(-760.0)));
+}
+
 fn draw_sound_settings(studio: &mut Studio) -> Result<(), String> {
+    // Strong noise suppression, and the notice of an installation without its model file
+    // (ADR 0733).
+    let mut strong = no_call();
+    strong.voice.strong_noise_suppression = true;
+    studio.draw(
+        Screen::new("settings-noise-suppression-strong", two_servers()).media(strong.clone()),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
+    let mut paused = strong.clone();
+    paused.calls.strong_paused = true;
+    studio.draw(
+        Screen::new("settings-noise-suppression-strong-paused", two_servers()).media(paused),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
+    strong.strong_noise_model = false;
+    studio.draw(
+        Screen::new(
+            "settings-noise-suppression-strong-without-model",
+            two_servers(),
+        )
+        .media(strong),
+        |shell, window, cx| {
+            shell.open(Open::Settings, window, cx);
+            shell.open_settings_section(SettingsSection::VoiceAndVideo, window, cx);
+            show_noise_suppression(shell);
+        },
+    )?;
     let mut one_off = no_call();
     one_off
         .voice
@@ -2889,6 +3142,7 @@ fn draw_all(studio: &mut Studio) -> Result<(), String> {
             },
         )?;
     }
+    draw_keybinds(studio)?;
     draw_permissions(studio)?;
     studio.draw(
         Screen::new(
@@ -3355,16 +3609,23 @@ fn draw_components(studio: &mut Studio) -> Result<(), String> {
         })
         .map_err(|error| format!("{error:#}"))?;
     for _ in 0..2 {
+        junto_client::ui::record_counts();
         studio
             .cx
             .update_window(window.into(), |_, window, _| window.refresh())
             .map_err(|error| format!("{error:#}"))?;
         studio.cx.run_until_parked();
     }
+    let drawn_counts = junto_client::ui::take_counts();
     let image = studio
         .cx
         .capture_screenshot(window.into())
         .map_err(|error| format!("components: {error:#}"))?;
+    studio.bands.extend(
+        counts::problems(&image, &drawn_counts, image.width() as f32 / WINDOW.0)
+            .into_iter()
+            .map(|problem| format!("components: {problem}")),
+    );
     let file = studio.out.join("components.png");
     image.save(&file).map_err(|error| error.to_string())?;
     println!("{}", file.display());
@@ -3373,6 +3634,75 @@ fn draw_components(studio: &mut Studio) -> Result<(), String> {
         .update_window(window.into(), |_, window, _| window.remove_window())
         .map_err(|error| format!("{error:#}"))?;
     studio.cx.run_until_parked();
+    Ok(())
+}
+
+/// The section "Keyboard shortcuts" of the settings (ADR 0777): the default bindings with the
+/// mouse buttons that the person set, the wait for the keys of an action, the refusal of the
+/// left button, and how the keys reach Junto on a Wayland desktop with the portal.
+fn draw_keybinds(studio: &mut Studio) -> Result<(), String> {
+    use junto_client::state::KeybindChange;
+    use junto_client_core::global_keys::KeysState;
+    use junto_client_core::keybinds::KeyAction;
+    let section = |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {
+        shell.open(Open::Settings, window, cx);
+        shell.open_settings_section(SettingsSection::Keybinds, window, cx);
+    };
+    studio.draw(Screen::new("settings-keybinds", two_servers()), section)?;
+    let bound = |shell: &mut Shell, cx: &mut gpui::Context<Shell>| {
+        shell.state().clone().update(cx, |state, cx| {
+            for (action, keys) in [
+                (KeyAction::ToggleMute, "mouse4"),
+                (KeyAction::PushToTalk, "control+mouse5"),
+                (KeyAction::Search, "mouse3"),
+            ] {
+                let keys = keys.parse().ok();
+                let _ = state.change_keybinds(KeybindChange::Set(action, keys), cx);
+            }
+        });
+    };
+    studio.draw(
+        Screen::new("settings-keybinds-mouse", two_servers()),
+        move |shell, window, cx| {
+            section(shell, window, cx);
+            bound(shell, cx);
+        },
+    )?;
+    for (name, action, refusal) in [
+        ("settings-keybinds-recording", KeyAction::ToggleMute, None),
+        (
+            "settings-keybinds-refused",
+            KeyAction::ToggleMute,
+            Some(junto_client::text::PRIMARY_BUTTON_REFUSED),
+        ),
+        (
+            "settings-keybinds-swipe-refused",
+            KeyAction::PushToTalk,
+            Some(junto_client::text::SWIPE_REFUSED),
+        ),
+    ] {
+        studio.draw(
+            Screen::new(name, two_servers()),
+            move |shell, window, cx| {
+                section(shell, window, cx);
+                shell.show_keybind_recording(action, refusal, cx);
+            },
+        )?;
+    }
+    for (name, reach) in [
+        ("settings-keybinds-portal", KeysState::Portal),
+        ("settings-keybinds-keys-only", KeysState::ReadingKeysOnly),
+    ] {
+        studio.draw(
+            Screen::new(name, two_servers()),
+            move |shell, window, cx| {
+                section(shell, window, cx);
+                shell.state().clone().update(cx, |state, cx| {
+                    state.show_global_keys_state(reach, cx);
+                });
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -3497,6 +3827,7 @@ fn run(out: &Path) -> Result<(), String> {
         Some("book") => book::draw(&mut studio),
         Some("logo") => logo::draw(&mut studio),
         Some("channel-permissions") => permissions::draw(&mut studio),
+        Some("keybinds") => draw_keybinds(&mut studio),
         Some("permissions") => draw_permissions(&mut studio),
         Some("calls") => draw_calls(&mut studio),
         Some("sounds") => draw_sound_settings(&mut studio),

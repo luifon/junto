@@ -180,6 +180,8 @@ pub struct MediaSnapshot {
     pub now: Option<OffsetDateTime>,
     /// This build can capture a screen on the system that it runs on.
     pub can_share: bool,
+    /// This installation has the model file of strong noise suppression (ADR 0733).
+    pub strong_noise_model: bool,
     /// What the notice of speech while muted shows ([`super::muted_speech::MutedSpeech`]).
     pub muted_speech: MutedSpeechShown,
 }
@@ -3691,14 +3693,15 @@ fn share_stage(
                     id,
                     account_id: seen.account_id,
                     name: name_of(seen.account_id),
-                    // The track of a share of an application has the name of a window share,
-                    // and the state of the server states the application (ADR 0737). The
-                    // track is current; the state of the slot can still hold the share before
-                    // it, so it only names a window track an application.
+                    // The track of a share of an application or of a tab has the name of a
+                    // window share, and the state of the server states what it shows (ADR
+                    // 0737). The track is current; the state of the slot can still hold the
+                    // share before it, so it only names a window track so.
                     kind: match (seen.kind, reported.and_then(|share| share.shows())) {
                         (Some(ShareKind::Window), Some(ShareShows::Application)) => {
                             Some(ShareKind::Application)
                         }
+                        (Some(ShareKind::Window), Some(ShareShows::Tab)) => Some(ShareKind::Tab),
                         (Some(kind), _) => Some(kind),
                         (None, shows) => shows.and_then(shown_kind),
                     },
@@ -3770,6 +3773,7 @@ fn shown_kind(shows: ShareShows) -> Option<ShareKind> {
         ShareShows::Screen => Some(ShareKind::Screen),
         ShareShows::Window => Some(ShareKind::Window),
         ShareShows::Application => Some(ShareKind::Application),
+        ShareShows::Tab => Some(ShareKind::Tab),
         ShareShows::Unknown => None,
     }
 }

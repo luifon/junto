@@ -43,6 +43,11 @@ Closing the main window keeps Junto running with notifications and calls. Open i
 
 Settings, Interface also offers "Start Junto at login" for the normal profile, off until enabled. It uses your personal XDG autostart entry, normally `~/.config/autostart/chat.junto.Junto.desktop`. Updates and recovery keep it because the executable or AppImage path stays the same. If you move the installation, enable the setting again from its new location. Before removing any package, quit Junto and run its executable with `--remove-startup-entry` as your desktop user (for example `~/.local/opt/junto/junto --remove-startup-entry` or `./Junto.AppImage --remove-startup-entry`). The command opens no window and removes only your personal entry when it names that installation. If a matching system autostart entry is inherited, it writes a personal disabled override so reinstalling does not reactivate it. It preserves another installation's entry, other users' preferences and the system entry. Package-manager removal itself never edits users' home directories.
 
+
+## The Chrome tab share
+
+The Browser tab of the share dialog shares one Chrome tab through the Junto extension for Chrome. The package holds its native messaging host, `junto-browser-host`, beside `junto`. At each start Junto writes the file `~/.config/google-chrome/NativeMessagingHosts/junto.browser.json`, which names that host to Chrome, when the data folder of Chrome exists; a profile chosen with `JUNTO_DATA_DIR` or `--data-dir` writes nothing. No package removal edits home folders: after removing Junto, delete that file. An AppImage copies the host into `~/.local/share/junto/browser-host`, which goes with the data.
+
 ## Data and updates
 
 The server book and the device keys are in `~/.local/share/junto` (or `$XDG_DATA_HOME/junto`, ADR 0710). A package never writes there.

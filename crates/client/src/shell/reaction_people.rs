@@ -324,7 +324,7 @@ impl Shell {
                     .sum::<f32>()
             },
         );
-        let height = (window.viewport_size().height - u(240.0).to_pixels(window.rem_size()))
+        let height = (self.layer_height(window, cx) - u(240.0).to_pixels(window.rem_size()))
             .clamp(
                 u(60.0).to_pixels(window.rem_size()),
                 u(300.0).to_pixels(window.rem_size()),

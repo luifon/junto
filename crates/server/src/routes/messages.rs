@@ -410,7 +410,14 @@ pub async fn edit_message(
             document: if content_unchanged {
                 body.document.clone()
             } else {
-                messages::forwarding::edited(connection, &access, &body.document).await?
+                messages::forwarding::edited(
+                    connection,
+                    &app,
+                    &access,
+                    message.document.as_ref(),
+                    &body.document,
+                )
+                .await?
             },
             comment,
         };

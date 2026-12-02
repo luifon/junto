@@ -11,7 +11,7 @@ import unittest
 import fixtures
 import icons
 import licences
-from configuration import architecture
+from configuration import NOISE_MODEL, architecture
 
 # The entries of the macOS icon file and the side of each picture (ADR 0725).
 ICNS = {"ic04": 16, "ic11": 32, "ic05": 32, "ic12": 64, "ic07": 128, "ic13": 256, "ic08": 256, "ic14": 512,
@@ -46,6 +46,8 @@ class BundleTests(unittest.TestCase):
                 self.assertTrue(info[item])
             self.assertTrue((bundle / "Contents/Resources/Junto.icns").is_file())
             self.assertEqual((bundle / "Contents/MacOS/junto").read_bytes(), binary.read_bytes())
+            # The native messaging host of the browser extension (ADR 0738).
+            self.assertEqual((bundle / "Contents/MacOS/junto-browser-host").read_bytes(), b"host")
             with self.assertRaises(FileExistsError):
                 module.assemble(binary, bundle, "0.2.4", icon_tool=icons.TOOL, build=root / "build")
 
@@ -56,6 +58,8 @@ class BundleTests(unittest.TestCase):
             binary.write_bytes(b"not executable in this test")
             bundle = load().assemble(binary, root / "Junto.app", "0.2.3", root / "junto", icon_tool=icons.TOOL,
                                      build=fixtures.build_directory(root / "build", TRIPLE))
+            self.assertEqual((bundle / "Contents/Resources/models" / NOISE_MODEL.name).read_bytes(),
+                             NOISE_MODEL.read_bytes())
             folder = bundle / "Contents/Resources/licences"
             self.assertEqual(sorted(path.name for path in folder.iterdir()), ["Junto-LICENSE.txt", licences.NAME])
             self.assertEqual((folder / "Junto-LICENSE.txt").read_bytes(), (licences.ROOT / "LICENSE").read_bytes())
