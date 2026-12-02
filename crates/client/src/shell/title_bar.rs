@@ -8,9 +8,9 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, App, Context, CursorStyle, Decorations, Global, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, ResizeEdge, Role,
-    SharedString, StatefulInteractiveElement, Styled, Tiling, Window, WindowControlArea, WindowId,
-    div, prelude::FluentBuilder, px, svg,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, ResizeEdge,
+    Role, SharedString, StatefulInteractiveElement, Styled, Tiling, Window, WindowControlArea,
+    WindowId, div, prelude::FluentBuilder, px, svg,
 };
 
 use super::Shell;
@@ -246,6 +246,17 @@ impl Control {
 }
 
 impl Shell {
+    /// The height that a layer of this window covers: the window under the strip that the
+    /// application draws (on Windows the main window).
+    pub(crate) fn layer_height(&self, window: &Window, cx: &App) -> Pixels {
+        let strip = if draws_frame(window, !self.detached, cx) {
+            px(STRIP_HEIGHT)
+        } else {
+            px(0.)
+        };
+        window.viewport_size().height - strip
+    }
+
     /// The strip at the top of a window whose frame the application draws: the title, and the
     /// buttons that minimize, maximize or restore, and close the window. On Windows the system
     /// handles the strip and its buttons by their areas (gpui answers its hit test): a press

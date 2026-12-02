@@ -252,7 +252,7 @@ impl Shell {
         }
         let comment = dialog.comment.clone();
         let theme = theme(cx);
-        let height = (window.viewport_size().height - u(376.0).to_pixels(window.rem_size())).clamp(
+        let height = (self.layer_height(window, cx) - u(376.0).to_pixels(window.rem_size())).clamp(
             u(80.0).to_pixels(window.rem_size()),
             u(260.0).to_pixels(window.rem_size()),
         );

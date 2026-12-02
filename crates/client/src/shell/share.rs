@@ -1768,7 +1768,7 @@ impl Shell {
         // The list, and the panel of the Browser tab, give no height to the rest of the dialog,
         // which scrolls instead.
         let rem = window.rem_size();
-        let list_height = (window.viewport_size().height
+        let list_height = (self.layer_height(window, cx)
             - u(super::title_bar::cover_top(window, cx) + REST_HEIGHT).to_pixels(rem))
         .clamp(
             u(LIST_HEIGHT_LEAST).to_pixels(rem),
