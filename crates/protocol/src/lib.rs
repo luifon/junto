@@ -16,6 +16,7 @@ pub mod auth;
 pub mod call;
 pub mod device_relay;
 pub mod discovery;
+pub mod emoji;
 pub mod error;
 pub mod events;
 pub mod export;
@@ -30,12 +31,13 @@ pub mod roles;
 pub mod secret;
 pub mod server;
 pub mod snapshot;
+pub mod soundboard;
 pub mod structure;
 pub mod structure_file;
 pub mod transcript;
 pub mod typing;
 
-pub use junto_authz::{ServerPermission, WorkspacePermission};
+pub use junto_authz::{ServerPermission, ServerPermissions, WorkspacePermission};
 
 /// The version of the API that this crate describes. It is the `v1` of the route prefix.
 pub const API_VERSION: u32 = 1;

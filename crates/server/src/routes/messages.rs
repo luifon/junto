@@ -573,12 +573,8 @@ async fn reaction(
     emoji: &str,
     add: bool,
 ) -> ApiResult<()> {
-    if emoji.len() > 64 || emojis::get(emoji).is_none() {
-        return Err(ApiError::invalid("a reaction is one standard emoji"));
-    }
-    let emoji = emojis::get(emoji)
-        .ok_or_else(|| ApiError::invalid("a reaction is one standard emoji"))?
-        .as_str();
+    let emoji = junto_protocol::emoji::canonical(emoji)
+        .ok_or_else(|| ApiError::invalid("a reaction is one standard emoji"))?;
     let now = app.now();
     let mut counted = false;
     transact!(app, |connection| {
