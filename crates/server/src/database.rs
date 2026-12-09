@@ -463,7 +463,9 @@ impl CommitGate {
     }
 
     /// Makes the next `count` transactions that can write commit and then end with a database
-    /// error, as when PostgreSQL sends an error after the completion of a COMMIT.
+    /// error, as when PostgreSQL sends an error after the completion of a COMMIT. The failing
+    /// statement runs on a second connection of the pool, so a pool with no free connection
+    /// gives `PoolTimedOut` in place of the database error.
     pub fn err_after_next_commit(&self, count: usize) {
         self.errors_after_commit.store(count, Ordering::SeqCst);
     }
