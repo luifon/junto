@@ -74,6 +74,17 @@ pub async fn committed(connection: &mut PgConnection) {
     }
 }
 
+/// Marks the request as committed with a receipt that was not read, as after a commit that
+/// applied and ended with an error: the success answer omits the header (ADR 0214).
+pub fn committed_unread() {
+    let _ = RECEIPT.try_with(|receipt| {
+        let mut receipt = receipt.borrow_mut();
+        receipt.committed = true;
+        receipt.failed = true;
+        receipt.cursor = None;
+    });
+}
+
 /// The header value of `cursor`: its JSON, which holds only the hexadecimal digits and
 /// hyphens of a UUID, decimal digits, and the quotes, braces, colons and comma of JSON.
 /// Neither step fails for such text; an error takes the path of a cursor that could not be

@@ -278,10 +278,13 @@ pub async fn add_sound(
                 discard(root, id).await;
                 return Err(error);
             }
-            Ok(true) => tracing::warn!(
-                sound = %id,
-                "the row of a sound committed although its commit ended with an error"
-            ),
+            Ok(true) => {
+                crate::receipts::committed_unread();
+                tracing::warn!(
+                    sound = %id,
+                    "the row of a sound committed although its commit ended with an error"
+                );
+            }
             Err(_) => {
                 tracing::warn!(
                     sound = %id,

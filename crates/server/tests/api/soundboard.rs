@@ -414,16 +414,19 @@ async fn a_sound_whose_commit_applied_and_ended_with_a_database_error_is_added()
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);
     server.gate().err_after_next_commit(1);
-    let sound: ServerSound = board
-        .add(owner, "Bell", None, tone(480))
-        .await
-        .ok(StatusCode::CREATED);
+    let added = board.add(owner, "Bell", None, tone(480)).await;
+    let sound: ServerSound = added.ok(StatusCode::CREATED);
+    // The cursor of its event was not read, so the answer states none (ADR 0214).
+    assert_eq!(added.header("junto-event-cursor"), None);
     let ids = stored_ids(server).await;
     assert_eq!(ids.len(), 1);
     assert_eq!(directories(&board), ids);
     let downloaded = board.download(owner, &sound).await;
     assert_eq!(downloaded.status, StatusCode::OK);
     assert_eq!(downloaded.bytes(), tone(480).as_slice());
+    let ordinary = board.add(owner, "Drum", None, tone(480)).await;
+    ordinary.ok::<ServerSound>(StatusCode::CREATED);
+    assert!(ordinary.header("junto-event-cursor").is_some());
 }
 
 #[tokio::test]
