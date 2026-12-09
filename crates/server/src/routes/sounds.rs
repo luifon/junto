@@ -229,6 +229,7 @@ pub async fn add_sound(
         size: u32::try_from(body.len()).map_err(|error| ApiError::internal(&error))?,
         sha256: uploads::hash(&body),
     };
+    crate::error::mark_possible_change();
     let written = root.clone();
     let stored = tokio::task::spawn_blocking(move || {
         files::create_directory(&written, &place(id))?;

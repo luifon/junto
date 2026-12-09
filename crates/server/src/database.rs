@@ -265,6 +265,12 @@ impl Database {
                     }
                     Ok(())
                 });
+                if committed.is_ok()
+                    && matches!(mode, Mode::ReadWrite)
+                    && let Some(gate) = gate
+                {
+                    gate.after_commit().await;
+                }
                 match committed {
                     Ok(()) => return Step::Done(Ok(value)),
                     Err(error)
@@ -404,13 +410,14 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_nanos(random % nanos.max(1))
 }
 
-/// Lets a test hold one transaction after its work and before its commit, make transactions
-/// lose, lose the answer of a commit, or refuse the connection of a transaction. Nothing in
+/// Lets a test hold one transaction before or after its commit, make transactions lose, lose
+/// the answer of a commit, or refuse the connection of a transaction. Nothing in
 /// the server arms it.
 #[derive(Default)]
 pub struct CommitGate {
     losses: AtomicUsize,
     lost_answers: AtomicUsize,
+    holds_after_commit: AtomicUsize,
     refusals: AtomicUsize,
     countdown: AtomicUsize,
     arrived: Signal,
@@ -441,6 +448,27 @@ impl CommitGate {
     /// of a connection that was lost before the answer of the commit arrived.
     pub fn lose_answer_of_next(&self, count: usize) {
         self.lost_answers.store(count, Ordering::SeqCst);
+    }
+
+    /// Holds the next transaction that can write, after its commit, until
+    /// [`CommitGate::release`]; [`CommitGate::arrived`] resolves when it is held.
+    pub fn hold_after_next_commit(&self) {
+        self.holds_after_commit.store(1, Ordering::SeqCst);
+    }
+
+    async fn after_commit(&self) {
+        let held = self
+            .holds_after_commit
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if held {
+            self.arrived.0.add_permits(1);
+            if let Ok(permit) = self.released.0.acquire().await {
+                permit.forget();
+            }
+        }
     }
 
     /// Makes the transaction of a request that asks for a connection after `skipped` others

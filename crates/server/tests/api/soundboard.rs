@@ -18,11 +18,16 @@ pub struct Board {
 
 impl Board {
     pub async fn open() -> Self {
+        Self::open_with(|_| {}).await
+    }
+
+    pub async fn open_with(configure: impl FnOnce(&mut junto_server::config::Config)) -> Self {
         let directory = Scratch::new();
         let root = directory.0.clone();
         let server = TestServer::start_with(move |config| {
             config.attachments_directory = Some(root);
             config.limits.recordings.reserve_bytes = 0;
+            configure(config);
         })
         .await;
         let owner = server.owner().await;
@@ -392,6 +397,25 @@ async fn a_sound_whose_commit_has_no_answer_keeps_its_file() {
     let downloaded = board.download(owner, &sounds[0]).await;
     assert_eq!(downloaded.status, StatusCode::OK);
     assert_eq!(downloaded.bytes(), tone(480).as_slice());
+}
+
+#[tokio::test]
+async fn a_sound_whose_time_limit_ends_after_its_commit_is_unconfirmed() {
+    use crate::support::drive_until;
+
+    let board = Board::open_with(|config| {
+        config.limits.request_timeout = time::Duration::seconds(1);
+    })
+    .await;
+    let (server, owner) = (&board.server, &board.owner);
+    server.gate().hold_after_next_commit();
+    let mut adding = Box::pin(board.add(owner, "Bell", None, tone(480)));
+    drive_until(&mut adding, server.gate().arrived()).await;
+    adding.await.error(ErrorCode::Unavailable);
+    server.gate().release();
+    let ids = stored_ids(server).await;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(directories(&board), ids);
 }
 
 #[tokio::test]
