@@ -11,7 +11,6 @@ use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_PCM_U8,
 };
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
-use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::default::codecs::{MpaDecoder, PcmDecoder};
@@ -27,6 +26,10 @@ pub const LOUDNESS_WINDOW_SAMPLES: usize = 19_200;
 
 const LOWEST_RATE: u32 = 8_000;
 const HIGHEST_RATE: u32 = 192_000;
+/// The most chunks of a WAV file before its `data` chunk, counted with it.
+pub const MOST_WAVE_CHUNKS: usize = 64;
+/// The size of an ID3v1 tag, which may follow the last frame of an MP3 file.
+const ID3V1_BYTES: usize = 128;
 
 /// A sound in the canonical form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +47,8 @@ pub enum ImportError {
     /// Longer than 10.000 seconds.
     #[error("This sound is longer than 10 seconds.")]
     TooLong,
-    /// Larger than [`LARGEST_INPUT_BYTES`]. The design names no text of its own for it.
-    #[error("This sound is longer than 10 seconds.")]
+    /// Larger than [`LARGEST_INPUT_BYTES`].
+    #[error("This file is larger than 10 MB.")]
     TooLarge,
 }
 
@@ -55,7 +58,8 @@ pub fn import_sound(bytes: &[u8]) -> Result<ImportedSound, ImportError> {
         return Err(ImportError::TooLarge);
     }
     let decoded = decode(bytes)?;
-    let mut samples = to_pipeline(&decoded.mono, decoded.rate)?;
+    let mono = to_integer(decoded.mono)?;
+    let mut samples = to_pipeline(&mono, decoded.rate)?;
     limit_loudness(&mut samples);
     let bytes = soundboard::encode(&samples);
     let canonical = soundboard::validate(&bytes).map_err(|_| ImportError::Unsupported)?;
@@ -66,7 +70,7 @@ pub fn import_sound(bytes: &[u8]) -> Result<ImportedSound, ImportError> {
 }
 
 struct Decoded {
-    mono: Vec<i16>,
+    mono: Vec<f32>,
     rate: u32,
 }
 
@@ -81,22 +85,115 @@ fn is_wave(bytes: &[u8]) -> bool {
     bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WAVE")
 }
 
-/// The bytes after the ID3v2 tags at the start of an MP3 file.
-fn after_id3(mut bytes: &[u8]) -> &[u8] {
+/// The bytes after the ID3v2 tags at the start of an MP3 file. A tag with a size that is
+/// not a synchsafe number, or that passes the end of the file, is refused.
+fn after_id3(mut bytes: &[u8]) -> Result<&[u8], ImportError> {
     while let Some(header) = bytes.get(0..10).filter(|header| header.starts_with(b"ID3")) {
         if header[6..10].iter().any(|byte| byte & 0x80 != 0) {
-            break;
+            return Err(ImportError::Unsupported);
         }
         let size = header[6..10]
             .iter()
             .fold(0usize, |size, byte| (size << 7) | usize::from(*byte));
         let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
-        let Some(rest) = bytes.get(10 + size + footer..) else {
-            break;
-        };
-        bytes = rest;
+        bytes = size
+            .checked_add(10 + footer)
+            .and_then(|end| bytes.get(end..))
+            .ok_or(ImportError::Unsupported)?;
     }
-    bytes
+    Ok(bytes)
+}
+
+fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Checks a `fmt ` chunk before symphonia reads it: 1 or 2 channels, 8, 16, 24 or 32 bits,
+/// and a rate in the range.
+fn check_format(chunk: &[u8]) -> Option<()> {
+    let channels = le_u16(chunk, 2)?;
+    let rate = le_u32(chunk, 4)?;
+    let bits = le_u16(chunk, 14)?;
+    ((1..=2).contains(&channels)
+        && [8, 16, 24, 32].contains(&bits)
+        && (LOWEST_RATE..=HIGHEST_RATE).contains(&rate))
+    .then_some(())
+}
+
+/// Walks the chunk headers of a WAV file up to its `data` chunk, before symphonia reads
+/// them: at most [`MOST_WAVE_CHUNKS`], every `fmt ` chunk passes [`check_format`], and the
+/// file holds every byte that the `data` chunk states.
+fn check_wave(bytes: &[u8]) -> Result<(), ImportError> {
+    let mut at = 12usize;
+    let mut format = false;
+    for _ in 0..MOST_WAVE_CHUNKS {
+        let id = bytes.get(at..at + 4).ok_or(ImportError::Unsupported)?;
+        let size = le_u32(bytes, at + 4).ok_or(ImportError::Unsupported)?;
+        let body = at + 8;
+        let end = usize::try_from(size)
+            .ok()
+            .and_then(|size| body.checked_add(size))
+            .filter(|end| *end <= bytes.len())
+            .ok_or(ImportError::Unsupported)?;
+        if id == b"data" {
+            return if format {
+                Ok(())
+            } else {
+                Err(ImportError::Unsupported)
+            };
+        }
+        if id == b"fmt " {
+            check_format(&bytes[body..end]).ok_or(ImportError::Unsupported)?;
+            format = true;
+        }
+        at = end + (end & 1);
+    }
+    Err(ImportError::Unsupported)
+}
+
+/// Follows the frames that the MP3 reader returns through the bytes of the stream: the
+/// first may come after other bytes, each later one starts where the one before it ended,
+/// and the last one ends at the end of the stream or before an ID3v1 tag. The reader skips
+/// bytes that are not a frame and ends a stream that stops inside a frame without an error;
+/// both are a damaged file.
+struct Frames<'a> {
+    stream: &'a [u8],
+    next: Option<usize>,
+}
+
+impl Frames<'_> {
+    fn follow(&mut self, frame: &[u8]) -> Result<(), ImportError> {
+        let at = match self.next {
+            Some(at) => at,
+            None => self
+                .stream
+                .windows(frame.len().max(1))
+                .position(|window| window == frame)
+                .ok_or(ImportError::Unsupported)?,
+        };
+        let end = at + frame.len();
+        if self.stream.get(at..end) != Some(frame) {
+            return Err(ImportError::Unsupported);
+        }
+        self.next = Some(end);
+        Ok(())
+    }
+
+    fn end(&self) -> Result<(), ImportError> {
+        let rest = self
+            .next
+            .and_then(|next| self.stream.get(next..))
+            .ok_or(ImportError::Unsupported)?;
+        if rest.is_empty() || (rest.len() == ID3V1_BYTES && rest.starts_with(b"TAG")) {
+            Ok(())
+        } else {
+            Err(ImportError::Unsupported)
+        }
+    }
 }
 
 fn audio_parameters(reader: &dyn FormatReader) -> Result<AudioCodecParameters, ImportError> {
@@ -114,11 +211,18 @@ struct Opened<'a> {
     reader: Box<dyn FormatReader + 'a>,
     decoder: Box<dyn AudioDecoder>,
     rate: u32,
+    frames: Option<Frames<'a>>,
 }
 
+/// Opens the reader and the decoder of a file. Gapless playback is off: the MP3 reader
+/// marks as padding every sample after the length that a Xing or Info header states, or
+/// that it estimates from the first frames of a file without one, and the decoder would
+/// drop them; the import keeps every sample of every frame.
 fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
-    let options = AudioDecoderOptions::default();
+    let options = AudioDecoderOptions::default().gapless(false);
+    let mut frames = None;
     let (reader, decoder): (Box<dyn FormatReader + '_>, Box<dyn AudioDecoder>) = if is_wave(bytes) {
+        check_wave(bytes)?;
         let reader = WavReader::try_new(stream(bytes), FormatOptions::default())
             .map_err(|_| ImportError::Unsupported)?;
         let parameters = audio_parameters(&reader)?;
@@ -135,7 +239,12 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
             PcmDecoder::try_new(&parameters, &options).map_err(|_| ImportError::Unsupported)?;
         (Box::new(reader), Box::new(decoder))
     } else {
-        let reader = MpaReader::try_new(stream(after_id3(bytes)), FormatOptions::default())
+        let tagless = after_id3(bytes)?;
+        frames = Some(Frames {
+            stream: tagless,
+            next: None,
+        });
+        let reader = MpaReader::try_new(stream(tagless), FormatOptions::default())
             .map_err(|_| ImportError::Unsupported)?;
         let parameters = audio_parameters(&reader)?;
         if parameters.codec != CODEC_ID_MP3 {
@@ -161,51 +270,76 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
         reader,
         decoder,
         rate,
+        frames,
     })
 }
 
-/// Decodes the file into one channel at its own rate, and stops as soon as the sound passes
-/// 10 seconds. A file that ends early, or a damaged MP3 frame, ends or skips the sound
-/// there; a file of which nothing decodes is refused.
+/// Decodes the file into one channel at its own rate, mixed in floating point, and stops as
+/// soon as the sound passes 10 seconds. Only the clean end of the stream ends the sound: an
+/// error of the reader or of the decoder refuses the file, as does a file of which nothing
+/// decodes.
 fn decode(bytes: &[u8]) -> Result<Decoded, ImportError> {
     let Opened {
         mut reader,
         mut decoder,
         rate,
+        mut frames,
     } = open(bytes)?;
     let longest = u64::from(rate) * u64::from(LONGEST_SECONDS);
-    let mut mono: Vec<i16> = Vec::new();
-    let mut interleaved: Vec<i16> = Vec::new();
-    loop {
-        let packet = match reader.next_packet() {
-            Ok(Some(packet)) if !packet.data.is_empty() => packet,
-            Ok(_) | Err(Error::IoError(_) | Error::DecodeError(_)) => break,
-            Err(_) => return Err(ImportError::Unsupported),
-        };
-        let buffer = match decoder.decode(&packet) {
-            Ok(buffer) => buffer,
-            Err(Error::DecodeError(_)) => continue,
-            Err(Error::IoError(_)) => break,
-            Err(_) => return Err(ImportError::Unsupported),
-        };
+    let mut mono: Vec<f32> = Vec::new();
+    let mut interleaved: Vec<f32> = Vec::new();
+    while let Some(packet) = reader.next_packet().map_err(|_| ImportError::Unsupported)? {
+        if let Some(frames) = &mut frames {
+            frames.follow(&packet.data)?;
+        }
+        let buffer = decoder
+            .decode(&packet)
+            .map_err(|_| ImportError::Unsupported)?;
         let channels = buffer.spec().channels().count();
         if !(1..=2).contains(&channels) {
             return Err(ImportError::Unsupported);
         }
         buffer.copy_to_vec_interleaved(&mut interleaved);
-        let frames = interleaved.len() / channels;
-        if mono.len() as u64 + frames as u64 > longest {
+        let count = interleaved.len() / channels;
+        if mono.len() as u64 + count as u64 > longest {
             return Err(ImportError::TooLong);
         }
-        mono.extend(interleaved.chunks_exact(channels).map(|frame| {
-            let sum: i32 = frame.iter().map(|sample| i32::from(*sample)).sum();
-            (sum / channels as i32) as i16
-        }));
+        if interleaved.iter().any(|sample| !sample.is_finite()) {
+            return Err(ImportError::Unsupported);
+        }
+        mono.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+    }
+    if let Some(frames) = &frames {
+        frames.end()?;
     }
     if mono.is_empty() {
         return Err(ImportError::Unsupported);
     }
     Ok(Decoded { mono, rate })
+}
+
+/// Converts the mixed sound to 16 bits. A sound whose peak is above full scale is first
+/// scaled down as a whole so that its peak is full scale; a quieter one is never scaled up.
+fn to_integer(mut mono: Vec<f32>) -> Result<Vec<i16>, ImportError> {
+    let peak = mono
+        .iter()
+        .fold(0f32, |peak, sample| peak.max(sample.abs()));
+    if !peak.is_finite() {
+        return Err(ImportError::Unsupported);
+    }
+    if peak > 1.0 {
+        for sample in &mut mono {
+            *sample /= peak;
+        }
+    }
+    Ok(mono
+        .iter()
+        .map(|sample| (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16)
+        .collect())
 }
 
 /// Converts one channel to 48 kHz with the resampler of capture and playout, in the steps of
