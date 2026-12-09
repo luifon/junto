@@ -449,9 +449,15 @@ async fn a_sound_whose_time_limit_ends_after_its_commit_is_unconfirmed() {
 async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);
+    // The trigger is deferred to the commit; a step of a sequence is not rolled back, so it
+    // counts the commits that reached the trigger.
     for statement in [
+        "create sequence refused_commits",
         "create function refuse_commit() returns trigger language plpgsql as $$
-         begin raise exception 'refused at commit' using errcode = 'query_canceled'; end $$",
+         begin
+             perform nextval('refused_commits');
+             raise exception 'refused at commit' using errcode = 'query_canceled';
+         end $$",
         "create constraint trigger refuse_commit after insert on server_sounds
          deferrable initially deferred for each row execute function refuse_commit()",
     ] {
@@ -459,6 +465,12 @@ async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
     }
     let refused = board.add(owner, "Bell", None, tone(480)).await;
     assert_ne!(refused.status, StatusCode::CREATED, "{}", refused.text());
+    let (last, called): (i64, bool) =
+        sqlx::query_as("select last_value, is_called from refused_commits")
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!((last, called), (1, true));
     assert!(stored_ids(server).await.is_empty());
     assert!(directories(&board).is_empty(), "{:?}", directories(&board));
 }
