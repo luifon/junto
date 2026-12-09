@@ -127,21 +127,30 @@ pub struct DataDir {
 struct Handles {
     root: Dir,
     keys: Dir,
+    sound_lists: crate::sound_cache::Lists,
 }
 
 impl DataDir {
     /// Opens the directory and its key directory and creates them when they do not exist.
     /// Both must belong to the user and be closed to everybody else; a link in place of
-    /// either is refused. Removes what an interrupted write left behind.
+    /// either is refused. Removes what an interrupted write left behind, and the cached
+    /// sounds of servers that are not in the book.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let root = Dir::open(&root.into())?;
         let keys = root.subdirectory("keys")?;
         let data_dir = Self {
-            handles: Arc::new(Handles { root, keys }),
+            handles: Arc::new(Handles {
+                root,
+                keys,
+                sound_lists: Default::default(),
+            }),
         };
         let _lock = data_dir.lock()?;
         data_dir.handles.root.remove_leftovers()?;
         data_dir.handles.keys.remove_leftovers()?;
+        if let Err(error) = crate::sound_cache::remove_files_of_unbooked_servers(&data_dir) {
+            tracing::warn!(%error, "a cached sound of a server that is not in the book stays");
+        }
         Ok(data_dir)
     }
 
@@ -181,6 +190,11 @@ impl DataDir {
 
     pub(crate) fn try_lock(&self) -> Result<DirectoryLock, StorageError> {
         self.handles.root.try_lock()
+    }
+
+    /// The lists of the sound cache of this data directory, shared by every clone.
+    pub(crate) fn sound_lists(&self) -> &crate::sound_cache::Lists {
+        &self.handles.sound_lists
     }
 }
 

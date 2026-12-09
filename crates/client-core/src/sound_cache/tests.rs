@@ -1,10 +1,20 @@
 use super::*;
 use crate::api::sounds::fake::SoundServer;
+use crate::book::testing::entry;
 use junto_protocol::soundboard::encode;
+use std::time::Duration;
 
 fn open(directory: &tempfile::TempDir) -> (DataDir, SoundCache) {
     let data_dir = DataDir::open(directory.path().join("junto")).unwrap();
     (data_dir.clone(), SoundCache::new(data_dir))
+}
+
+/// Saves a server in the book and returns its identifier.
+fn booked(data_dir: &DataDir, address: &str) -> ServerId {
+    ServerBook::new(data_dir.clone())
+        .add(entry(address, "Sounds"))
+        .unwrap()
+        .server_id
 }
 
 fn cached(data_dir: &DataDir) -> Vec<String> {
@@ -23,30 +33,42 @@ fn name(server_id: ServerId, sound: &ServerSound) -> String {
     format!("{server_id}.{}.wav", sound.sha256)
 }
 
+fn path(data_dir: &DataDir, server_id: ServerId, sound: &ServerSound) -> std::path::PathBuf {
+    data_dir
+        .root()
+        .join("sound-cache")
+        .join(name(server_id, sound))
+}
+
+/// Waits until the fake server has seen `count` requests.
+async fn requested(server: &SoundServer, count: usize) {
+    for _ in 0..1_000 {
+        if server.state().requests.len() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the server saw {} requests", server.state().requests.len());
+}
+
 #[tokio::test]
 async fn the_missing_files_of_a_list_are_fetched_once() {
     let directory = tempfile::tempdir().unwrap();
     let (data_dir, cache) = open(&directory);
     let server = SoundServer::default();
-    let server_id = ServerId::generate();
+    let server_id = booked(&data_dir, "one.example.test");
     let drum = server.add("Drum", encode(&[100; 4_800]));
     let bell = server.add("Bell", encode(&[-200; 960]));
     let api = server.api(server_id);
     let (list, fetched) = cache.refresh(&api, server_id).await.unwrap();
     assert_eq!(list, [drum.clone(), bell.clone()]);
     assert_eq!(fetched.downloaded, [drum.id, bell.id]);
-    assert!(fetched.failed.is_empty());
+    assert!(fetched.failed.is_empty() && !fetched.stopped);
     let mut expected = vec![name(server_id, &drum), name(server_id, &bell)];
     expected.sort();
     assert_eq!(cached(&data_dir), expected);
     assert_eq!(
-        std::fs::read(
-            data_dir
-                .root()
-                .join("sound-cache")
-                .join(name(server_id, &drum))
-        )
-        .unwrap(),
+        std::fs::read(path(&data_dir, server_id, &drum)).unwrap(),
         encode(&[100; 4_800])
     );
     assert_eq!(
@@ -54,7 +76,10 @@ async fn the_missing_files_of_a_list_are_fetched_once() {
         vec![-200; 960]
     );
 
-    let again = cache.fetch(&api, server_id, &list).await.unwrap();
+    let again = cache
+        .fetch(&api, cache.list_turn(server_id), &list)
+        .await
+        .unwrap();
     assert_eq!(again, Fetched::default());
     assert_eq!(server.state().downloads.len(), 2);
     let added = server.add("Horn", encode(&[5; 480]));
@@ -68,20 +93,18 @@ async fn a_file_that_fails_its_sha256_or_its_form_is_deleted_and_fetched_again()
     let directory = tempfile::tempdir().unwrap();
     let (data_dir, cache) = open(&directory);
     let server = SoundServer::default();
-    let server_id = ServerId::generate();
+    let server_id = booked(&data_dir, "one.example.test");
     let drum = server.add("Drum", encode(&[100; 480]));
     let api = server.api(server_id);
     let list = vec![drum.clone()];
-    cache.fetch(&api, server_id, &list).await.unwrap();
-    let path = data_dir
-        .root()
-        .join("sound-cache")
-        .join(name(server_id, &drum));
+    let fetch = || cache.fetch(&api, cache.list_turn(server_id), &list);
+    fetch().await.unwrap();
+    let path = path(&data_dir, server_id, &drum);
 
     std::fs::write(&path, encode(&[101; 480])).unwrap();
     assert_eq!(cache.samples(server_id, &drum).unwrap(), None);
     assert!(!path.exists());
-    let fetched = cache.fetch(&api, server_id, &list).await.unwrap();
+    let fetched = fetch().await.unwrap();
     assert_eq!(fetched.downloaded, [drum.id]);
     assert_eq!(
         cache.samples(server_id, &drum).unwrap().unwrap(),
@@ -107,7 +130,7 @@ async fn a_file_that_fails_its_sha256_or_its_form_is_deleted_and_fetched_again()
     assert_eq!(cache.samples(server_id, &changed).unwrap(), None);
 
     server.state().garbled.push(encode(&[9; 480]));
-    let fetched = cache.fetch(&api, server_id, &list).await.unwrap();
+    let fetched = fetch().await.unwrap();
     assert_eq!(fetched.downloaded, [drum.id]);
     assert_eq!(
         cache.samples(server_id, &drum).unwrap().unwrap(),
@@ -119,9 +142,106 @@ async fn a_file_that_fails_its_sha256_or_its_form_is_deleted_and_fetched_again()
         .state()
         .garbled
         .extend([b"junk".to_vec(), b"junk".to_vec()]);
-    let fetched = cache.fetch(&api, server_id, &list).await.unwrap();
+    let fetched = fetch().await.unwrap();
     assert_eq!(fetched.failed, [drum.id]);
     assert!(!path.exists());
+}
+
+/// A cached file that another program changed is found by the next fetch, which replaces it
+/// without a read of its samples first.
+#[tokio::test]
+async fn a_fetch_replaces_a_cached_file_that_fails_its_checks() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let server_id = booked(&data_dir, "one.example.test");
+    let drum = server.add("Drum", encode(&[100; 480]));
+    let api = server.api(server_id);
+    cache.refresh(&api, server_id).await.unwrap();
+    let path = path(&data_dir, server_id, &drum);
+    for damaged in [encode(&[101; 480]), b"junk".to_vec(), Vec::new()] {
+        std::fs::write(&path, &damaged).unwrap();
+        let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+        assert_eq!(fetched.downloaded, [drum.id]);
+        assert_eq!(std::fs::read(&path).unwrap(), encode(&[100; 480]));
+    }
+    std::fs::write(&path, vec![0; LARGEST_FILE_BYTES + 1]).unwrap();
+    let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(fetched.downloaded, [drum.id]);
+    assert_eq!(std::fs::read(&path).unwrap(), encode(&[100; 480]));
+    let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(fetched, Fetched::default());
+}
+
+/// `samples` read a damaged file, and a fetch put a valid one in its place before `samples`
+/// took the lock to delete it: the valid file stays.
+#[test]
+fn samples_never_delete_a_file_that_was_replaced_after_their_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server_id = booked(&data_dir, "one.example.test");
+    let valid = encode(&[100; 480]);
+    let sound = ServerSound {
+        id: junto_protocol::ids::SoundId::generate(),
+        name: "Drum".to_owned(),
+        emoji: None,
+        duration_ms: 10,
+        size: valid.len() as u32,
+        sha256: super::sha256(&valid),
+    };
+    let path = path(&data_dir, server_id, &sound);
+    data_dir.files().subdirectory("sound-cache").unwrap();
+    std::fs::write(&path, b"junk").unwrap();
+    let (has_paused, resume) = crate::storage::pause_next_lock(data_dir.files());
+    let reader = {
+        let (cache, sound) = (cache.clone(), sound.clone());
+        std::thread::spawn(move || cache.samples(server_id, &sound).unwrap())
+    };
+    has_paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    std::fs::write(&path, &valid).unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(reader.join().unwrap(), None);
+    assert_eq!(std::fs::read(&path).unwrap(), valid);
+    assert_eq!(
+        cache.samples(server_id, &sound).unwrap().unwrap(),
+        [100; 480]
+    );
+
+    std::fs::write(&path, b"junk").unwrap();
+    assert_eq!(cache.samples(server_id, &sound).unwrap(), None);
+    assert!(!path.exists());
+    std::fs::write(&path, vec![0; LARGEST_FILE_BYTES + 1]).unwrap();
+    assert_eq!(cache.samples(server_id, &sound).unwrap(), None);
+    assert!(!path.exists());
+}
+
+/// An answer larger than a sound can be is a failed download, as a wrong SHA-256 is: the
+/// file is fetched once more.
+#[tokio::test]
+async fn an_answer_larger_than_a_sound_is_fetched_once_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let server_id = booked(&data_dir, "one.example.test");
+    let drum = server.add("Drum", encode(&[100; 480]));
+    let api = server.api(server_id);
+    server.state().garbled.push(vec![0; LARGEST_FILE_BYTES + 1]);
+    let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(fetched.downloaded, [drum.id]);
+    assert_eq!(server.state().downloads.len(), 2);
+    assert_eq!(
+        std::fs::read(path(&data_dir, server_id, &drum)).unwrap(),
+        encode(&[100; 480])
+    );
+
+    let bell = server.add("Bell", encode(&[7; 480]));
+    server.state().garbled.extend([
+        vec![0; LARGEST_FILE_BYTES + 1],
+        vec![0; LARGEST_FILE_BYTES + 1],
+    ]);
+    let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(fetched.failed, [bell.id]);
+    assert_eq!(server.state().downloads.len(), 4);
 }
 
 #[tokio::test]
@@ -129,7 +249,8 @@ async fn a_new_list_deletes_the_files_that_it_no_longer_names_of_its_server_only
     let directory = tempfile::tempdir().unwrap();
     let (data_dir, cache) = open(&directory);
     let (one, other) = (SoundServer::default(), SoundServer::default());
-    let (one_id, other_id) = (ServerId::generate(), ServerId::generate());
+    let one_id = booked(&data_dir, "one.example.test");
+    let other_id = booked(&data_dir, "other.example.test");
     let kept = one.add("Kept", encode(&[1; 480]));
     let gone = one.add("Gone", encode(&[2; 480]));
     let same = other.add("Gone", encode(&[2; 480]));
@@ -148,10 +269,135 @@ async fn a_new_list_deletes_the_files_that_it_no_longer_names_of_its_server_only
         b"other",
     )
     .unwrap();
-    cache.keep_only(one_id, &[]).unwrap();
+    assert!(cache.keep_only(cache.list_turn(one_id), &[]).unwrap());
     let mut expected = vec!["notes.txt".to_owned(), name(other_id, &same)];
     expected.sort();
     assert_eq!(cached(&data_dir), expected);
+}
+
+/// The server leaves the book while a file of it is downloaded: the fetch writes nothing.
+#[tokio::test]
+async fn a_server_removed_during_a_download_gets_no_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let book = ServerBook::new(data_dir.clone());
+    let saved = book.add(entry("one.example.test", "Sounds")).unwrap();
+    let drum = server.add("Drum", encode(&[100; 480]));
+    let api = server.api(saved.server_id);
+    let permits = server.hold_answer("/file");
+    let fetching = {
+        let cache = cache.clone();
+        tokio::spawn(async move { cache.refresh(&api, saved.server_id).await })
+    };
+    requested(&server, 2).await;
+    book.remove(saved.key(), || Ok::<(), crate::book::BookError>(()))
+        .unwrap();
+    permits.add_permits(1);
+    let (_, fetched) = fetching.await.unwrap().unwrap();
+    assert!(fetched.stopped);
+    assert!(fetched.downloaded.is_empty());
+    assert!(!path(&data_dir, saved.server_id, &drum).exists());
+    assert!(cached(&data_dir).is_empty());
+}
+
+/// A newer list drops a sound while an older fetch downloads it: the older fetch does not
+/// write the file that the newer list no longer names.
+#[tokio::test]
+async fn a_fetch_of_an_older_list_does_not_write_what_a_newer_list_dropped() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let server_id = booked(&data_dir, "one.example.test");
+    let drum = server.add("Drum", encode(&[100; 480]));
+    let api = server.api(server_id);
+    let permits = server.hold_answer("/file");
+    let older = {
+        let (cache, api) = (cache.clone(), api.clone());
+        tokio::spawn(async move { cache.refresh(&api, server_id).await })
+    };
+    requested(&server, 2).await;
+    server.remove(drum.id);
+    let (list, newer) = cache.refresh(&api, server_id).await.unwrap();
+    assert!(list.is_empty() && !newer.stopped);
+    permits.add_permits(1);
+    let (_, fetched) = older.await.unwrap().unwrap();
+    assert!(fetched.stopped);
+    assert!(!path(&data_dir, server_id, &drum).exists());
+    assert!(cached(&data_dir).is_empty());
+}
+
+/// A list that was requested first and answered last is older: it deletes nothing.
+#[tokio::test]
+async fn an_older_list_that_arrives_after_a_newer_one_deletes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let server_id = booked(&data_dir, "one.example.test");
+    let drum = server.add("Drum", encode(&[100; 480]));
+    let api = server.api(server_id);
+    let permits = server.hold_answer("/api/v1/server/sounds");
+    let older = {
+        let (cache, api) = (cache.clone(), api.clone());
+        tokio::spawn(async move { cache.refresh(&api, server_id).await })
+    };
+    requested(&server, 1).await;
+    let bell = server.add("Bell", encode(&[7; 480]));
+    let (list, newer) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(list, [drum.clone(), bell.clone()]);
+    assert_eq!(newer.downloaded, [drum.id, bell.id]);
+    permits.add_permits(1);
+    let (list, fetched) = older.await.unwrap().unwrap();
+    assert_eq!(list, std::slice::from_ref(&drum));
+    assert!(fetched.stopped);
+    assert!(path(&data_dir, server_id, &drum).exists());
+    assert!(path(&data_dir, server_id, &bell).exists());
+}
+
+/// A delete that fails does not stop the others; the first error is returned at the end.
+#[test]
+fn a_removal_deletes_every_file_it_can() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, _) = open(&directory);
+    let server_id = ServerId::generate();
+    let folder = data_dir.root().join("sound-cache");
+    data_dir.files().subdirectory("sound-cache").unwrap();
+    let names: Vec<String> = ['a', 'b', 'c', 'd']
+        .iter()
+        .map(|digit| format!("{server_id}.{}.wav", digit.to_string().repeat(64)))
+        .collect();
+    std::fs::create_dir(folder.join(&names[1])).unwrap();
+    for name in [&names[0], &names[2], &names[3]] {
+        std::fs::write(folder.join(name), b"cached").unwrap();
+    }
+    let _lock = data_dir.lock().unwrap();
+    assert!(remove_files(&data_dir, Some(server_id)).is_err());
+    assert_eq!(cached(&data_dir), [names[1].clone()]);
+}
+
+/// The data directory deletes, when it opens, the cached files of servers that are not in
+/// the book: those of a removal that stopped before its files were deleted.
+#[test]
+fn the_files_of_a_server_that_is_not_in_the_book_are_deleted_at_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, _) = open(&directory);
+    let saved = booked(&data_dir, "one.example.test");
+    let gone = ServerId::generate();
+    let folder = data_dir.root().join("sound-cache");
+    data_dir.files().subdirectory("sound-cache").unwrap();
+    let file = |server_id: ServerId| format!("{server_id}.{}.wav", "a".repeat(64));
+    for name in [file(saved), file(gone), "notes.txt".to_owned()] {
+        std::fs::write(folder.join(name), b"cached").unwrap();
+    }
+    drop(data_dir);
+    let (data_dir, _) = open(&directory);
+    let mut expected = vec![file(saved), "notes.txt".to_owned()];
+    expected.sort();
+    assert_eq!(cached(&data_dir), expected);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let (data_dir, _) = open(&fresh);
+    assert!(!data_dir.root().join("sound-cache").exists());
 }
 
 #[test]

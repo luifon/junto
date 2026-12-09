@@ -93,6 +93,8 @@ pub(crate) mod fake {
         /// The next downloads answer these bytes in place of the file.
         pub(crate) garbled: Vec<Vec<u8>>,
         pub(crate) requests: Vec<(Method, String, Option<String>)>,
+        /// The answers held until the test adds a permit, by the end of their path.
+        pub(crate) held: Vec<(String, Arc<tokio::sync::Semaphore>)>,
     }
 
     #[derive(Clone, Default)]
@@ -125,6 +127,15 @@ pub(crate) mod fake {
             self.state()
                 .sounds
                 .retain(|(sound, _)| sound.id != sound_id);
+        }
+
+        /// The next request whose path ends with `path` is answered at once, as
+        /// `FakeServer::hold_answer` does, and its answer arrives when the test adds a
+        /// permit to the returned semaphore.
+        pub(crate) fn hold_answer(&self, path: &str) -> Arc<tokio::sync::Semaphore> {
+            let permits = Arc::new(tokio::sync::Semaphore::new(0));
+            self.state().held.push((path.to_owned(), permits.clone()));
+            permits
         }
 
         pub(crate) fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -256,7 +267,19 @@ pub(crate) mod fake {
     impl Transport for SoundServer {
         fn send(&self, request: HttpRequest) -> TransportFuture {
             let (status, body) = self.answer(&request);
+            let held = {
+                let mut state = self.state();
+                let path = request.url.path();
+                state
+                    .held
+                    .iter()
+                    .position(|(end, _)| path.ends_with(end.as_str()))
+                    .map(|index| state.held.remove(index).1)
+            };
             Box::pin(async move {
+                if let Some(permits) = held {
+                    let _ = permits.acquire().await;
+                }
                 Ok(HttpResponse {
                     status,
                     retry_after: None,

@@ -174,7 +174,14 @@ impl UserSoundboard {
         }
         sounds.push(sound.clone());
         if let Err(error) = self.store(sounds) {
-            let _ = directory.remove(&sound.file);
+            // The index may be in place although its write failed, as after a failed sync
+            // of the directory; the file stays when the index on disk names the sound.
+            let named = self
+                .list()
+                .map(|sounds| sounds.iter().any(|stored| stored.id == sound.id));
+            if matches!(named, Ok(false)) {
+                let _ = directory.remove(&sound.file);
+            }
             return Err(error.into());
         }
         Ok(sound)

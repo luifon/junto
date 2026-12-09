@@ -1,6 +1,7 @@
 //! The cache of the sounds of a server against the real server (ADR 0524): the client adds
-//! two sounds through its API calls, fetches them into `sound-cache/`, follows a removal on
-//! the server, and deletes the files of a server that leaves the book.
+//! two sounds through its API calls, fetches them into `sound-cache/`, replaces a cached file
+//! that another program changed, follows a removal on the server, and deletes the files of a
+//! server that leaves the book.
 
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::sound_cache::SoundCache;
@@ -65,6 +66,23 @@ async fn the_cache_fetches_the_sounds_of_a_server_and_follows_their_removal() {
     expected.sort();
     let files = cached(&device);
     eprintln!("after the first list: {files:?}");
+    assert_eq!(files, expected);
+    assert_eq!(
+        cache.samples(server_id, &bell).unwrap().unwrap().len(),
+        48_000
+    );
+
+    let bell_file = device
+        .client
+        .data_dir()
+        .root()
+        .join("sound-cache")
+        .join(format!("{server_id}.{}.wav", bell.sha256));
+    std::fs::write(&bell_file, tone(48_000, 0.08)).unwrap();
+    let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+    assert_eq!(fetched.downloaded, [bell.id]);
+    let files = cached(&device);
+    eprintln!("after the cached Bell was overwritten and the list read again: {files:?}");
     assert_eq!(files, expected);
     assert_eq!(
         cache.samples(server_id, &bell).unwrap().unwrap().len(),

@@ -346,12 +346,20 @@ impl Dir {
         let replaced = self.write_temporary(name, bytes).and_then(|temporary| {
             self.handle
                 .rename(&temporary, name)
-                .and_then(|()| self.handle.sync())
+                .and_then(|()| self.sync_after_rename())
                 .inspect_err(|_| {
                     let _ = self.handle.remove(&temporary);
                 })
         });
         replaced.map_err(|error| StorageError::io("write", &path, error))
+    }
+
+    fn sync_after_rename(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if FAIL_SYNC_AFTER_RENAME.with(|fail| fail.replace(false)) {
+            return Err(io::Error::other("the test failed the sync"));
+        }
+        self.handle.sync()
     }
 
     /// Creates a file in one step and never replaces one. False when the name is taken.
@@ -586,6 +594,34 @@ type Pause = (
 );
 #[cfg(test)]
 static PAUSE: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
+
+/// Pauses the next thread that takes the lock of `directory`, after the entry among the
+/// threads and before the lock of the file. Returns the receiver that tells that it paused
+/// and the sender that resumes it.
+#[cfg(test)]
+pub(crate) fn pause_next_lock(
+    directory: &Dir,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (paused, has_paused) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((directory.identity, paused, resumed));
+    (has_paused, resume)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SYNC_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next write on this thread renames its file into place and then fails the sync of
+/// the directory, as a disk that fails after the rename does.
+#[cfg(test)]
+pub(crate) fn fail_next_sync_after_rename() {
+    FAIL_SYNC_AFTER_RENAME.with(|fail| fail.set(true));
+}
 
 #[cfg(test)]
 fn pause_after_take(directory: Identity) {
