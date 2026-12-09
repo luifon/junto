@@ -273,7 +273,7 @@ pub async fn add_sound(
             );
             return Err(error);
         }
-        Err(error) => match row_exists(&app, id).await {
+        Err(error) if error.is_answered_commit() => match row_exists(&app, id).await {
             Ok(false) => {
                 discard(root, id).await;
                 return Err(error);
@@ -290,6 +290,10 @@ pub async fn add_sound(
                 return Err(error);
             }
         },
+        Err(error) => {
+            discard(root, id).await;
+            return Err(error);
+        }
     }
     Ok((StatusCode::CREATED, Json(held)))
 }

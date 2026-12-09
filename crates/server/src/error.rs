@@ -38,6 +38,7 @@ pub struct ApiError {
     retryable: bool,
     left: Option<LeaveReason>,
     unconfirmed: bool,
+    answered_commit: bool,
 }
 
 impl ApiError {
@@ -49,6 +50,7 @@ impl ApiError {
             retryable: false,
             left: None,
             unconfirmed: false,
+            answered_commit: false,
         }
     }
 
@@ -56,6 +58,12 @@ impl ApiError {
     /// applied the transaction.
     pub fn is_unconfirmed(&self) -> bool {
         self.unconfirmed
+    }
+
+    /// True for the error of a commit that PostgreSQL answered with an error: the backend
+    /// has ended the transaction, which may have applied, so a new read settles it.
+    pub fn is_answered_commit(&self) -> bool {
+        self.answered_commit
     }
 
     pub fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
@@ -160,6 +168,7 @@ impl ApiError {
             retryable: false,
             left: self.left,
             unconfirmed: self.unconfirmed,
+            answered_commit: self.answered_commit,
         }
     }
 
@@ -222,6 +231,11 @@ impl TransactionError for ApiError {
 
     fn unconfirmed(mut self) -> Self {
         self.unconfirmed = true;
+        self
+    }
+
+    fn answered_commit(mut self) -> Self {
+        self.answered_commit = true;
         self
     }
 }

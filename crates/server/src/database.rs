@@ -27,6 +27,11 @@ pub trait TransactionError: From<sqlx::Error> {
     fn unconfirmed(self) -> Self {
         self
     }
+
+    /// The error of a commit that PostgreSQL answered with an error: it may have applied.
+    fn answered_commit(self) -> Self {
+        self
+    }
 }
 
 /// True when PostgreSQL ended a statement because of one of the time limits of [`Timeouts`].
@@ -307,7 +312,7 @@ impl Database {
 /// that must know reads it again (ADR 0524).
 fn failed_commit<E: TransactionError>(error: sqlx::Error) -> E {
     if error.as_database_error().is_some() {
-        E::from(error)
+        E::from(error).answered_commit()
     } else {
         E::from(error).unconfirmed()
     }
@@ -425,6 +430,7 @@ pub struct CommitGate {
     errors_after_commit: AtomicUsize,
     holds_after_commit: AtomicUsize,
     refusals: AtomicUsize,
+    countdown_to_refusal: AtomicUsize,
     countdown: AtomicUsize,
     arrived: Signal,
     released: Signal,
@@ -491,19 +497,33 @@ impl CommitGate {
         }
     }
 
-    /// Makes the transaction of a request that asks for a connection after `skipped` others
-    /// get none, as if the wait for a connection of the pool had ended.
-    pub fn refuse_connection(&self, skipped: usize) {
-        self.refusals.store(skipped + 1, Ordering::SeqCst);
+    /// Makes the transactions of requests that ask for a connection after `skipped` others get
+    /// none, `count` of them, as if the wait for a connection of the pool had ended.
+    pub fn refuse_connections(&self, skipped: usize, count: usize) {
+        self.refusals.store(count, Ordering::SeqCst);
+        self.countdown_to_refusal.store(skipped, Ordering::SeqCst);
     }
 
-    /// True for the connection that [`CommitGate::refuse_connection`] refuses.
+    /// True for a connection that [`CommitGate::refuse_connections`] refuses.
     pub fn refuses_connection(&self) -> bool {
-        self.refusals
+        let skipped = self
+            .countdown_to_refusal
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
-            == Ok(1)
+            .is_ok();
+        !skipped
+            && self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+    }
+
+    /// The refusals of [`CommitGate::refuse_connections`] that no request has used yet.
+    pub fn refusals_left(&self) -> usize {
+        self.refusals.load(Ordering::SeqCst)
     }
 
     fn loses_answer(&self) -> bool {

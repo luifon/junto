@@ -513,12 +513,15 @@ async fn a_name_that_only_the_index_of_names_refuses_is_a_conflict() {
 async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);
-    // The first transaction reads the access; the second would write the row.
-    server.gate().refuse_connection(1);
+    // The first transaction reads the access; the second would write the row. A third
+    // acquisition, a read of whether the row exists, would be refused as well.
+    server.gate().refuse_connections(1, 2);
     board
         .add(owner, "Bell", None, tone(480))
         .await
         .error(ErrorCode::Busy);
+    assert_eq!(server.gate().refusals_left(), 1);
+    server.gate().refuse_connections(0, 0);
     assert!(stored_ids(server).await.is_empty());
     assert!(directories(&board).is_empty(), "{:?}", directories(&board));
     // A refused name leaves none either.
