@@ -253,18 +253,21 @@ impl Database {
                 if let Some(gate) = gate {
                     gate.pass().await;
                 }
-                let committed = transaction.commit().await.and_then(|()| {
-                    if matches!(mode, Mode::ReadWrite) {
-                        self.written.notify_one();
-                        if gate.is_some_and(CommitGate::loses_answer) {
-                            return Err(sqlx::Error::Io(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                "the answer of a commit was lost",
-                            )));
-                        }
+                let mut committed = transaction.commit().await;
+                if committed.is_ok() && matches!(mode, Mode::ReadWrite) {
+                    self.written.notify_one();
+                    if gate.is_some_and(CommitGate::loses_answer) {
+                        committed = Err(sqlx::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "the answer of a commit was lost",
+                        )));
+                    } else if gate.is_some_and(CommitGate::errs_after_commit) {
+                        committed = sqlx::query("select 1 / 0")
+                            .execute(&self.pool)
+                            .await
+                            .map(|_| ());
                     }
-                    Ok(())
-                });
+                }
                 if committed.is_ok()
                     && matches!(mode, Mode::ReadWrite)
                     && let Some(gate) = gate
@@ -297,9 +300,11 @@ impl Database {
     }
 }
 
-/// The error of a commit that did not succeed. A commit that PostgreSQL answered with an
-/// error did not apply; without an answer (a lost connection, an I/O, TLS or protocol
-/// error) it may have, and the error is unconfirmed.
+/// The error of a commit that did not succeed. Without a database answer (a lost connection,
+/// an I/O, TLS or protocol error) the commit may still apply, and the error is unconfirmed.
+/// A database answer means that the backend has ended the transaction, but not that it did
+/// not commit: PostgreSQL can send an error after the completion of a COMMIT, so a caller
+/// that must know reads it again (ADR 0524).
 fn failed_commit<E: TransactionError>(error: sqlx::Error) -> E {
     if error.as_database_error().is_some() {
         E::from(error)
@@ -411,12 +416,13 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 /// Lets a test hold one transaction before or after its commit, make transactions lose, lose
-/// the answer of a commit, or refuse the connection of a transaction. Nothing in
-/// the server arms it.
+/// the answer of a commit, end a commit with a database error, or refuse the connection of a
+/// transaction. Nothing in the server arms it.
 #[derive(Default)]
 pub struct CommitGate {
     losses: AtomicUsize,
     lost_answers: AtomicUsize,
+    errors_after_commit: AtomicUsize,
     holds_after_commit: AtomicUsize,
     refusals: AtomicUsize,
     countdown: AtomicUsize,
@@ -448,6 +454,20 @@ impl CommitGate {
     /// of a connection that was lost before the answer of the commit arrived.
     pub fn lose_answer_of_next(&self, count: usize) {
         self.lost_answers.store(count, Ordering::SeqCst);
+    }
+
+    /// Makes the next `count` transactions that can write commit and then end with a database
+    /// error, as when PostgreSQL sends an error after the completion of a COMMIT.
+    pub fn err_after_next_commit(&self, count: usize) {
+        self.errors_after_commit.store(count, Ordering::SeqCst);
+    }
+
+    fn errs_after_commit(&self) -> bool {
+        self.errors_after_commit
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Holds the next transaction that can write, after its commit, until

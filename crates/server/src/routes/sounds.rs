@@ -252,37 +252,64 @@ pub async fn add_sound(
     .await
     .map_err(|error| ApiError::internal(&error))
     .and_then(|written| written.map_err(|error| ApiError::internal(&error)));
-    let added = match stored {
-        Ok(()) => {
-            async {
-                transact!(app, |connection| {
-                    let access = Access::open(connection, &bearer, now).await?;
-                    access.require(Request::Server(ServerPermission::ManageSoundboard))?;
-                    add(connection, &access, now, &held).await
-                })
-            }
-            .await
-        }
-        Err(error) => Err(error),
-    };
-    if let Err(error) = added {
-        discard(root, id, &error).await;
+    if let Err(error) = stored {
+        discard(root, id).await;
         return Err(error);
+    }
+    let added = async {
+        transact!(app, |connection| {
+            let access = Access::open(connection, &bearer, now).await?;
+            access.require(Request::Server(ServerPermission::ManageSoundboard))?;
+            add(connection, &access, now, &held).await
+        })
+    }
+    .await;
+    match added {
+        Ok(()) => {}
+        Err(error) if error.is_unconfirmed() => {
+            tracing::warn!(
+                sound = %id,
+                "the file of a sound stays: the commit of its row has no answer"
+            );
+            return Err(error);
+        }
+        Err(error) => match row_exists(&app, id).await {
+            Ok(false) => {
+                discard(root, id).await;
+                return Err(error);
+            }
+            Ok(true) => tracing::warn!(
+                sound = %id,
+                "the row of a sound committed although its commit ended with an error"
+            ),
+            Err(_) => {
+                tracing::warn!(
+                    sound = %id,
+                    "the file of a sound stays: whether its row committed could not be read"
+                );
+                return Err(error);
+            }
+        },
     }
     Ok((StatusCode::CREATED, Json(held)))
 }
 
-/// Deletes the directory of a sound that was not added. After a commit whose answer did not
-/// arrive, the row may exist, so the directory stays; `unnamed-files --remove` deletes it
-/// when no row names it.
-async fn discard(root: std::path::PathBuf, id: SoundId, error: &ApiError) {
-    if error.is_unconfirmed() {
-        tracing::warn!(
-            sound = %id,
-            "the file of a sound stays: the commit of its row has no answer"
-        );
-        return;
-    }
+/// Whether the row of a sound exists, read in a new transaction. A commit that ended with a
+/// database answer has ended on its backend, so this read settles whether it applied; after
+/// a commit without an answer the read would not settle it (ADR 0524).
+async fn row_exists(app: &AppState, id: SoundId) -> ApiResult<bool> {
+    read!(app, |connection| {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "select exists (select 1 from server_sounds where id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *connection)
+        .await?)
+    })
+}
+
+/// Deletes the directory of a sound that was not added.
+async fn discard(root: std::path::PathBuf, id: SoundId) {
     let removed = tokio::task::spawn_blocking(move || files::remove(&root, &place(id))).await;
     if !matches!(removed, Ok(Ok(()))) {
         tracing::warn!(sound = %id, "the file of a sound that was not added stays");

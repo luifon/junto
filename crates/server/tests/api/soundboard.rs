@@ -410,6 +410,23 @@ async fn a_sound_whose_commit_has_no_answer_keeps_its_file() {
 }
 
 #[tokio::test]
+async fn a_sound_whose_commit_applied_and_ended_with_a_database_error_is_added() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    server.gate().err_after_next_commit(1);
+    let sound: ServerSound = board
+        .add(owner, "Bell", None, tone(480))
+        .await
+        .ok(StatusCode::CREATED);
+    let ids = stored_ids(server).await;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(directories(&board), ids);
+    let downloaded = board.download(owner, &sound).await;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.bytes(), tone(480).as_slice());
+}
+
+#[tokio::test]
 async fn a_sound_whose_time_limit_ends_after_its_commit_is_unconfirmed() {
     use crate::support::drive_until;
 
