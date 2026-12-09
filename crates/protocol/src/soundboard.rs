@@ -143,9 +143,12 @@ pub enum SoundNameError {
     Length,
     #[error("the name of a sound has no line break")]
     LineBreak,
+    #[error("the name of a sound has no control character")]
+    Control,
 }
 
-/// The name of a sound as it is stored: trimmed, 1 to 32 characters, without a line break.
+/// The name of a sound as it is stored: trimmed, 1 to 32 characters, without a line break
+/// and without a control character.
 pub fn name(text: &str) -> Result<String, SoundNameError> {
     let trimmed = text.trim();
     if trimmed
@@ -153,6 +156,9 @@ pub fn name(text: &str) -> Result<String, SoundNameError> {
         .any(|character| matches!(character, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
     {
         return Err(SoundNameError::LineBreak);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(SoundNameError::Control);
     }
     let characters = trimmed.chars().count();
     if characters == 0 || characters > LONGEST_NAME_CHARACTERS {
@@ -187,8 +193,8 @@ pub struct ServerSound {
 #[cfg_attr(feature = "openapi", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "openapi", into_params(parameter_in = Query))]
 pub struct AddServerSound {
-    /// 1 to 32 characters after trimming, without a line break, unique in the soundboard
-    /// without regard to case.
+    /// 1 to 32 characters after trimming, without a line break or another control
+    /// character, unique in the soundboard without regard to case.
     pub name: String,
     /// One standard emoji. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +392,13 @@ mod tests {
         assert_eq!(name("   "), Err(SoundNameError::Length));
         assert_eq!(name("two\nlines"), Err(SoundNameError::LineBreak));
         assert_eq!(name("two\u{2028}lines"), Err(SoundNameError::LineBreak));
+        for control in ['\u{0}', '\u{b}', '\u{c}', '\u{1b}', '\u{7f}', '\u{9f}'] {
+            assert_eq!(
+                name(&format!("a{control}b")),
+                Err(SoundNameError::Control),
+                "{control:?}"
+            );
+        }
         assert!(same_name("Fanfare", "fANFARE"));
         assert!(!same_name("Fanfare", "Drum roll"));
     }

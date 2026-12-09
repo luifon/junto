@@ -452,3 +452,24 @@ async fn the_body_of_an_added_sound_is_bounded_by_the_largest_sound() {
     assert_eq!(sound.size as usize, soundboard::LARGEST_FILE_BYTES);
     assert_eq!(sound.duration_ms, 10_000);
 }
+
+#[tokio::test]
+async fn a_name_with_a_control_character_is_refused_when_added_and_when_changed() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let sound = board.added(owner, "Bell", 480).await;
+    let path = format!("/api/v1/server/sounds/{}", sound.id);
+    for control in ['\u{0}', '\u{b}', '\u{c}'] {
+        let name = format!("Be{control}ll");
+        board
+            .add(owner, &name, None, tone(480))
+            .await
+            .error(ErrorCode::InvalidRequest);
+        server
+            .patch(owner, &path, &json!({ "name": name }))
+            .await
+            .error(ErrorCode::InvalidRequest);
+    }
+    assert_eq!(names(server, owner).await, ["Bell"]);
+    assert_eq!(directories(&board), stored_ids(server).await);
+}
