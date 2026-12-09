@@ -553,6 +553,20 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     .into_iter()
     .filter_map(|name| snapshot_parameter(name).map(|parameter| (name, parameter)))
     .collect();
+    // The event revision of the reader, as the event stream documents it, is read for every
+    // route (ADR 0206, ADR 0216).
+    let revision_parameter = document
+        .paths
+        .paths
+        .get("/api/v1/events")
+        .and_then(|item| item.get.as_ref())
+        .and_then(|operation| operation.parameters.as_ref())
+        .and_then(|parameters| {
+            parameters.iter().find(|parameter| {
+                matches!(parameter, utoipa::openapi::RefOr::T(value) if value.name == "Junto-Event-Revision")
+            })
+        })
+        .cloned();
     for item in document.paths.paths.values_mut() {
         for operation in [
             &mut item.get,
@@ -564,6 +578,12 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .into_iter()
         .flatten()
         {
+            if let Some(revision) = &revision_parameter {
+                let parameters = operation.parameters.get_or_insert_with(Vec::new);
+                if !parameters.iter().any(|parameter| matches!(parameter, utoipa::openapi::RefOr::T(value) if value.name == "Junto-Event-Revision")) {
+                    parameters.push(revision.clone());
+                }
+            }
             if operation.tags.as_ref().is_some_and(|tags| {
                 tags.iter()
                     .any(|tag| matches!(tag.as_str(), "messages" | "calls" | "events" | "exports"))

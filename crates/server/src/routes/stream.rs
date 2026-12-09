@@ -19,7 +19,7 @@ use crate::state::AppState;
     get,
     path = "/api/v1/events",
     tag = "events",
-    params(("Junto-Group-Conversations"=Option<String>,Header,description="1 enables group conversation messages and calls; omitted readers receive pairs and channels"),("Junto-Group-Names"=Option<String>,Header,description="optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group")),
+    params(("Junto-Group-Conversations"=Option<String>,Header,description="1 enables group conversation messages and calls; omitted readers receive pairs and channels"),("Junto-Group-Names"=Option<String>,Header,description="optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group"),("Junto-Event-Revision"=Option<u32>,Header,description="the event revision that the reader decodes; omitted is 0. Messages are written in the forms of that revision, every list of server permissions leaves out each permission that is newer than it, and a whole list that the request writes keeps the stored value of such a permission")),
     security(("session" = [])),
     responses(
         (status = 101, description = "The connection is now a WebSocket."),
