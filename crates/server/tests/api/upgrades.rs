@@ -122,6 +122,17 @@ pub(crate) async fn forget_the_migrations_after_the_release(
     server: &crate::support::TestServer,
 ) -> i64 {
     let undo = [
+        // 68: the sounds of the soundboard of the server.
+        "drop table server_sounds",
+        // 67: the server permissions of the soundboard, bits 6 and 7.
+        "alter table server_roles drop constraint server_roles_permissions_check; \
+         alter table server_roles add constraint server_roles_permissions_check \
+             check (permissions between 0 and 63); \
+         alter table server_person_overrides \
+             drop constraint server_person_overrides_allow_check, \
+             drop constraint server_person_overrides_deny_check, \
+             add constraint server_person_overrides_allow_check check (allow between 0 and 63), \
+             add constraint server_person_overrides_deny_check check (deny between 0 and 63)",
         // 65: a group may have no name.
         "alter table conversations drop constraint conversation_kind; \
          alter table conversations add constraint conversation_kind check ( \

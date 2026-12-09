@@ -220,6 +220,9 @@ pub struct CallParticipant {
     /// of the person reports it (ADR 0502). Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watching: Option<WatchedShare>,
+    /// The sound that the person plays now (ADR 0524). Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<crate::soundboard::PlayingSound>,
 }
 
 impl CallParticipant {
@@ -692,6 +695,7 @@ mod tests {
                 started_at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
             }),
             screen_shares: Vec::new(),
+            sound: None,
         };
         let json = serde_json::to_value(&participant).unwrap();
         assert_eq!(json["muted"], false);
@@ -842,6 +846,7 @@ mod tests {
             screen_share: shares.first().cloned(),
             screen_shares: shares.clone(),
             watching: None,
+            sound: None,
         };
         let json = serde_json::to_value(&participant).unwrap();
         assert_eq!(json["screen_share"]["audio"], "system");

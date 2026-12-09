@@ -37,6 +37,10 @@ pub struct Capabilities {
     /// (`GET /api/v1/workspaces/{workspace_id}/threads`, ADR 0413).
     #[serde(default)]
     pub workspace_threads: bool,
+    /// The server has a soundboard: the server permissions `use_soundboard` and
+    /// `manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524).
+    #[serde(default)]
+    pub soundboard: bool,
 }
 
 /// What the health route reports when the server can serve requests.

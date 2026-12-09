@@ -110,9 +110,9 @@ pub enum Listed {
     NoDirectory(&'static str),
 }
 
-/// Gives every directory of an attachment and of a recording to `line`: the ones that the
-/// backup `id` needs, and the ones that it leaves out because an upload or a recording has
-/// not ended.
+/// Gives every directory of an attachment, of a sound and of a recording to `line`: the ones
+/// that the backup `id` needs, and the ones that it leaves out because an upload or a
+/// recording has not ended.
 ///
 /// The list is made after the copy of the database. Every file that the copy states as
 /// complete was written before the copy and is not deleted while the backup runs, so it is
@@ -130,7 +130,8 @@ pub async fn list(
         Ok::<_, HostCommandError>(
             sqlx::query_as(
                 "select exists (select 1 from backups where id = $1 and expires_at > $2),
-                        exists (select 1 from attachments),
+                        exists (select 1 from attachments)
+                            or exists (select 1 from server_sounds),
                         exists (select 1 from recordings)
                             or exists (select 1 from file_removals)",
             )
@@ -177,6 +178,32 @@ pub async fn list(
                 line(Line::Needed(path));
             } else if open && !complete {
                 line(Line::LeftOut(path, "upload_not_complete"));
+            }
+        }
+    }
+    // The file of a sound is in the root of the attachments (ADR 0524).
+    let mut after = Uuid::nil();
+    loop {
+        let page: Vec<(Uuid, bool)> = read!(database, |connection| {
+            Ok::<_, HostCommandError>(
+                sqlx::query_as(
+                    "select id, removed_at is null from server_sounds where id > $1
+                     order by id limit $2",
+                )
+                .bind(after)
+                .bind(PAGE)
+                .fetch_all(connection)
+                .await?,
+            )
+        })?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        after = *last;
+        for (id, live) in page {
+            let directory = id.to_string();
+            if live || present(roots.attachments.as_ref(), &directory) {
+                line(Line::Needed(format!("attachments/{directory}")));
             }
         }
     }
@@ -391,7 +418,8 @@ impl Kind {
         match self {
             Self::Attachments => {
                 "select candidate from unnest($1::uuid[]) as candidate
-                 where not exists (select 1 from attachments where storage_id = candidate)"
+                 where not exists (select 1 from attachments where storage_id = candidate)
+                   and not exists (select 1 from server_sounds where id = candidate)"
             }
             Self::Recordings => {
                 "select candidate from unnest($1::uuid[]) as candidate

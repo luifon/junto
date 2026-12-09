@@ -1954,6 +1954,62 @@
       ],
       "type": "object"
     },
+    "server_sound_added": {
+      "description": "A sound was added to the soundboard of the server (ADR 0524).",
+      "properties": {
+        "sound": {
+          "$ref": "#/components/schemas/ServerSound"
+        },
+        "type": {
+          "enum": [
+            "server_sound_added"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "sound",
+        "type"
+      ],
+      "type": "object"
+    },
+    "server_sound_changed": {
+      "description": "The name or the emoji of a sound of the server changed.",
+      "properties": {
+        "sound": {
+          "$ref": "#/components/schemas/ServerSound"
+        },
+        "type": {
+          "enum": [
+            "server_sound_changed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "sound",
+        "type"
+      ],
+      "type": "object"
+    },
+    "server_sound_removed": {
+      "properties": {
+        "sound_id": {
+          "$ref": "#/components/schemas/SoundId"
+        },
+        "type": {
+          "enum": [
+            "server_sound_removed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "sound_id",
+        "type"
+      ],
+      "type": "object"
+    },
     "thread_follow_changed": {
       "description": "The account of the recipient chose to follow a thread or not, or removed its choice.\n`following` is what holds now; `follow_setting` is the choice, absent when none is\nset (ADR 0412).",
       "properties": {
@@ -2771,6 +2827,17 @@
               "$ref": "#/components/schemas/ScreenShare"
             },
             "type": "array"
+          },
+          "sound": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlayingSound",
+                "description": "The sound that the person plays now (ADR 0524). Absent: none."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sound_block": {
             "oneOf": [
@@ -5543,6 +5610,62 @@
               "type"
             ],
             "type": "object"
+          },
+          {
+            "description": "A sound was added to the soundboard of the server (ADR 0524).",
+            "properties": {
+              "sound": {
+                "$ref": "#/components/schemas/ServerSound"
+              },
+              "type": {
+                "enum": [
+                  "server_sound_added"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "sound",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The name or the emoji of a sound of the server changed.",
+            "properties": {
+              "sound": {
+                "$ref": "#/components/schemas/ServerSound"
+              },
+              "type": {
+                "enum": [
+                  "server_sound_changed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "sound",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "sound_id": {
+                "$ref": "#/components/schemas/SoundId"
+              },
+              "type": {
+                "enum": [
+                  "server_sound_removed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "sound_id",
+              "type"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -6061,6 +6184,39 @@
           "place",
           "device_id",
           "identity"
+        ],
+        "type": "object"
+      },
+      "PlayingSound": {
+        "description": "The sound that a person in a call plays now.",
+        "properties": {
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SoundKind"
+          },
+          "play_id": {
+            "$ref": "#/components/schemas/SoundPlayId"
+          },
+          "sound_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SoundId",
+                "description": "The sound of the server soundboard; absent for a sound of the person."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "play_id",
+          "kind"
         ],
         "type": "object"
       },
@@ -6689,7 +6845,9 @@
           "create_invites",
           "approve_join_requests",
           "ban_members",
-          "view_server_audit_log"
+          "view_server_audit_log",
+          "use_soundboard",
+          "manage_soundboard"
         ],
         "type": "string"
       },
@@ -6752,6 +6910,47 @@
         ],
         "type": "object"
       },
+      "ServerSound": {
+        "description": "One sound of the soundboard of the server.",
+        "properties": {
+          "duration_ms": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "emoji": {
+            "description": "One standard emoji, or none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/SoundId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "description": "The SHA-256 of the file, as 64 lowercase hexadecimal digits.",
+            "type": "string"
+          },
+          "size": {
+            "description": "The bytes of the file.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "duration_ms",
+          "size",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "ShareAudio": {
         "description": "The sound that a screen share sends (ADR 0502).",
         "enum": [
@@ -6790,6 +6989,23 @@
           "by"
         ],
         "type": "object"
+      },
+      "SoundId": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "SoundKind": {
+        "description": "Whose sound is played.",
+        "enum": [
+          "user",
+          "server"
+        ],
+        "type": "string"
+      },
+      "SoundPlayId": {
+        "description": "Identifies one playing of a sound in a call.",
+        "format": "uuid",
+        "type": "string"
       },
       "StreamEpoch": {
         "description": "Identifies one history of event positions. It changes when positions start again.",

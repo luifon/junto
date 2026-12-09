@@ -670,6 +670,7 @@ fn participant(
                 account_id,
                 slot: u8::try_from(record.watching_slot).unwrap_or_default(),
             }),
+        sound: None,
     })
 }
 

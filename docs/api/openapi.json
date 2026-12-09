@@ -13050,6 +13050,285 @@
         ]
       }
     },
+    "/api/v1/server/sounds": {
+      "get": {
+        "tags": [
+          "soundboard"
+        ],
+        "summary": "The sounds of the soundboard of the server, oldest first. The caller holds\n`use_soundboard` or `manage_soundboard`.",
+        "operationId": "list_sounds",
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ServerSound"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "soundboard"
+        ],
+        "summary": "Adds a sound. The body is the file in the canonical form: RIFF WAVE, PCM, 48,000 Hz, one\nchannel, 16 bits, 1 to 480,000 samples, and no other chunk; anything else is refused. The\ncaller holds `manage_soundboard`.",
+        "operationId": "add_sound",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "description": "1 to 32 characters after trimming, without a line break, unique in the soundboard\nwithout regard to case.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "emoji",
+            "in": "query",
+            "description": "One standard emoji. Absent: none.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "audio/wav": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSound"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/server/sounds/{sound_id}": {
+      "delete": {
+        "tags": [
+          "soundboard"
+        ],
+        "summary": "Removes a sound. Its file is deleted later, after a backup that runs (ADR 0018). The\ncaller holds `manage_soundboard`.",
+        "operationId": "remove_sound",
+        "parameters": [
+          {
+            "name": "sound_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SoundId"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "soundboard"
+        ],
+        "summary": "Changes the name or the emoji of a sound. With `replaces`, a sound whose name or emoji\ndiffers from it is not changed, and the answer is `conflict`. The caller holds\n`manage_soundboard`.",
+        "operationId": "change_sound",
+        "parameters": [
+          {
+            "name": "sound_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SoundId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeServerSound"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerSound"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/server/sounds/{sound_id}/file": {
+      "get": {
+        "tags": [
+          "soundboard"
+        ],
+        "summary": "The file of one sound, in the canonical form. The caller holds `use_soundboard` or\n`manage_soundboard`.",
+        "operationId": "download_sound",
+        "parameters": [
+          {
+            "name": "sound_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SoundId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/api/v1/snapshot": {
       "get": {
         "tags": [
@@ -19235,6 +19514,96 @@
                 }
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "A sound was added to the soundboard of the server (ADR 0524).",
+            "required": [
+              "sound_id",
+              "name",
+              "duration_ms",
+              "sha256",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "server_sound_added"
+                ]
+              },
+              "duration_ms": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "emoji": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "sound_id": {
+                "$ref": "#/components/schemas/SoundId"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The name or the emoji of a sound of the server changed; the entry states both after\nthe change.",
+            "required": [
+              "sound_id",
+              "name",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "server_sound_changed"
+                ]
+              },
+              "emoji": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "sound_id": {
+                "$ref": "#/components/schemas/SoundId"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "sound_id",
+              "name",
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "server_sound_removed"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "sound_id": {
+                "$ref": "#/components/schemas/SoundId"
+              }
+            }
           }
         ],
         "description": "What was done. New actions are added; the fields of an existing action do not change.\n\nAn action that this build does not know is read as [`AuditEvent::Unknown`], so that a\nclient can show the entry with its time and its actor (ADR 0209). `Unknown` is never\nwritten."
@@ -19837,6 +20206,17 @@
             },
             "description": "Every share of the person, in the order of their slots. A server from before several\nshares sends none; [`CallParticipant::shares`] then reads `screen_share`."
           },
+          "sound": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlayingSound",
+                "description": "The sound that the person plays now (ADR 0524). Absent: none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sound_block": {
             "oneOf": [
               {
@@ -19949,6 +20329,10 @@
           },
           "search": {
             "$ref": "#/components/schemas/SearchCapabilities"
+          },
+          "soundboard": {
+            "type": "boolean",
+            "description": "The server has a soundboard: the server permissions `use_soundboard` and\n`manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524)."
           },
           "status_text": {
             "type": "boolean",
@@ -20147,6 +20531,37 @@
           },
           "permission": {
             "$ref": "#/components/schemas/ServerPermission"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChangeServerSound": {
+        "type": "object",
+        "description": "`PATCH /api/v1/server/sounds/{sound_id}`. An absent field keeps its value.",
+        "properties": {
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One standard emoji, or `null` for none."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replaces": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SoundLabel",
+                "description": "The name and the emoji that the caller read. When given, the server changes the sound\nonly while it has them, and answers `conflict` otherwise, so that a change made from\nan older value does not replace the change of another person without a word."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -22940,6 +23355,39 @@
           }
         }
       },
+      "PlayingSound": {
+        "type": "object",
+        "description": "The sound that a person in a call plays now.",
+        "required": [
+          "play_id",
+          "kind"
+        ],
+        "properties": {
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SoundKind"
+          },
+          "play_id": {
+            "$ref": "#/components/schemas/SoundPlayId"
+          },
+          "sound_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SoundId",
+                "description": "The sound of the server soundboard; absent for a sound of the person."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "Presence": {
         "type": "string",
         "enum": [
@@ -24401,7 +24849,9 @@
           "create_invites",
           "approve_join_requests",
           "ban_members",
-          "view_server_audit_log"
+          "view_server_audit_log",
+          "use_soundboard",
+          "manage_soundboard"
         ]
       },
       "ServerPersonPermissions": {
@@ -24536,6 +24986,47 @@
           },
           "role_id": {
             "$ref": "#/components/schemas/ServerRoleId"
+          }
+        }
+      },
+      "ServerSound": {
+        "type": "object",
+        "description": "One sound of the soundboard of the server.",
+        "required": [
+          "id",
+          "name",
+          "duration_ms",
+          "size",
+          "sha256"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One standard emoji, or none."
+          },
+          "id": {
+            "$ref": "#/components/schemas/SoundId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "The SHA-256 of the file, as 64 lowercase hexadecimal digits."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The bytes of the file.",
+            "minimum": 0
           }
         }
       },
@@ -24930,6 +25421,41 @@
             "format": "date-time"
           }
         }
+      },
+      "SoundId": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "SoundKind": {
+        "type": "string",
+        "description": "Whose sound is played.",
+        "enum": [
+          "user",
+          "server"
+        ]
+      },
+      "SoundLabel": {
+        "type": "object",
+        "description": "The name and the emoji of a sound as the caller read them.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "SoundPlayId": {
+        "type": "string",
+        "format": "uuid",
+        "description": "Identifies one playing of a sound in a call."
       },
       "SpeakerSeparation": {
         "type": "string",
@@ -27010,6 +27536,10 @@
     {
       "name": "calls",
       "description": "Calls in voice channels and direct messages"
+    },
+    {
+      "name": "soundboard",
+      "description": "The sounds of the soundboard of the server"
     },
     {
       "name": "recordings",

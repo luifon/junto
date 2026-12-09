@@ -195,6 +195,8 @@ pub const fn server_permission_name(permission: ServerPermission) -> &'static st
         ServerPermission::ApproveJoinRequests => "Approve join requests",
         ServerPermission::BanMembers => "Ban members",
         ServerPermission::ViewServerAuditLog => "View server audit log",
+        ServerPermission::UseSoundboard => "Use soundboard",
+        ServerPermission::ManageSoundboard => "Manage soundboard",
     }
 }
 
@@ -226,6 +228,12 @@ pub const fn server_permission_help(permission: ServerPermission) -> &'static st
              server roles."
         }
         ServerPermission::ViewServerAuditLog => "Read the audit log of the server.",
+        ServerPermission::UseSoundboard => {
+            "Play the sounds of the server in a call, and list and download them."
+        }
+        ServerPermission::ManageSoundboard => {
+            "Add, change and remove the sounds of the server, and list and download them."
+        }
     }
 }
 

@@ -180,6 +180,7 @@ pub(crate) fn participant(account_id: AccountId) -> CallParticipant {
         watching: None,
         screen_share: None,
         screen_shares: Vec::new(),
+        sound: None,
     }
 }
 

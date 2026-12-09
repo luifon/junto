@@ -1142,7 +1142,10 @@ impl ServerModel {
             | Event::WorkspacePersonPermissionsSet { .. }
             | Event::ServerPersonPermissionsSet { .. }
             | Event::GlossaryReplaced { .. }
-            | Event::RetentionChanged { .. } => {}
+            | Event::RetentionChanged { .. }
+            | Event::ServerSoundAdded { .. }
+            | Event::ServerSoundChanged { .. }
+            | Event::ServerSoundRemoved { .. } => {}
         }
         Follow::default()
     }

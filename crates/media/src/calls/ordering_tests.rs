@@ -93,6 +93,7 @@ fn fixture() -> Fixture {
             watching: None,
             screen_share: None,
             screen_shares: Vec::new(),
+            sound: None,
         }],
     };
     let answer = CallJoin {

@@ -292,7 +292,7 @@ impl CloseCode {
 /// document of each revision, and the generator of the documents refuses a changed document
 /// under a revision that has a digest. A server states it in `hello`, so that a client of an
 /// older build knows that the server sends what the client does not read.
-pub const EVENT_REVISION: u32 = 26;
+pub const EVENT_REVISION: u32 = 27;
 
 /// One change of the state of a server. New events are added; the fields of an existing event
 /// are not changed or removed within one API version (ADR 0206).
@@ -805,6 +805,17 @@ pub enum Event {
         allow: Vec<ServerPermission>,
         deny: Vec<ServerPermission>,
     },
+    /// A sound was added to the soundboard of the server (ADR 0524).
+    ServerSoundAdded {
+        sound: crate::soundboard::ServerSound,
+    },
+    /// The name or the emoji of a sound of the server changed.
+    ServerSoundChanged {
+        sound: crate::soundboard::ServerSound,
+    },
+    ServerSoundRemoved {
+        sound_id: crate::ids::SoundId,
+    },
 }
 
 impl Event {
@@ -907,6 +918,9 @@ impl Event {
         "channel_rules_synced",
         "workspace_person_permissions_set",
         "server_person_permissions_set",
+        "server_sound_added",
+        "server_sound_changed",
+        "server_sound_removed",
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1009,6 +1023,9 @@ impl Event {
             Self::NotificationsRead { .. } => "notifications_read",
             Self::ThreadFollowChanged { .. } => "thread_follow_changed",
             Self::NotificationDefaultChanged { .. } => "notification_default_changed",
+            Self::ServerSoundAdded { .. } => "server_sound_added",
+            Self::ServerSoundChanged { .. } => "server_sound_changed",
+            Self::ServerSoundRemoved { .. } => "server_sound_removed",
         }
     }
 }
@@ -1144,6 +1161,12 @@ mod tests {
             watching: None,
             screen_share: None,
             screen_shares: Vec::new(),
+            sound: Some(crate::soundboard::PlayingSound {
+                play_id: crate::ids::SoundPlayId::generate(),
+                kind: crate::soundboard::SoundKind::Server,
+                sound_id: Some(crate::ids::SoundId::generate()),
+                emoji: Some("🎺".to_owned()),
+            }),
         };
         let workspace = Workspace {
             id: workspace_id,
@@ -1701,6 +1724,29 @@ mod tests {
                 account_id,
                 allow: vec![ServerPermission::CreateInvites],
                 deny: vec![],
+            },
+            Event::ServerSoundAdded {
+                sound: crate::soundboard::ServerSound {
+                    id: crate::ids::SoundId::generate(),
+                    name: "Fanfare".to_owned(),
+                    emoji: Some("🎺".to_owned()),
+                    duration_ms: 1_000,
+                    size: 96_044,
+                    sha256: "0".repeat(64),
+                },
+            },
+            Event::ServerSoundChanged {
+                sound: crate::soundboard::ServerSound {
+                    id: crate::ids::SoundId::generate(),
+                    name: "Drum roll".to_owned(),
+                    emoji: None,
+                    duration_ms: 2_500,
+                    size: 240_044,
+                    sha256: "1".repeat(64),
+                },
+            },
+            Event::ServerSoundRemoved {
+                sound_id: crate::ids::SoundId::generate(),
             },
         ]
     }

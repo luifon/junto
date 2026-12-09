@@ -110,6 +110,7 @@ pub async fn run_once(app: &AppState) -> ApiResult<()> {
     pass.ran("exports", crate::exports::expire(app).await);
     pass.ran("purge", crate::purge::run_once(app).await.map(drop));
     pass.ran("uploads", crate::messages::uploads::cleanup(app).await);
+    pass.ran("sounds", crate::routes::sounds::cleanup(app).await);
     storage_low(app).await;
     let rescued = crate::recordings::process::sweep_rescued(app).await;
     pass.ran("saved audio of lost jobs", rescued.map(drop));

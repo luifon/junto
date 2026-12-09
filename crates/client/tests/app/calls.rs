@@ -1820,6 +1820,7 @@ pub(crate) fn show_call_with_people(
                     watching: None,
                     screen_share: None,
                     screen_shares: Vec::new(),
+                    sound: None,
                 })
                 .collect(),
             recording: None,
@@ -2122,6 +2123,7 @@ fn the_tiles_of_the_people_fill_the_stage(cx: &mut TestAppContext) {
         watching: None,
         screen_share: None,
         screen_shares: Vec::new(),
+        sound: None,
     };
     // Two windows whose stages are wider than high, so two people are side by side.
     for (width, height) in [(1800.0, 900.0), (1500.0, 640.0)] {

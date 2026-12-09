@@ -179,6 +179,6 @@ mod tests {
             server_permissions(server_bits(ServerPermissions::ALL)).unwrap(),
             ServerPermissions::ALL
         );
-        assert!(server_permissions(64).is_err());
+        assert!(server_permissions(256).is_err());
     }
 }

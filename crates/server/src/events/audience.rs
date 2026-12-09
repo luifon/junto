@@ -159,7 +159,10 @@ impl Class {
             | Event::ChannelDeletionDue { .. }
             | Event::CategoryDeleted { .. }
             | Event::WorkspaceRoleDeleted { .. }
-            | Event::ServerRoleDeleted { .. } => Self::General,
+            | Event::ServerRoleDeleted { .. }
+            | Event::ServerSoundAdded { .. }
+            | Event::ServerSoundChanged { .. }
+            | Event::ServerSoundRemoved { .. } => Self::General,
         }
     }
 }
@@ -869,6 +872,9 @@ impl Audience {
                 permission: WorkspacePermission::ManageRoles,
             }),
             Event::ServerPersonPermissionsSet { .. } => permission(ServerPermission::Administrator),
+            Event::ServerSoundAdded { .. }
+            | Event::ServerSoundChanged { .. }
+            | Event::ServerSoundRemoved { .. } => permission(ServerPermission::UseSoundboard),
         }
     }
 

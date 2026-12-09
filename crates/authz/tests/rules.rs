@@ -177,6 +177,30 @@ fn server_permissions() {
 }
 
 #[test]
+fn the_soundboard_is_read_with_either_permission_and_changed_with_manage() {
+    let user = with_server(&[ServerPermission::UseSoundboard]);
+    let manager = with_server(&[ServerPermission::ManageSoundboard]);
+    for actor in [&user, &manager, &administrator(), &owner()] {
+        assert_eq!(authorize(actor, &Request::ReadSoundboard), Allow);
+    }
+    assert_eq!(
+        authorize(&plain(), &Request::ReadSoundboard),
+        missing_server(ServerPermission::UseSoundboard)
+    );
+    let manage = Request::Server(ServerPermission::ManageSoundboard);
+    assert_eq!(
+        authorize(&user, &manage),
+        missing_server(ServerPermission::ManageSoundboard)
+    );
+    assert_eq!(authorize(&manager, &manage), Allow);
+    let play = Request::Server(ServerPermission::UseSoundboard);
+    assert_eq!(
+        authorize(&manager, &play),
+        missing_server(ServerPermission::UseSoundboard)
+    );
+}
+
+#[test]
 fn server_roles_are_managed_by_administrators_only() {
     let granting = ServerPermissions::from(ServerPermission::CreateInvites);
     let request = Request::ManageServerRoles { granting };

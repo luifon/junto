@@ -218,9 +218,9 @@ pub async fn set_server_permissions(
 ) -> ApiResult<Json<ServerPersonPermissions>> {
     let allow: ServerPermissions = body.allow.iter().copied().collect();
     let deny: ServerPermissions = body.deny.iter().copied().collect();
-    let next = ServerOverride::new(allow, deny)
+    ServerOverride::new(allow, deny)
         .map_err(|_| ApiError::invalid("a permission is in both allow and deny"))?;
-    server_permissions(app, bearer, account_id, ServerChange::Set(next)).await
+    server_permissions(app, bearer, account_id, ServerChange::Set { allow, deny }).await
 }
 
 /// Changes one server permission of one account.
@@ -245,14 +245,23 @@ pub async fn change_server_permission(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ServerChange {
-    Set(ServerOverride),
+    /// A whole-list write: a permission that the writer does not know keeps its value
+    /// (ADR 0216).
+    Set {
+        allow: ServerPermissions,
+        deny: ServerPermissions,
+    },
     One(ServerPermission, OverrideState),
 }
 
 impl ServerChange {
     fn applied_to(self, previous: ServerOverride) -> ApiResult<ServerOverride> {
         match self {
-            Self::Set(next) => Ok(next),
+            Self::Set { allow, deny } => ServerOverride::new(
+                crate::permission_names::written_over(previous.allow(), allow),
+                crate::permission_names::written_over(previous.deny(), deny),
+            )
+            .map_err(|_| ApiError::invalid("a permission is in both allow and deny")),
             Self::One(permission, state) => {
                 let changed: ServerPermissions = [permission].into_iter().collect();
                 let mut allow = previous.allow().difference(changed);

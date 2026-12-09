@@ -158,7 +158,7 @@ pub async fn create_server_role(
     bearer: Bearer,
     ApiJson(body): ApiJson<CreateServerRole>,
 ) -> ApiResult<(StatusCode, Json<ServerRole>)> {
-    let permissions: ServerPermissions = body.permissions.iter().copied().collect();
+    let permissions = crate::permission_names::written(body.permissions.iter().copied().collect());
     let role = ServerRole {
         color: body.color,
         hoist: body.hoist,
@@ -304,7 +304,9 @@ pub(crate) async fn update(
         access.rank(connection, None).await?,
         RoleRank::Server(position),
     )?;
-    let permissions = new_permissions.unwrap_or(old_permissions);
+    let permissions = new_permissions
+        .map(|written| crate::permission_names::written_over(old_permissions, written))
+        .unwrap_or(old_permissions);
     access.require(Request::ManageServerRoles {
         granting: permissions.difference(old_permissions),
     })?;

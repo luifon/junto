@@ -236,6 +236,7 @@ fn requests_for_roles<'a>(
 ) -> Vec<Request<'a>> {
     vec![
         Request::Server(server),
+        Request::ReadSoundboard,
         Request::ManageServerRoles {
             granting: server.into(),
         },

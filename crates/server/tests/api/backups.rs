@@ -676,3 +676,89 @@ async fn the_command_after_a_restore_renews_the_epoch_and_removes_exports() {
         crate::support::host_command_on(crate::support::unused_database_url(), &["restored"]).await;
     assert!(!empty.success);
 }
+
+/// The directory of a sound of the soundboard is in the root of the attachments (ADR 0524):
+/// `unnamed-files --remove` keeps it, `backup-files` lists it, and a restore of the database
+/// and of the listed directories brings the sound back.
+#[tokio::test]
+async fn a_sound_is_kept_listed_and_restored_with_the_attachments() {
+    let board = crate::soundboard::Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let root = board.directory.0.clone();
+    let settings = [("JUNTO_ATTACHMENTS_DIR", root.to_string_lossy().into_owned())];
+    let sound = board.added(owner, "Fanfare", 4_800).await;
+    let of_sound = root.join(sound.id.to_string());
+    changed_before(&of_sound, OLD);
+    let unnamed_directory = directory_of_age(&root, &uuid::Uuid::now_v7().to_string(), OLD);
+
+    let removed = unnamed(server, &["--remove"], &settings).await;
+    assert_eq!(removed.code, Some(0), "{}", removed.stderr);
+    assert!(!unnamed_directory.exists());
+    assert!(of_sound.is_dir());
+
+    let id = begun(&server.host_command(&["backup-begin"]).await);
+    assert_eq!(
+        listed(server, &id, &settings).await,
+        [format!("file attachments/{}", sound.id)]
+    );
+    // What the backup copies: the row and the listed directory.
+    let row: (String, String) =
+        sqlx::query_as("select name, sha256 from server_sounds where id = $1")
+            .bind(sound.id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    let copy = Scratch::new();
+    let copied = copy.0.join(sound.id.to_string());
+    std::fs::create_dir_all(&copied).unwrap();
+    std::fs::copy(of_sound.join("sound.wav"), copied.join("sound.wav")).unwrap();
+
+    // A sound removed during the backup stays on the disk and in the list.
+    server
+        .delete(owner, &format!("/api/v1/server/sounds/{}", sound.id))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    server.clock.advance(Duration::minutes(2));
+    junto_server::maintenance::run_once(&server.state)
+        .await
+        .unwrap();
+    assert!(of_sound.is_dir());
+    assert_eq!(
+        listed(server, &id, &settings).await,
+        [format!("file attachments/{}", sound.id)]
+    );
+    assert!(server.host_command(&["backup-end", &id]).await.success);
+    junto_server::maintenance::run_once(&server.state)
+        .await
+        .unwrap();
+    assert!(!of_sound.exists());
+    assert_eq!(server.count("server_sounds").await, 0);
+
+    // The restore: the database as the backup copied it, and the directory.
+    sqlx::query(
+        "insert into server_sounds
+             (id, name, emoji, duration_ms, size, sha256, added_by, added_at, changed_at)
+         values ($1, $2, $3, $4, $5, $6, $7, now(), now())",
+    )
+    .bind(sound.id)
+    .bind(&row.0)
+    .bind(&sound.emoji)
+    .bind(i32::try_from(sound.duration_ms).unwrap())
+    .bind(i32::try_from(sound.size).unwrap())
+    .bind(&row.1)
+    .bind(owner.account_id)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    std::fs::create_dir_all(&of_sound).unwrap();
+    std::fs::copy(copied.join("sound.wav"), of_sound.join("sound.wav")).unwrap();
+    let done = server.host_command(&["restored"]).await;
+    assert!(done.success, "{}", done.stderr);
+
+    let downloaded = board.download(owner, &sound).await;
+    assert_eq!(downloaded.status, StatusCode::OK, "{}", downloaded.text());
+    assert_eq!(
+        junto_server::messages::uploads::hash(downloaded.bytes()),
+        sound.sha256
+    );
+}

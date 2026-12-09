@@ -278,6 +278,9 @@ pub enum Request<'a> {
     /// Reading the profile of an account: its name and its avatar.
     ViewAccount(Acquaintance),
     Server(ServerPermission),
+    /// Listing and downloading the sounds of the server: `use_soundboard` or
+    /// `manage_soundboard` (ADR 0312).
+    ReadSoundboard,
     /// A change of server roles that can add `granting` to an account.
     ManageServerRoles {
         granting: ServerPermissions,

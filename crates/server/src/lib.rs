@@ -24,6 +24,7 @@ pub mod maintenance;
 pub mod media;
 pub mod messages;
 pub mod owner;
+pub mod permission_names;
 pub mod person_rules;
 pub mod proof;
 pub mod purge;

@@ -233,6 +233,7 @@ fn participant(name: &str) -> CallParticipant {
         watching: None,
         screen_share: None,
         screen_shares: Vec::new(),
+        sound: None,
     }
 }
 
@@ -577,6 +578,7 @@ impl Transport for OneServer {
                     search: junto_client_core::protocol::discovery::SearchCapabilities::ALL,
                     status_text: true,
                     device_link_relay: true,
+                    soundboard: true,
                 },
             };
             let body = serde_json::to_vec(&info).map_err(|error| {

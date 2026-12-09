@@ -278,7 +278,9 @@
           "create_invites",
           "approve_join_requests",
           "ban_members",
-          "view_server_audit_log"
+          "view_server_audit_log",
+          "use_soundboard",
+          "manage_soundboard"
         ],
         "type": "string"
       },

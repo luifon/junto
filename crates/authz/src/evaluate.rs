@@ -31,6 +31,7 @@ enum Limited<'a> {
 enum Check<'a> {
     Administrator,
     Server(ServerPermission),
+    Either(ServerPermission, ServerPermission),
     Admit {
         permission: ServerPermission,
         reach: Reach,
@@ -139,6 +140,10 @@ fn apply_limits<'a>(actor: &Actor, request: &Request<'a>) -> Limited<'a> {
         }
 
         Request::Server(permission) => Limited::Open(Check::Server(permission)),
+        Request::ReadSoundboard => Limited::Open(Check::Either(
+            ServerPermission::UseSoundboard,
+            ServerPermission::ManageSoundboard,
+        )),
         Request::ManageServerRoles { .. } => Limited::Open(Check::Administrator),
         Request::Admit { admission, reach } => Limited::Open(Check::Admit {
             permission: admission.permission(),
@@ -199,6 +204,7 @@ fn apply_roles(actor: &Actor, check: &Check<'_>) -> Option<Denial> {
     match *check {
         Check::Administrator => server(ServerPermission::Administrator),
         Check::Server(permission) => server(permission),
+        Check::Either(first, second) => server(second).and(server(first)),
         Check::Admit { permission, reach } => server(permission).or(match reach {
             Reach::WithinMemberships => None,
             Reach::BeyondMemberships => Some(Denial::NotMember),

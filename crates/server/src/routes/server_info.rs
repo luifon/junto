@@ -39,6 +39,7 @@ pub async fn get_server_info(State(app): State<AppState>) -> ApiResult<Json<Serv
             search: junto_protocol::discovery::SearchCapabilities::ALL,
             status_text: true,
             device_link_relay: true,
+            soundboard: true,
         },
     }))
 }

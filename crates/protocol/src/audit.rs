@@ -422,6 +422,25 @@ pub enum AuditEvent {
         allow: Vec<ServerPermission>,
         deny: Vec<ServerPermission>,
     },
+    /// A sound was added to the soundboard of the server (ADR 0524).
+    ServerSoundAdded {
+        sound_id: crate::ids::SoundId,
+        name: String,
+        emoji: Option<String>,
+        duration_ms: u32,
+        sha256: String,
+    },
+    /// The name or the emoji of a sound of the server changed; the entry states both after
+    /// the change.
+    ServerSoundChanged {
+        sound_id: crate::ids::SoundId,
+        name: String,
+        emoji: Option<String>,
+    },
+    ServerSoundRemoved {
+        sound_id: crate::ids::SoundId,
+        name: String,
+    },
     /// An action that this build does not know. It is read and never written.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -512,6 +531,9 @@ impl AuditEvent {
             Self::ChannelRulesSynced { .. } => "channel_rules_synced",
             Self::WorkspacePersonPermissionsSet { .. } => "workspace_person_permissions_set",
             Self::ServerPersonPermissionsSet { .. } => "server_person_permissions_set",
+            Self::ServerSoundAdded { .. } => "server_sound_added",
+            Self::ServerSoundChanged { .. } => "server_sound_changed",
+            Self::ServerSoundRemoved { .. } => "server_sound_removed",
             Self::Unknown => "unknown",
         }
     }
@@ -718,6 +740,22 @@ mod tests {
                 account_id,
                 allow: vec![],
                 deny: vec![ServerPermission::Administrator],
+            },
+            AuditEvent::ServerSoundAdded {
+                sound_id: crate::ids::SoundId::generate(),
+                name: "Fanfare".to_owned(),
+                emoji: Some("🎺".to_owned()),
+                duration_ms: 1_000,
+                sha256: "0".repeat(64),
+            },
+            AuditEvent::ServerSoundChanged {
+                sound_id: crate::ids::SoundId::generate(),
+                name: "Fanfare".to_owned(),
+                emoji: None,
+            },
+            AuditEvent::ServerSoundRemoved {
+                sound_id: crate::ids::SoundId::generate(),
+                name: "Fanfare".to_owned(),
             },
         ];
         for event in events {

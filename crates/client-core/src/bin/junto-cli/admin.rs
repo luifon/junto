@@ -1079,6 +1079,9 @@ fn audit_details(event: &AuditEvent) -> Vec<String> {
         E::ChannelPersonRuleSet { account_id, .. }
         | E::WorkspacePersonPermissionsSet { account_id, .. }
         | E::ServerPersonPermissionsSet { account_id, .. } => vec![pair("account", account_id)],
+        E::ServerSoundAdded { sound_id, .. }
+        | E::ServerSoundChanged { sound_id, .. }
+        | E::ServerSoundRemoved { sound_id, .. } => vec![pair("sound", sound_id)],
         E::CategoryRoleRuleSet {
             category_id,
             role_id,

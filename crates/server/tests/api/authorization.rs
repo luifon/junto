@@ -319,8 +319,57 @@ async fn world() -> World {
         .get(&owner, &format!("/api/v1/workspaces/{ws}/afk"))
         .await
         .ok(StatusCode::OK);
+    let mut sounds = Vec::new();
+    for name in ["Kept", "Doomed"] {
+        let sound: junto_protocol::soundboard::ServerSound = TestServer::reply(
+            reqwest::Client::new()
+                .post(format!("{}/api/v1/server/sounds?name={name}", server.base))
+                .bearer_auth(&owner.token)
+                .header("content-type", junto_protocol::soundboard::MEDIA_TYPE)
+                .body(crate::soundboard::tone(4_800)),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+        sounds.push(sound.id);
+    }
+    let (kept_sound, doomed_sound) = (sounds[0], sounds[1]);
 
     let mut operations = vec![
+        operation(
+            Method::GET,
+            "/api/v1/server/sounds",
+            &[],
+            none.clone(),
+            &forbidden,
+        ),
+        operation(
+            Method::POST,
+            "/api/v1/server/sounds",
+            &[],
+            none.clone(),
+            &forbidden,
+        ),
+        operation(
+            Method::GET,
+            "/api/v1/server/sounds/{sound_id}/file",
+            &[&kept_sound],
+            none.clone(),
+            &forbidden,
+        ),
+        operation(
+            Method::PATCH,
+            "/api/v1/server/sounds/{sound_id}",
+            &[&kept_sound],
+            json!({ "name": "Renamed" }),
+            &forbidden,
+        ),
+        operation(
+            Method::DELETE,
+            "/api/v1/server/sounds/{sound_id}",
+            &[&doomed_sound],
+            none.clone(),
+            &forbidden,
+        ),
         operation(
             Method::PUT,
             "/api/v1/server/logo",
@@ -1908,6 +1957,9 @@ async fn world() -> World {
             operation.path.push_str("?q=sample");
         } else if operation.template == "/api/v1/messages/{message_id}/reactions" {
             operation.path.push_str("?emoji=%F0%9F%91%8D");
+        } else if operation.method == Method::POST && operation.template == "/api/v1/server/sounds"
+        {
+            operation.path.push_str("?name=Added");
         }
     }
     World {
@@ -1959,6 +2011,16 @@ async fn send(
         let mut request = reqwest::Client::new()
             .put(format!("{}{}", server.base, operation.path))
             .body(junto_server::image::samples::png(8, 8));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        return TestServer::reply(request).await;
+    }
+    if operation.method == Method::POST && operation.template == "/api/v1/server/sounds" {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}{}", server.base, operation.path))
+            .header("content-type", junto_protocol::soundboard::MEDIA_TYPE)
+            .body(crate::soundboard::tone(4_800));
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }

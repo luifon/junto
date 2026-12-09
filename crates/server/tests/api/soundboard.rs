@@ -1,0 +1,356 @@
+//! The soundboard of the server (ADR 0524) and its permissions (ADR 0312).
+
+use junto_protocol::audit::AuditPage;
+use junto_protocol::error::ErrorCode;
+use junto_protocol::roles::ServerRole;
+use junto_protocol::soundboard::{self, MOST_SOUNDS, ServerSound};
+use junto_protocol::{ServerPermission, ServerPermissions};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+use crate::support::{Member, Reply, Scratch, TestServer};
+
+pub struct Board {
+    pub directory: Scratch,
+    pub server: TestServer,
+    pub owner: Member,
+}
+
+impl Board {
+    pub async fn open() -> Self {
+        let directory = Scratch::new();
+        let root = directory.0.clone();
+        let server = TestServer::start_with(move |config| {
+            config.attachments_directory = Some(root);
+            config.limits.recordings.reserve_bytes = 0;
+        })
+        .await;
+        let owner = server.owner().await;
+        Self {
+            directory,
+            server,
+            owner,
+        }
+    }
+
+    pub async fn add(
+        &self,
+        member: &Member,
+        name: &str,
+        emoji: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Reply {
+        let mut path = format!("/api/v1/server/sounds?name={}", encoded(name));
+        if let Some(emoji) = emoji {
+            path.push_str(&format!("&emoji={}", encoded(emoji)));
+        }
+        TestServer::reply(
+            reqwest::Client::new()
+                .post(format!("{}{path}", self.server.base))
+                .bearer_auth(&member.token)
+                .header("content-type", soundboard::MEDIA_TYPE)
+                .body(bytes),
+        )
+        .await
+    }
+
+    pub async fn added(&self, member: &Member, name: &str, samples: usize) -> ServerSound {
+        self.add(member, name, Some("🎺"), tone(samples))
+            .await
+            .ok(StatusCode::CREATED)
+    }
+
+    pub async fn download(&self, member: &Member, sound: &ServerSound) -> Reply {
+        self.server
+            .get(member, &format!("/api/v1/server/sounds/{}/file", sound.id))
+            .await
+    }
+}
+
+fn of(permissions: &[ServerPermission]) -> ServerPermissions {
+    permissions.iter().copied().collect()
+}
+
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+pub fn tone(samples: usize) -> Vec<u8> {
+    let samples: Vec<i16> = (0..samples)
+        .map(|index| if index % 48 < 24 { 4_000 } else { -4_000 })
+        .collect();
+    soundboard::encode(&samples)
+}
+
+fn at_rate(rate: u32) -> Vec<u8> {
+    let mut bytes = tone(4_410);
+    bytes[24..28].copy_from_slice(&rate.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+    bytes
+}
+
+fn mp3() -> Vec<u8> {
+    let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+    for _ in 0..40 {
+        bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        bytes.extend_from_slice(&[0; 413]);
+    }
+    bytes
+}
+
+async fn names(server: &TestServer, member: &Member) -> Vec<String> {
+    let sounds: Vec<ServerSound> = server
+        .get(member, "/api/v1/server/sounds")
+        .await
+        .ok(StatusCode::OK);
+    sounds.into_iter().map(|sound| sound.name).collect()
+}
+
+async fn audit_actions(server: &TestServer, owner: &Member) -> Vec<&'static str> {
+    let page: AuditPage = server
+        .get(owner, "/api/v1/audit-log?limit=200")
+        .await
+        .ok(StatusCode::OK);
+    page.entries
+        .iter()
+        .map(|entry| entry.event.action())
+        .filter(|action| action.starts_with("server_sound"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_manager_adds_changes_and_removes_sounds_that_a_user_lists_and_downloads() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let manager = server.join(owner, "Manager").await;
+    let user = server.join(owner, "User").await;
+    let plain = server.join(owner, "Plain").await;
+    server
+        .grant_server(owner, &manager, &[ServerPermission::ManageSoundboard])
+        .await;
+    server
+        .grant_server(owner, &user, &[ServerPermission::UseSoundboard])
+        .await;
+
+    let bytes = tone(48_000);
+    let sound: ServerSound = board
+        .add(&manager, "  Fanfare ", Some("🎺"), bytes.clone())
+        .await
+        .ok(StatusCode::CREATED);
+    assert_eq!(sound.name, "Fanfare");
+    assert_eq!(sound.emoji.as_deref(), Some("🎺"));
+    assert_eq!(sound.duration_ms, 1_000);
+    assert_eq!(sound.size as usize, bytes.len());
+    assert_eq!(sound.sha256, junto_server::messages::uploads::hash(&bytes));
+    assert!(board.directory.0.join(sound.id.to_string()).is_dir());
+
+    // Files of another form, and names and emoji that the server does not take.
+    for refused in [
+        at_rate(44_100),
+        mp3(),
+        tone(soundboard::MOST_SAMPLES as usize + 1),
+        Vec::new(),
+    ] {
+        board
+            .add(&manager, "Other", None, refused)
+            .await
+            .error(ErrorCode::InvalidRequest);
+    }
+    let mut stereo = tone(4_800);
+    stereo[22] = 2;
+    board
+        .add(&manager, "Other", None, stereo)
+        .await
+        .error(ErrorCode::InvalidRequest);
+    for (name, emoji) in [("", None), ("a\nb", None), ("Other", Some("not one"))] {
+        board
+            .add(&manager, name, emoji, tone(10))
+            .await
+            .error(ErrorCode::InvalidRequest);
+    }
+    board
+        .add(&manager, "FANFARE", None, tone(10))
+        .await
+        .error(ErrorCode::Conflict);
+    // Who adds: `manage_soundboard` only.
+    for member in [&user, &plain] {
+        board
+            .add(member, "Other", None, tone(10))
+            .await
+            .error(ErrorCode::Forbidden);
+    }
+
+    // Who reads: either permission.
+    for member in [owner, &manager, &user] {
+        assert_eq!(names(server, member).await, ["Fanfare"]);
+    }
+    let downloaded = board.download(&user, &sound).await;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.bytes(), bytes.as_slice());
+    assert_eq!(downloaded.header("content-type"), Some("audio/wav"));
+    assert_eq!(
+        junto_server::messages::uploads::hash(downloaded.bytes()),
+        sound.sha256
+    );
+    server
+        .get(&plain, "/api/v1/server/sounds")
+        .await
+        .error(ErrorCode::Forbidden);
+    board
+        .download(&plain, &sound)
+        .await
+        .error(ErrorCode::Forbidden);
+
+    // A change from an outdated read is refused.
+    let path = format!("/api/v1/server/sounds/{}", sound.id);
+    let changed: ServerSound = server
+        .patch(
+            &manager,
+            &path,
+            &json!({ "name": "Trumpet", "replaces": { "name": "Fanfare", "emoji": "🎺" } }),
+        )
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(changed.name, "Trumpet");
+    assert_eq!(changed.sha256, sound.sha256);
+    server
+        .patch(
+            &manager,
+            &path,
+            &json!({ "emoji": null, "replaces": { "name": "Fanfare", "emoji": "🎺" } }),
+        )
+        .await
+        .error(ErrorCode::Conflict);
+    let cleared: ServerSound = server
+        .patch(&manager, &path, &json!({ "emoji": null }))
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(cleared.emoji, None);
+    server
+        .patch(&user, &path, &json!({ "name": "Mine" }))
+        .await
+        .error(ErrorCode::Forbidden);
+
+    server
+        .delete(&user, &path)
+        .await
+        .error(ErrorCode::Forbidden);
+    server
+        .delete(&manager, &path)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    server
+        .delete(&manager, &path)
+        .await
+        .error(ErrorCode::NotFound);
+    assert!(names(server, &user).await.is_empty());
+    board
+        .download(&user, &sound)
+        .await
+        .error(ErrorCode::NotFound);
+    // The name of a removed sound is free.
+    board.added(&manager, "Fanfare", 10).await;
+
+    assert_eq!(
+        audit_actions(server, owner).await,
+        [
+            "server_sound_added",
+            "server_sound_removed",
+            "server_sound_changed",
+            "server_sound_changed",
+            "server_sound_added",
+        ]
+    );
+
+    // The events reach the holders of `use_soundboard`.
+    let audiences: Vec<(String, Value)> =
+        sqlx::query_as("select kind, audience from events where kind like 'server_sound_%'")
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(audiences.len(), 5);
+    for (_, audience) in audiences {
+        assert_eq!(
+            audience,
+            json!({ "to": "server_permission", "permission": "use_soundboard" }),
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_soundboard_holds_at_most_fifty_sounds_and_removed_files_leave_the_disk() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let mut sounds = Vec::new();
+    for index in 0..MOST_SOUNDS {
+        sounds.push(board.added(owner, &format!("Sound {index}"), 10).await);
+    }
+    board
+        .add(owner, "One more", None, tone(10))
+        .await
+        .error(ErrorCode::LimitReached);
+    let removed = &sounds[0];
+    server
+        .delete(owner, &format!("/api/v1/server/sounds/{}", removed.id))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    board.added(owner, "One more", 10).await;
+
+    let directory = board.directory.0.join(removed.id.to_string());
+    assert!(directory.is_dir());
+    server.clock.advance(time::Duration::minutes(2));
+    junto_server::maintenance::run_once(&server.state)
+        .await
+        .unwrap();
+    assert!(!directory.exists());
+    assert_eq!(server.count("server_sounds").await, MOST_SOUNDS as i64);
+}
+
+#[tokio::test]
+async fn a_member_without_the_permissions_has_no_soundboard_and_an_administrator_has_both() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let administrator = server.join(owner, "Administrator").await;
+    server
+        .grant_server(owner, &administrator, &[ServerPermission::Administrator])
+        .await;
+    let member = server.join(owner, "Member").await;
+    let sound = board.added(&administrator, "Bell", 480).await;
+    assert_eq!(names(server, &administrator).await, ["Bell"]);
+    server
+        .get(&member, "/api/v1/server/sounds")
+        .await
+        .error(ErrorCode::Forbidden);
+    board
+        .download(&member, &sound)
+        .await
+        .error(ErrorCode::Forbidden);
+
+    // No role holds the two permissions on a new server.
+    let roles: Vec<ServerRole> = server
+        .get(owner, "/api/v1/server-roles")
+        .await
+        .ok(StatusCode::OK);
+    let soundboard = of(&[
+        ServerPermission::UseSoundboard,
+        ServerPermission::ManageSoundboard,
+    ]);
+    for role in roles {
+        assert_eq!(
+            role.permissions
+                .iter()
+                .copied()
+                .collect::<ServerPermissions>()
+                .intersection(soundboard),
+            ServerPermissions::EMPTY
+        );
+    }
+}

@@ -175,6 +175,23 @@ fn only_the_fields_that_differ_are_sent() {
     );
 }
 
+/// The list of a server role takes the permissions of the soundboard (ADR 0312).
+#[test]
+fn a_server_role_takes_the_soundboard_permissions() {
+    let current = server();
+    let desired = file(json!({
+        "format": 1,
+        "server_roles": [{ "id": id(90), "name": "Inviters",
+                           "permissions": ["create_invites", "use_soundboard",
+                                           "manage_soundboard"] }],
+    }));
+    assert_eq!(
+        changes(&desired, &current),
+        [json!({ "change": "update_server_role", "id": id(90),
+                 "permissions": ["create_invites", "use_soundboard", "manage_soundboard"] })]
+    );
+}
+
 #[test]
 fn rule_51_every_change_names_only_entries_that_exist_before_it() {
     let current = server();

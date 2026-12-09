@@ -1004,6 +1004,10 @@ fn event_details(event: &Event) -> String {
             "conversation={} accounts={},{}",
             conversation.id, conversation.low_account_id, conversation.high_account_id
         ),
+        Event::ServerSoundAdded { sound } | Event::ServerSoundChanged { sound } => {
+            format!("sound={}", sound.id)
+        }
+        Event::ServerSoundRemoved { sound_id } => format!("sound={sound_id}"),
         Event::ServerLogoChanged { logo } => match logo {
             Some(logo) => format!("logo={}", shown(&logo.hash)),
             None => "logo=none".to_owned(),

@@ -318,6 +318,9 @@ impl AuditGroup {
             | AuditEvent::AccessTokenCreated { .. }
             | AuditEvent::AccessTokenRevoked { .. }
             | AuditEvent::ServerLogoChanged { .. }
+            | AuditEvent::ServerSoundAdded { .. }
+            | AuditEvent::ServerSoundChanged { .. }
+            | AuditEvent::ServerSoundRemoved { .. }
             | AuditEvent::Unknown => Self::Server,
         }
     }
@@ -334,7 +337,7 @@ impl AuditGroup {
 /// Every action of the audit log that the filter by action offers, by its name in the
 /// protocol, with its group (ADR 0305). The server matches the name exactly. A test
 /// compares the list with the actions of the protocol.
-pub const ACTIONS: [(&str, AuditGroup); 82] = [
+pub const ACTIONS: [(&str, AuditGroup); 85] = [
     ("workspace_afk_set", AuditGroup::Calls),
     ("account_joined", AuditGroup::Members),
     ("account_removed", AuditGroup::Members),
@@ -417,6 +420,9 @@ pub const ACTIONS: [(&str, AuditGroup); 82] = [
     ("access_token_created", AuditGroup::Server),
     ("access_token_revoked", AuditGroup::Server),
     ("server_logo_changed", AuditGroup::Server),
+    ("server_sound_added", AuditGroup::Server),
+    ("server_sound_changed", AuditGroup::Server),
+    ("server_sound_removed", AuditGroup::Server),
 ];
 
 /// The group of an action that the filter offers, by the name of the action.
@@ -1572,6 +1578,9 @@ mod tests {
             AuditEvent::VoiceChannelStatusUpdated { .. } => 80,
             AuditEvent::WorkspaceAfkSet { .. } => 81,
             AuditEvent::WorkspaceLogoChanged { .. } => 82,
+            AuditEvent::ServerSoundAdded { .. } => 83,
+            AuditEvent::ServerSoundChanged { .. } => 84,
+            AuditEvent::ServerSoundRemoved { .. } => 85,
         }
     }
 
@@ -1710,6 +1719,31 @@ mod tests {
                     }),
                 },
                 vec!["logo", "set"],
+            ),
+            (
+                AuditEvent::ServerSoundAdded {
+                    sound_id: junto_client_core::protocol::ids::SoundId::generate(),
+                    name: "Fanfare".to_owned(),
+                    emoji: Some("🎺".to_owned()),
+                    duration_ms: 1_000,
+                    sha256: "0".repeat(64),
+                },
+                vec!["“Fanfare”", "added", "soundboard"],
+            ),
+            (
+                AuditEvent::ServerSoundChanged {
+                    sound_id: junto_client_core::protocol::ids::SoundId::generate(),
+                    name: "Trumpet".to_owned(),
+                    emoji: None,
+                },
+                vec!["“Trumpet”", "changed", "soundboard"],
+            ),
+            (
+                AuditEvent::ServerSoundRemoved {
+                    sound_id: junto_client_core::protocol::ids::SoundId::generate(),
+                    name: "Trumpet".to_owned(),
+                },
+                vec!["“Trumpet”", "removed", "soundboard"],
             ),
             (AuditEvent::AccountUnbanned { account_id }, vec!["Ana"]),
             (
@@ -2981,7 +3015,7 @@ mod tests {
         }
         // The list holds each action of the protocol once.
         places.sort_unstable();
-        assert_eq!(places, (0..83).collect::<Vec<usize>>());
+        assert_eq!(places, (0..86).collect::<Vec<usize>>());
 
         // The filter by action offers each action of the protocol once, by the name that
         // the server matches, in the group of the action.

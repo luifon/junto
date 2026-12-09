@@ -16,7 +16,7 @@ use crate::{
     error::{ApiError, ApiResult},
     extract::Bearer,
     messages::{compat, page},
-    read,
+    permission_names, read,
     state::AppState,
 };
 
@@ -106,6 +106,15 @@ async fn project(app: AppState, request: Request, next: Next) -> ApiResult<Respo
     if revision >= EVENT_REVISION {
         return Ok(next.run(request).await);
     }
+    permission_names::with_revision(revision, project_for(app, request, next, revision)).await
+}
+
+async fn project_for(
+    app: AppState,
+    request: Request,
+    next: Next,
+    revision: u32,
+) -> ApiResult<Response> {
     let ascending = reqwest::Url::parse(&format!("http://metadata.invalid{}", request.uri()))
         .ok()
         .is_some_and(|url| {
@@ -130,8 +139,16 @@ async fn project(app: AppState, request: Request, next: Next) -> ApiResult<Respo
         serde_json::from_slice(&bytes).map_err(|error| ApiError::internal(&error))?;
     let mut found = Vec::new();
     documents(&value, revision, &mut found);
-    if found.is_empty() {
+    let left_out = permission_names::project(&mut value, revision);
+    if found.is_empty() && !left_out {
         return Ok(Response::from_parts(parts, Body::from(bytes)));
+    }
+    if found.is_empty() {
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Ok(Response::from_parts(
+            parts,
+            Body::from(serde_json::to_vec(&value).map_err(|error| ApiError::internal(&error))?),
+        ));
     }
     let bearer = bearer.ok_or_else(ApiError::unauthenticated)?;
     let labels = read!(app, |connection| {

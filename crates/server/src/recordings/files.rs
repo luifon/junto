@@ -45,6 +45,12 @@ impl Place {
         Self::of(&[&attachment])
     }
 
+    /// The directory of one sound of the server soundboard, in the root of the attachments
+    /// (ADR 0524).
+    pub fn sound(sound: junto_protocol::ids::SoundId) -> Self {
+        Self::of(&[&sound])
+    }
+
     /// The directory of one export, below the directory of the exports.
     pub fn export(export: junto_protocol::ids::ExportId) -> Self {
         Self::of(&[&export])

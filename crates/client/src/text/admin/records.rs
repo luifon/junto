@@ -785,6 +785,15 @@ pub fn audit_sentence(event: &AuditEvent, names: &Names<'_>) -> String {
             account(*invite_created_by),
             the_workspaces(std::slice::from_ref(removed_workspace_id), names)
         ),
+        AuditEvent::ServerSoundAdded { name, .. } => {
+            format!("the sound “{name}” was added to the soundboard.")
+        }
+        AuditEvent::ServerSoundChanged { name, .. } => {
+            format!("a sound of the soundboard was changed. It is “{name}” now.")
+        }
+        AuditEvent::ServerSoundRemoved { name, .. } => {
+            format!("the sound “{name}” was removed from the soundboard.")
+        }
         AuditEvent::ServerLogoChanged { logo } => match logo {
             Some(_) => "the logo of the server was set.".to_owned(),
             None => "the logo of the server was removed.".to_owned(),

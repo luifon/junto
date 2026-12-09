@@ -364,6 +364,7 @@ fn every_enum_of_the_generated_documents_lists_the_names_that_serde_writes() {
         FileCheck, FileProblem, RecordingFailure, RecordingState, RecordingStopReason,
         SegmentFailure, SegmentSource, SegmentState,
     };
+    use junto_protocol::soundboard::SoundKind;
     use junto_protocol::structure::{ChannelKind, OverrideState, RulePlace, RuleSubject};
     use junto_protocol::structure_file::{StructureChange, StructureKind};
     use junto_protocol::transcript::{
@@ -457,6 +458,7 @@ fn every_enum_of_the_generated_documents_lists_the_names_that_serde_writes() {
         ShareAudio,
         ShareKind,
         ShareShows,
+        SoundKind,
         SpeakerSeparation,
         SpeakersReason,
         StructureChange by "change",

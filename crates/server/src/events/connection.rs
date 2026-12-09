@@ -200,7 +200,16 @@ pub async fn run<S>(
 }
 
 fn text(message: &ServerMessage) -> Result<Message, End> {
-    match serde_json::to_string(message) {
+    let revision = crate::permission_names::revision();
+    let written = if crate::permission_names::lacks_any(revision) {
+        serde_json::to_value(message).and_then(|mut value| {
+            crate::permission_names::project(&mut value, revision);
+            serde_json::to_string(&value)
+        })
+    } else {
+        serde_json::to_string(message)
+    };
+    match written {
         Ok(json) => Ok(Message::Text(Utf8Bytes::from(json))),
         Err(error) => {
             tracing::error!(%error, "a message of the event stream could not be written");
@@ -639,9 +648,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 };
             }
             written = true;
-            let put = self
-                .put(Message::Text(Utf8Bytes::from(delivery.text)))
-                .await?;
+            let revision = crate::permission_names::revision();
+            let text = match crate::permission_names::projected_text(delivery.text, revision) {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::error!(%error, "a message of the event stream could not be written");
+                    return Err(End::Close(CloseCode::Failed));
+                }
+            };
+            let put = self.put(Message::Text(Utf8Bytes::from(text))).await?;
             if matches!(put, Put::Interrupted) {
                 return Ok(Step::Interrupted);
             }

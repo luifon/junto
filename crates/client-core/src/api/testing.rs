@@ -160,6 +160,7 @@ impl FakeServer {
                         search: junto_protocol::discovery::SearchCapabilities::ALL,
                         status_text: true,
                         device_link_relay: true,
+                        soundboard: false,
                     },
                 },
                 owner_code: Some("OWNER-CODE".to_owned()),

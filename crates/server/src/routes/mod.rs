@@ -57,6 +57,7 @@ pub mod server_info;
 pub mod server_logo;
 pub mod server_roles;
 pub mod snapshot;
+pub mod sounds;
 pub mod stream;
 pub mod structure;
 pub mod threads;
@@ -94,6 +95,7 @@ pub const SESSION_SECURITY: &str = "session";
         (name = "workspaces", description = "Workspaces, their members and roles"),
         (name = "channels", description = "Categories, channels and their permission rules"),
         (name = "calls", description = "Calls in voice channels and direct messages"),
+        (name = "soundboard", description = "The sounds of the soundboard of the server"),
         (name = "recordings", description = "Recordings of calls in voice channels, their \
                                              files, their transcripts and the glossary"),
         (name = "exports", description = "Exports of a channel or of a direct-message \
@@ -147,6 +149,13 @@ fn documented_routes() -> OpenApiRouter<AppState> {
         )
     });
     add(&mut router, || routes!(health::get_health));
+    add(&mut router, || {
+        routes!(sounds::list_sounds, sounds::add_sound)
+    });
+    add(&mut router, || {
+        routes!(sounds::change_sound, sounds::remove_sound)
+    });
+    add(&mut router, || routes!(sounds::download_sound));
     add(&mut router, || routes!(threads::history, threads::reply));
     add(&mut router, || routes!(threads::fork));
     add(&mut router, || routes!(messages::mark_unread));

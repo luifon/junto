@@ -131,6 +131,7 @@ fn state_call(
         watching: None,
         screen_share: None,
         screen_shares: Vec::new(),
+        sound: None,
     };
     let raised: Vec<AccountId> = (0..stated.raised).map(|_| AccountId::generate()).collect();
     let mut snapshot = base.clone();

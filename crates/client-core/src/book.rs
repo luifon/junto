@@ -654,6 +654,7 @@ pub(crate) mod testing {
                 search: junto_protocol::discovery::SearchCapabilities::ALL,
                 status_text: true,
                 device_link_relay: true,
+                soundboard: false,
             },
         }
     }

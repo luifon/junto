@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use junto_authz::{Request, ServerPermission, ServerPermissions, WorkspacePermissions};
+use junto_authz::{Request, ServerPermission, WorkspacePermissions};
 use junto_protocol::call::UpdateCallSettings;
 use junto_protocol::ids::{
     CategoryId, ChannelId, ServerRoleId, StructureId, WorkspaceId, WorkspaceRoleId,
@@ -519,7 +519,7 @@ async fn create_role_batch(
             let role = match change {
                 StructureChange::CreateServerRole { name, permissions, color, hoist, .. } => Creation::Server(ServerRole {
                     color: *color, hoist: *hoist, position: 1, id: ServerRoleId::generate(), name: validate::name("name", name)?,
-                    permissions: db::server_list(permissions.iter().copied().collect()),
+                    permissions: db::server_list(crate::permission_names::written(permissions.iter().copied().collect())),
                 }),
                 StructureChange::CreateWorkspaceRole { workspace: entry, name, permissions, color, hoist, .. } => {
                     let workspace_id = if let Some(workspace) = workspace { workspace } else {
@@ -611,7 +611,7 @@ async fn apply_one(
             permissions,
         } => {
             require_unused(&mut *connection, ServerRoleKind, *id).await?;
-            let held: ServerPermissions = permissions.iter().copied().collect();
+            let held = crate::permission_names::written(permissions.iter().copied().collect());
             let role = ServerRole {
                 color: *color,
                 hoist: *hoist,

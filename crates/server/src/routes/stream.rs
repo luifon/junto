@@ -32,6 +32,9 @@ pub async fn open_event_stream(
     mut request: Request,
 ) -> ApiResult<Response> {
     let now = app.now();
+    // The revision that the reader states when it opens the stream; a released client
+    // states none, which is revision 0 (ADR 0216).
+    let revision = super::message_format::revision(request.headers());
     let (who, epoch) = read!(app, |connection| {
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Permission::OwnAccount)?;
@@ -78,7 +81,10 @@ pub async fn open_event_stream(
             Ok(Ok(socket)) => {
                 crate::messages::groups::with_support(
                     groups,
-                    connection::run(app, socket, who, epoch, registration),
+                    crate::permission_names::with_revision(
+                        revision,
+                        connection::run(app, socket, who, epoch, registration),
+                    ),
                 )
                 .await
             }
