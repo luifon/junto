@@ -40,6 +40,7 @@ pub mod runtime;
 pub mod saved_exports;
 pub mod secret;
 pub mod settings;
+pub mod soundboard;
 pub mod startup;
 pub mod storage;
 pub mod stream;

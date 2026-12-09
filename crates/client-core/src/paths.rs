@@ -188,6 +188,8 @@ pub(crate) const BOOK_FILE: &str = "servers.json";
 pub(crate) const PROFILE_FILE: &str = "profile.json";
 pub(crate) const SAVED_EXPORTS_FILE: &str = "saved-exports.json";
 pub(crate) const SETTINGS_FILE: &str = "settings.json";
+pub(crate) const SOUNDBOARD_DIR: &str = "soundboard";
+pub(crate) const SOUNDBOARD_FILE: &str = "soundboard.json";
 pub(crate) const VOICE_FILE: &str = "voice.json";
 
 pub(crate) fn key_file_name(server_id: ServerId) -> String {
