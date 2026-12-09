@@ -463,8 +463,11 @@ async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
     ] {
         sqlx::query(statement).execute(&server.db).await.unwrap();
     }
-    let refused = board.add(owner, "Bell", None, tone(480)).await;
-    assert_ne!(refused.status, StatusCode::CREATED, "{}", refused.text());
+    // A cancelled statement after the possible-change mark answers `unavailable`.
+    board
+        .add(owner, "Bell", None, tone(480))
+        .await
+        .error(ErrorCode::Unavailable);
     let (last, called): (i64, bool) =
         sqlx::query_as("select last_value, is_called from refused_commits")
             .fetch_one(&server.db)
