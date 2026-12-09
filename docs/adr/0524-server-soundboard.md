@@ -1,0 +1,61 @@
+# 0524. The soundboard of the server
+
+## Status
+
+Accepted
+
+## Context
+
+Members of a call play short sounds to the others. The sounds of a server are shared by every call of it, so they are kept by the server, and every client plays them without an audio decoder: one form of file, which a client mixes as it is.
+
+## Decision
+
+### Canonical form
+
+- A sound file is RIFF WAVE with one `fmt ` chunk of 16 bytes (PCM, format 1), then one `data` chunk and no other chunk: 48,000 Hz, one channel, signed 16-bit little-endian samples, 1 to 480,000 samples (10 s), at most 960,044 bytes. `junto_protocol::soundboard::validate` decides it, with no new dependency; the RIFF length and the data length must match the file exactly. Anything else is refused; the server converts nothing.
+- The duration is the number of samples in milliseconds, rounded up.
+
+### Limits
+
+- At most 50 sounds per server (`MOST_SOUNDS`). The 51st is refused with `limit_reached`.
+- A name has 1 to 32 characters after outer whitespace is removed, and no line break; names are unique without regard to case among the sounds that are not removed (a unique index on `lower(name)`, and the same comparison in `soundboard::same_name`).
+- An emoji is optional and is one standard emoji of at most 64 bytes, stored in its canonical text (`junto_protocol::emoji::canonical`, the function that reactions use too).
+
+### Storage
+
+- Migration 0068 adds `server_sounds`: identifier, name, emoji, duration, size, SHA-256, who added it, when it was added and changed, and `removed_at`.
+- The file is `sound.wav` in a directory named by the identifier of the sound in the root of the attachments (`files::Place::sound`). No setting and no volume is added; a server without `JUNTO_ATTACHMENTS_DIR` refuses an added sound as the attachment routes do. The file is written before its row; when the row cannot be written, the directory is deleted.
+- An addition needs the reserve of free space of the attachments plus the size of the file, as an upload does (ADR 0006).
+
+### Routes
+
+- `GET /api/v1/server/sounds`: every sound, oldest first, with its SHA-256. `use_soundboard` or `manage_soundboard`.
+- `GET /api/v1/server/sounds/{sound_id}/file`: the file, `audio/wav`, with the SHA-256 as its `ETag`. The same permissions. The server compares the file with its stored SHA-256 before it answers.
+- `POST /api/v1/server/sounds?name=…&emoji=…`: the body is the file, in one request. `manage_soundboard`. It counts against the rate limit of attachment writes. The answer is `201` with the sound.
+- `PATCH /api/v1/server/sounds/{sound_id}`: the name, the emoji or both; `emoji: null` removes it. With `replaces`, the name and emoji that the caller read, a sound that has another one is not changed and the answer is `conflict`, as `replaces` of a transcript line (ADR 0607). `manage_soundboard`.
+- `DELETE /api/v1/server/sounds/{sound_id}`: `manage_soundboard`.
+- The routes are not in the reach of an access token (ADR 0210).
+- `GET /api/server` states `capabilities.soundboard`.
+
+### Events and audit
+
+- `server_sound_added`, `server_sound_changed` (with the whole sound) and `server_sound_removed`, in the class `general`, to the holders of `use_soundboard`. The audience of an event holds one server permission and there is no form for two, so a holder of `manage_soundboard` alone receives no event and reads the list again after its own change. Event revision 27 (ADR 0206).
+- The audit log has `server_sound_added`, `server_sound_changed` and `server_sound_removed`, about the server.
+
+### Backup
+
+- `backup-files` names the directory of each sound as `file attachments/<id>`, also a sound removed after the copy of the database while its directory is on the disk. `deploy/backup.sh`, `deploy/restore.sh` and the Compose files are unchanged: they copy what the list names.
+- A removed sound keeps its row with `removed_at`; maintenance deletes its directory and then the row, but not while a backup runs (ADR 0018).
+- `unnamed-files` reads `server_sounds` with the attachments, so it keeps the directory of a sound.
+
+### Playing
+
+Added with the play request.
+
+The protocol already has its types: `PlaySound` and `SoundPlayed`, and the optional `sound` of `CallParticipant` (a play identifier, the kind `user` or `server`, the identifier of a server sound, and the emoji). A client of 0.4.0 or earlier ignores the field; the server of this release sends none.
+
+## Consequences
+
+- Every client receives the same bytes and plays them without decoding.
+- A backup and a restore keep the sounds with the attachments.
+- Tests: the tests of `soundboard` in `junto-protocol` (valid file, 480,001 samples, no sample, two channels, 44,100 Hz, another chunk, a cut header, a wrong data length), `soundboard::` of the server API tests, the five routes in the table of `authorization::`, and `backups::a_sound_is_kept_listed_and_restored_with_the_attachments`.

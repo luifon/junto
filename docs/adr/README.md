@@ -81,6 +81,7 @@ Status values:
 | [0213](0213-what-a-request-with-an-access-token-can-give.md) | What a request with an access token can give to an account | Accepted | A request with a token changes no role assignment and lifts no ban: the four routes that give or take a role and the unban route are in the reach of no action; `manage_members` lets an account in as a member without roles; `manage_structure` changes roles and overrides and with them what the holders of a role read, and replaces a glossary only through the changes route; no token reads content. |
 | [0214](0214-event-cursors-in-change-responses.md) | Event cursors in change responses | Accepted | One response header states the cursor after the last committed change of which the caller may receive an event, or null, across mutation routes. |
 | [0215](0215-channel-topics.md) | Channel topics | Accepted | A stored plain text purpose of at most 1024 characters, channel create/update/read and events, multiline editing with permission checks, header copy/edit menus, and structure format 5. |
+| [0216](0216-permission-names-by-the-revision-of-the-reader.md) | Permission names by the revision of the reader | Accepted | Each permission has the event revision that added it; the server reads the revision of the reader from `Junto-Event-Revision` of a request and of the request that opens the stream, leaves newer names out of every list of server permissions of an answer or a stream message, and keeps the newer permissions of a whole-list write of an older writer; the client stays strict. |
 
 ## 0301–0399 Permissions and moderation
 
@@ -97,6 +98,7 @@ Status values:
 | [0309](0309-role-order.md) | Role order | Accepted | Ranked moderation and role management compare highest roles; positions, reorder, migration and action-specific exemptions. |
 | [0310](0310-permissions-of-the-account-in-the-snapshot.md) | The permissions of the account in the snapshot | Accepted | Each workspace of the snapshot states the workspace permissions of the account and one entry for each channel in which an override changes them; every list is made by the permission function; one route states the list of one channel, an archived one included; `permissions_changed` keeps them current, also after a fork and a restore. |
 | [0311](0311-role-action-flags-and-permission-changes.md) | Role action flags and single-permission changes | Accepted | Shared checks compute role and unban flags; one-bit role updates preserve concurrency; reorder accepts positive i32 positions. |
+| [0312](0312-soundboard-permissions.md) | Soundboard permissions | Accepted | `use_soundboard` (bit 6) reads and plays, `manage_soundboard` (bit 7) adds, changes, removes and reads; no role gets them by migration or on a new server; administrators hold both; migration 0067 widens the stored range to 0..255. |
 
 ## 0401–0499 Text
 
@@ -143,6 +145,7 @@ Status values:
 | [0521](0521-the-state-of-a-call-states-a-grant-of-meeting-mode.md) | The state of a call states a grant of meeting mode | Accepted | A mark on the seat, set when a block ends as a grant, cleared by a new block and by a report that opens the microphone; only the person reads it, in `GET /api/v1/call` and in the join answer. |
 | [0522](0522-voice-channel-status.md) | Voice channel status | Accepted | Plain text activity below a voice channel; a confirmed participant or channel manager with the status permission edits it, and the channel event carries it. |
 | [0523](0523-afk-voice-channel.md) | The AFK voice channel of a workspace | Accepted | System input inactivity and microphone silence trigger a permission-checked move to a workspace destination that permits listening only. |
+| [0524](0524-server-soundboard.md) | The soundboard of the server | Accepted | One canonical WAV form (48 kHz mono s16le, at most 10 s) checked without a decoder; 50 sounds with unique names and an optional emoji; files in the attachments root, listed by `backup-files` and kept by `unnamed-files`; routes to list, download, add, change with `replaces` and remove; events to `use_soundboard`; audit entries. Playing comes with the play request. |
 
 ## 0601–0699 Recording and transcripts
 
