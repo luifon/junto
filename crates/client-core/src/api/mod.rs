@@ -16,6 +16,7 @@ mod retry;
 mod roles;
 mod rules;
 pub(crate) mod session;
+pub(crate) mod sounds;
 mod threads;
 pub(crate) mod transport;
 

@@ -44,8 +44,8 @@ pub struct RequestBody {
 
 const JSON: &str = "application/json";
 const BYTES: &str = "application/octet-stream";
-/// What the client reads: JSON, and the image of an avatar.
-const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp";
+/// What the client reads: JSON, the image of an avatar, and the file of a sound.
+const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp, audio/wav";
 /// What the client reads of a download: the file, or the error of the API.
 const ACCEPTED_FILE: &str = "application/octet-stream, application/json";
 
@@ -60,6 +60,14 @@ impl RequestBody {
     pub fn image(kind: ImageType, bytes: SecretBytes) -> Self {
         Self {
             media_type: kind.media_type(),
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    /// A file of a sound in the canonical form (ADR 0524).
+    pub fn sound(bytes: SecretBytes) -> Self {
+        Self {
+            media_type: junto_protocol::soundboard::MEDIA_TYPE,
             bytes: Arc::new(bytes),
         }
     }

@@ -20,6 +20,7 @@ mod recordings;
 mod remaining;
 mod requests;
 mod roles;
+mod soundboard;
 mod stream;
 mod support;
 mod threads;

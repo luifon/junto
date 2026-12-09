@@ -451,8 +451,18 @@ impl ServerBook {
             let index = position(servers, key)?;
             Ok::<_, BookError>(servers.remove(index))
         })?;
+        self.remove_cached_sounds(Some(key.server_id));
         then()?;
         Ok(removed)
+    }
+
+    /// Deletes the cached sounds of a server that left the book, or of every server
+    /// (ADR 0524). A file that stays is deleted by the next list of its server, or never
+    /// read again: no list of a removed server arrives.
+    fn remove_cached_sounds(&self, server_id: Option<ServerId>) {
+        if let Err(error) = crate::sound_cache::remove_files(&self.data_dir, server_id) {
+            tracing::warn!(%error, "a cached sound of a removed server stays");
+        }
     }
 
     /// Like [`ServerBook::remove`], and records that the key of the server was kept at
@@ -463,7 +473,8 @@ impl ServerBook {
         key: EntryKey,
         kept_unix: i64,
     ) -> Result<ServerEntry, BookError> {
-        self.change_file(|file| {
+        let _lock = self.data_dir.lock()?;
+        let removed = self.change_file(|file| {
             let index = position(&file.servers, key)?;
             let removed = file.servers.remove(index);
             file.kept_keys
@@ -475,8 +486,10 @@ impl ServerBook {
                 server_id: key.server_id,
                 kept_unix,
             });
-            Ok(removed)
-        })
+            Ok::<_, BookError>(removed)
+        })?;
+        self.remove_cached_sounds(Some(key.server_id));
+        Ok(removed)
     }
 
     /// Changes one entry and returns its new content. The identifier, the generation and
@@ -601,11 +614,13 @@ impl ServerBook {
     }
 
     /// Moves a book that cannot be read out of the way, so that the client starts with an
-    /// empty book. The key files stay. Returns the new path of the moved file.
+    /// empty book. The key files stay; the cached sounds of the servers are deleted. Returns
+    /// the new path of the moved file.
     pub fn quarantine(&self, now_unix: i64) -> Result<std::path::PathBuf, StorageError> {
         let _lock = self.data_dir.lock()?;
         let name = format!("{BOOK_FILE}.corrupt-{now_unix}");
         self.data_dir.files().rename(BOOK_FILE, &name)?;
+        self.remove_cached_sounds(None);
         Ok(self.data_dir.root().join(name))
     }
 }
@@ -679,6 +694,39 @@ mod tests {
         let data_dir = DataDir::open(directory.path().join("junto")).unwrap();
         let book = ServerBook::new(data_dir.clone());
         (directory, data_dir, book)
+    }
+
+    #[test]
+    fn a_server_that_leaves_the_book_takes_its_cached_sounds_and_no_others() {
+        let (_directory, data_dir, book) = book();
+        let first = book.add(entry("one.example.test", "One")).unwrap();
+        let second = book.add(entry("two.example.test", "Two")).unwrap();
+        let third = book.add(entry("three.example.test", "Three")).unwrap();
+        let cache = data_dir.files().subdirectory("sound-cache").unwrap();
+        let cache = cache.path().to_owned();
+        let cached = |server_id: ServerId, digit: char| {
+            let name = format!("{server_id}.{}.wav", digit.to_string().repeat(64));
+            fs::write(cache.join(&name), b"cached").unwrap();
+            name
+        };
+        let names = [
+            cached(first.server_id, 'a'),
+            cached(first.server_id, 'b'),
+            cached(second.server_id, 'a'),
+            cached(third.server_id, 'c'),
+        ];
+        fs::write(cache.join("notes.txt"), b"other").unwrap();
+        book.remove(first.key(), || Ok::<(), BookError>(()))
+            .unwrap();
+        assert!(!cache.join(&names[0]).exists() && !cache.join(&names[1]).exists());
+        assert!(cache.join(&names[2]).exists() && cache.join(&names[3]).exists());
+        book.remove_keeping_key(second.key(), 1_800_000_000)
+            .unwrap();
+        assert!(!cache.join(&names[2]).exists());
+        assert!(cache.join(&names[3]).exists() && cache.join("notes.txt").exists());
+        fs::write(data_dir.book_file(), b"not json").unwrap();
+        book.quarantine(1_800_000_000).unwrap();
+        assert!(!cache.join(&names[3]).exists() && cache.join("notes.txt").exists());
     }
 
     #[test]
