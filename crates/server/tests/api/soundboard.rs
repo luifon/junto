@@ -119,6 +119,16 @@ async fn names(server: &TestServer, member: &Member) -> Vec<String> {
     sounds.into_iter().map(|sound| sound.name).collect()
 }
 
+/// The names of the sounds, sorted: sounds added at one time of the test clock have no
+/// order of addition among them. Two reads give the same order.
+async fn sorted_names(server: &TestServer, member: &Member) -> Vec<String> {
+    let listed = names(server, member).await;
+    assert_eq!(names(server, member).await, listed);
+    let mut sorted = listed;
+    sorted.sort();
+    sorted
+}
+
 async fn audit_actions(server: &TestServer, owner: &Member) -> Vec<&'static str> {
     let page: AuditPage = server
         .get(owner, "/api/v1/audit-log?limit=200")
@@ -590,7 +600,7 @@ async fn overlapping_adds_and_changes_to_one_name_give_one_sound_and_a_conflict(
         adding.await.ok::<ServerSound>(StatusCode::CREATED);
         other.await.error(ErrorCode::Conflict);
     }
-    assert_eq!(names(server, owner).await, ["Bell", "Gong"]);
+    assert_eq!(sorted_names(server, owner).await, ["Bell", "Gong"]);
     assert_eq!(directories(&board), stored_ids(server).await);
 
     let drum = board.added(owner, "Drum", 480).await;
@@ -609,7 +619,7 @@ async fn overlapping_adds_and_changes_to_one_name_give_one_sound_and_a_conflict(
     renaming.await.ok::<ServerSound>(StatusCode::OK);
     other.await.error(ErrorCode::Conflict);
     assert_eq!(
-        names(server, owner).await,
-        ["Bell", "Gong", "Cymbal", "Horn"]
+        sorted_names(server, owner).await,
+        ["Bell", "Cymbal", "Gong", "Horn"]
     );
 }
