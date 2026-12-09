@@ -64,6 +64,21 @@ pub fn converts(sample_rate: u32) -> bool {
     Span::of(sample_rate).is_some()
 }
 
+/// The rate that the pipeline converts that is nearest to a rate from 8 kHz to 192 kHz, the
+/// lower of two at the same distance: the rate itself when the pipeline converts it, and
+/// otherwise the nearest multiple of 25 Hz up to 48 kHz, of 50 Hz up to 96 kHz and of 100 Hz
+/// above. An imported sound at another rate is converted as if it had that rate (ADR 0524).
+pub fn nearest_converted(sample_rate: u32) -> Option<u32> {
+    if !(LOWEST_RATE..=HIGHEST_RATE).contains(&sample_rate) {
+        return None;
+    }
+    (0..=50).find_map(|distance| {
+        [sample_rate - distance, sample_rate + distance]
+            .into_iter()
+            .find(|rate| converts(*rate))
+    })
+}
+
 /// The rates that a device is asked for when the pipeline does not convert its default
 /// rate, the best first.
 pub const PREFERRED_RATES: [u32; 8] = [
@@ -106,6 +121,36 @@ mod tests {
         );
         assert_eq!(span.pipeline_samples(), 1920);
         assert!(PREFERRED_RATES.iter().all(|rate| converts(*rate)));
+    }
+
+    #[test]
+    fn a_rate_is_converted_as_the_nearest_rate_that_the_pipeline_converts() {
+        let mut exact = 0;
+        for rate in (LOWEST_RATE..=HIGHEST_RATE).step_by(25) {
+            if converts(rate) {
+                assert_eq!(nearest_converted(rate), Some(rate));
+                exact += 1;
+            }
+        }
+        assert_eq!(exact, 3_521);
+        assert_eq!(nearest_converted(44_101), Some(44_100));
+        assert_eq!(nearest_converted(8_001), Some(8_000));
+        assert_eq!(nearest_converted(8_013), Some(8_025));
+        assert_eq!(nearest_converted(48_025), Some(48_000));
+        assert_eq!(nearest_converted(50_026), Some(50_050));
+        assert_eq!(nearest_converted(96_050), Some(96_000));
+        assert_eq!(nearest_converted(191_951), Some(192_000));
+        assert_eq!(nearest_converted(7_999), None);
+        assert_eq!(nearest_converted(192_001), None);
+        let mut worst = 0.0f64;
+        for rate in LOWEST_RATE..=HIGHEST_RATE {
+            let Some(near) = nearest_converted(rate) else {
+                panic!("{rate} Hz has no nearest rate");
+            };
+            assert!(converts(near), "{rate} Hz");
+            worst = worst.max((f64::from(near) - f64::from(rate)).abs() / f64::from(rate));
+        }
+        assert!(worst < 0.0016, "{worst}");
     }
 
     #[test]

@@ -86,6 +86,8 @@ nnnoiseless = { version = "=0.5.2", default-features = false }
 # Strong noise suppression: DeepFilterNet 3 on tract, a corrected copy (ADR 0733,
 # vendor/README.md), and the check of its model file.
 deep_filter = { path = "../../vendor/deep_filter-0.5.7-pre" }
+# The decoder of an imported sound: WAV and MP3 only (ADR 0524).
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "mp3"] }
 sha2 = { workspace = true }
 futures-util = { workspace = true }
 thiserror = { workspace = true }

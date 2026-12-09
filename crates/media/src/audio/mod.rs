@@ -10,6 +10,7 @@ pub(crate) mod check;
 pub mod cpal_host;
 pub mod denoise;
 pub mod host;
+pub mod import;
 pub mod input_test;
 pub mod level;
 #[cfg(target_os = "linux")]
