@@ -1,6 +1,6 @@
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -683,6 +683,13 @@ async fn time_limit(State(app): State<AppState>, request: Request, next: Next) -
     .await
 }
 
+/// The largest body of a route that takes less than the bound of every request: the file of
+/// a sound (ADR 0524).
+fn route_body_bytes(method: &Method, route: Option<&str>) -> Option<usize> {
+    (method == Method::POST && route == Some("/api/v1/server/sounds"))
+        .then_some(junto_protocol::soundboard::LARGEST_FILE_BYTES)
+}
+
 /// Reads the body of a request before its route runs (ADR 0013).
 ///
 /// A body that is too large is read to its end and discarded, up to a second bound, and then
@@ -695,8 +702,16 @@ async fn time_limit(State(app): State<AppState>, request: Request, next: Next) -
 /// body in this API is read in the same way, and none of its bytes are held.
 async fn whole_body(State(app): State<AppState>, request: Request, next: Next) -> Response {
     let limits = &app.config.limits;
-    let (kept_bytes, read_bytes) = (limits.request_body_bytes, limits.request_body_drained_bytes);
     let (parts, body) = request.into_parts();
+    let route = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let kept_bytes = route_body_bytes(&parts.method, route)
+        .map_or(limits.request_body_bytes, |most| {
+            most.min(limits.request_body_bytes)
+        });
+    let read_bytes = limits.request_body_drained_bytes;
     let holds = [Method::POST, Method::PUT, Method::PATCH].contains(&parts.method);
     let peer = parts
         .extensions

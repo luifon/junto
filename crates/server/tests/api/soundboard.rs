@@ -414,3 +414,41 @@ async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
         .error(ErrorCode::Conflict);
     assert_eq!(directories(&board), stored_ids(server).await);
 }
+
+#[tokio::test]
+async fn the_body_of_an_added_sound_is_bounded_by_the_largest_sound() {
+    let board = Board::open().await;
+    let owner = &board.owner;
+    let largest = tone(soundboard::MOST_SAMPLES as usize);
+    assert_eq!(largest.len(), soundboard::LARGEST_FILE_BYTES);
+    let mut larger = largest.clone();
+    larger.push(0);
+    let refused = board.add(owner, "Larger", None, larger).await;
+    refused.error(ErrorCode::InvalidRequest);
+    assert!(
+        refused.text().contains(&format!(
+            "the request body is larger than {} bytes",
+            soundboard::LARGEST_FILE_BYTES
+        )),
+        "{}",
+        refused.text()
+    );
+    // A body above the bound of every request gets the same answer.
+    let refused = board
+        .add(owner, "Huge", None, vec![0; 3 * 1024 * 1024])
+        .await;
+    refused.error(ErrorCode::InvalidRequest);
+    assert!(
+        refused.text().contains(&format!(
+            "the request body is larger than {} bytes",
+            soundboard::LARGEST_FILE_BYTES
+        )),
+        "{}",
+        refused.text()
+    );
+    let sound = board
+        .added(owner, "Largest", soundboard::MOST_SAMPLES as usize)
+        .await;
+    assert_eq!(sound.size as usize, soundboard::LARGEST_FILE_BYTES);
+    assert_eq!(sound.duration_ms, 10_000);
+}
