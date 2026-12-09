@@ -18,20 +18,22 @@ Members of a call play short sounds to the others. The sounds of a server are sh
 ### Limits
 
 - At most 50 sounds per server (`MOST_SOUNDS`). The 51st is refused with `limit_reached`.
-- A name has 1 to 32 characters after outer whitespace is removed, and no line break; names are unique without regard to case among the sounds that are not removed (a unique index on `lower(name)`, and the same comparison in `soundboard::same_name`).
+- A name has 1 to 32 characters after outer whitespace is removed, no line break and no other control character (`char::is_control`, as the other names of the server); a name with one is refused with `invalid_request`. Names are unique without regard to case among the sounds that are not removed (a unique index on `lower(name)`, and the same comparison in `soundboard::same_name`).
 - An emoji is optional and is one standard emoji of at most 64 bytes, stored in its canonical text (`junto_protocol::emoji::canonical`, the function that reactions use too).
 
 ### Storage
 
 - Migration 0068 adds `server_sounds`: identifier, name, emoji, duration, size, SHA-256, who added it, when it was added and changed, and `removed_at`.
-- The file is `sound.wav` in a directory named by the identifier of the sound in the root of the attachments (`files::Place::sound`). No setting and no volume is added; a server without `JUNTO_ATTACHMENTS_DIR` refuses an added sound as the attachment routes do. The file is written before its row; when the row cannot be written, the directory is deleted.
+- The file is `sound.wav` in a directory named by the identifier of the sound in the root of the attachments (`files::Place::sound`). No setting and no volume is added; a server without `JUNTO_ATTACHMENTS_DIR` refuses an added sound as the attachment routes do.
+- The file is written before its row, and both are durable before the row commits: `files::create_directory` syncs each directory in which it creates an entry, and `files::write_new` syncs the file and its directory. The sync of a new directory serves every directory that the server creates (attachments, exports, the runs of the transcription worker), and the move of a rescued file of a recording syncs both directories.
+- When the add fails, the directory is deleted on every path after it was created: a failed write, a transaction that got no connection or did not begin, and a refusal inside the transaction. The one exception is a commit whose answer did not arrive (the transaction macro marks that error as unconfirmed): PostgreSQL may have applied it, so the directory stays and the server logs it; `junto-server unnamed-files --remove` deletes it when no row names it. A fresh read would not settle it, because a commit whose connection was lost can still be applied after that read.
 - An addition needs the reserve of free space of the attachments plus the size of the file, as an upload does (ADR 0006).
 
 ### Routes
 
 - `GET /api/v1/server/sounds`: every sound, oldest first, with its SHA-256. `use_soundboard` or `manage_soundboard`.
 - `GET /api/v1/server/sounds/{sound_id}/file`: the file, `audio/wav`, with the SHA-256 as its `ETag`. The same permissions. The server compares the file with its stored SHA-256 before it answers.
-- `POST /api/v1/server/sounds?name=…&emoji=…`: the body is the file, in one request. `manage_soundboard`. It counts against the rate limit of attachment writes. The answer is `201` with the sound.
+- `POST /api/v1/server/sounds?name=…&emoji=…`: the body is the file, in one request. `manage_soundboard`. It counts against the rate limit of attachment writes. The answer is `201` with the sound. The body middleware (ADR 0013) holds at most 960,044 bytes for this route instead of the bound of every request: a larger body is not kept, and is read to its end and answered with the usual `invalid_request` of a body that is too large.
 - `PATCH /api/v1/server/sounds/{sound_id}`: the name, the emoji or both; `emoji: null` removes it. With `replaces`, the name and emoji that the caller read, a sound that has another one is not changed and the answer is `conflict`, as `replaces` of a transcript line (ADR 0607). `manage_soundboard`.
 - `DELETE /api/v1/server/sounds/{sound_id}`: `manage_soundboard`.
 - The routes are not in the reach of an access token (ADR 0210).
@@ -58,4 +60,5 @@ The protocol already has its types: `PlaySound` and `SoundPlayed`, and the optio
 
 - Every client receives the same bytes and plays them without decoding.
 - A backup and a restore keep the sounds with the attachments.
-- Tests: the tests of `soundboard` in `junto-protocol` (valid file, 480,001 samples, no sample, two channels, 44,100 Hz, another chunk, a cut header, a wrong data length), `soundboard::` of the server API tests, the five routes in the table of `authorization::`, and `backups::a_sound_is_kept_listed_and_restored_with_the_attachments`.
+- Overlapping adds or changes to one name, also of names that differ only in case, give one sound and a `conflict` and no internal error: the table lock makes the later one wait, and the serializable transaction (ADR 0009) does not store a second sound of the name.
+- Tests: the tests of `soundboard` in `junto-protocol` (valid file, 480,001 samples, no sample, two channels, 44,100 Hz, another chunk, a cut header, a wrong data length, control characters in a name), `soundboard::` of the server API tests (also: a commit without answer keeps the file, a refused connection leaves no directory, the body bound, control characters on add and rename, the events on the streams of a holder of `use_soundboard` and of `manage_soundboard` alone, overlapping adds and renames), the five routes in the table of `authorization::`, `backups::a_sound_is_kept_listed_and_restored_with_the_attachments`, `upgrades::the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks`, and `recordings::files::tests::a_new_entry_is_synced_in_the_directory_that_holds_it`.
