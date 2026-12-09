@@ -391,17 +391,13 @@ mod system {
 
     pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
         let mut directory = open(root, directory_flags(), Mode::empty())?;
-        let last = place.parts().len().saturating_sub(1);
-        for (index, part) in place.parts().iter().enumerate() {
-            let created = match mkdirat(&directory, part.as_str(), Mode::from_raw_mode(0o777)) {
-                Ok(()) => true,
-                Err(rustix::io::Errno::EXIST) => index == last,
+        for part in place.parts() {
+            match mkdirat(&directory, part.as_str(), Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
-            };
-            let entered = inner(&directory, part)?;
-            if created {
-                sync(&directory)?;
             }
+            let entered = inner(&directory, part)?;
+            sync(&directory)?;
             directory = entered;
         }
         Ok(())
@@ -606,10 +602,10 @@ pub fn finish(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
 }
 
 /// Creates the directory at `place` and the directories above it, as far as they are
-/// missing, and syncs each directory in which it created one, so that a new directory
-/// survives a crash once the call returns. The directory that holds `place` is synced also
-/// when `place` exists, because an earlier call may have created it and failed before its
-/// sync. No part that exists may be a link.
+/// missing, and syncs the directory that holds each part, so that a new directory survives a
+/// crash once the call returns. A part that exists is synced in its holder too, because an
+/// earlier call may have created it and failed before its sync. No part that exists may be
+/// a link.
 pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
     system::create_directory(root, place)
 }
@@ -808,7 +804,7 @@ mod tests {
     }
 
     /// A new directory and a moved file survive a crash: the directory that holds a new entry
-    /// is synced, and only a directory that received one, or that holds the place of a call
+    /// is synced, and only a directory that received one, or that holds a part of a place
     /// that an earlier call may have created without its sync.
     #[test]
     fn a_new_entry_is_synced_in_the_directory_that_holds_it() {
@@ -830,10 +826,16 @@ mod tests {
         let mut expected = vec![inode(root), inode(&root.join("a"))];
         expected.sort_unstable();
         assert_eq!(created, expected);
+        let mut every = vec![
+            inode(root),
+            inode(&root.join("a")),
+            inode(&root.join("a/b")),
+        ];
+        every.sort_unstable();
         let deeper = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
-        assert_eq!(deeper, [inode(&root.join("a/b"))]);
+        assert_eq!(deeper, every);
         let again = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
-        assert_eq!(again, [inode(&root.join("a/b"))]);
+        assert_eq!(again, every);
 
         std::fs::create_dir_all(root.join("rescued/EG_1")).unwrap();
         std::fs::write(root.join("rescued/EG_1/track.ogg"), b"sound").unwrap();
