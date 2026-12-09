@@ -213,6 +213,23 @@ mod system {
         Ok((directory(root, above)?, name.as_str()))
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// The inode of each directory that [`sync`] synced on this thread.
+        pub static SYNCED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn sync(directory: &OwnedFd) -> io::Result<()> {
+        rustix::fs::fsync(directory)?;
+        #[cfg(test)]
+        SYNCED.with(|synced| {
+            if let Ok(found) = fstat(directory) {
+                synced.borrow_mut().push(found.st_ino);
+            }
+        });
+        Ok(())
+    }
+
     fn kind(directory: &OwnedFd, name: &std::ffi::CStr) -> io::Result<FileType> {
         let found = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(FileType::from_raw_mode(found.st_mode))
@@ -376,10 +393,14 @@ mod system {
         let mut directory = open(root, directory_flags(), Mode::empty())?;
         for part in place.parts() {
             match mkdirat(&directory, part.as_str(), Mode::from_raw_mode(0o777)) {
-                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Ok(()) => {
+                    let created = inner(&directory, part)?;
+                    sync(&directory)?;
+                    directory = created;
+                }
+                Err(rustix::io::Errno::EXIST) => directory = inner(&directory, part)?,
                 Err(error) => return Err(error.into()),
             }
-            directory = inner(&directory, part)?;
         }
         Ok(())
     }
@@ -387,12 +408,9 @@ mod system {
     pub fn rename(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
         let (from_directory, from_name) = holder(root, from)?;
         let (to_directory, to_name) = holder(root, to)?;
-        Ok(renameat(
-            &from_directory,
-            from_name,
-            &to_directory,
-            to_name,
-        )?)
+        renameat(&from_directory, from_name, &to_directory, to_name)?;
+        sync(&to_directory)?;
+        sync(&from_directory)
     }
 
     pub fn remove_if_empty(root: &Path, place: &Place) -> io::Result<()> {
@@ -578,14 +596,15 @@ pub fn finish(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
 }
 
 /// Creates the directory at `place` and the directories above it, as far as they are
-/// missing. No part that exists may be a link.
+/// missing, and syncs each directory in which it created one, so that a new directory
+/// survives a crash once the call returns. No part that exists may be a link.
 pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
     system::create_directory(root, place)
 }
 
 /// Moves the file that was saved of a lost job to its place in the directory of its
-/// recording, which is created when the recorder did not create it. No directory above the
-/// two places may be a link.
+/// recording, which is created when the recorder did not create it, and syncs both
+/// directories. No directory above the two places may be a link.
 pub fn take_rescued(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
     if let Some((_, above)) = to.parts().split_last() {
         create_directory(root, &Place(above.to_vec()))?;
@@ -753,6 +772,44 @@ mod tests {
             b"sound"
         );
         assert!(!root.join("rescued/EG_1/track.ogg").exists());
+    }
+
+    /// A new directory and a moved file survive a crash: the directory that holds a new entry
+    /// is synced, and only a directory that received one.
+    #[test]
+    fn a_new_entry_is_synced_in_the_directory_that_holds_it() {
+        use std::os::unix::fs::MetadataExt;
+
+        let scratch = Scratch::new();
+        let root = &scratch.0;
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        let synced = |work: &dyn Fn()| {
+            system::SYNCED.with(|synced| synced.borrow_mut().clear());
+            work();
+            let mut synced = system::SYNCED.with(|synced| synced.borrow().clone());
+            synced.sort_unstable();
+            synced
+        };
+        let place = |parts: &[&str]| Place(parts.iter().map(|part| (*part).to_owned()).collect());
+
+        let created = synced(&|| create_directory(root, &place(&["a", "b"])).unwrap());
+        let mut expected = vec![inode(root), inode(&root.join("a"))];
+        expected.sort_unstable();
+        assert_eq!(created, expected);
+        let deeper = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
+        assert_eq!(deeper, [inode(&root.join("a/b"))]);
+        let again = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
+        assert!(again.is_empty());
+
+        std::fs::create_dir_all(root.join("rescued/EG_1")).unwrap();
+        std::fs::write(root.join("rescued/EG_1/track.ogg"), b"sound").unwrap();
+        let moved = synced(&|| {
+            let from = place(&["rescued", "EG_1", "track.ogg"]);
+            take_rescued(root, &from, &place(&["a", "track.ogg"])).unwrap();
+        });
+        let mut expected = vec![inode(&root.join("a")), inode(&root.join("rescued/EG_1"))];
+        expected.sort_unstable();
+        assert_eq!(moved, expected);
     }
 
     /// A link above the place of a file leads out of the directory of the recordings. No
