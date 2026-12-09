@@ -395,6 +395,24 @@ async fn a_sound_whose_commit_has_no_answer_keeps_its_file() {
 }
 
 #[tokio::test]
+async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    for statement in [
+        "create function refuse_commit() returns trigger language plpgsql as $$
+         begin raise exception 'refused at commit' using errcode = 'query_canceled'; end $$",
+        "create constraint trigger refuse_commit after insert on server_sounds
+         deferrable initially deferred for each row execute function refuse_commit()",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+    let refused = board.add(owner, "Bell", None, tone(480)).await;
+    assert_ne!(refused.status, StatusCode::CREATED, "{}", refused.text());
+    assert!(stored_ids(server).await.is_empty());
+    assert!(directories(&board).is_empty(), "{:?}", directories(&board));
+}
+
+#[tokio::test]
 async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);

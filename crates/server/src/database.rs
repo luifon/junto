@@ -253,30 +253,26 @@ impl Database {
                 if let Some(gate) = gate {
                     gate.pass().await;
                 }
-                match transaction.commit().await {
-                    Ok(())
-                        if matches!(mode, Mode::ReadWrite)
-                            && gate.is_some_and(CommitGate::loses_answer) =>
-                    {
+                let committed = transaction.commit().await.and_then(|()| {
+                    if matches!(mode, Mode::ReadWrite) {
                         self.written.notify_one();
-                        let lost = std::io::Error::new(
-                            std::io::ErrorKind::ConnectionReset,
-                            "the answer of a commit was lost",
-                        );
-                        return Step::Done(Err(E::from(sqlx::Error::Io(lost)).unconfirmed()));
-                    }
-                    Ok(()) => {
-                        if matches!(mode, Mode::ReadWrite) {
-                            self.written.notify_one();
+                        if gate.is_some_and(CommitGate::loses_answer) {
+                            return Err(sqlx::Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "the answer of a commit was lost",
+                            )));
                         }
-                        return Step::Done(Ok(value));
                     }
+                    Ok(())
+                });
+                match committed {
+                    Ok(()) => return Step::Done(Ok(value)),
                     Err(error)
                         if is_conflict(&error)
                             || error
                                 .as_database_error()
                                 .is_some_and(|e| e.is_unique_violation()) => {}
-                    Err(error) => return Step::Done(Err(E::from(error).unconfirmed())),
+                    Err(error) => return Step::Done(Err(failed_commit(error))),
                 }
             }
             Err(error) => {
@@ -292,6 +288,17 @@ impl Database {
         } else {
             Step::Done(Err(E::exhausted()))
         }
+    }
+}
+
+/// The error of a commit that did not succeed. A commit that PostgreSQL answered with an
+/// error did not apply; without an answer (a lost connection, an I/O, TLS or protocol
+/// error) it may have, and the error is unconfirmed.
+fn failed_commit<E: TransactionError>(error: sqlx::Error) -> E {
+    if error.as_database_error().is_some() {
+        E::from(error)
+    } else {
+        E::from(error).unconfirmed()
     }
 }
 
