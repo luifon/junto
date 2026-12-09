@@ -17,8 +17,8 @@ pub const FIELDS: [&str; 4] = ["permissions", "allow", "deny", "server_permissio
 
 tokio::task_local! { static REVISION: u32; }
 
-/// The event revision of the request or of the stream connection that runs. Outside one,
-/// the revision of this build.
+/// The event revision of the request that runs. Outside one, the revision of this build. The
+/// stream connection keeps the revision of its reader itself.
 pub fn revision() -> u32 {
     REVISION.try_with(|value| *value).unwrap_or(EVENT_REVISION)
 }

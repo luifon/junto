@@ -139,6 +139,8 @@ struct Connection<S> {
     appearance_enabled: bool,
     appearance_dirty: bool,
     unsubscribed_since: Instant,
+    /// The event revision that the reader stated when it opened the stream (ADR 0216).
+    revision: u32,
 }
 
 /// Serves one connection until it ends. The place of the connection in the registry is held
@@ -149,6 +151,7 @@ pub async fn run<S>(
     who: Opened,
     epoch: StreamEpoch,
     registration: Registration,
+    revision: u32,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -192,6 +195,7 @@ pub async fn run<S>(
         appearance_enabled: false,
         appearance_dirty: false,
         unsubscribed_since: Instant::now(),
+        revision,
         app,
     };
     let end = connection.serve(&mut source).await;
@@ -199,8 +203,8 @@ pub async fn run<S>(
     drop(registration);
 }
 
-fn text(message: &ServerMessage) -> Result<Message, End> {
-    let revision = crate::permission_names::revision();
+/// The frame of a message for a reader of `revision`.
+fn text(message: &ServerMessage, revision: u32) -> Result<Message, End> {
     let written = if crate::permission_names::lacks_any(revision) {
         serde_json::to_value(message).and_then(|mut value| {
             crate::permission_names::project(&mut value, revision);
@@ -311,7 +315,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                         let (app, who) = (self.app.clone(), self.who);
                         match self.read(Lane::Events, async move { super::typing::delivered(&app, who, activity).await }).await {
                             Read::Done(Some(activity)) => {
-                                let frame = match text(&ServerMessage::Typing { activity }) { Ok(frame) => frame, Err(end) => return end };
+                                let frame = match text(&ServerMessage::Typing { activity }, self.revision) { Ok(frame) => frame, Err(end) => return end };
                                 match self.put(frame).await { Ok(Put::Written) => {}, Ok(_) => check_session = true, Err(end) => return end }
                             }
                             Read::Interrupted => check_session = true,
@@ -342,7 +346,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// `subscribe`, the rest of an interrupted write, a batch of events.
     async fn work(&mut self, held: bool) -> Result<Step, End> {
         if let Some(control) = self.control.front() {
-            let frame = text(&control.message)?;
+            let frame = text(&control.message, self.revision)?;
             return Ok(match self.put(frame).await? {
                 Put::Interrupted => Step::Interrupted,
                 put => {
@@ -648,8 +652,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 };
             }
             written = true;
-            let revision = crate::permission_names::revision();
-            let text = match crate::permission_names::projected_text(delivery.text, revision) {
+            let text = match crate::permission_names::projected_text(delivery.text, self.revision) {
                 Ok(text) => text,
                 Err(error) => {
                     tracing::error!(%error, "a message of the event stream could not be written");
@@ -855,7 +858,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             }
             End::Close(code) => code,
             End::Ended(ended) => {
-                if let Ok(frame) = text(&ended.message()) {
+                if let Ok(frame) = text(&ended.message(), self.revision) {
                     let sent = tokio::time::timeout(limit, self.sink.send(frame)).await;
                     if !matches!(sent, Ok(Ok(()))) {
                         return;
@@ -900,6 +903,57 @@ mod tests {
         let mut smallest = Pace::new(1, 100);
         smallest.expired();
         assert_eq!(smallest.size, 1);
+    }
+
+    /// A frame of the stream is written for the revision that the reader stated, also in a
+    /// task that inherits no task-local value of the connection (ADR 0216).
+    #[tokio::test]
+    async fn a_frame_for_an_earlier_reader_has_no_newer_permission_name_in_any_task() {
+        use junto_protocol::ServerPermission;
+        use junto_protocol::events::{Event, StreamEvent};
+        use junto_protocol::roles::ServerRole;
+
+        let message = ServerMessage::Change {
+            position: 2,
+            events: vec![StreamEvent {
+                id: 1,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                event: Event::ServerRoleUpdated {
+                    role: ServerRole {
+                        color: None,
+                        hoist: false,
+                        position: 1,
+                        id: junto_protocol::ids::ServerRoleId::generate(),
+                        name: "Players".to_owned(),
+                        permissions: vec![
+                            ServerPermission::CreateInvites,
+                            ServerPermission::UseSoundboard,
+                        ],
+                    },
+                },
+            }],
+        };
+        let frame = |revision| {
+            let message = message.clone();
+            tokio::spawn(async move {
+                match text(&message, revision) {
+                    Ok(Message::Text(text)) => text.to_string(),
+                    _ => String::new(),
+                }
+            })
+        };
+        let earlier = crate::permission_names::with_revision(
+            junto_protocol::events::EVENT_REVISION,
+            frame(26),
+        )
+        .await
+        .unwrap_or_default();
+        assert!(earlier.contains("create_invites"), "{earlier}");
+        assert!(!earlier.contains("use_soundboard"), "{earlier}");
+        let current = crate::permission_names::with_revision(0, frame(27))
+            .await
+            .unwrap_or_default();
+        assert!(current.contains("use_soundboard"), "{current}");
     }
 
     #[test]

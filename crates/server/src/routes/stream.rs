@@ -81,10 +81,7 @@ pub async fn open_event_stream(
             Ok(Ok(socket)) => {
                 crate::messages::groups::with_support(
                     groups,
-                    crate::permission_names::with_revision(
-                        revision,
-                        connection::run(app, socket, who, epoch, registration),
-                    ),
+                    connection::run(app, socket, who, epoch, registration, revision),
                 )
                 .await
             }
