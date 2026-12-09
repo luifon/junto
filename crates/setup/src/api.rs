@@ -125,9 +125,15 @@ impl Server {
             address: self.origin.to_string(),
             reason: error.without_url().to_string(),
         };
+        // The revision of the protocol of this tool: without it the server reads and writes
+        // only the server permissions of revision 0 (ADR 0216).
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.origin))
+            .header(
+                "Junto-Event-Revision",
+                junto_protocol::events::EVENT_REVISION.to_string(),
+            )
             .bearer_auth(self.token.expose());
         if let Some(body) = body {
             request = request

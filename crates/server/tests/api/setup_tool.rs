@@ -1334,3 +1334,71 @@ async fn a_file_reorders_a_group_around_a_channel_that_it_does_not_hold() {
     let second = tool(&server, &token, &["plan", &path]).await.succeeded();
     assert!(second.out.starts_with("No changes:"), "{}", second.out);
 }
+
+/// The tool states the event revision of its protocol, so that the server reads and writes the
+/// server permissions of that revision with it (ADR 0216).
+#[tokio::test]
+async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
+    use junto_protocol::ServerPermission;
+    use junto_protocol::roles::ServerRole;
+
+    let server = TestServer::start().await;
+    let owner = server.owner().await;
+    let token = full_token(&server, &owner).await;
+    let scratch = Scratch::new();
+    let created: ServerRole = server
+        .post(
+            &owner,
+            "/api/v1/server-roles",
+            &json!({ "name": "Players", "permissions": ["create_invites", "use_soundboard"] }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let stored = || async {
+        let roles: Vec<ServerRole> = server
+            .get(&owner, "/api/v1/server-roles")
+            .await
+            .ok(StatusCode::OK);
+        let role = roles
+            .into_iter()
+            .find(|role| role.id == created.id)
+            .unwrap();
+        let mut permissions = role.permissions;
+        permissions.sort_by_key(|permission| permission.name());
+        permissions
+    };
+
+    let exported = tool(&server, &token, &["export"]).await.succeeded();
+    let mut file: Value = serde_json::from_str(&exported.out).unwrap();
+    let roles = file["server_roles"].as_array_mut().unwrap();
+    let players = roles
+        .iter_mut()
+        .find(|role| role["name"] == "Players")
+        .unwrap();
+    assert_eq!(
+        players["permissions"],
+        json!(["create_invites", "use_soundboard"])
+    );
+
+    players["permissions"] = json!(["create_invites"]);
+    let path = write(&scratch, "without.json", &file);
+    tool(&server, &token, &["apply", &path]).await.succeeded();
+    assert_eq!(stored().await, [ServerPermission::CreateInvites]);
+
+    let roles = file["server_roles"].as_array_mut().unwrap();
+    let players = roles
+        .iter_mut()
+        .find(|role| role["name"] == "Players")
+        .unwrap();
+    players["permissions"] = json!(["create_invites", "manage_soundboard", "use_soundboard"]);
+    let path = write(&scratch, "with.json", &file);
+    tool(&server, &token, &["apply", &path]).await.succeeded();
+    assert_eq!(
+        stored().await,
+        [
+            ServerPermission::CreateInvites,
+            ServerPermission::ManageSoundboard,
+            ServerPermission::UseSoundboard,
+        ]
+    );
+}
