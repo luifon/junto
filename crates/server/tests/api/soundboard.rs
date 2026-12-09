@@ -447,6 +447,37 @@ async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
 }
 
 #[tokio::test]
+async fn a_name_that_only_the_index_of_names_refuses_is_a_conflict() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    // PostgreSQL lowers some names otherwise than Rust: under a libc locale "ΟΣ" becomes "οσ",
+    // not "ος". An index that also folds "ς" to "σ" gives that difference under every locale.
+    for statement in [
+        "drop index server_sounds_name",
+        "create unique index server_sounds_name on server_sounds
+         (lower(translate(name, 'ς', 'σ'))) where removed_at is null",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+    board.added(owner, "οσ", 480).await;
+    board
+        .add(owner, "ος", None, tone(480))
+        .await
+        .error(ErrorCode::Conflict);
+    let drum = board.added(owner, "Drum", 480).await;
+    server
+        .patch(
+            owner,
+            &format!("/api/v1/server/sounds/{}", drum.id),
+            &json!({ "name": "ος" }),
+        )
+        .await
+        .error(ErrorCode::Conflict);
+    assert_eq!(sorted_names(server, owner).await, ["Drum", "οσ"]);
+    assert_eq!(directories(&board), stored_ids(server).await);
+}
+
+#[tokio::test]
 async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);

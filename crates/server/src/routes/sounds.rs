@@ -62,6 +62,13 @@ fn name(text: &str) -> ApiResult<String> {
     soundboard::name(text).map_err(|error| ApiError::invalid(error.to_string()))
 }
 
+/// The unique index of the names of the sounds that are not removed (migration 0068).
+const NAME_INDEX: &str = "server_sounds_name";
+
+fn name_taken() -> ApiError {
+    ApiError::conflict("the soundboard has a sound of this name already")
+}
+
 async fn require_unique(
     connection: &mut PgConnection,
     name: &str,
@@ -75,11 +82,18 @@ async fn require_unique(
         .iter()
         .any(|(id, held)| Some(*id) != other_than && soundboard::same_name(held, name))
     {
-        return Err(ApiError::conflict(
-            "the soundboard has a sound of this name already",
-        ));
+        return Err(name_taken());
     }
     Ok(())
+}
+
+/// The error of a statement that stores a name. PostgreSQL's `lower` differs from Rust's for
+/// some characters, so the index can refuse a name that [`require_unique`] let pass.
+fn storing_name(error: sqlx::Error) -> ApiError {
+    let taken = error.as_database_error().is_some_and(|database| {
+        database.is_unique_violation() && database.constraint() == Some(NAME_INDEX)
+    });
+    if taken { name_taken() } else { error.into() }
 }
 
 /// The sounds of the soundboard of the server, oldest first. The caller holds
@@ -308,7 +322,8 @@ async fn add(
     .bind(access.account_id)
     .bind(now)
     .execute(&mut *connection)
-    .await?;
+    .await
+    .map_err(storing_name)?;
     audit::record(
         connection,
         now,
@@ -395,7 +410,8 @@ pub async fn change_sound(
         .bind(&changed.emoji)
         .bind(now)
         .execute(&mut *connection)
-        .await?;
+        .await
+        .map_err(storing_name)?;
         audit::record(
             connection,
             now,
