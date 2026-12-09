@@ -177,6 +177,9 @@ impl AppState {
         &self,
         attempt: &Attempt,
     ) -> Result<sqlx::pool::PoolConnection<Postgres>, sqlx::Error> {
+        if self.database.commit_gate().refuses_connection() {
+            return Err(sqlx::Error::PoolTimedOut);
+        }
         self.database.acquire_for_transaction(attempt).await
     }
 

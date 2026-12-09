@@ -22,6 +22,11 @@ pub trait TransactionError: From<sqlx::Error> {
 
     /// The error after the last attempt lost as well.
     fn exhausted() -> Self;
+
+    /// The error of a commit that PostgreSQL may have applied: its answer did not arrive.
+    fn unconfirmed(self) -> Self {
+        self
+    }
 }
 
 /// True when PostgreSQL ended a statement because of one of the time limits of [`Timeouts`].
@@ -249,6 +254,17 @@ impl Database {
                     gate.pass().await;
                 }
                 match transaction.commit().await {
+                    Ok(())
+                        if matches!(mode, Mode::ReadWrite)
+                            && gate.is_some_and(CommitGate::loses_answer) =>
+                    {
+                        self.written.notify_one();
+                        let lost = std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "the answer of a commit was lost",
+                        );
+                        return Step::Done(Err(E::from(sqlx::Error::Io(lost)).unconfirmed()));
+                    }
                     Ok(()) => {
                         if matches!(mode, Mode::ReadWrite) {
                             self.written.notify_one();
@@ -260,7 +276,7 @@ impl Database {
                             || error
                                 .as_database_error()
                                 .is_some_and(|e| e.is_unique_violation()) => {}
-                    Err(error) => return Step::Done(Err(error.into())),
+                    Err(error) => return Step::Done(Err(E::from(error).unconfirmed())),
                 }
             }
             Err(error) => {
@@ -381,11 +397,14 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_nanos(random % nanos.max(1))
 }
 
-/// Lets a test hold one transaction after its work and before its commit. Nothing in the
-/// server arms it.
+/// Lets a test hold one transaction after its work and before its commit, make transactions
+/// lose, lose the answer of a commit, or refuse the connection of a transaction. Nothing in
+/// the server arms it.
 #[derive(Default)]
 pub struct CommitGate {
     losses: AtomicUsize,
+    lost_answers: AtomicUsize,
+    refusals: AtomicUsize,
     countdown: AtomicUsize,
     arrived: Signal,
     released: Signal,
@@ -409,6 +428,35 @@ impl CommitGate {
     /// a serialization failure.
     pub fn lose_next(&self, count: usize) {
         self.losses.store(count, Ordering::SeqCst);
+    }
+
+    /// Makes the next `count` transactions that can write commit and then end with the error
+    /// of a connection that was lost before the answer of the commit arrived.
+    pub fn lose_answer_of_next(&self, count: usize) {
+        self.lost_answers.store(count, Ordering::SeqCst);
+    }
+
+    /// Makes the transaction of a request that asks for a connection after `skipped` others
+    /// get none, as if the wait for a connection of the pool had ended.
+    pub fn refuse_connection(&self, skipped: usize) {
+        self.refusals.store(skipped + 1, Ordering::SeqCst);
+    }
+
+    /// True for the connection that [`CommitGate::refuse_connection`] refuses.
+    pub fn refuses_connection(&self) -> bool {
+        self.refusals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            == Ok(1)
+    }
+
+    fn loses_answer(&self) -> bool {
+        self.lost_answers
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// The losses of [`CommitGate::lose_next`] that no transaction has used yet.

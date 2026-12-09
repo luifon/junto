@@ -37,6 +37,7 @@ pub struct ApiError {
     retry_after: Option<Duration>,
     retryable: bool,
     left: Option<LeaveReason>,
+    unconfirmed: bool,
 }
 
 impl ApiError {
@@ -47,7 +48,14 @@ impl ApiError {
             retry_after: None,
             retryable: false,
             left: None,
+            unconfirmed: false,
         }
+    }
+
+    /// True for the error of a commit whose answer did not arrive: PostgreSQL may have
+    /// applied the transaction.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
     }
 
     pub fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
@@ -151,6 +159,7 @@ impl ApiError {
             retry_after: self.retry_after,
             retryable: false,
             left: self.left,
+            unconfirmed: self.unconfirmed,
         }
     }
 
@@ -209,6 +218,11 @@ impl TransactionError for ApiError {
             "the server is busy and changed nothing; send the same request again",
         )
         .retry_after(Duration::seconds(1))
+    }
+
+    fn unconfirmed(mut self) -> Self {
+        self.unconfirmed = true;
+        self
     }
 }
 

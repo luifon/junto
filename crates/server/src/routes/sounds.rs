@@ -230,26 +230,48 @@ pub async fn add_sound(
         sha256: uploads::hash(&body),
     };
     let written = root.clone();
-    tokio::task::spawn_blocking(move || {
+    let stored = tokio::task::spawn_blocking(move || {
         files::create_directory(&written, &place(id))?;
         files::write_new(&written, &place(id).with(SOUND_FILE), &body)
     })
     .await
-    .map_err(|error| ApiError::internal(&error))?
-    .map_err(|error| ApiError::internal(&error))?;
-    let added = transact!(app, |connection| {
-        let access = Access::open(connection, &bearer, now).await?;
-        access.require(Request::Server(ServerPermission::ManageSoundboard))?;
-        add(connection, &access, now, &held).await
-    });
-    if let Err(error) = added {
-        let removed = tokio::task::spawn_blocking(move || files::remove(&root, &place(id))).await;
-        if !matches!(removed, Ok(Ok(()))) {
-            tracing::warn!(sound = %id, "the file of a sound that was not added stays");
+    .map_err(|error| ApiError::internal(&error))
+    .and_then(|written| written.map_err(|error| ApiError::internal(&error)));
+    let added = match stored {
+        Ok(()) => {
+            async {
+                transact!(app, |connection| {
+                    let access = Access::open(connection, &bearer, now).await?;
+                    access.require(Request::Server(ServerPermission::ManageSoundboard))?;
+                    add(connection, &access, now, &held).await
+                })
+            }
+            .await
         }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = added {
+        discard(root, id, &error).await;
         return Err(error);
     }
     Ok((StatusCode::CREATED, Json(held)))
+}
+
+/// Deletes the directory of a sound that was not added. After a commit whose answer did not
+/// arrive, the row may exist, so the directory stays; `unnamed-files --remove` deletes it
+/// when no row names it.
+async fn discard(root: std::path::PathBuf, id: SoundId, error: &ApiError) {
+    if error.is_unconfirmed() {
+        tracing::warn!(
+            sound = %id,
+            "the file of a sound stays: the commit of its row has no answer"
+        );
+        return;
+    }
+    let removed = tokio::task::spawn_blocking(move || files::remove(&root, &place(id))).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        tracing::warn!(sound = %id, "the file of a sound that was not added stays");
+    }
 }
 
 async fn add(

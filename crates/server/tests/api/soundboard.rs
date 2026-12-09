@@ -354,3 +354,63 @@ async fn a_member_without_the_permissions_has_no_soundboard_and_an_administrator
         );
     }
 }
+
+fn directories(board: &Board) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(&board.directory.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn stored_ids(server: &TestServer) -> Vec<String> {
+    sqlx::query_scalar("select id::text from server_sounds order by id")
+        .fetch_all(&server.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sound_whose_commit_has_no_answer_keeps_its_file() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    server.gate().lose_answer_of_next(1);
+    board
+        .add(owner, "Bell", None, tone(480))
+        .await
+        .error(ErrorCode::Unavailable);
+    // The row was committed; its file stays, and the sound plays.
+    let ids = stored_ids(server).await;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(directories(&board), ids);
+    let sounds: Vec<ServerSound> = server
+        .get(owner, "/api/v1/server/sounds")
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(sounds.len(), 1);
+    let downloaded = board.download(owner, &sounds[0]).await;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.bytes(), tone(480).as_slice());
+}
+
+#[tokio::test]
+async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    // The first transaction reads the access; the second would write the row.
+    server.gate().refuse_connection(1);
+    board
+        .add(owner, "Bell", None, tone(480))
+        .await
+        .error(ErrorCode::Busy);
+    assert!(stored_ids(server).await.is_empty());
+    assert!(directories(&board).is_empty(), "{:?}", directories(&board));
+    // A refused name leaves none either.
+    board.added(owner, "Drum", 480).await;
+    board
+        .add(owner, "drum", None, tone(480))
+        .await
+        .error(ErrorCode::Conflict);
+    assert_eq!(directories(&board), stored_ids(server).await);
+}
