@@ -391,18 +391,24 @@ mod system {
 
     pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
         let mut directory = open(root, directory_flags(), Mode::empty())?;
-        for part in place.parts() {
-            match mkdirat(&directory, part.as_str(), Mode::from_raw_mode(0o777)) {
-                Ok(()) => {
-                    let created = inner(&directory, part)?;
-                    sync(&directory)?;
-                    directory = created;
-                }
-                Err(rustix::io::Errno::EXIST) => directory = inner(&directory, part)?,
+        let last = place.parts().len().saturating_sub(1);
+        for (index, part) in place.parts().iter().enumerate() {
+            let created = match mkdirat(&directory, part.as_str(), Mode::from_raw_mode(0o777)) {
+                Ok(()) => true,
+                Err(rustix::io::Errno::EXIST) => index == last,
                 Err(error) => return Err(error.into()),
+            };
+            let entered = inner(&directory, part)?;
+            if created {
+                sync(&directory)?;
             }
+            directory = entered;
         }
         Ok(())
+    }
+
+    pub fn sync_directory(root: &Path, place: &Place) -> io::Result<()> {
+        sync(&directory(root, place.parts())?)
     }
 
     pub fn rename(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
@@ -490,6 +496,10 @@ mod unsupported_system {
     }
 
     pub fn create_directory(_: &Path, _: &Place) -> io::Result<()> {
+        unsupported()
+    }
+
+    pub fn sync_directory(_: &Path, _: &Place) -> io::Result<()> {
         unsupported()
     }
 
@@ -597,7 +607,9 @@ pub fn finish(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
 
 /// Creates the directory at `place` and the directories above it, as far as they are
 /// missing, and syncs each directory in which it created one, so that a new directory
-/// survives a crash once the call returns. No part that exists may be a link.
+/// survives a crash once the call returns. The directory that holds `place` is synced also
+/// when `place` exists, because an earlier call may have created it and failed before its
+/// sync. No part that exists may be a link.
 pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
     system::create_directory(root, place)
 }
@@ -610,6 +622,27 @@ pub fn take_rescued(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
         create_directory(root, &Place(above.to_vec()))?;
     }
     system::rename(root, from, to)
+}
+
+/// The bytes of the audio track at `place`. When it is missing and `rescued` names the
+/// saved file of its lost job, that file is moved to `place` first. A track that is already
+/// at `place` may come from an earlier move whose sync failed, so the directory that holds
+/// it is synced before its size is returned. `None` when neither file is there.
+pub fn track_size(root: &Path, place: &Place, rescued: Option<&Place>) -> io::Result<Option<u64>> {
+    if let Some(bytes) = size(root, place)? {
+        if let Some((_, above)) = place.parts().split_last() {
+            system::sync_directory(root, &Place(above.to_vec()))?;
+        }
+        return Ok(Some(bytes));
+    }
+    let Some(rescued) = rescued else {
+        return Ok(None);
+    };
+    if size(root, rescued)?.is_none() {
+        return Ok(None);
+    }
+    take_rescued(root, rescued, place)?;
+    size(root, place)
 }
 
 /// Creates a new file that only the user of the server reads, opened for reading and
@@ -775,7 +808,8 @@ mod tests {
     }
 
     /// A new directory and a moved file survive a crash: the directory that holds a new entry
-    /// is synced, and only a directory that received one.
+    /// is synced, and only a directory that received one, or that holds the place of a call
+    /// that an earlier call may have created without its sync.
     #[test]
     fn a_new_entry_is_synced_in_the_directory_that_holds_it() {
         use std::os::unix::fs::MetadataExt;
@@ -799,17 +833,30 @@ mod tests {
         let deeper = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
         assert_eq!(deeper, [inode(&root.join("a/b"))]);
         let again = synced(&|| create_directory(root, &place(&["a", "b", "c"])).unwrap());
-        assert!(again.is_empty());
+        assert_eq!(again, [inode(&root.join("a/b"))]);
 
         std::fs::create_dir_all(root.join("rescued/EG_1")).unwrap();
         std::fs::write(root.join("rescued/EG_1/track.ogg"), b"sound").unwrap();
-        let moved = synced(&|| {
-            let from = place(&["rescued", "EG_1", "track.ogg"]);
-            take_rescued(root, &from, &place(&["a", "track.ogg"])).unwrap();
-        });
-        let mut expected = vec![inode(&root.join("a")), inode(&root.join("rescued/EG_1"))];
+        let (track, rescued) = (
+            place(&["a", "track.ogg"]),
+            place(&["rescued", "EG_1", "track.ogg"]),
+        );
+        let found = || track_size(root, &track, Some(&rescued)).unwrap();
+        let moved = synced(&|| assert_eq!(found(), Some(5)));
+        let mut expected = vec![
+            inode(root),
+            inode(&root.join("a")),
+            inode(&root.join("rescued/EG_1")),
+        ];
         expected.sort_unstable();
         assert_eq!(moved, expected);
+        let retried = synced(&|| assert_eq!(found(), Some(5)));
+        assert_eq!(retried, [inode(&root.join("a"))]);
+        let missing = synced(&|| {
+            let absent = place(&["a", "other.ogg"]);
+            assert_eq!(track_size(root, &absent, Some(&rescued)).unwrap(), None);
+        });
+        assert!(missing.is_empty());
     }
 
     /// A link above the place of a file leads out of the directory of the recordings. No
@@ -943,6 +990,7 @@ mod unsupported_system_tests {
             unsupported_system::entries_after(root, &place, None, 1, |_| true).unwrap_err(),
             unsupported_system::finish(root, &place, &place).unwrap_err(),
             unsupported_system::create_directory(root, &place).unwrap_err(),
+            unsupported_system::sync_directory(root, &place).unwrap_err(),
             unsupported_system::rename(root, &place, &place).unwrap_err(),
             unsupported_system::write_new(root, &place, b"").unwrap_err(),
             unsupported_system::remove_if_empty(root, &place).unwrap_err(),

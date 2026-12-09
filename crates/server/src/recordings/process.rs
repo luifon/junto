@@ -197,20 +197,7 @@ async fn find_track(
         .as_deref()
         .and_then(|job_id| Place::rescued_track(job_id, segment.id));
     let root = root.to_path_buf();
-    blocking(move || {
-        if let Some(bytes) = files::size(&root, &place)? {
-            return Ok(Some(bytes));
-        }
-        let Some(rescued) = rescued else {
-            return Ok(None);
-        };
-        if files::size(&root, &rescued)?.is_none() {
-            return Ok(None);
-        }
-        files::take_rescued(&root, &rescued, &place)?;
-        files::size(&root, &place)
-    })
-    .await
+    blocking(move || files::track_size(&root, &place, rescued.as_ref())).await
 }
 
 /// Finds the video of a composite, and joins it from its pieces when it does not exist.

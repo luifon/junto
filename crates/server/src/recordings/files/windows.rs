@@ -294,6 +294,11 @@ pub fn create_directory(root: &Path, place: &Place) -> io::Result<()> {
     Ok(())
 }
 
+/// Directories are not synced on Windows, as in [`create_directory`] and [`rename`].
+pub fn sync_directory(_: &Path, _: &Place) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn rename(root: &Path, from: &Place, to: &Place) -> io::Result<()> {
     let (source, from) = holder(root, from)?;
     let (destination, to) = holder(root, to)?;
