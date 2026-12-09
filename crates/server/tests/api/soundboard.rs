@@ -473,3 +473,101 @@ async fn a_name_with_a_control_character_is_refused_when_added_and_when_changed(
     assert_eq!(names(server, owner).await, ["Bell"]);
     assert_eq!(directories(&board), stored_ids(server).await);
 }
+
+#[tokio::test]
+async fn the_sound_events_reach_the_streams_of_the_holders_of_use_soundboard() {
+    use junto_protocol::events::{Event, Level};
+
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let user = server.join(owner, "User").await;
+    let manager = server.join(owner, "Manager").await;
+    let plain = server.join(owner, "Plain").await;
+    server
+        .grant_server(owner, &user, &[ServerPermission::UseSoundboard])
+        .await;
+    server
+        .grant_server(owner, &manager, &[ServerPermission::ManageSoundboard])
+        .await;
+    let mut streams = Vec::new();
+    for member in [&user, &manager, &plain] {
+        streams.push(server.subscribed(member, Level::Full).await);
+    }
+
+    let sound = board.added(&manager, "Bell", 480).await;
+    let path = format!("/api/v1/server/sounds/{}", sound.id);
+    let changed: ServerSound = server
+        .patch(&manager, &path, &json!({ "name": "Gong" }))
+        .await
+        .ok(StatusCode::OK);
+    server
+        .delete(&manager, &path)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+
+    let sounds = |events: Vec<(u64, Event)>| -> Vec<Event> {
+        events
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| event.name().starts_with("server_sound"))
+            .collect()
+    };
+    let mut received = Vec::new();
+    for (member, stream) in [&user, &manager, &plain].into_iter().zip(&mut streams) {
+        received.push(sounds(server.traffic(member, stream).await));
+    }
+    assert_eq!(
+        received[0],
+        [
+            Event::ServerSoundAdded {
+                sound: sound.clone()
+            },
+            Event::ServerSoundChanged { sound: changed },
+            Event::ServerSoundRemoved { sound_id: sound.id },
+        ]
+    );
+    assert!(received[1].is_empty(), "{:?}", received[1]);
+    assert!(received[2].is_empty(), "{:?}", received[2]);
+}
+
+#[tokio::test]
+async fn overlapping_adds_and_changes_to_one_name_give_one_sound_and_a_conflict() {
+    use crate::support::drive_until;
+
+    let board = Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    for (first, second) in [("Bell", "Bell"), ("Gong", "GONG")] {
+        // The first add is held before its commit, after its read of the access; the second
+        // read the soundboard before that commit and waits for its lock.
+        server.gate().arm(1);
+        let mut adding = Box::pin(board.add(owner, first, None, tone(480)));
+        drive_until(&mut adding, server.gate().arrived()).await;
+        let mut other = Box::pin(board.add(owner, second, None, tone(480)));
+        drive_until(&mut other, server.until_blocked()).await;
+        server.gate().release();
+        adding.await.ok::<ServerSound>(StatusCode::CREATED);
+        other.await.error(ErrorCode::Conflict);
+    }
+    assert_eq!(names(server, owner).await, ["Bell", "Gong"]);
+    assert_eq!(directories(&board), stored_ids(server).await);
+
+    let drum = board.added(owner, "Drum", 480).await;
+    let horn = board.added(owner, "Horn", 480).await;
+    let (drum_path, horn_path) = (
+        format!("/api/v1/server/sounds/{}", drum.id),
+        format!("/api/v1/server/sounds/{}", horn.id),
+    );
+    let (upper, lower) = (json!({ "name": "Cymbal" }), json!({ "name": "cymbal" }));
+    server.gate().arm(0);
+    let mut renaming = Box::pin(server.patch(owner, &drum_path, &upper));
+    drive_until(&mut renaming, server.gate().arrived()).await;
+    let mut other = Box::pin(server.patch(owner, &horn_path, &lower));
+    drive_until(&mut other, server.until_blocked()).await;
+    server.gate().release();
+    renaming.await.ok::<ServerSound>(StatusCode::OK);
+    other.await.error(ErrorCode::Conflict);
+    assert_eq!(
+        names(server, owner).await,
+        ["Bell", "Gong", "Cymbal", "Horn"]
+    );
+}

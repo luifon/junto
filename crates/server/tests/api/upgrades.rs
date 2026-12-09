@@ -115,6 +115,139 @@ pub(crate) const WORKSPACE_PERSON_RULES: &str = "create table workspace_person_o
 /// The newest migration of the last release (0.2.1).
 const RELEASED_SCHEMA: i64 = 58;
 
+/// Migrations 68 and 67 undone, the newest first.
+const SOUNDBOARD_UNDO: [&str; 2] = [
+    // 68: the sounds of the soundboard of the server.
+    "drop table server_sounds",
+    // 67: the server permissions of the soundboard, bits 6 and 7.
+    "alter table server_roles drop constraint server_roles_permissions_check; \
+     alter table server_roles add constraint server_roles_permissions_check \
+         check (permissions between 0 and 63); \
+     alter table server_person_overrides \
+         drop constraint server_person_overrides_allow_check, \
+         drop constraint server_person_overrides_deny_check, \
+         add constraint server_person_overrides_allow_check check (allow between 0 and 63), \
+         add constraint server_person_overrides_deny_check check (deny between 0 and 63)",
+];
+
+/// The migration that widens the checks of the server permissions keeps every stored mask, and
+/// the two permissions of the soundboard work on the upgraded database (ADR 0312).
+#[tokio::test]
+async fn the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks() {
+    use junto_protocol::ServerPermission;
+    use junto_protocol::error::ErrorCode;
+    use junto_protocol::roles::ServerRole;
+    use junto_protocol::soundboard::ServerSound;
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let board = crate::soundboard::Board::open().await;
+    let (server, owner) = (&board.server, &board.owner);
+    let member = server.join(owner, "Member").await;
+    let other = server.join(owner, "Other").await;
+    let role = server
+        .grant_server(owner, &member, &[ServerPermission::CreateInvites])
+        .await;
+    for statement in SOUNDBOARD_UNDO {
+        sqlx::raw_sql(statement).execute(&server.db).await.unwrap();
+    }
+    sqlx::query("delete from _sqlx_migrations where version >= 67")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    // create_invites, approve_join_requests and view_server_audit_log; a rule that allows
+    // create_workspace and ban_members and denies create_invites.
+    let (role_bits, allow_bits, deny_bits) = (0b10_1100_i64, 0b01_0010_i64, 0b00_0100_i64);
+    sqlx::query("update server_roles set permissions = $2 where id = $1")
+        .bind(role)
+        .bind(role_bits)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into server_person_overrides (account_id, allow, deny) values ($1, $2, $3)",
+    )
+    .bind(member.account_id)
+    .bind(allow_bits)
+    .bind(deny_bits)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let wider = sqlx::query("update server_roles set permissions = 64 where id = $1")
+        .bind(role)
+        .execute(&server.db)
+        .await;
+    assert!(wider.is_err(), "the schema before migration 67 holds bit 6");
+    let masks = || async {
+        let role_bits: i64 =
+            sqlx::query_scalar("select permissions from server_roles where id = $1")
+                .bind(role)
+                .fetch_one(&server.db)
+                .await
+                .unwrap();
+        let (allow, deny): (i64, i64) =
+            sqlx::query_as("select allow, deny from server_person_overrides where account_id = $1")
+                .bind(member.account_id)
+                .fetch_one(&server.db)
+                .await
+                .unwrap();
+        (role_bits, allow, deny)
+    };
+
+    migrate_as_a_start(server, &bootstrap::MIGRATIONS)
+        .await
+        .unwrap();
+    assert_eq!(masks().await, (role_bits, allow_bits, deny_bits));
+
+    let updated: ServerRole = server
+        .patch(
+            owner,
+            &format!("/api/v1/server-roles/{role}"),
+            &json!({ "permissions": [
+                "create_invites", "approve_join_requests", "view_server_audit_log",
+                "use_soundboard",
+            ] }),
+        )
+        .await
+        .ok(StatusCode::OK);
+    assert!(
+        updated
+            .permissions
+            .contains(&ServerPermission::UseSoundboard)
+    );
+    server
+        .put(
+            owner,
+            &format!("/api/v1/accounts/{}/server-permissions", member.account_id),
+            &json!({ "allow": ["create_workspace", "ban_members", "manage_soundboard"],
+                     "deny": ["create_invites"] }),
+        )
+        .await
+        .ok::<serde_json::Value>(StatusCode::OK);
+    assert_eq!(
+        masks().await,
+        (role_bits | 1 << 6, allow_bits | 1 << 7, deny_bits)
+    );
+
+    let sound: ServerSound = board
+        .add(&member, "Bell", None, crate::soundboard::tone(480))
+        .await
+        .ok(StatusCode::CREATED);
+    let listed: Vec<ServerSound> = server
+        .get(&member, "/api/v1/server/sounds")
+        .await
+        .ok(StatusCode::OK);
+    assert_eq!(listed, [sound]);
+    server
+        .get(&other, "/api/v1/server/sounds")
+        .await
+        .error(ErrorCode::Forbidden);
+    board
+        .add(&other, "Gong", None, crate::soundboard::tone(480))
+        .await
+        .error(ErrorCode::Forbidden);
+}
+
 /// The migrations after the last release are undone, the newest first, with their
 /// bookkeeping: the database of `server` then has the schema of the last release, and a start
 /// applies every newer migration in order.
@@ -122,17 +255,6 @@ pub(crate) async fn forget_the_migrations_after_the_release(
     server: &crate::support::TestServer,
 ) -> i64 {
     let undo = [
-        // 68: the sounds of the soundboard of the server.
-        "drop table server_sounds",
-        // 67: the server permissions of the soundboard, bits 6 and 7.
-        "alter table server_roles drop constraint server_roles_permissions_check; \
-         alter table server_roles add constraint server_roles_permissions_check \
-             check (permissions between 0 and 63); \
-         alter table server_person_overrides \
-             drop constraint server_person_overrides_allow_check, \
-             drop constraint server_person_overrides_deny_check, \
-             add constraint server_person_overrides_allow_check check (allow between 0 and 63), \
-             add constraint server_person_overrides_deny_check check (deny between 0 and 63)",
         // 65: a group may have no name.
         "alter table conversations drop constraint conversation_kind; \
          alter table conversations add constraint conversation_kind check ( \
@@ -160,7 +282,7 @@ pub(crate) async fn forget_the_migrations_after_the_release(
         // 59: the rules of single members in a workspace, which it removed (ADR 0301).
         WORKSPACE_PERSON_RULES,
     ];
-    for statement in undo {
+    for statement in SOUNDBOARD_UNDO.into_iter().chain(undo) {
         sqlx::raw_sql(statement).execute(&server.db).await.unwrap();
     }
     sqlx::query("delete from _sqlx_migrations where version > $1")
