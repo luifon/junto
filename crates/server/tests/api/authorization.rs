@@ -1288,6 +1288,20 @@ async fn world() -> World {
         operation(Method::PUT, "/api/v1/call/hand", &[], none.clone(), &own),
         operation(Method::DELETE, "/api/v1/call/hand", &[], none.clone(), &own),
         operation(
+            Method::POST,
+            "/api/v1/call/sound",
+            &[],
+            json!({ "kind": "user", "duration_ms": 1000, "emoji": "🔔" }),
+            &forbidden,
+        ),
+        operation(
+            Method::DELETE,
+            "/api/v1/call/sound/{play_id}",
+            &[&absent],
+            none.clone(),
+            &outside,
+        ),
+        operation(
             Method::GET,
             "/api/v1/channels/{channel_id}/call",
             &[&vault.id],

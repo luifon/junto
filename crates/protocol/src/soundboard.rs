@@ -257,6 +257,10 @@ pub struct PlaySound {
     /// One standard emoji for a sound of the person. A sound of the server has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emoji: Option<String>,
+    /// The duration of a sound of the person in milliseconds, 1 to 10,000. Absent for a sound
+    /// of the server, whose duration the server holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
 }
 
 /// The answer to [`PlaySound`].

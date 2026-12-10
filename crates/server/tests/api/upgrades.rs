@@ -115,8 +115,10 @@ pub(crate) const WORKSPACE_PERSON_RULES: &str = "create table workspace_person_o
 /// The newest migration of the last release (0.2.1).
 const RELEASED_SCHEMA: i64 = 58;
 
-/// Migrations 68 and 67 undone, the newest first.
-const SOUNDBOARD_UNDO: [&str; 2] = [
+/// Migrations 69 to 67 undone, the newest first.
+const SOUNDBOARD_UNDO: [&str; 3] = [
+    // 69: the sounds that members of calls play.
+    "drop table call_sound_plays",
     // 68: the sounds of the soundboard of the server.
     "drop table server_sounds",
     // 67: the server permissions of the soundboard, bits 6 and 7.

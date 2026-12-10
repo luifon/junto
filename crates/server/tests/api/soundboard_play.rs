@@ -1,0 +1,483 @@
+//! The play of a sound of a soundboard in a call and its ends (ADR 0524).
+
+use std::time::{Duration as Wait, Instant};
+
+use junto_protocol::ServerPermission;
+use junto_protocol::call::CallParticipant;
+use junto_protocol::error::ErrorCode;
+use junto_protocol::events::Event;
+use junto_protocol::ids::{AccountId, ChannelId, SoundPlayId};
+use junto_protocol::snapshot::Snapshot;
+use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundKind, SoundPlayed};
+use junto_server::media::{TrackKind, TrackSource};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use time::Duration;
+
+use crate::calls_support::{Scene, Seat};
+use crate::soundboard::tone;
+use crate::support::{Member, Reply, Scratch, TestServer};
+
+struct Board {
+    scene: Scene,
+    _directory: Scratch,
+}
+
+impl Board {
+    async fn open() -> Self {
+        let directory = Scratch::new();
+        let root = directory.0.clone();
+        let server = TestServer::start_for_calls_with(move |config| {
+            config.attachments_directory = Some(root);
+            config.limits.recordings.reserve_bytes = 0;
+        })
+        .await;
+        let scene = Scene::on(server).await;
+        scene
+            .server
+            .grant_server(&scene.owner, &scene.ann, &[ServerPermission::UseSoundboard])
+            .await;
+        Self {
+            scene,
+            _directory: directory,
+        }
+    }
+
+    async fn sound(&self, name: &str) -> ServerSound {
+        let server = &self.scene.server;
+        TestServer::reply(
+            reqwest::Client::new()
+                .post(format!("{}/api/v1/server/sounds?name={name}", server.base))
+                .bearer_auth(&self.scene.owner.token)
+                .header("content-type", soundboard::MEDIA_TYPE)
+                .body(tone(4_800)),
+        )
+        .await
+        .ok(StatusCode::CREATED)
+    }
+}
+
+async fn play(server: &TestServer, member: &Member, body: Value) -> Reply {
+    server.post(member, "/api/v1/call/sound", &body).await
+}
+
+fn user(duration_ms: u32) -> Value {
+    json!({ "kind": "user", "duration_ms": duration_ms, "emoji": "🔔" })
+}
+
+async fn played(server: &TestServer, member: &Member, body: Value) -> SoundPlayId {
+    let answer: SoundPlayed = play(server, member, body).await.ok(StatusCode::OK);
+    answer.play_id
+}
+
+async fn stop(server: &TestServer, member: &Member, play_id: SoundPlayId) {
+    server
+        .delete(member, &format!("/api/v1/call/sound/{play_id}"))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+}
+
+async fn report_state(server: &TestServer, member: &Member, muted: bool) {
+    let body = json!({ "muted": muted, "deafened": false });
+    server
+        .put(member, "/api/v1/call/state", &body)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+}
+
+async fn participant(
+    server: &TestServer,
+    viewer: &Member,
+    channel_id: ChannelId,
+    account_id: AccountId,
+) -> CallParticipant {
+    server
+        .channel_call(viewer, channel_id)
+        .await
+        .call
+        .unwrap()
+        .participants
+        .into_iter()
+        .find(|participant| participant.account_id == account_id)
+        .unwrap()
+}
+
+async fn sound_of(
+    server: &TestServer,
+    viewer: &Member,
+    channel_id: ChannelId,
+    account_id: AccountId,
+) -> Option<PlayingSound> {
+    participant(server, viewer, channel_id, account_id)
+        .await
+        .sound
+}
+
+fn announced(events: &[Event], account_id: AccountId) -> Vec<Option<PlayingSound>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::CallParticipantUpdated { participant, .. }
+                if participant.account_id == account_id =>
+            {
+                Some(participant.sound.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<PlayingSound> {
+    snapshot
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.calls)
+        .filter_map(|call| call.call.as_ref())
+        .flat_map(|call| &call.participants)
+        .find(|participant| participant.account_id == account_id)
+        .and_then(|participant| participant.sound.clone())
+}
+
+#[tokio::test]
+async fn a_play_shows_on_the_participant_in_events_reads_and_the_snapshot_until_it_stops() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    let bell = board.sound("Bell").await;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+    let mut to_ben = server.full_stream(ben).await;
+
+    let first = played(
+        server,
+        ann,
+        json!({ "kind": "server", "sound_id": bell.id }),
+    )
+    .await;
+    let shown = PlayingSound {
+        play_id: first,
+        kind: SoundKind::Server,
+        sound_id: Some(bell.id),
+        emoji: bell.emoji.clone(),
+    };
+    assert_eq!(
+        sound_of(server, ben, voice, ann.account_id).await,
+        Some(shown.clone())
+    );
+    assert_eq!(
+        in_snapshot(&server.snapshot(ben).await, ann.account_id),
+        Some(shown.clone())
+    );
+
+    let second = played(server, ann, user(2_000)).await;
+    let own = PlayingSound {
+        play_id: second,
+        kind: SoundKind::User,
+        sound_id: None,
+        emoji: Some("🔔".to_owned()),
+    };
+    assert_eq!(
+        sound_of(server, ben, voice, ann.account_id).await,
+        Some(own.clone())
+    );
+    assert_eq!(server.count("call_sound_plays").await, 1);
+
+    stop(server, ann, first).await;
+    assert_eq!(
+        sound_of(server, ben, voice, ann.account_id).await,
+        Some(own.clone())
+    );
+    stop(server, ann, second).await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    stop(server, ann, second).await;
+    assert_eq!(
+        in_snapshot(&server.snapshot(ben).await, ann.account_id),
+        None
+    );
+
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(
+        announced(&events, ann.account_id),
+        [Some(shown), Some(own), None]
+    );
+    assert_eq!(server.count("call_sound_plays").await, 0);
+}
+
+#[tokio::test]
+async fn a_play_request_is_refused_for_the_first_reason_that_holds() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    let bell = board.sound("Bell").await;
+    let gone = board.sound("Gone").await;
+
+    play(server, ben, user(500))
+        .await
+        .error(ErrorCode::Forbidden);
+    play(server, ann, user(500))
+        .await
+        .error(ErrorCode::NotInCall);
+    server.enter_call(ben, voice).await;
+    play(server, ben, user(500))
+        .await
+        .error(ErrorCode::Forbidden);
+    server.enter_call(ann, voice).await;
+
+    let block = format!(
+        "/api/v1/channels/{voice}/call/participants/{}/microphone-block",
+        ann.account_id
+    );
+    server
+        .put_empty(owner, &block)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    report_state(server, ann, true).await;
+    play(server, ann, json!({ "kind": "user" }))
+        .await
+        .error(ErrorCode::Forbidden);
+    server
+        .delete(owner, &block)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    play(server, ann, json!({ "kind": "user" }))
+        .await
+        .error(ErrorCode::Conflict);
+    report_state(server, ann, false).await;
+
+    server
+        .delete(owner, &format!("/api/v1/server/sounds/{}", gone.id))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    for (body, code) in [
+        (
+            json!({ "kind": "server", "sound_id": gone.id }),
+            ErrorCode::NotFound,
+        ),
+        (
+            json!({ "kind": "server", "sound_id": uuid::Uuid::now_v7() }),
+            ErrorCode::NotFound,
+        ),
+        (
+            json!({ "kind": "server", "sound_id": bell.id, "duration_ms": 500 }),
+            ErrorCode::InvalidRequest,
+        ),
+        (json!({ "kind": "server" }), ErrorCode::InvalidRequest),
+        (json!({ "kind": "user" }), ErrorCode::InvalidRequest),
+        (user(0), ErrorCode::InvalidRequest),
+        (user(10_001), ErrorCode::InvalidRequest),
+        (
+            json!({ "kind": "user", "duration_ms": 500, "emoji": "bell" }),
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            json!({ "kind": "user", "duration_ms": 500, "sound_id": bell.id }),
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            json!({ "kind": "user", "duration_ms": 500, "name": "Bell" }),
+            ErrorCode::InvalidRequest,
+        ),
+    ] {
+        play(server, ann, body.clone()).await.error(code);
+    }
+    assert_eq!(server.count("call_sound_plays").await, 0);
+
+    // No refusal above counted: five plays pass.
+    played(server, ann, user(1)).await;
+    played(server, ann, user(10_000)).await;
+    played(
+        server,
+        ann,
+        json!({ "kind": "server", "sound_id": bell.id }),
+    )
+    .await;
+    played(server, ann, json!({ "kind": "user", "duration_ms": 500 })).await;
+    played(server, ann, user(500)).await;
+}
+
+#[tokio::test]
+async fn the_sixth_play_in_ten_seconds_is_refused_while_the_other_call_actions_pass() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann) = (&scene.server, &scene.ann);
+    server.enter_call(ann, scene.voice.id).await;
+    for _ in 0..5 {
+        played(server, ann, user(5_000)).await;
+    }
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::RateLimited);
+    server
+        .put_empty(ann, "/api/v1/call/hand")
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    report_state(server, ann, false).await;
+    server.clock.advance(Duration::seconds(10));
+    played(server, ann, user(5_000)).await;
+}
+
+#[tokio::test]
+async fn a_play_ends_at_its_time_by_the_timer_and_by_the_room_check() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+
+    played(server, ann, user(50)).await;
+    let started = Instant::now();
+    while sound_of(server, ben, voice, ann.account_id).await.is_some() {
+        assert!(
+            started.elapsed() < Wait::from_secs(10),
+            "the timer did not end the play"
+        );
+        tokio::time::sleep(Wait::from_millis(20)).await;
+    }
+    assert!(started.elapsed() >= Wait::from_millis(250));
+
+    let long = played(server, ann, user(10_000)).await;
+    server.clock.advance(Duration::seconds(10));
+    server.check().await;
+    assert_eq!(
+        sound_of(server, ben, voice, ann.account_id)
+            .await
+            .map(|sound| sound.play_id),
+        Some(long)
+    );
+    let mut to_ben = server.full_stream(ben).await;
+    server.clock.advance(Duration::milliseconds(250));
+    server.check().await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(announced(&events, ann.account_id), [None]);
+}
+
+#[tokio::test]
+async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    let ben_seat = server.enter_call(ben, voice).await;
+    let mut to_ben = server.full_stream(ben).await;
+
+    played(server, ann, user(5_000)).await;
+    server
+        .put(
+            ann,
+            "/api/v1/call/state",
+            &json!({ "muted": false, "deafened": true }),
+        )
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert!(sound_of(server, ben, voice, ann.account_id).await.is_some());
+    report_state(server, ann, true).await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    report_state(server, ann, false).await;
+
+    played(server, ann, user(5_000)).await;
+    let block = format!(
+        "/api/v1/channels/{voice}/call/participants/{}/microphone-block",
+        ann.account_id
+    );
+    server
+        .put_empty(owner, &block)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Forbidden);
+    server
+        .delete(owner, &block)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    let events = server.call_events(ben, &mut to_ben).await;
+    let shown = announced(&events, ann.account_id);
+    assert!(shown.contains(&None), "{shown:?}");
+
+    played(server, ann, user(5_000)).await;
+    share(server, ben, &ben_seat).await;
+    server
+        .put_empty(ben, &format!("/api/v1/channels/{voice}/call/meeting"))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Forbidden);
+    assert_eq!(server.count("call_sound_plays").await, 0);
+}
+
+async fn share(server: &TestServer, member: &Member, seat: &Seat) {
+    server
+        .put(
+            member,
+            "/api/v1/call/screen-share",
+            &json!({ "audio": "none" }),
+        )
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert!(server.fake().publish(
+        &seat.room,
+        &seat.identity,
+        TrackKind::Video,
+        TrackSource::ScreenShare
+    ));
+    server.check().await;
+}
+
+#[tokio::test]
+async fn leaving_the_call_and_a_start_of_the_server_end_every_play() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    let seat = server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+
+    played(server, ann, user(5_000)).await;
+    server
+        .delete(ann, &format!("/api/v1/call?identity={}", seat.identity))
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert_eq!(server.count("call_sound_plays").await, 0);
+
+    server.enter_call(ann, voice).await;
+    played(server, ann, user(10_000)).await;
+    assert_eq!(server.count("call_sound_plays").await, 1);
+    let restarted = server.restart().await;
+    assert_eq!(restarted.count("call_sound_plays").await, 0);
+    assert_eq!(sound_of(&restarted, ben, voice, ann.account_id).await, None);
+}
+
+#[tokio::test]
+async fn a_play_in_a_direct_message_call_is_the_same() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    play(server, ann, user(500))
+        .await
+        .error(ErrorCode::NotInCall);
+    server.enter_direct(ann, ben).await;
+    let play_id = played(server, ann, user(5_000)).await;
+    let shown = |snapshot: Snapshot| {
+        snapshot
+            .direct_calls
+            .iter()
+            .flat_map(|call| &call.participants)
+            .find(|participant| participant.account_id == ann.account_id)
+            .and_then(|participant| participant.sound.clone())
+            .map(|sound| sound.play_id)
+    };
+    assert_eq!(shown(server.snapshot(ann).await), Some(play_id));
+    report_state(server, ann, true).await;
+    assert_eq!(shown(server.snapshot(ann).await), None);
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Conflict);
+}

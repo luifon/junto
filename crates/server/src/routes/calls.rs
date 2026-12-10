@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use junto_authz::{ChannelScope, Participation, Request, WorkspacePermission};
+use junto_authz::{ChannelScope, Participation, Request, ServerPermission, WorkspacePermission};
 use junto_protocol::audit::AuditEvent;
 use junto_protocol::call::{
     AnswerEntryRequest, CallInvitation, CallJoin, CallJoinQuery, CallMove, CallPlace, ChannelCall,
@@ -15,7 +15,12 @@ use junto_protocol::call::{
 };
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::{Cursor, Event};
-use junto_protocol::ids::{AccountId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId};
+use junto_protocol::ids::{
+    AccountId, CallId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId, SoundPlayId,
+};
+use junto_protocol::soundboard::{
+    LONGEST_SECONDS, PlaySound, PlayingSound, SoundKind, SoundPlayed,
+};
 use junto_protocol::structure::{Channel, ChannelKind};
 use sqlx::{AssertSqlSafe, PgConnection};
 use time::OffsetDateTime;
@@ -25,6 +30,7 @@ use crate::access::{Access, ChannelRecord};
 use crate::audit::{self, About};
 use crate::calls::admission::may_be_at;
 use crate::calls::entry::{self, Fresh, Pass, not_in_call};
+use crate::calls::plays;
 use crate::calls::store::{
     self, By, CallRow, INVITATION_COLUMNS, MOVE_COLUMNS, MemberRow, MoveRow,
 };
@@ -34,7 +40,7 @@ use crate::events;
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Bearer};
 use crate::media::TrackSource;
 use crate::proof;
-use crate::state::AppState;
+use crate::state::{AppState, WeakState};
 use crate::{read, transact};
 
 /// A voice channel that the caller may see.
@@ -297,6 +303,9 @@ pub async fn report_call_state(
             .bind(member.self_muted)
             .execute(&mut *connection)
             .await?;
+            if body.muted {
+                plays::remove(connection, call.id, access.account_id, None).await?;
+            }
             store::announce_participant(connection, now, &call, access.account_id).await?;
         }
         Ok(())
@@ -543,6 +552,212 @@ pub async fn raise_hand(State(app): State<AppState>, bearer: Bearer) -> ApiResul
 )]
 pub async fn lower_hand(State(app): State<AppState>, bearer: Bearer) -> ApiResult<StatusCode> {
     set_hand(&app, &bearer, false).await
+}
+
+fn play_refused(message: &'static str) -> ApiError {
+    ApiError::invalid(message)
+}
+
+/// The sound that a play request names, as the participant shows it, and its duration in
+/// milliseconds. A sound of the server takes its emoji and duration from the soundboard.
+async fn requested_sound(
+    connection: &mut PgConnection,
+    body: &PlaySound,
+) -> ApiResult<(PlayingSound, u32)> {
+    let play_id = SoundPlayId::generate();
+    match body.kind {
+        SoundKind::Server => {
+            if body.duration_ms.is_some() {
+                return Err(play_refused(
+                    "a sound of the server has its own duration: the request states none",
+                ));
+            }
+            let sound_id = body
+                .sound_id
+                .ok_or_else(|| play_refused("a sound of the server is named by its identifier"))?;
+            let row: Option<(Option<String>, i32)> = sqlx::query_as(
+                "select emoji, duration_ms from server_sounds where id = $1 and removed_at is null",
+            )
+            .bind(sound_id)
+            .fetch_optional(connection)
+            .await?;
+            let (emoji, duration_ms) = row.ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    "the soundboard of the server has no such sound",
+                )
+            })?;
+            let duration_ms =
+                u32::try_from(duration_ms).map_err(|error| ApiError::internal(&error))?;
+            let sound = PlayingSound {
+                play_id,
+                kind: SoundKind::Server,
+                sound_id: Some(sound_id),
+                emoji,
+            };
+            Ok((sound, duration_ms))
+        }
+        SoundKind::User => {
+            if body.sound_id.is_some() {
+                return Err(play_refused(
+                    "a sound of the person has no identifier of the server",
+                ));
+            }
+            let duration_ms = body
+                .duration_ms
+                .filter(|duration| (1..=LONGEST_SECONDS * 1000).contains(duration))
+                .ok_or_else(|| {
+                    play_refused(
+                        "the duration of a sound of the person is 1 to 10,000 milliseconds",
+                    )
+                })?;
+            let emoji = body
+                .emoji
+                .as_deref()
+                .map(|text| {
+                    junto_protocol::emoji::canonical(text)
+                        .map(str::to_owned)
+                        .ok_or_else(|| play_refused("the emoji of a sound is one standard emoji"))
+                })
+                .transpose()?;
+            let sound = PlayingSound {
+                play_id,
+                kind: SoundKind::User,
+                sound_id: None,
+                emoji,
+            };
+            Ok((sound, duration_ms))
+        }
+        SoundKind::Unknown => Err(play_refused("the kind of a sound is user or server")),
+    }
+}
+
+/// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every request of a
+/// session counts toward a bound of the requests. The server then checks, in this order: the permission `use_soundboard`; that the calling device is inside the call;
+/// that the microphone of the account may be sent there (no block of a moderator or of
+/// meeting mode, and the permission to speak in the channel); that the account did not report
+/// itself muted; the sound; and at most 5 play requests of the account in 10 seconds. The play
+/// shows on the participant until it is stopped, its time ends, the microphone is blocked or
+/// muted, the account leaves the call or plays another sound. The client sends the sound only
+/// after this answer. A play is not audited, as the other changes of the caller's own state in
+/// a call are not.
+#[utoipa::path(
+    post,
+    path = "/api/v1/call/sound",
+    tag = "calls",
+    request_body = PlaySound,
+    security(("session" = [])),
+    responses((status = 200, body = SoundPlayed), ApiError)
+)]
+pub async fn play_sound(
+    State(app): State<AppState>,
+    bearer: Bearer,
+    ApiJson(body): ApiJson<PlaySound>,
+) -> ApiResult<Json<SoundPlayed>> {
+    let now = app.now();
+    proof::limit(&app.calls.sound_requests, bearer.0, now)?;
+    let mut counted = false;
+    let (call_id, account_id, play_id, duration_ms) = transact!(app, |connection| {
+        let access = Access::open(connection, &bearer, now).await?;
+        access.require(Request::Server(ServerPermission::UseSoundboard))?;
+        let (call, member) = own(connection, &access).await?;
+        if !store::is_inside(connection, call.id, access.account_id).await? {
+            return Err(not_in_call());
+        }
+        let publishing = store::publishing_of(connection, &call, access.account_id).await?;
+        if !publishing.sources.contains(&TrackSource::Microphone) {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "a sound needs a microphone that may be sent: it is blocked, or the channel \
+                 does not allow the person to speak",
+            ));
+        }
+        if member.self_muted {
+            return Err(ApiError::conflict(
+                "a sound is not played while the microphone is muted",
+            ));
+        }
+        let (sound, duration_ms) = requested_sound(connection, &body).await?;
+        if !counted {
+            proof::limit(&app.calls.sound_plays, access.account_id, now)?;
+            counted = true;
+        }
+        let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
+        plays::start(
+            connection,
+            now,
+            &call,
+            access.account_id,
+            &sound,
+            now + lasts,
+        )
+        .await?;
+        Ok((call.id, access.account_id, sound.play_id, duration_ms))
+    })?;
+    let wait =
+        std::time::Duration::from_millis(u64::from(duration_ms)) + plays::END_MARGIN.unsigned_abs();
+    tokio::spawn(end_play_after(
+        app.downgrade(),
+        wait,
+        call_id,
+        account_id,
+        play_id,
+    ));
+    Ok(Json(SoundPlayed { play_id }))
+}
+
+/// Ends a play when its time has passed, unless something ended it before. The admission
+/// check ends a play whose time passed when this did not run.
+async fn end_play_after(
+    app: WeakState,
+    wait: std::time::Duration,
+    call_id: CallId,
+    account_id: AccountId,
+    play_id: SoundPlayId,
+) {
+    tokio::time::sleep(wait).await;
+    let Some(app) = app.upgrade() else {
+        return;
+    };
+    let now = app.now();
+    let ending = async {
+        transact!(app.background(), |connection| {
+            let Some(call) = store::call(connection, By::Id(call_id), true).await? else {
+                return Ok(false);
+            };
+            plays::end(connection, now, &call, account_id, Some(play_id)).await
+        })
+    };
+    let ended: ApiResult<bool> = ending.await;
+    if let Err(error) = ended {
+        tracing::warn!(code = ?error.code(), "the end of a sound of a soundboard failed");
+    }
+}
+
+/// Stops a sound that the caller plays. A play that has ended already changes nothing.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/call/sound/{play_id}",
+    tag = "calls",
+    params(("play_id" = SoundPlayId, Path)),
+    security(("session" = [])),
+    responses((status = 204), ApiError)
+)]
+pub async fn stop_sound(
+    State(app): State<AppState>,
+    bearer: Bearer,
+    ApiPath(play_id): ApiPath<SoundPlayId>,
+) -> ApiResult<StatusCode> {
+    let now = app.now();
+    proof::limit(&app.calls.sound_requests, bearer.0, now)?;
+    transact!(app, |connection| {
+        let access = Access::open(connection, &bearer, now).await?;
+        access.require(Request::OwnAccount)?;
+        let (call, _) = own(connection, &access).await?;
+        plays::end(connection, now, &call, access.account_id, Some(play_id)).await?;
+        Ok(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// What the caller may see of the call in a voice channel: whether the channel is in use,
@@ -1870,6 +2085,9 @@ async fn set_block(
             };
         if set.rows_affected() == 0 {
             return Ok(());
+        }
+        if block == Block::Microphone {
+            plays::remove(connection, call.id, account_id, None).await?;
         }
         app.calls.mark(call.room.as_str());
         let blocked = match block {

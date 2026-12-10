@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod entry;
+pub mod plays;
 pub mod store;
 
 use std::cell::RefCell;
@@ -37,6 +38,10 @@ pub struct Calls {
     /// limited per session, by the hash of its token.
     pub actions: RateLimiter<[u8; 32]>,
     pub state_reports: RateLimiter<[u8; 32]>,
+    /// The play requests of the soundboard, per account. They count apart from the actions.
+    pub sound_plays: RateLimiter<junto_protocol::ids::AccountId>,
+    /// Every play and stop request of the soundboard, per session.
+    pub sound_requests: RateLimiter<[u8; 32]>,
     /// The notifications of the media server that start a check, all together.
     pub notifications: RateLimiter<()>,
     seen_notifications: Mutex<SeenNotifications>,
@@ -174,6 +179,8 @@ impl Calls {
             }),
             actions: RateLimiter::with_capacity(limits.calls.actions, entries),
             state_reports: RateLimiter::with_capacity(limits.calls.state_reports, entries),
+            sound_plays: RateLimiter::with_capacity(limits.calls.sound_plays, entries),
+            sound_requests: RateLimiter::with_capacity(limits.calls.sound_requests, entries),
             notifications: RateLimiter::with_capacity(limits.calls.notifications, 1),
             seen_notifications: Mutex::new(SeenNotifications::default()),
         }

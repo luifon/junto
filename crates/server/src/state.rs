@@ -19,6 +19,17 @@ use crate::recordings::{Backend, Recordings};
 #[derive(Clone)]
 pub struct AppState(Arc<Shared>);
 
+/// The state without keeping it: work that waits holds this, so that a server that stopped
+/// is not kept for the wait.
+#[derive(Clone)]
+pub struct WeakState(std::sync::Weak<Shared>);
+
+impl WeakState {
+    pub fn upgrade(&self) -> Option<AppState> {
+        self.0.upgrade().map(AppState)
+    }
+}
+
 pub struct Shared {
     pub database: Database,
     pub config: Config,
@@ -203,6 +214,10 @@ impl AppState {
 
     /// The database for the transactions of a background task that no request waits for,
     /// on the connections of the requests. The commit gate of the tests does not hold them.
+    pub fn downgrade(&self) -> WeakState {
+        WeakState(Arc::downgrade(&self.0))
+    }
+
     pub fn background(&self) -> Background<'_> {
         Background(self)
     }

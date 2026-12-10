@@ -4904,6 +4904,183 @@
         ]
       }
     },
+    "/api/v1/call/sound": {
+      "post": {
+        "tags": [
+          "calls"
+        ],
+        "summary": "Plays a sound of a soundboard in the call of the caller (ADR 0524). Every request of a\nsession counts toward a bound of the requests. The server then checks, in this order: the permission `use_soundboard`; that the calling device is inside the call;\nthat the microphone of the account may be sent there (no block of a moderator or of\nmeeting mode, and the permission to speak in the channel); that the account did not report\nitself muted; the sound; and at most 5 play requests of the account in 10 seconds. The play\nshows on the participant until it is stopped, its time ends, the microphone is blocked or\nmuted, the account leaves the call or plays another sound. The client sends the sound only\nafter this answer. A play is not audited, as the other changes of the caller's own state in\na call are not.",
+        "operationId": "play_sound",
+        "parameters": [
+          {
+            "name": "Junto-Event-Revision",
+            "in": "header",
+            "description": "the event revision that the reader decodes; omitted is 0. Messages are written in the forms of that revision, every list of server permissions leaves out each permission that is newer than it, and a whole list that the request writes keeps the stored value of such a permission",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Group-Conversations",
+            "in": "header",
+            "description": "1 enables group places on existing routes; group-specific routes opt in by their path; omitted readers receive pairs and channels",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "Junto-Group-Names",
+            "in": "header",
+            "description": "optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaySound"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SoundPlayed"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/call/sound/{play_id}": {
+      "delete": {
+        "tags": [
+          "calls"
+        ],
+        "summary": "Stops a sound that the caller plays. A play that has ended already changes nothing.",
+        "operationId": "stop_sound",
+        "parameters": [
+          {
+            "name": "play_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/SoundPlayId"
+            }
+          },
+          {
+            "name": "Junto-Event-Revision",
+            "in": "header",
+            "description": "the event revision that the reader decodes; omitted is 0. Messages are written in the forms of that revision, every list of server permissions leaves out each permission that is newer than it, and a whole list that the request writes keeps the stored value of such a permission",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Group-Conversations",
+            "in": "header",
+            "description": "1 enables group places on existing routes; group-specific routes opt in by their path; omitted readers receive pairs and channels",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "Junto-Group-Names",
+            "in": "header",
+            "description": "optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/api/v1/call/state": {
       "put": {
         "tags": [
@@ -26943,6 +27120,46 @@
           }
         }
       },
+      "PlaySound": {
+        "type": "object",
+        "description": "A request to play a sound in the call of the caller.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The duration of a sound of the person in milliseconds, 1 to 10,000. Absent for a sound\nof the server, whose duration the server holds.",
+            "minimum": 0
+          },
+          "emoji": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One standard emoji for a sound of the person. A sound of the server has its own."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SoundKind"
+          },
+          "sound_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SoundId",
+                "description": "The sound of the server soundboard; absent for a sound of the person."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "PlayingSound": {
         "type": "object",
         "description": "The sound that a person in a call plays now.",
@@ -29044,6 +29261,18 @@
         "type": "string",
         "format": "uuid",
         "description": "Identifies one playing of a sound in a call."
+      },
+      "SoundPlayed": {
+        "type": "object",
+        "description": "The answer to [`PlaySound`].",
+        "required": [
+          "play_id"
+        ],
+        "properties": {
+          "play_id": {
+            "$ref": "#/components/schemas/SoundPlayId"
+          }
+        }
       },
       "SpeakerSeparation": {
         "type": "string",

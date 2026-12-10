@@ -593,6 +593,7 @@ async fn every_request_that_changes_a_call_is_limited() {
     let server = TestServer::start_for_calls_with(|config| {
         config.limits.calls.actions = three;
         config.limits.calls.state_reports = three;
+        config.limits.calls.sound_requests = three;
     })
     .await;
     let scene = Scene::on(server).await;
@@ -631,6 +632,16 @@ async fn every_request_that_changes_a_call_is_limited() {
         ),
         (Method::PUT, "/api/v1/call/hand".to_owned(), none.clone()),
         (Method::DELETE, "/api/v1/call/hand".to_owned(), none.clone()),
+        (
+            Method::POST,
+            "/api/v1/call/sound".to_owned(),
+            json!({ "kind": "user", "duration_ms": 500 }),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/call/sound/{absent}"),
+            none.clone(),
+        ),
         (
             Method::PATCH,
             format!("/api/v1/channels/{voice}/call/settings"),

@@ -374,6 +374,10 @@ pub struct CallLimits {
     /// Joins, locks, requests, invitations, moves, meetings and blocks of one session.
     pub actions: RateLimit,
     pub state_reports: RateLimit,
+    /// The plays of the soundboard of one account that passed every other check (ADR 0524).
+    pub sound_plays: RateLimit,
+    /// Every play and stop request of the soundboard of one session, refused ones too.
+    pub sound_requests: RateLimit,
 }
 
 impl Default for CallLimits {
@@ -412,6 +416,14 @@ impl Default for CallLimits {
                 window: Duration::minutes(1),
             },
             state_reports: RateLimit {
+                attempts: 30,
+                window: Duration::seconds(10),
+            },
+            sound_plays: RateLimit {
+                attempts: 5,
+                window: Duration::seconds(10),
+            },
+            sound_requests: RateLimit {
                 attempts: 30,
                 window: Duration::seconds(10),
             },

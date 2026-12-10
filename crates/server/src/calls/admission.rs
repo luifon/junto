@@ -1091,6 +1091,13 @@ pub async fn check(app: &AppState) -> ApiResult<Outcome> {
         return Ok(Outcome::NoMediaServer);
     };
     let _round = app.calls.round_of_a_part();
+    let now = app.now();
+    let ended = transact!(app.background(), |connection| {
+        super::plays::end_due(connection, now, false).await
+    });
+    if let Err(error) = ended {
+        tracing::warn!(code = ?error.code(), "the sounds whose time passed were not ended");
+    }
     let listed: BTreeSet<String> = match media.list_rooms().await {
         Ok(rooms) => rooms.into_iter().map(|room| room.name).collect(),
         Err(error) => {

@@ -58,6 +58,8 @@ pub enum StartError {
          end the recording, and start this version again"
     )]
     RecordingRuns,
+    #[error("the sounds of soundboards that played when the server stopped were not ended: {0}")]
+    Plays(String),
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -107,9 +109,16 @@ pub async fn start(
 ) -> Result<Started, StartError> {
     remove_person_rules(database, limits, now).await?;
     migrate(database, &MIGRATIONS).await?;
-    transact!(database, |connection| {
+    let started = transact!(database, |connection| {
         start_in(connection, server_name, now).await
-    })
+    })?;
+    // A sound plays only on the device that sends it: none goes on through a start.
+    transact!(database, |connection| {
+        crate::calls::plays::end_due(connection, now, true)
+            .await
+            .map_err(|error| StartError::Plays(format!("{error:?}")))
+    })?;
+    Ok(started)
 }
 
 /// Turns the workspace permission rules of single members into roles before the migration
