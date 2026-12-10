@@ -468,8 +468,8 @@ async fn a_list_of_a_removed_entry_changes_nothing_after_the_server_is_added_aga
 }
 
 /// A newer turn starts while a download of an older list is held, and the download then
-/// fails or finds the sound gone: the older fetch reports that it stopped, and asks the server
-/// nothing more, neither a second attempt nor the next sound.
+/// fails: the older fetch reports that it stopped, and asks the server nothing more, neither a
+/// second attempt nor the next sound.
 #[tokio::test]
 async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped() {
     let directory = tempfile::tempdir().unwrap();
@@ -493,12 +493,20 @@ async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped
     cache.list_turn(server_id).unwrap();
     permits.add_permits(1);
     let (_, fetched) = older.await.unwrap().unwrap();
+    assert_eq!(server.state().requests.len(), 2);
     assert!(fetched.stopped);
     assert!(fetched.downloaded.is_empty());
-    assert_eq!(server.state().requests.len(), 2);
     assert!(!path(&data_dir, server_id, &drum).exists());
     assert!(!path(&data_dir, server_id, &bell).exists());
+}
 
+/// A newer turn starts while a download of an older list is held, and the download then finds
+/// the sound gone: the older fetch reports that it stopped and does not ask for the next sound.
+#[tokio::test]
+async fn a_fetch_whose_sound_is_gone_after_a_newer_turn_reports_that_it_stopped() {
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server_id = booked(&data_dir, "one.example.test");
     let server = SoundServer::default();
     let gone = server.add("Gone", encode(&[5; 480]));
     let kept = server.add("Kept", encode(&[6; 480]));
@@ -517,9 +525,9 @@ async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped
     file_permits.add_permits(1);
     let (list, fetched) = older.await.unwrap().unwrap();
     assert_eq!(list, [gone.clone(), kept.clone()]);
+    assert_eq!(server.state().requests.len(), 2);
     assert!(fetched.stopped);
     assert!(fetched.downloaded.is_empty());
-    assert_eq!(server.state().requests.len(), 2);
     assert!(cached(&data_dir).is_empty());
 }
 
