@@ -3903,9 +3903,11 @@ impl Session {
             && let Some(own) = self.own_sound.filter(|own| own.engine_play == ended.play)
         {
             self.own_sound = None;
-            // The server learns the other ends by itself: a mute and a withdrawal from the
-            // reports and the rules, the end of the sound from its time.
-            if ended.end == crate::engine::PlayEnd::CaptureEnded {
+            // A stop was told already, and a newer play replaced this one at the server. Every
+            // other end is told: the server may not know it, as the end of the capture, or know
+            // it later, as the end of the sound by its time.
+            use crate::engine::PlayEnd;
+            if !matches!(ended.end, PlayEnd::Stopped | PlayEnd::Replaced) {
                 self.tell_sound_stopped(own.play_id);
             }
         }
