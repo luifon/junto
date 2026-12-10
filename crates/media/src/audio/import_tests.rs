@@ -601,6 +601,395 @@ fn a_damaged_file_never_panics() {
     }
 }
 
+/// A WAV file of `chunks`, each with its header and a pad byte after an odd body, and the
+/// RIFF size of all of them.
+fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut body = b"WAVE".to_vec();
+    for (id, chunk) in chunks {
+        body.extend_from_slice(*id);
+        body.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        body.extend_from_slice(chunk);
+        if chunk.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+/// A `fmt ` chunk of the plain 16-byte form.
+fn plain_format(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let block = channels * bits / 8;
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&tag.to_le_bytes());
+    chunk.extend_from_slice(&channels.to_le_bytes());
+    chunk.extend_from_slice(&rate.to_le_bytes());
+    chunk.extend_from_slice(&(rate * u32::from(block)).to_le_bytes());
+    chunk.extend_from_slice(&block.to_le_bytes());
+    chunk.extend_from_slice(&bits.to_le_bytes());
+    chunk
+}
+
+/// A `fmt ` chunk of the extensible form, 40 bytes, with the subformat whose first two bytes
+/// are `subformat`.
+fn extensible_format(subformat: u16, channels: u16, rate: u32, bits: u16, valid: u16) -> Vec<u8> {
+    let mut chunk = plain_format(0xfffe, channels, rate, bits);
+    chunk.extend_from_slice(&22u16.to_le_bytes());
+    chunk.extend_from_slice(&valid.to_le_bytes());
+    chunk.extend_from_slice(&3u32.to_le_bytes());
+    chunk.extend_from_slice(&subformat.to_le_bytes());
+    chunk.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ]);
+    chunk
+}
+
+/// The samples of a WAV file that [`wav`] wrote.
+fn data_of(bytes: &[u8]) -> &[u8] {
+    &bytes[44..]
+}
+
+/// symphonia reads a `fmt ` chunk of the extensible form as 40 bytes and leaves what follows
+/// in the stream, where a hidden `data` header would be read as the next chunk. The import
+/// gives symphonia a WAV of the checked chunks only: both files import as the sound of their
+/// checked `data` chunk, never as the hidden samples.
+#[test]
+fn a_fmt_chunk_with_excess_bytes_imports_by_its_checked_chunks() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    let clean = import_sound(&tone).unwrap();
+    let mut hidden = b"data".to_vec();
+    hidden.extend_from_slice(&16u32.to_le_bytes());
+    hidden.extend_from_slice(&[0xff, 0x7f].repeat(8));
+    assert_eq!(hidden.len(), 24);
+    let mut plain = plain_format(1, 1, 48_000, 16);
+    plain.extend_from_slice(&hidden);
+    let mut extensible = extensible_format(1, 1, 48_000, 16, 16);
+    extensible.extend_from_slice(&hidden);
+    for format in [plain, extensible] {
+        let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&tone))]);
+        assert_eq!(import_sound(&bytes), Ok(clean.clone()));
+    }
+}
+
+/// One `LIST` chunk of 300,000 empty subchunks is never read: the import takes less than
+/// two seconds and gives the sound of the `data` chunk.
+#[test]
+fn a_list_chunk_of_many_subchunks_imports_quickly() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    let mut list = b"INFO".to_vec();
+    for _ in 0..300_000 {
+        list.extend_from_slice(b"ISFT");
+        list.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let format = plain_format(1, 1, 48_000, 16);
+    let bytes = riff(&[
+        (b"fmt ", &format),
+        (b"LIST", &list),
+        (b"data", data_of(&tone)),
+    ]);
+    assert!(bytes.len() < LARGEST_INPUT_BYTES);
+    let started = std::time::Instant::now();
+    let sound = import_sound(&bytes);
+    let took = started.elapsed();
+    assert_eq!(sound, import_sound(&tone));
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+fn an_extensible_wav_of_integer_or_float_samples_is_imported() {
+    let plain = wav(Encoding::Integer24, 2, 44_100, 22_050, 0.05);
+    let extensible = extensible_format(1, 2, 44_100, 24, 24);
+    let bytes = riff(&[(b"fmt ", &extensible), (b"data", data_of(&plain))]);
+    let sound = import_sound(&bytes).unwrap();
+    assert_canonical(&sound, 0.5);
+    assert_eq!(sound, import_sound(&plain).unwrap());
+    let float = wav(Encoding::Float32, 1, 48_000, 4_800, 0.05);
+    let extensible = extensible_format(3, 1, 48_000, 32, 32);
+    let bytes = riff(&[(b"fmt ", &extensible), (b"data", data_of(&float))]);
+    assert_eq!(import_sound(&bytes), import_sound(&float));
+}
+
+#[test]
+fn an_extensible_wav_of_another_subformat_or_fewer_valid_bits_is_refused() {
+    let plain = wav(Encoding::Integer24, 2, 44_100, 4_410, 0.05);
+    let mut other_guid = extensible_format(1, 2, 44_100, 24, 24);
+    other_guid[39] ^= 1;
+    for format in [
+        extensible_format(2, 2, 44_100, 24, 24),
+        extensible_format(6, 2, 44_100, 24, 24),
+        extensible_format(1, 2, 44_100, 24, 20),
+        extensible_format(3, 2, 44_100, 24, 24),
+        other_guid,
+        extensible_format(1, 2, 44_100, 24, 24)[..38].to_vec(),
+    ] {
+        let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&plain))]);
+        assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    }
+}
+
+#[test]
+fn a_second_fmt_chunk_is_refused() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    let format = plain_format(1, 1, 48_000, 16);
+    let bytes = riff(&[
+        (b"fmt ", &format),
+        (b"fmt ", &format),
+        (b"data", data_of(&tone)),
+    ]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+}
+
+#[test]
+fn a_wav_with_a_part_of_a_sample_frame_is_refused() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    let format = plain_format(1, 1, 48_000, 16);
+    let mut data = data_of(&tone).to_vec();
+    data.push(0x10);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", &data)]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    let stereo = wav(Encoding::Integer24, 2, 48_000, 480, 0.05);
+    let format = plain_format(1, 2, 48_000, 24);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", &data_of(&stereo)[..2_877])]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    let mut wrong_block = plain_format(1, 1, 48_000, 16);
+    wrong_block[12] = 4;
+    let bytes = riff(&[(b"fmt ", &wrong_block), (b"data", data_of(&tone))]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+}
+
+#[test]
+fn a_riff_size_past_the_end_of_the_file_is_refused() {
+    let mut bytes = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    assert!(import_sound(&bytes).is_ok());
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    bytes[4..8].copy_from_slice(&(riff_size + 2).to_le_bytes());
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+}
+
+#[test]
+fn a_wav_with_a_pad_byte_after_an_odd_chunk_is_imported() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
+    let format = plain_format(1, 1, 48_000, 16);
+    let mut list = b"INFOISFT".to_vec();
+    list.extend_from_slice(&5u32.to_le_bytes());
+    list.extend_from_slice(b"Tone\0");
+    assert_eq!(list.len() % 2, 1);
+    let bytes = riff(&[
+        (b"fmt ", &format),
+        (b"LIST", &list),
+        (b"data", data_of(&tone)),
+    ]);
+    assert_eq!(import_sound(&bytes), import_sound(&tone));
+    let odd = wav(Encoding::Unsigned8, 1, 48_000, 4_801, 0.05);
+    let format = plain_format(1, 1, 48_000, 8);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&odd))]);
+    assert_eq!(bytes.len(), odd.len() + 1);
+    assert_canonical(&import_sound(&bytes).unwrap(), 4_801.0 / 48_000.0);
+}
+
+/// The main_data_begin field of a frame of the fixtures, which are MPEG-1 mono without CRC.
+fn main_data_begin(frame: &[u8]) -> u16 {
+    u16::from_be_bytes([frame[4], frame[5]]) >> 7
+}
+
+/// The reader drops the intact first frame when the header of the second is damaged and
+/// starts at a later frame; the import refuses the file.
+#[test]
+fn an_mp3_whose_second_frame_header_is_damaged_is_refused() {
+    let frames = mp3_frames(TONE_MP3);
+    for (byte, value) in [(0, 0), (1, 0x0f), (2, 0xf0)] {
+        let mut bytes = TONE_MP3.to_vec();
+        bytes[frames[0].len() + byte] = value;
+        assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    }
+}
+
+/// The first frame of the fixture refers to no earlier byte; the second refers to 5 bytes of
+/// the first. A file that starts at the second frame is cut.
+#[test]
+fn an_mp3_whose_first_frame_refers_to_bytes_before_it_is_refused() {
+    let frames = mp3_frames(TONE_MP3);
+    assert_eq!(main_data_begin(frames[0]), 0);
+    assert_eq!(main_data_begin(frames[1]), 5);
+    assert_eq!(
+        import_sound(&TONE_MP3[frames[0].len()..]),
+        Err(ImportError::Unsupported)
+    );
+    assert!(import_sound(frames[0]).is_ok());
+}
+
+/// A Xing or Info frame of the 32 kbit/s fixture: its header, zero side information, and a
+/// tag that states 40 frames.
+fn info_frame(id: &[u8; 4]) -> Vec<u8> {
+    let frames = mp3_frames(TONE_MP3);
+    let mut frame = frames[0][..4].to_vec();
+    frame.resize(21, 0);
+    frame.extend_from_slice(id);
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(&40u32.to_be_bytes());
+    frame.resize(frames[0].len(), 0);
+    frame
+}
+
+#[test]
+fn only_zero_bytes_and_one_description_frame_may_come_before_the_first_frame() {
+    let plain = import_sound(TONE_MP3).unwrap();
+    let with = |parts: &[&[u8]]| {
+        let mut bytes = id3([0, 0, 0, 20], 20);
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        import_sound(&bytes)
+    };
+    let zeros = [0u8; 300];
+    let (info, xing) = (info_frame(b"Info"), info_frame(b"Xing"));
+    for parts in [
+        vec![&zeros[..], TONE_MP3],
+        vec![&info[..], TONE_MP3],
+        vec![&xing[..], TONE_MP3],
+        vec![&zeros[..], &info[..], &zeros[..], TONE_MP3],
+    ] {
+        assert_eq!(with(&parts), Ok(plain.clone()));
+    }
+    for parts in [
+        vec![&b"junk"[..], TONE_MP3],
+        vec![&[0, 0, 7][..], TONE_MP3],
+        vec![&info[..], &info[..], TONE_MP3],
+        vec![&[0xff, 0xfb, 0x10, 0xc4][..], TONE_MP3],
+    ] {
+        assert_eq!(with(&parts), Err(ImportError::Unsupported));
+    }
+}
+
+/// The CRC-16 of MPEG audio, bit by bit over the message: polynomial 0x8005, initial value
+/// 0xFFFF.
+fn crc_by_bits(bytes: &[u8]) -> u16 {
+    let mut crc = 0xffffu16;
+    for bit in bytes
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |at| (byte >> at) & 1))
+    {
+        let top = (crc >> 15) as u8;
+        crc <<= 1;
+        if top ^ bit == 1 {
+            crc ^= 0x8005;
+        }
+    }
+    crc
+}
+
+/// The first frame of the fixture with its protection bit set and the CRC of its header and
+/// side information after the header. The two bytes that the CRC takes come off the end of
+/// the frame, which the first frame leaves to the bit reservoir of the second.
+fn protected_frame() -> Vec<u8> {
+    let first = mp3_frames(TONE_MP3)[0];
+    let mut frame = first[..4].to_vec();
+    frame[1] &= 0xfe;
+    let mut covered = frame[2..4].to_vec();
+    covered.extend_from_slice(&first[4..21]);
+    frame.extend_from_slice(&crc_by_bits(&covered).to_be_bytes());
+    frame.extend_from_slice(&first[4..first.len() - 2]);
+    frame
+}
+
+#[test]
+fn a_protected_frame_imports_only_with_its_crc() {
+    assert_eq!(crc_by_bits(b"123456789"), 0xaee7);
+    assert_eq!(mpeg_crc(&[b"1234", b"56789"]), 0xaee7);
+    let frame = protected_frame();
+    let unprotected = import_sound(mp3_frames(TONE_MP3)[0]).unwrap();
+    assert_eq!(import_sound(&frame), Ok(unprotected));
+    for bit in [0, 7, 8, 15] {
+        let mut flipped = frame.clone();
+        flipped[4 + bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(import_sound(&flipped), Err(ImportError::Unsupported));
+    }
+}
+
+fn id3v1(title: &[u8]) -> Vec<u8> {
+    let mut tag = b"TAG".to_vec();
+    tag.extend_from_slice(title);
+    tag.resize(128, 0);
+    tag
+}
+
+/// An APEv2 tag of one item, with a header when `header` is true.
+fn ape(header: bool) -> Vec<u8> {
+    let mut items = 4u32.to_le_bytes().to_vec();
+    items.extend_from_slice(&0u32.to_le_bytes());
+    items.extend_from_slice(b"Title\0Tone");
+    let size = (items.len() + 32) as u32;
+    let part = |flags: u32| {
+        let mut part = b"APETAGEX".to_vec();
+        for value in [2000, size, 1, flags] {
+            part.extend_from_slice(&value.to_le_bytes());
+        }
+        part.resize(32, 0);
+        part
+    };
+    let flags = if header { 0x8000_0000 } else { 0 };
+    let mut tag = if header {
+        part(flags | 0x2000_0000)
+    } else {
+        Vec::new()
+    };
+    tag.extend_from_slice(&items);
+    tag.extend_from_slice(&part(flags));
+    tag
+}
+
+#[test]
+fn one_frame_with_an_id3v1_tag_is_imported() {
+    let frame = mp3_frames(TONE_MP3)[0];
+    let mut bytes = frame.to_vec();
+    bytes.extend_from_slice(&id3v1(b"Tone"));
+    assert!(import_sound(frame).is_ok());
+    assert_eq!(import_sound(&bytes), import_sound(frame));
+}
+
+#[test]
+fn an_mp3_with_an_apev2_tag_and_an_id3v1_tag_is_imported() {
+    let plain = import_sound(TONE_MP3).unwrap();
+    for tail in [
+        ape(true),
+        ape(false),
+        [ape(true), id3v1(b"Tone")].concat(),
+        [ape(false), id3v1(b"Tone")].concat(),
+    ] {
+        let bytes = [TONE_MP3, &tail].concat();
+        assert_eq!(import_sound(&bytes), Ok(plain.clone()));
+    }
+}
+
+#[test]
+fn an_apev2_tag_larger_than_the_stream_is_refused() {
+    let first = mp3_frames(TONE_MP3)[0];
+    for (tail, footer_from_end) in [
+        (ape(false), 32),
+        ([ape(true), id3v1(b"Tone")].concat(), 160),
+    ] {
+        let mut bytes = [first, &tail].concat();
+        let footer = bytes.len() - footer_from_end;
+        bytes[footer + 12..footer + 16].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+        assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    }
+    let mut no_header = [TONE_MP3, &ape(true)].concat();
+    no_header[TONE_MP3.len()] = b'X';
+    assert_eq!(import_sound(&no_header), Err(ImportError::Unsupported));
+}
+
+#[test]
+fn an_id3v1_tag_that_holds_a_frame_header_is_not_read() {
+    let frames = mp3_frames(TONE_MP3);
+    let bytes = [TONE_MP3, &id3v1(&frames[1][..100])].concat();
+    assert_eq!(&bytes[TONE_MP3.len() + 3..][..2], &[0xff, 0xfb]);
+    assert_eq!(import_sound(&bytes), import_sound(TONE_MP3));
+    let one = [frames[0], &id3v1(&frames[1][..100])].concat();
+    assert_eq!(import_sound(&one), import_sound(frames[0]));
+}
+
 /// Imports the files that `JUNTO_IMPORT_FILES` names, separated by commas, and prints what
 /// came out: a check of real files made outside the tests.
 #[test]

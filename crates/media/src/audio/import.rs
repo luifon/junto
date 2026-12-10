@@ -30,6 +30,8 @@ const HIGHEST_RATE: u32 = 192_000;
 pub const MOST_WAVE_CHUNKS: usize = 64;
 /// The size of an ID3v1 tag, which may follow the last frame of an MP3 file.
 const ID3V1_BYTES: usize = 128;
+/// The size of the footer of an APEv2 tag, and of its header.
+const APE_FOOTER_BYTES: usize = 32;
 
 /// A sound in the canonical form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,24 +114,77 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Checks a `fmt ` chunk before symphonia reads it: 1 or 2 channels, 8, 16, 24 or 32 bits,
-/// and a rate in the range.
-fn check_format(chunk: &[u8]) -> Option<()> {
-    let channels = le_u16(chunk, 2)?;
-    let rate = le_u32(chunk, 4)?;
-    let bits = le_u16(chunk, 14)?;
-    ((1..=2).contains(&channels)
-        && [8, 16, 24, 32].contains(&bits)
-        && (LOWEST_RATE..=HIGHEST_RATE).contains(&rate))
-    .then_some(())
+/// The subformat GUID of `WAVE_FORMAT_EXTENSIBLE` after its first two bytes, which hold the
+/// format tag: 1 for integer PCM, 3 for float.
+const SUBFORMAT_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+
+/// The format of a WAV file in the plain form: tag 1 for integer PCM or 3 for float.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveFormat {
+    tag: u16,
+    channels: u16,
+    rate: u32,
+    bits: u16,
 }
 
-/// Walks the chunk headers of a WAV file up to its `data` chunk, before symphonia reads
-/// them: at most [`MOST_WAVE_CHUNKS`], every `fmt ` chunk passes [`check_format`], and the
-/// file holds every byte that the `data` chunk states.
-fn check_wave(bytes: &[u8]) -> Result<(), ImportError> {
+impl WaveFormat {
+    fn block(&self) -> usize {
+        usize::from(self.channels) * usize::from(self.bits / 8)
+    }
+}
+
+/// Reads a `fmt ` chunk: 1 or 2 channels, integer PCM of 8, 16, 24 or 32 bits or float of 32
+/// bits, a rate in the range, and the block align that these give. An extensible chunk is
+/// read as the plain form of its subformat, and only when its valid bits fill its samples.
+fn check_format(chunk: &[u8]) -> Option<WaveFormat> {
+    let mut tag = le_u16(chunk, 0)?;
+    let channels = le_u16(chunk, 2)?;
+    let rate = le_u32(chunk, 4)?;
+    let block_align = le_u16(chunk, 12)?;
+    let bits = le_u16(chunk, 14)?;
+    if tag == WAVE_FORMAT_EXTENSIBLE {
+        let extension = le_u16(chunk, 16)?;
+        let valid_bits = le_u16(chunk, 18)?;
+        let subformat = chunk.get(24..40)?;
+        if extension < 22 || valid_bits != bits || subformat[2..] != SUBFORMAT_TAIL {
+            return None;
+        }
+        tag = le_u16(subformat, 0)?;
+    }
+    let format = WaveFormat {
+        tag,
+        channels,
+        rate,
+        bits,
+    };
+    let encoded = match tag {
+        1 => [8, 16, 24, 32].contains(&bits),
+        3 => bits == 32,
+        _ => false,
+    };
+    (encoded
+        && (1..=2).contains(&channels)
+        && (LOWEST_RATE..=HIGHEST_RATE).contains(&rate)
+        && usize::from(block_align) == format.block())
+    .then_some(format)
+}
+
+/// Walks the chunk headers of a WAV file up to its `data` chunk: at most [`MOST_WAVE_CHUNKS`],
+/// inside the RIFF size, which the file holds whole, with one `fmt ` chunk that passes
+/// [`check_format`] and a `data` chunk of whole blocks. Returns the format and the samples.
+fn check_wave(bytes: &[u8]) -> Result<(WaveFormat, &[u8]), ImportError> {
+    let riff = le_u32(bytes, 4).ok_or(ImportError::Unsupported)?;
+    let riff_end = usize::try_from(riff)
+        .ok()
+        .and_then(|riff| riff.checked_add(8))
+        .filter(|end| *end <= bytes.len())
+        .ok_or(ImportError::Unsupported)?;
+    let bytes = &bytes[..riff_end];
     let mut at = 12usize;
-    let mut format = false;
+    let mut format = None;
     for _ in 0..MOST_WAVE_CHUNKS {
         let id = bytes.get(at..at + 4).ok_or(ImportError::Unsupported)?;
         let size = le_u32(bytes, at + 4).ok_or(ImportError::Unsupported)?;
@@ -140,55 +195,262 @@ fn check_wave(bytes: &[u8]) -> Result<(), ImportError> {
             .filter(|end| *end <= bytes.len())
             .ok_or(ImportError::Unsupported)?;
         if id == b"data" {
-            return if format {
-                Ok(())
-            } else {
-                Err(ImportError::Unsupported)
-            };
+            let format: WaveFormat = format.ok_or(ImportError::Unsupported)?;
+            let data = &bytes[body..end];
+            if !data.len().is_multiple_of(format.block()) {
+                return Err(ImportError::Unsupported);
+            }
+            return Ok((format, data));
         }
         if id == b"fmt " {
-            check_format(&bytes[body..end]).ok_or(ImportError::Unsupported)?;
-            format = true;
+            if format.is_some() {
+                return Err(ImportError::Unsupported);
+            }
+            format = Some(check_format(&bytes[body..end]).ok_or(ImportError::Unsupported)?);
         }
         at = end + (end & 1);
     }
     Err(ImportError::Unsupported)
 }
 
-/// Follows the frames that the MP3 reader returns through the bytes of the stream: the
-/// first may come after other bytes, each later one starts where the one before it ended,
-/// and the last one ends at the end of the stream or before an ID3v1 tag. The reader skips
-/// bytes that are not a frame and ends a stream that stops inside a frame without an error;
-/// both are a damaged file.
+/// A WAV file of the checked format and samples alone: the RIFF header, a `fmt ` chunk of the
+/// plain 16-byte form, and the `data` chunk. symphonia reads this file, never the one given.
+fn rebuilt_wave(format: WaveFormat, data: &[u8]) -> Result<Vec<u8>, ImportError> {
+    let pad = data.len() & 1;
+    let data_size = u32::try_from(data.len()).map_err(|_| ImportError::Unsupported)?;
+    let riff = u32::try_from(36 + data.len() + pad).map_err(|_| ImportError::Unsupported)?;
+    let block = u16::try_from(format.block()).map_err(|_| ImportError::Unsupported)?;
+    let mut bytes = Vec::with_capacity(44 + data.len() + pad);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&riff.to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&format.tag.to_le_bytes());
+    bytes.extend_from_slice(&format.channels.to_le_bytes());
+    bytes.extend_from_slice(&format.rate.to_le_bytes());
+    bytes.extend_from_slice(&(format.rate * u32::from(block)).to_le_bytes());
+    bytes.extend_from_slice(&block.to_le_bytes());
+    bytes.extend_from_slice(&format.bits.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_size.to_le_bytes());
+    bytes.extend_from_slice(data);
+    bytes.resize(bytes.len() + pad, 0);
+    Ok(bytes)
+}
+
+/// The MP3 stream without the tags at its end, which the reader does not see: an ID3v1 tag,
+/// and before it an APEv2 tag, whose stated size must lie inside the stream.
+fn before_end_tags(mut bytes: &[u8]) -> Result<&[u8], ImportError> {
+    if let Some(at) = bytes.len().checked_sub(ID3V1_BYTES)
+        && bytes[at..].starts_with(b"TAG")
+    {
+        bytes = &bytes[..at];
+    }
+    if let Some(at) = bytes.len().checked_sub(APE_FOOTER_BYTES)
+        && bytes[at..].starts_with(b"APETAGEX")
+        && le_u32(bytes, at + 8) == Some(2000)
+    {
+        let size = le_u32(bytes, at + 12).ok_or(ImportError::Unsupported)?;
+        let flags = le_u32(bytes, at + 20).ok_or(ImportError::Unsupported)?;
+        let header = if flags & 0x8000_0000 != 0 {
+            APE_FOOTER_BYTES
+        } else {
+            0
+        };
+        let start = usize::try_from(size)
+            .ok()
+            .filter(|size| *size >= APE_FOOTER_BYTES)
+            .and_then(|size| size.checked_add(header))
+            .and_then(|total| bytes.len().checked_sub(total))
+            .ok_or(ImportError::Unsupported)?;
+        if header != 0 && !bytes[start..].starts_with(b"APETAGEX") {
+            return Err(ImportError::Unsupported);
+        }
+        bytes = &bytes[..start];
+    }
+    Ok(bytes)
+}
+
+/// The fields of the header of an MPEG audio layer III frame that the import checks.
+struct Layer3 {
+    mpeg1: bool,
+    protected: bool,
+    side_info: usize,
+}
+
+fn layer3(frame: &[u8]) -> Option<Layer3> {
+    let header = frame.get(0..4)?;
+    if header[0] != 0xff || header[1] & 0xe0 != 0xe0 || (header[1] >> 1) & 3 != 1 {
+        return None;
+    }
+    let mpeg1 = match (header[1] >> 3) & 3 {
+        3 => true,
+        0 | 2 => false,
+        _ => return None,
+    };
+    let mono = header[3] >> 6 == 3;
+    Some(Layer3 {
+        mpeg1,
+        protected: header[1] & 1 == 0,
+        side_info: match (mpeg1, mono) {
+            (true, true) => 17,
+            (true, false) => 32,
+            (false, true) => 9,
+            (false, false) => 17,
+        },
+    })
+}
+
+/// The length of the layer III frame at the start of `bytes`, from its header.
+fn layer3_length(bytes: &[u8]) -> Option<usize> {
+    const MPEG1_KBITS: [usize; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const MPEG2_KBITS: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let fields = layer3(bytes)?;
+    let table = if fields.mpeg1 {
+        &MPEG1_KBITS
+    } else {
+        &MPEG2_KBITS
+    };
+    let kbits = *table.get(usize::from(bytes[2] >> 4))?;
+    let rate = match ((bytes[2] >> 2) & 3, (bytes[1] >> 3) & 3) {
+        (0, 3) => 44_100,
+        (1, 3) => 48_000,
+        (2, 3) => 32_000,
+        (0, 2) => 22_050,
+        (1, 2) => 24_000,
+        (2, 2) => 16_000,
+        (0, 0) => 11_025,
+        (1, 0) => 12_000,
+        (2, 0) => 8_000,
+        _ => return None,
+    };
+    if kbits == 0 {
+        return None;
+    }
+    let slots = if fields.mpeg1 { 144_000 } else { 72_000 };
+    Some(slots * kbits / rate + usize::from((bytes[2] >> 1) & 1))
+}
+
+/// Whether a frame is the Xing, Info or VBRI frame that the reader takes as the description
+/// of the stream and does not return, by the test of the reader.
+fn is_description(frame: &[u8]) -> bool {
+    let Some(fields) = layer3(frame) else {
+        return false;
+    };
+    let side_start = if fields.protected { 6 } else { 4 };
+    let zero_until = |end: usize| {
+        frame
+            .get(side_start..end)
+            .is_some_and(|side| side.iter().all(|byte| *byte == 0))
+    };
+    let offset = 4 + fields.side_info;
+    if let Some(id) = frame.get(offset..offset + 4)
+        && (id == b"Xing" || id == b"Info")
+        && zero_until(offset)
+    {
+        let Some(flags) = frame.get(offset + 4..offset + 8) else {
+            return false;
+        };
+        let flags = u32::from_be_bytes([flags[0], flags[1], flags[2], flags[3]]);
+        let stated: usize = [(1, 4), (2, 4), (4, 100), (8, 4)]
+            .iter()
+            .filter(|(bit, _)| flags & bit != 0)
+            .map(|(_, length)| length)
+            .sum();
+        return frame.len() >= offset + 8 + stated;
+    }
+    const VBRI_OFFSET: usize = 36;
+    frame.get(VBRI_OFFSET..VBRI_OFFSET + 4) == Some(b"VBRI")
+        && frame.len() >= VBRI_OFFSET + 26
+        && zero_until(VBRI_OFFSET)
+        && frame.get(VBRI_OFFSET + 4..VBRI_OFFSET + 6) == Some(&[0, 1])
+}
+
+fn after_zeros(bytes: &[u8], at: usize) -> usize {
+    at + bytes
+        .get(at..)
+        .map_or(0, |rest| rest.iter().take_while(|byte| **byte == 0).count())
+}
+
+/// Where the first frame that the reader returns must start: after zero bytes and at most
+/// one Xing, Info or VBRI frame, which zero bytes may follow too.
+fn first_frame_start(stream: &[u8]) -> usize {
+    let at = after_zeros(stream, 0);
+    let description = layer3_length(&stream[at..])
+        .and_then(|length| stream.get(at..at.checked_add(length)?))
+        .filter(|frame| is_description(frame));
+    match description {
+        Some(frame) => after_zeros(stream, at + frame.len()),
+        None => at,
+    }
+}
+
+/// The CRC-16 of MPEG audio: polynomial 0x8005, initial value 0xFFFF.
+fn mpeg_crc(parts: &[&[u8]]) -> u16 {
+    let mut crc = 0xffffu16;
+    for byte in parts.iter().flat_map(|part| part.iter()) {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Checks one frame that the reader returned: a layer III frame whose CRC, when it has one,
+/// matches its header and side information. The first frame refers to no byte before it.
+fn check_frame(frame: &[u8], first: bool) -> Result<(), ImportError> {
+    let fields = layer3(frame).ok_or(ImportError::Unsupported)?;
+    let side_start = if fields.protected { 6 } else { 4 };
+    let side = frame
+        .get(side_start..side_start + fields.side_info)
+        .ok_or(ImportError::Unsupported)?;
+    if fields.protected
+        && mpeg_crc(&[&frame[2..4], side]) != u16::from_be_bytes([frame[4], frame[5]])
+    {
+        return Err(ImportError::Unsupported);
+    }
+    let main_data_begin = if fields.mpeg1 {
+        u16::from_be_bytes([side[0], side[1]]) >> 7
+    } else {
+        u16::from(side[0])
+    };
+    if first && main_data_begin != 0 {
+        return Err(ImportError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Follows the frames that the MP3 reader returns through the bytes of the stream: the first
+/// starts at [`first_frame_start`], each later one where the one before it ended, and the last
+/// one ends at the end of the stream. The reader skips bytes that are not a frame and ends a
+/// stream that stops inside a frame without an error; both are a damaged file.
 struct Frames<'a> {
     stream: &'a [u8],
-    next: Option<usize>,
+    next: usize,
+    first: bool,
 }
 
 impl Frames<'_> {
     fn follow(&mut self, frame: &[u8]) -> Result<(), ImportError> {
-        let at = match self.next {
-            Some(at) => at,
-            None => self
-                .stream
-                .windows(frame.len().max(1))
-                .position(|window| window == frame)
-                .ok_or(ImportError::Unsupported)?,
-        };
-        let end = at + frame.len();
-        if self.stream.get(at..end) != Some(frame) {
+        let end = self.next + frame.len();
+        if self.stream.get(self.next..end) != Some(frame) {
             return Err(ImportError::Unsupported);
         }
-        self.next = Some(end);
+        check_frame(frame, self.first)?;
+        self.first = false;
+        self.next = end;
         Ok(())
     }
 
     fn end(&self) -> Result<(), ImportError> {
-        let rest = self
-            .next
-            .and_then(|next| self.stream.get(next..))
-            .ok_or(ImportError::Unsupported)?;
-        if rest.is_empty() || (rest.len() == ID3V1_BYTES && rest.starts_with(b"TAG")) {
+        if self.next == self.stream.len() {
             Ok(())
         } else {
             Err(ImportError::Unsupported)
@@ -222,8 +484,12 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
     let options = AudioDecoderOptions::default().gapless(false);
     let mut frames = None;
     let (reader, decoder): (Box<dyn FormatReader + '_>, Box<dyn AudioDecoder>) = if is_wave(bytes) {
-        check_wave(bytes)?;
-        let reader = WavReader::try_new(stream(bytes), FormatOptions::default())
+        let (format, data) = check_wave(bytes)?;
+        let rebuilt = MediaSourceStream::new(
+            Box::new(std::io::Cursor::new(rebuilt_wave(format, data)?)),
+            MediaSourceStreamOptions::default(),
+        );
+        let reader = WavReader::try_new(rebuilt, FormatOptions::default())
             .map_err(|_| ImportError::Unsupported)?;
         let parameters = audio_parameters(&reader)?;
         let integer = [
@@ -239,10 +505,11 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
             PcmDecoder::try_new(&parameters, &options).map_err(|_| ImportError::Unsupported)?;
         (Box::new(reader), Box::new(decoder))
     } else {
-        let tagless = after_id3(bytes)?;
+        let tagless = before_end_tags(after_id3(bytes)?)?;
         frames = Some(Frames {
             stream: tagless,
-            next: None,
+            next: first_frame_start(tagless),
+            first: true,
         });
         let reader = MpaReader::try_new(stream(tagless), FormatOptions::default())
             .map_err(|_| ImportError::Unsupported)?;
