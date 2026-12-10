@@ -3816,6 +3816,55 @@ async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
     f.session.engine.close().await;
 }
 
+/// A reload in a new history of the event stream stops the play that was accepted in the
+/// old one and tells the server; an answer in the new history starts, and an event read in
+/// the old history after the reload states nothing.
+#[tokio::test]
+async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let from = f.session.engine.asked().len();
+    let number = f.session.plays.ask();
+    let (accepted, old_play, _replied) = answer(&f, number, 50);
+    f.session.play_answered(accepted);
+    let engine_play = started(&f, from);
+    let old_epoch = f.model.cursor.epoch;
+    f.model.cursor = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 10,
+    };
+    let cursor = f.model.cursor;
+    f.session.note(&Notice::Reloaded { cursor });
+    assert_eq!(
+        sounds_asked(&f, from),
+        [
+            Asked::SoundStart(engine_play),
+            Asked::SoundStop(engine_play)
+        ],
+        "a play of the replaced history was sent on"
+    );
+    assert_eq!(f.session.told_stops, [old_play]);
+
+    let number = f.session.plays.ask();
+    let (accepted, _, _replied) = answer(&f, number, 20);
+    f.session.play_answered(accepted);
+    let newer = started(&f, from);
+    assert_ne!(newer, engine_play);
+    f.session.sound_stated(
+        None,
+        Cursor {
+            epoch: old_epoch,
+            position: 1_000,
+        },
+    );
+    assert_eq!(
+        sounds_asked(&f, from).last(),
+        Some(&Asked::SoundStart(newer)),
+        "a statement of the old history ended the play of the new one"
+    );
+    f.session.engine.close().await;
+}
+
 /// The answer of a renewal states the participant without a play: a running play from
 /// before stops, and the late answer of an older request starts nothing.
 #[tokio::test]
