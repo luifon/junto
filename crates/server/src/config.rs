@@ -376,8 +376,11 @@ pub struct CallLimits {
     pub state_reports: RateLimit,
     /// The plays of the soundboard of one account that passed every other check (ADR 0524).
     pub sound_plays: RateLimit,
-    /// Every play and stop request of the soundboard of one session, refused ones too.
+    /// Every play request of the soundboard of one session, refused ones too.
     pub sound_requests: RateLimit,
+    /// Every stop request of the soundboard of one session. Plays do not use it up, so that
+    /// a stop is not refused after many plays.
+    pub sound_stops: RateLimit,
 }
 
 impl Default for CallLimits {
@@ -424,6 +427,10 @@ impl Default for CallLimits {
                 window: Duration::seconds(10),
             },
             sound_requests: RateLimit {
+                attempts: 30,
+                window: Duration::seconds(10),
+            },
+            sound_stops: RateLimit {
                 attempts: 30,
                 window: Duration::seconds(10),
             },

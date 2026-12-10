@@ -594,6 +594,7 @@ async fn every_request_that_changes_a_call_is_limited() {
         config.limits.calls.actions = three;
         config.limits.calls.state_reports = three;
         config.limits.calls.sound_requests = three;
+        config.limits.calls.sound_stops = three;
     })
     .await;
     let scene = Scene::on(server).await;

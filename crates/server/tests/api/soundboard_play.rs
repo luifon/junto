@@ -2,13 +2,13 @@
 
 use std::time::{Duration as Wait, Instant};
 
-use junto_protocol::ServerPermission;
 use junto_protocol::call::CallParticipant;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
 use junto_protocol::ids::{AccountId, ChannelId, SoundPlayId};
 use junto_protocol::snapshot::Snapshot;
 use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundKind, SoundPlayed};
+use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::media::{TrackKind, TrackSource};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -480,4 +480,103 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
     play(server, ann, user(5_000))
         .await
         .error(ErrorCode::Conflict);
+}
+
+/// Plays do not use up the requests of a stop: after thirty play requests in the window the
+/// stop of the running play ends it.
+#[tokio::test]
+async fn a_stop_after_many_play_requests_ends_the_play() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+    let mut running = None;
+    for _ in 0..5 {
+        running = Some(played(server, ann, user(10_000)).await);
+    }
+    for _ in 0..25 {
+        play(server, ann, user(10_000))
+            .await
+            .error(ErrorCode::RateLimited);
+    }
+    let running = running.unwrap();
+    let mut to_ben = server.full_stream(ben).await;
+    stop(server, ann, running).await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(announced(&events, ann.account_id), [None]);
+}
+
+/// The channel no longer lets the person speak: the room check that withdraws the
+/// microphone ends the play and announces the participant.
+#[tokio::test]
+async fn a_lost_permission_to_speak_ends_the_play_at_the_room_check() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+    played(server, ann, user(5_000)).await;
+    let mut to_ben = server.full_stream(ben).await;
+
+    let speak = 1_i64 << WorkspacePermission::Speak as u8;
+    sqlx::query(
+        "insert into channel_person_overrides (channel_id, workspace_id, account_id, allow, deny)
+         values ($1, $2, $3, 0, $4)",
+    )
+    .bind(voice)
+    .bind(scene.workspace_id)
+    .bind(ann.account_id)
+    .bind(speak)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    server.check().await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(server.count("call_sound_plays").await, 0);
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(announced(&events, ann.account_id).last(), Some(&None));
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Forbidden);
+}
+
+/// The timer ends a play at the end that the server stored when the request began, also
+/// when the request took a while to finish.
+#[tokio::test]
+async fn the_timer_ends_a_play_at_its_stored_end() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+
+    let mut lock = server.db.begin().await.unwrap();
+    sqlx::query("lock table call_sound_plays in exclusive mode")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let held = async {
+        tokio::time::sleep(Wait::from_millis(600)).await;
+        server.clock.advance(Duration::milliseconds(2_250));
+        lock.rollback().await.unwrap();
+    };
+    let (play_id, ()) = tokio::join!(played(server, ann, user(2_000)), held);
+    let answered = Instant::now();
+    loop {
+        let shown = sound_of(server, ben, voice, ann.account_id).await;
+        if shown.is_none() {
+            break;
+        }
+        assert_eq!(shown.map(|sound| sound.play_id), Some(play_id));
+        assert!(
+            answered.elapsed() < Wait::from_millis(1_000),
+            "the play did not end at its stored end"
+        );
+        tokio::time::sleep(Wait::from_millis(20)).await;
+    }
 }

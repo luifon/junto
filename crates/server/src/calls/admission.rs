@@ -658,6 +658,9 @@ async fn apply(
         }
 
         let wanted = store::publishing_of(&mut *connection, &call, member.account_id).await?;
+        if !wanted.allows(TrackSource::Microphone) {
+            super::plays::end(&mut *connection, now, &call, member.account_id, None).await?;
+        }
         if participant.publishing.as_ref() != Some(&wanted) {
             orders
                 .updates

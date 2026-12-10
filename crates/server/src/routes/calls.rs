@@ -632,8 +632,9 @@ async fn requested_sound(
     }
 }
 
-/// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every request of a
-/// session counts toward a bound of the requests. The server then checks, in this order: the permission `use_soundboard`; that the calling device is inside the call;
+/// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of
+/// a session counts toward a bound of the requests. The server then checks, in this order: the
+/// permission `use_soundboard`; that the calling device is inside the call;
 /// that the microphone of the account may be sent there (no block of a moderator or of
 /// meeting mode, and the permission to speak in the channel); that the account did not report
 /// itself muted; the sound; and at most 5 play requests of the account in 10 seconds. The play
@@ -657,7 +658,7 @@ pub async fn play_sound(
     let now = app.now();
     proof::limit(&app.calls.sound_requests, bearer.0, now)?;
     let mut counted = false;
-    let (call_id, account_id, play_id, duration_ms) = transact!(app, |connection| {
+    let (call_id, account_id, play_id, ends_at) = transact!(app, |connection| {
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Request::Server(ServerPermission::UseSoundboard))?;
         let (call, member) = own(connection, &access).await?;
@@ -683,22 +684,13 @@ pub async fn play_sound(
             counted = true;
         }
         let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
-        plays::start(
-            connection,
-            now,
-            &call,
-            access.account_id,
-            &sound,
-            now + lasts,
-        )
-        .await?;
-        Ok((call.id, access.account_id, sound.play_id, duration_ms))
+        let ends_at = now + lasts;
+        plays::start(connection, now, &call, access.account_id, &sound, ends_at).await?;
+        Ok((call.id, access.account_id, sound.play_id, ends_at))
     })?;
-    let wait =
-        std::time::Duration::from_millis(u64::from(duration_ms)) + plays::END_MARGIN.unsigned_abs();
     tokio::spawn(end_play_after(
         app.downgrade(),
-        wait,
+        ends_at,
         call_id,
         account_id,
         play_id,
@@ -706,15 +698,21 @@ pub async fn play_sound(
     Ok(Json(SoundPlayed { play_id }))
 }
 
-/// Ends a play when its time has passed, unless something ended it before. The admission
-/// check ends a play whose time passed when this did not run.
+/// Ends a play at its stored end, unless something ended it before. The admission check
+/// ends a play whose time passed when this did not run.
 async fn end_play_after(
     app: WeakState,
-    wait: std::time::Duration,
+    ends_at: OffsetDateTime,
     call_id: CallId,
     account_id: AccountId,
     play_id: SoundPlayId,
 ) {
+    let wait = app
+        .upgrade()
+        .map(|app| std::time::Duration::try_from(ends_at - app.now()).unwrap_or_default());
+    let Some(wait) = wait else {
+        return;
+    };
     tokio::time::sleep(wait).await;
     let Some(app) = app.upgrade() else {
         return;
@@ -749,7 +747,7 @@ pub async fn stop_sound(
     ApiPath(play_id): ApiPath<SoundPlayId>,
 ) -> ApiResult<StatusCode> {
     let now = app.now();
-    proof::limit(&app.calls.sound_requests, bearer.0, now)?;
+    proof::limit(&app.calls.sound_stops, bearer.0, now)?;
     transact!(app, |connection| {
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Request::OwnAccount)?;
