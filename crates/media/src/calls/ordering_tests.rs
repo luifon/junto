@@ -244,8 +244,12 @@ fn fixture() -> Fixture {
         sent_controls: Vec::new(),
         timing,
         plays: super::soundboard::Plays::default(),
-        sound_answers: None,
+        lane: Lane::default(),
+        notice_epoch: Some(model.cursor.epoch),
         told_stops: Vec::new(),
+        errands: None,
+        hold: None,
+        reports_for_test: false,
     };
     Fixture {
         session,
@@ -3701,20 +3705,24 @@ async fn a_mute_and_an_unmute_before_the_session_takes_them_end_the_sound_at_onc
 
 type Replied = oneshot::Receiver<Result<SoundPlayId, super::soundboard::PlayError>>;
 
-/// The answer of the server to the request `number`, with the position `position`.
-fn answer(f: &Fixture, number: u64, position: u64) -> (Accepted, Replied) {
+/// The answer of the server to the request `number`, with the position `position`, and
+/// its play.
+fn answer(f: &Fixture, number: u64, position: u64) -> (Answered, SoundPlayId, Replied) {
     let (reply, replied) = oneshot::channel();
-    let accepted = Accepted {
+    let play_id = SoundPlayId::generate();
+    let answered = Answered {
         number,
-        play_id: SoundPlayId::generate(),
-        cursor: Cursor {
-            epoch: f.model.cursor.epoch,
-            position,
-        },
-        samples: Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES]),
+        answer: Ok(junto_client_core::protocol::soundboard::SoundPlayed {
+            play_id,
+            cursor: Some(Cursor {
+                epoch: f.model.cursor.epoch,
+                position,
+            }),
+        }),
+        samples: Some(Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES])),
         reply,
     };
-    (accepted, replied)
+    (answered, play_id, replied)
 }
 
 fn sounds_asked(f: &Fixture, from: usize) -> Vec<Asked> {
@@ -3742,23 +3750,20 @@ async fn a_stop_before_the_answer_of_a_play_starts_nothing_and_stops_it_at_the_s
     let from = f.session.engine.asked().len();
     let number = f.session.plays.ask();
     f.session.command(SessionCommand::StopSound);
-    let (accepted, mut replied) = answer(&f, number, 50);
-    let first = accepted.play_id;
-    f.session.sound_accepted(accepted);
+    let (accepted, first, mut replied) = answer(&f, number, 50);
+    f.session.play_answered(accepted);
     assert_eq!(sounds_asked(&f, from), [], "a stopped play started");
     assert_eq!(f.session.told_stops, [first]);
     assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == first));
 
     let number = f.session.plays.ask();
-    let (accepted, _replied) = answer(&f, number, 60);
-    let running = accepted.play_id;
-    f.session.sound_accepted(accepted);
+    let (accepted, running, _replied) = answer(&f, number, 60);
+    f.session.play_answered(accepted);
     let engine_play = started(&f, from);
     let waiting = f.session.plays.ask();
     f.session.command(SessionCommand::StopSound);
-    let (accepted, _replied) = answer(&f, waiting, 70);
-    let pending = accepted.play_id;
-    f.session.sound_accepted(accepted);
+    let (accepted, pending, _replied) = answer(&f, waiting, 70);
+    f.session.play_answered(accepted);
     assert_eq!(
         sounds_asked(&f, from),
         [
@@ -3779,8 +3784,8 @@ async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
     f.session.rejoining = false;
     let from = f.session.engine.asked().len();
     let number = f.session.plays.ask();
-    let (accepted, _replied) = answer(&f, number, 50);
-    f.session.sound_accepted(accepted);
+    let (accepted, _, _replied) = answer(&f, number, 50);
+    f.session.play_answered(accepted);
     let engine_play = started(&f, from);
     let reloaded = |f: &mut Fixture, position: u64| {
         f.call().participants[0].sound = None;
@@ -3801,12 +3806,329 @@ async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
 
     let number = f.session.plays.ask();
     reloaded(&mut f, 80);
-    let (accepted, _replied) = answer(&f, number, 70);
-    f.session.sound_accepted(accepted);
+    let (accepted, _, _replied) = answer(&f, number, 70);
+    f.session.play_answered(accepted);
     assert_eq!(
         sounds_asked(&f, from).len(),
         2,
         "a play that the server ended started"
     );
     f.session.engine.close().await;
+}
+
+/// The answer of a renewal states the participant without a play: a running play from
+/// before stops, and the late answer of an older request starts nothing.
+#[tokio::test]
+async fn the_answer_of_a_renewal_states_the_play_of_the_participant() {
+    let mut f = fixture();
+    let from = f.session.engine.asked().len();
+    let number = f.session.plays.ask();
+    let (accepted, _, _replied) = answer(&f, number, 50);
+    f.session.play_answered(accepted);
+    let engine_play = started(&f, from);
+    let late = f.session.plays.ask();
+    f.answer.cursor = Some(Cursor {
+        epoch: f.model.cursor.epoch,
+        position: 70,
+    });
+    renewed(&mut f);
+    let (accepted, _, _replied) = answer(&f, late, 60);
+    f.session.play_answered(accepted);
+    assert_eq!(
+        sounds_asked(&f, from),
+        [
+            Asked::SoundStart(engine_play),
+            Asked::SoundStop(engine_play)
+        ],
+        "a play that the answer of the renewal ended was sent"
+    );
+    f.session.engine.close().await;
+}
+
+/// The engine tells the end of the running play B, and then the end of the older play A
+/// that came late: the session still sees the end of B and tells the server.
+#[tokio::test]
+async fn a_late_end_of_an_older_play_does_not_hide_the_end_of_the_running_one() {
+    use crate::engine::{EndedPlay, PlayEnd};
+
+    let mut f = fixture();
+    let from = f.session.engine.asked().len();
+    let number = f.session.plays.ask();
+    let (accepted, _, _replied) = answer(&f, number, 50);
+    f.session.play_answered(accepted);
+    let older = started(&f, from);
+    let number = f.session.plays.ask();
+    let (accepted, running, _replied) = answer(&f, number, 60);
+    f.session.play_answered(accepted);
+    let newer = started(&f, from);
+    let mut state = f.session.engine.state().borrow().clone();
+    state.play_ended(EndedPlay {
+        play: newer,
+        end: PlayEnd::PlayedOut,
+    });
+    state.play_ended(EndedPlay {
+        play: older,
+        end: PlayEnd::Replaced,
+    });
+    f.session.engine_changed(&state);
+    assert_eq!(
+        f.session.told_stops,
+        [running],
+        "the end of the running play was lost"
+    );
+    f.session.engine.close().await;
+}
+
+/// A loop of a session whose lane the test answers in place of the server, with the record
+/// of its engine and the hold of its loop.
+struct Laned {
+    looping: Looping,
+    handed: mpsc::UnboundedReceiver<Handed>,
+    asked: Arc<Mutex<Vec<Asked>>>,
+    hold: Arc<Hold>,
+}
+
+/// `reports`: the state of the person is reported as by a connected engine. The engine has
+/// no media connection: it ends each play that it starts at once, and the session tells the
+/// server to stop it.
+fn laned(reports: bool) -> Laned {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    f.session.reports_for_test = reports;
+    let (errands, handed) = mpsc::unbounded_channel();
+    f.session.errands = Some(errands);
+    let hold = Arc::new(Hold {
+        gate: tokio::sync::Mutex::new(()),
+        parked: watch::channel(0).0,
+    });
+    f.session.hold = Some(hold.clone());
+    let asked = f.session.engine.asked_record();
+    Laned {
+        looping: looping(f),
+        handed,
+        asked,
+        hold,
+    }
+}
+
+impl Laned {
+    async fn next(&mut self) -> Handed {
+        match tokio::time::timeout(Duration::from_secs(20), self.handed.recv()).await {
+            Ok(Some(handed)) => handed,
+            _ => panic!("the lane sent no request"),
+        }
+    }
+
+    /// What is sent within `wait`.
+    async fn quiet(&mut self, wait: Duration) -> Option<Sent> {
+        tokio::time::timeout(wait, self.handed.recv())
+            .await
+            .ok()
+            .flatten()
+            .map(|handed| handed.sent)
+    }
+
+    fn play(&self) -> Replied {
+        let (reply, replied) = oneshot::channel();
+        let samples = Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES * 10]);
+        self.looping
+            .commands
+            .send(SessionCommand::PlaySound(
+                SoundToPlay::Samples(samples),
+                reply,
+            ))
+            .unwrap();
+        replied
+    }
+
+    fn starts(&self) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| matches!(asked, Asked::SoundStart(_)))
+            .count()
+    }
+
+    /// Holds the loop at its next turn, and returns when it waits there.
+    async fn park(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let mut parked = self.hold.parked.subscribe();
+        let before = *parked.borrow_and_update();
+        let guard = self.hold.gate.lock().await;
+        self.looping
+            .commands
+            .send(SessionCommand::Controls)
+            .unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(20),
+            parked.wait_for(|parked| *parked > before),
+        )
+        .await;
+        assert!(matches!(waited, Ok(Ok(_))), "the loop did not wait");
+        guard
+    }
+}
+
+/// Answers a play request with a play without a position, and returns when the session has
+/// the answer.
+async fn accept(handed: Handed) -> SoundPlayId {
+    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
+    let play_id = SoundPlayId::generate();
+    let played = junto_client_core::protocol::soundboard::SoundPlayed {
+        play_id,
+        cursor: None,
+    };
+    let _ = handed.answer.send(Ok(Told::Played(played)));
+    let _ = handed.queued.await;
+    play_id
+}
+
+async fn replied_with(replied: Replied) -> Result<SoundPlayId, PlayError> {
+    match tokio::time::timeout(Duration::from_secs(20), replied).await {
+        Ok(Ok(result)) => result,
+        _ => panic!("the play was not answered"),
+    }
+}
+
+/// A stop of the person that waits when the answer of the play arrives is taken first, in
+/// the loop of the session: the engine is not asked to start the play, and the server is
+/// told to stop it.
+#[tokio::test]
+async fn a_stop_that_waits_with_the_answer_of_its_play_is_taken_first() {
+    for _ in 0..6 {
+        let mut l = laned(false);
+        let replied = l.play();
+        let handed = l.next().await;
+        let guard = l.park().await;
+        let play_id = accept(handed).await;
+        l.looping.commands.send(SessionCommand::StopSound).unwrap();
+        drop(guard);
+        assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
+        assert_eq!(l.next().await.sent, Sent::Stop(play_id));
+        assert_eq!(l.starts(), 0, "a stopped play was started");
+        l.looping.end().await;
+    }
+}
+
+/// A newer play of the person that waits when the answer of the older play arrives is taken
+/// first: the older play does not start, the newer one is asked for and starts, and then the
+/// server is told to stop the older one.
+#[tokio::test]
+async fn a_newer_play_that_waits_with_the_answer_of_the_older_one_is_taken_first() {
+    for _ in 0..6 {
+        let mut l = laned(false);
+        let older = l.play();
+        let handed = l.next().await;
+        let guard = l.park().await;
+        let older_id = accept(handed).await;
+        let newer = l.play();
+        drop(guard);
+        assert!(matches!(replied_with(older).await, Ok(id) if id == older_id));
+        let handed = l.next().await;
+        assert_eq!(l.starts(), 0, "the older play was started");
+        let newer_id = accept(handed).await;
+        assert!(matches!(replied_with(newer).await, Ok(id) if id == newer_id));
+        assert_eq!(l.next().await.sent, Sent::Stop(older_id));
+        assert_eq!(l.starts(), 1);
+        l.looping.end().await;
+    }
+}
+
+/// The requests of a session go one at a time in the order of the person's actions: a newer
+/// play is sent only after the answer of the older one, and a play that a newer one replaced
+/// before its turn is not sent.
+#[tokio::test]
+async fn a_newer_play_is_sent_after_the_answer_of_the_older_one() {
+    let mut l = laned(false);
+    let first = l.play();
+    let handed = l.next().await;
+    let second = l.play();
+    assert_eq!(
+        l.quiet(Duration::from_millis(300)).await,
+        None,
+        "the newer play was sent before the answer of the older one"
+    );
+    let first_id = accept(handed).await;
+    let handed = l.next().await;
+    let second_id = accept(handed).await;
+    assert!(matches!(replied_with(first).await, Ok(id) if id == first_id));
+    assert!(matches!(replied_with(second).await, Ok(id) if id == second_id));
+    assert_eq!(l.next().await.sent, Sent::Stop(first_id));
+    assert_eq!(l.next().await.sent, Sent::Stop(second_id));
+
+    let third = l.play();
+    let handed = l.next().await;
+    let replaced = l.play();
+    let newest = l.play();
+    let third_id = accept(handed).await;
+    assert!(matches!(replied_with(third).await, Ok(id) if id == third_id));
+    let handed = l.next().await;
+    let newest_id = accept(handed).await;
+    assert!(matches!(
+        replied_with(replaced).await,
+        Err(PlayError::Cancelled)
+    ));
+    assert!(matches!(replied_with(newest).await, Ok(id) if id == newest_id));
+    assert_eq!(l.next().await.sent, Sent::Stop(third_id));
+    assert_eq!(l.next().await.sent, Sent::Stop(newest_id));
+    assert_eq!(l.quiet(Duration::from_millis(300)).await, None);
+    l.looping.end().await;
+}
+
+/// A mute, an unmute and a play: the report of the unmute is sent only after the answer to
+/// the report of the mute, and the play after it, within the spacing of the reports. No
+/// report of the mute follows the play.
+#[tokio::test]
+async fn a_play_after_a_mute_and_an_unmute_goes_after_the_report_of_the_unmute() {
+    let mut l = laned(true);
+    let first = l.next().await;
+    assert_eq!(first.sent, Sent::State(false, false));
+    let _ = first.answer.send(Ok(Told::Done));
+    l.looping.calls.set_muted(true);
+    let muted = l.next().await;
+    assert_eq!(muted.sent, Sent::State(true, false));
+    l.looping.calls.set_muted(false);
+    let replied = l.play();
+    assert_eq!(
+        l.quiet(Duration::from_millis(300)).await,
+        None,
+        "a request was sent before the answer to the report of the mute"
+    );
+    let _ = muted.answer.send(Ok(Told::Done));
+    let unmuted = l.next().await;
+    assert_eq!(unmuted.sent, Sent::State(false, false));
+    let _ = unmuted.answer.send(Ok(Told::Done));
+    let play_id = accept(l.next().await).await;
+    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
+    assert_eq!(l.next().await.sent, Sent::Stop(play_id));
+    assert_eq!(l.quiet(Duration::from_millis(1_200)).await, None);
+    l.looping.end().await;
+}
+
+/// An unmute and a play right after it: the report of the unmute goes first, whatever the
+/// spacing of the reports.
+#[tokio::test]
+async fn a_play_right_after_an_unmute_goes_after_its_report() {
+    let mut l = laned(true);
+    let first = l.next().await;
+    let _ = first.answer.send(Ok(Told::Done));
+    l.looping.calls.set_muted(true);
+    let muted = l.next().await;
+    assert_eq!(muted.sent, Sent::State(true, false));
+    let _ = muted.answer.send(Ok(Told::Done));
+    let _ = muted.queued.await;
+    l.looping.calls.set_muted(false);
+    let asked = std::time::Instant::now();
+    let replied = l.play();
+    let unmuted = l.next().await;
+    assert_eq!(unmuted.sent, Sent::State(false, false));
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "the report waited for its spacing: {:?}",
+        asked.elapsed()
+    );
+    let _ = unmuted.answer.send(Ok(Told::Done));
+    let play_id = accept(l.next().await).await;
+    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
+    l.looping.end().await;
 }

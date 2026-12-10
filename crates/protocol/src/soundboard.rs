@@ -271,9 +271,12 @@ pub struct PlaySound {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SoundPlayed {
     pub play_id: SoundPlayId,
-    /// A position of the event stream at which the participant shows the play. A state of
-    /// the call at or after it that shows no play or another one tells that this play ended.
-    pub cursor: crate::events::Cursor,
+    /// The position after the change that started the play, in the event stream of the
+    /// caller. A state of the call after it that shows no play or another one tells that this
+    /// play ended. Absent when the server could not read it after the commit; the play is
+    /// started all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::events::Cursor>,
 }
 
 /// The sound that a person in a call plays now.

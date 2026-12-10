@@ -586,10 +586,10 @@ mod tests {
         use junto_protocol::ids::{CallId, SoundPlayId, StreamEpoch};
         use junto_protocol::soundboard::{PlaySound, SoundKind, SoundPlayed};
         let (play_id, call_id) = (SoundPlayId::generate(), CallId::generate());
-        let cursor = Cursor {
+        let cursor = Some(Cursor {
             epoch: StreamEpoch::generate(),
             position: 7,
-        };
+        });
         let (seen, api) = server(&SoundPlayed { play_id, cursor });
         let request = PlaySound {
             call_id,

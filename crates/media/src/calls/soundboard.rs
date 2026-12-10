@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use junto_client_core::api::ApiError;
 use junto_client_core::protocol::events::Cursor;
-use junto_client_core::protocol::ids::{CallId, ServerId, SoundPlayId};
-use junto_client_core::protocol::soundboard::{PlaySound, ServerSound, SoundKind};
+use junto_client_core::protocol::ids::{CallId, ServerId, SoundPlayId, StreamEpoch};
+use junto_client_core::protocol::soundboard::{PlaySound, ServerSound, SoundKind, SoundPlayed};
 use junto_client_core::sound_cache::SoundCache;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use tokio::sync::oneshot;
@@ -27,6 +27,9 @@ pub enum SoundToPlay {
         cache: SoundCache,
         sound: ServerSound,
     },
+    /// Samples that a test gives, played as a sound of the person.
+    #[cfg(test)]
+    Samples(Arc<[i16]>),
 }
 
 impl SoundToPlay {
@@ -40,6 +43,14 @@ impl SoundToPlay {
                 emoji: None,
                 duration_ms: None,
             },
+            #[cfg(test)]
+            Self::Samples(samples) => PlaySound {
+                call_id,
+                kind: SoundKind::User,
+                sound_id: None,
+                emoji: None,
+                duration_ms: Some(u32::try_from(samples.len() / 48).unwrap_or(u32::MAX).max(1)),
+            },
         }
     }
 
@@ -49,6 +60,8 @@ impl SoundToPlay {
         let samples = match self {
             Self::User { board, sound } => board.samples(sound.id).ok(),
             Self::Server { cache, sound } => cache.samples(server_id, sound).ok().flatten(),
+            #[cfg(test)]
+            Self::Samples(samples) => Some(samples.to_vec()),
         };
         samples.filter(|samples| !samples.is_empty()).map(Arc::from)
     }
@@ -75,38 +88,45 @@ pub enum PlayError {
     /// The server accepted the play and the file could not be read: the play was stopped.
     #[error("the file of the sound could not be read")]
     Unreadable,
+    /// A newer play or a stop came before the request was sent: it was not sent.
+    #[error("a newer play or a stop came first")]
+    Cancelled,
     #[error("the call ended")]
     Ended,
 }
 
 pub(crate) type PlayReply = oneshot::Sender<Result<SoundPlayId, PlayError>>;
 
-/// A play that the server accepted, with its samples, for the session to start.
-pub(crate) struct Accepted {
+/// The answer of the server to a play request, with the samples when it accepted, for the
+/// session to start.
+pub(crate) struct Answered {
     /// The number of the request in the session.
     pub number: u64,
-    pub play_id: SoundPlayId,
-    /// The position from which the server shows the play.
-    pub cursor: Cursor,
-    pub samples: Arc<[i16]>,
+    pub answer: Result<SoundPlayed, ApiError>,
+    /// `None` after a refusal, or when the file could not be read.
+    pub samples: Option<Arc<[i16]>>,
     pub reply: PlayReply,
 }
 
-/// The play of this device: the identifier of the server, the position from which the server
-/// shows it, and the number of the engine.
+/// The play of this device: the identifier of the server, the position of the change that
+/// started it when the server named one, the history that was current when it was accepted,
+/// and the number of the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OwnSound {
     pub play_id: SoundPlayId,
-    pub cursor: Cursor,
+    pub cursor: Option<Cursor>,
+    pub epoch: Option<StreamEpoch>,
     pub engine_play: u64,
 }
 
 /// The plays that were stated and are stated no more that are kept.
 const ENDED_KEPT: usize = 32;
+/// The histories that were replaced that are kept.
+const EPOCHS_KEPT: usize = 8;
 
-/// What the participant of this device states of its play: from the events, the states of
-/// the call and the reloads alike. The statement of a play can arrive before the answer to its
-/// request, and its end too.
+/// What the participant of this device states of its play in one history: from the events,
+/// the states of the call and the reloads alike. The statement of a play can arrive before
+/// the answer to its request, and its end too.
 #[derive(Debug, Default)]
 pub(crate) struct Stated {
     now: Option<SoundPlayId>,
@@ -117,8 +137,8 @@ pub(crate) struct Stated {
 }
 
 impl Stated {
-    /// Takes a statement of the state at `at`. A statement older than the newest one of the
-    /// same history tells nothing new.
+    /// Takes a statement of the state at `at`. A statement older than the newest one tells
+    /// nothing new. The caller gives statements of one history only.
     pub fn take(&mut self, stated: Option<SoundPlayId>, at: Cursor) {
         if self
             .at
@@ -138,15 +158,16 @@ impl Stated {
         }
     }
 
-    /// Whether the server ended `play`, which it shows from `cursor` on: a statement ended
-    /// it after it stated it, or a statement at or after `cursor` shows no play or another
-    /// one. A statement of another history is read as after the play.
-    pub fn ended(&self, play: SoundPlayId, cursor: Cursor) -> bool {
+    /// Whether the server ended `play`, whose own change ends at `cursor`: a statement ended
+    /// it after it stated it, or a statement after that change shows no play or another one.
+    /// A position of another history is neither earlier nor later.
+    pub fn ended(&self, play: SoundPlayId, cursor: Option<Cursor>) -> bool {
         self.ended.contains(&play)
             || (self.now != Some(play)
-                && self
-                    .at
-                    .is_some_and(|at| at.epoch != cursor.epoch || at.position >= cursor.position))
+                && cursor.is_some_and(|cursor| {
+                    self.at
+                        .is_some_and(|at| at.epoch == cursor.epoch && at.position > cursor.position)
+                }))
     }
 }
 
@@ -163,16 +184,22 @@ pub(crate) enum Acceptance {
     /// The engine sends it.
     Start,
     /// It is not sent; `stop` tells whether the server is told to stop it: it was stopped
-    /// before its answer, or a newer request followed it, which the server may refuse.
+    /// before its answer, a newer request followed it, which the server may refuse, or its
+    /// answer is of a history that was replaced.
     Drop { stop: bool },
 }
 
-/// The plays of the session: the newest request, the running play and the statements.
+/// The plays of the session: the newest request, the running play and the statements of the
+/// current history.
 #[derive(Debug, Default)]
 pub(crate) struct Plays {
     asked: u64,
     pending: Option<Pending>,
     running: Option<OwnSound>,
+    /// The history whose statements are taken.
+    epoch: Option<StreamEpoch>,
+    /// The histories that it replaced, the newest last.
+    replaced: VecDeque<StreamEpoch>,
     stated: Stated,
 }
 
@@ -187,14 +214,38 @@ impl Plays {
         self.asked
     }
 
+    /// Whether the request `number` is still to be sent: it is the newest, and no stop came
+    /// after it. One that is not sent does not start.
+    pub fn sends(&mut self, number: u64) -> bool {
+        let sends = self
+            .pending
+            .is_some_and(|pending| pending.number == number && !pending.stopped);
+        if !sends && self.pending.is_some_and(|pending| pending.number == number) {
+            self.pending = None;
+        }
+        sends
+    }
+
+    /// The request `number` got no play: the server refused it, or its file was not read.
+    pub fn unanswered(&mut self, number: u64) {
+        self.pending.take_if(|pending| pending.number == number);
+    }
+
     /// The server accepted the request `number`. It starts when it is the newest request, no
-    /// stop came after it, and the server has not ended it.
-    pub fn accepted(&mut self, number: u64, play_id: SoundPlayId, cursor: Cursor) -> Acceptance {
+    /// stop came after it, its answer is not of a replaced history, and the server has not
+    /// ended it.
+    pub fn accepted(
+        &mut self,
+        number: u64,
+        play_id: SoundPlayId,
+        cursor: Option<Cursor>,
+    ) -> Acceptance {
         let Some(pending) = self.pending.filter(|pending| pending.number == number) else {
             return Acceptance::Drop { stop: true };
         };
         self.pending = None;
-        if pending.stopped {
+        let replaced = cursor.is_some_and(|cursor| self.replaced.contains(&cursor.epoch));
+        if pending.stopped || replaced {
             Acceptance::Drop { stop: true }
         } else if self.stated.ended(play_id, cursor) {
             Acceptance::Drop { stop: false }
@@ -203,9 +254,14 @@ impl Plays {
         }
     }
 
-    /// The engine sends `own`, in place of the play that ran.
-    pub fn started(&mut self, own: OwnSound) {
-        self.running = Some(own);
+    /// The engine sends the play `play_id` as `engine_play`, in place of the play that ran.
+    pub fn started(&mut self, play_id: SoundPlayId, cursor: Option<Cursor>, engine_play: u64) {
+        self.running = Some(OwnSound {
+            play_id,
+            cursor,
+            epoch: cursor.map(|cursor| cursor.epoch).or(self.epoch),
+            engine_play,
+        });
     }
 
     /// A stop of the person: the running play, which the caller stops; a request that waits
@@ -222,21 +278,49 @@ impl Plays {
         self.running.take_if(|own| own.engine_play == engine_play)
     }
 
-    /// Takes a statement of the participant of this device at `at`. Returns the running play
-    /// when the server ended it.
+    /// The history of the event stream is `epoch` from now on. The statements of another one
+    /// are dropped, and the running play is returned, for the caller to stop, when it was
+    /// accepted in another history.
+    pub fn epoch(&mut self, epoch: StreamEpoch) -> Option<OwnSound> {
+        if self.replaced.contains(&epoch) {
+            return None;
+        }
+        match self.epoch.replace(epoch) {
+            Some(was) if was == epoch => return None,
+            Some(was) => {
+                if self.replaced.len() == EPOCHS_KEPT {
+                    self.replaced.pop_front();
+                }
+                self.replaced.push_back(was);
+            }
+            None => {}
+        }
+        self.stated = Stated::default();
+        self.running.take_if(|own| own.epoch != Some(epoch))
+    }
+
+    /// Takes a statement of the participant of this device at `at`. A statement of another
+    /// history than the current one is dropped. Returns the running play when the server
+    /// ended it.
     pub fn stated(&mut self, stated: Option<SoundPlayId>, at: Cursor) -> Option<OwnSound> {
+        if *self.epoch.get_or_insert(at.epoch) != at.epoch {
+            return None;
+        }
         self.stated.take(stated, at);
         let stated = &self.stated;
         self.running
             .take_if(|own| stated.ended(own.play_id, own.cursor))
+    }
+
+    #[cfg(test)]
+    pub fn running(&self) -> Option<OwnSound> {
+        self.running
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use junto_client_core::protocol::ids::StreamEpoch;
 
     fn at(epoch: StreamEpoch, position: u64) -> Cursor {
         Cursor { epoch, position }
@@ -246,7 +330,7 @@ mod tests {
     fn a_play_ends_when_a_statement_without_it_follows_one_with_it() {
         let epoch = StreamEpoch::generate();
         let (first, second) = (SoundPlayId::generate(), SoundPlayId::generate());
-        let (first_at, second_at) = (at(epoch, 100), at(epoch, 200));
+        let (first_at, second_at) = (Some(at(epoch, 100)), Some(at(epoch, 200)));
         let mut stated = Stated::default();
         stated.take(None, at(epoch, 10));
         assert!(!stated.ended(first, first_at));
@@ -255,6 +339,7 @@ mod tests {
         assert!(!stated.ended(first, first_at));
         stated.take(None, at(epoch, 120));
         assert!(stated.ended(first, first_at));
+        assert!(stated.ended(first, None));
         stated.take(Some(second), at(epoch, 190));
         assert!(stated.ended(first, first_at));
         assert!(!stated.ended(second, second_at));
@@ -262,14 +347,14 @@ mod tests {
         assert!(stated.ended(second, second_at));
     }
 
-    /// A state at or after the position of the answer that shows no play ends it, also when
-    /// no statement showed it; an older state, or an older statement after a newer one,
-    /// does not.
+    /// A state after the change of the play that shows no play ends it, also when no
+    /// statement showed it; a state at that change, an older state, an older statement after
+    /// a newer one, a state of another history and an answer without a position do not.
     #[test]
-    fn a_state_from_after_the_answer_without_the_play_ends_it() {
+    fn a_state_from_after_the_change_of_the_play_without_the_play_ends_it() {
         let epoch = StreamEpoch::generate();
         let play = SoundPlayId::generate();
-        let answer = at(epoch, 500);
+        let answer = Some(at(epoch, 500));
         let mut stated = Stated::default();
         stated.take(None, at(epoch, 400));
         assert!(!stated.ended(play, answer));
@@ -278,18 +363,112 @@ mod tests {
         assert!(!stated.ended(play, answer), "an older statement was taken");
         let mut reloaded = Stated::default();
         reloaded.take(None, at(epoch, 500));
+        assert!(!reloaded.ended(play, answer));
+        reloaded.take(None, at(epoch, 501));
         assert!(reloaded.ended(play, answer));
+        assert!(!reloaded.ended(play, None));
         let mut restarted = Stated::default();
-        restarted.take(None, at(StreamEpoch::generate(), 1));
-        assert!(restarted.ended(play, answer));
+        restarted.take(None, at(StreamEpoch::generate(), 1_000));
+        assert!(!restarted.ended(play, answer));
     }
 
-    fn own(play_id: SoundPlayId, cursor: Cursor, engine_play: u64) -> OwnSound {
-        OwnSound {
-            play_id,
-            cursor,
-            engine_play,
-        }
+    /// The play commits at position N, its timer ends it at N + 1, and another event commits
+    /// at N + 2. A client that missed the start and holds a state at N + 1 does not start
+    /// the play, whose answer names its own change N.
+    #[test]
+    fn a_play_that_ended_before_the_held_state_does_not_start() {
+        let epoch = StreamEpoch::generate();
+        let change = |change: u64| at(epoch, (change << 16) | 0xffff);
+        let mut plays = Plays::default();
+        let number = plays.ask();
+        assert_eq!(plays.stated(None, change(41)), None);
+        assert_eq!(plays.stated(None, change(43)), None);
+        assert_eq!(
+            plays.accepted(number, SoundPlayId::generate(), Some(change(42))),
+            Acceptance::Drop { stop: false },
+            "a play that the held state ended started"
+        );
+        let number = plays.ask();
+        assert_eq!(
+            plays.accepted(number, SoundPlayId::generate(), Some(change(43))),
+            Acceptance::Start
+        );
+    }
+
+    /// An answer without a position starts; only a statement of the play and then one
+    /// without it, or a stop, ends it.
+    #[test]
+    fn an_answer_without_a_position_starts_and_ends_by_the_statements() {
+        let epoch = StreamEpoch::generate();
+        let mut plays = Plays::default();
+        assert_eq!(plays.stated(None, at(epoch, 900)), None);
+        let number = plays.ask();
+        let id = SoundPlayId::generate();
+        assert_eq!(plays.accepted(number, id, None), Acceptance::Start);
+        plays.started(id, None, 4);
+        assert_eq!(plays.stated(None, at(epoch, 950)), None);
+        assert_eq!(plays.stated(Some(id), at(epoch, 960)), None);
+        assert_eq!(
+            plays
+                .stated(None, at(epoch, 970))
+                .map(|own| own.engine_play),
+            Some(4)
+        );
+    }
+
+    /// Positions of two histories are never compared. A change of the history drops the
+    /// statements of the old one and returns a play accepted in it; a statement or an answer
+    /// of the old history after the change starts nothing; an answer of a new history with
+    /// only statements of the old one starts.
+    #[test]
+    fn positions_of_two_histories_are_never_compared() {
+        let (old, new) = (StreamEpoch::generate(), StreamEpoch::generate());
+        let mut plays = Plays::default();
+        assert_eq!(plays.epoch(old), None);
+        assert_eq!(plays.stated(None, at(old, 900)), None);
+        let number = plays.ask();
+        let id = SoundPlayId::generate();
+        assert_eq!(
+            plays.accepted(number, id, Some(at(new, 10))),
+            Acceptance::Start,
+            "an answer of a new history was compared with a statement of the old one"
+        );
+        plays.started(id, Some(at(new, 10)), 1);
+        assert_eq!(plays.epoch(new), None);
+
+        let number = plays.ask();
+        let id = SoundPlayId::generate();
+        assert_eq!(
+            plays.accepted(number, id, Some(at(new, 20))),
+            Acceptance::Start
+        );
+        plays.started(id, Some(at(new, 20)), 2);
+        let newest = StreamEpoch::generate();
+        assert_eq!(
+            plays.epoch(newest).map(|own| own.engine_play),
+            Some(2),
+            "a play of the replaced history goes on"
+        );
+        let waiting = plays.ask();
+        assert_eq!(plays.stated(Some(id), at(new, 30)), None);
+        assert_eq!(
+            plays.accepted(waiting, SoundPlayId::generate(), Some(at(new, 40))),
+            Acceptance::Drop { stop: true },
+            "an answer of a replaced history started"
+        );
+        let number = plays.ask();
+        let id = SoundPlayId::generate();
+        assert_eq!(
+            plays.accepted(number, id, Some(at(newest, 5))),
+            Acceptance::Start
+        );
+        plays.started(id, Some(at(newest, 5)), 3);
+        assert_eq!(plays.stated(None, at(new, 1_000)), None);
+        assert_eq!(plays.running().map(|own| own.engine_play), Some(3));
+        assert_eq!(
+            plays.stated(None, at(newest, 6)).map(|own| own.engine_play),
+            Some(3)
+        );
     }
 
     /// Plays A, B and C are asked for and C is answered first: it starts. The late answers of
@@ -305,10 +484,13 @@ mod tests {
             SoundPlayId::generate(),
             SoundPlayId::generate(),
         ];
-        assert_eq!(plays.accepted(c, ids[2], at(epoch, 300)), Acceptance::Start);
-        plays.started(own(ids[2], at(epoch, 300), 7));
         assert_eq!(
-            plays.accepted(a, ids[0], at(epoch, 100)),
+            plays.accepted(c, ids[2], Some(at(epoch, 300))),
+            Acceptance::Start
+        );
+        plays.started(ids[2], Some(at(epoch, 300)), 7);
+        assert_eq!(
+            plays.accepted(a, ids[0], Some(at(epoch, 100))),
             Acceptance::Drop { stop: true },
             "the late answer of an older request started"
         );
@@ -317,52 +499,62 @@ mod tests {
             assert_eq!(plays.stated(Some(*id), at(epoch, position)), None);
         }
         assert_eq!(
-            plays.accepted(b, ids[1], at(epoch, 200)),
+            plays.accepted(b, ids[1], Some(at(epoch, 200))),
             Acceptance::Drop { stop: true }
         );
-        assert_eq!(plays.running.map(|own| own.engine_play), Some(7));
+        assert_eq!(plays.running().map(|own| own.engine_play), Some(7));
 
         let d = plays.ask();
         let newer = SoundPlayId::generate();
         assert_eq!(
-            plays.stated(Some(newer), at(epoch, 500)),
-            Some(own(ids[2], at(epoch, 300), 7))
+            plays
+                .stated(Some(newer), at(epoch, 500))
+                .map(|own| own.engine_play),
+            Some(7)
         );
         let late = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(d, late, at(epoch, 450)),
+            plays.accepted(d, late, Some(at(epoch, 450))),
             Acceptance::Drop { stop: false },
             "an answer after the statement of a newer play started"
         );
     }
 
     /// A stop between the request and its answer: the play does not start and the server is
-    /// told to stop it. A stop while one play runs and a newer one waits ends both.
+    /// told to stop it. A stop while one play runs and a newer one waits ends both. A request
+    /// that a newer one or a stop followed before it was sent is not sent.
     #[test]
     fn a_stop_while_a_play_waits_for_its_answer_cancels_it() {
         let epoch = StreamEpoch::generate();
         let mut plays = Plays::default();
         let first = plays.ask();
+        assert!(plays.sends(first));
         assert_eq!(plays.stop(), None);
         assert_eq!(
-            plays.accepted(first, SoundPlayId::generate(), at(epoch, 10)),
+            plays.accepted(first, SoundPlayId::generate(), Some(at(epoch, 10))),
             Acceptance::Drop { stop: true }
         );
 
         let running = plays.ask();
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(running, id, at(epoch, 20)),
+            plays.accepted(running, id, Some(at(epoch, 20))),
             Acceptance::Start
         );
-        plays.started(own(id, at(epoch, 20), 3));
+        plays.started(id, Some(at(epoch, 20)), 3);
         let waiting = plays.ask();
-        assert_eq!(plays.stop(), Some(own(id, at(epoch, 20), 3)));
+        assert_eq!(plays.stop().map(|own| own.engine_play), Some(3));
         assert_eq!(
-            plays.accepted(waiting, SoundPlayId::generate(), at(epoch, 30)),
+            plays.accepted(waiting, SoundPlayId::generate(), Some(at(epoch, 30))),
             Acceptance::Drop { stop: true }
         );
-        assert_eq!(plays.running, None);
+        assert_eq!(plays.running(), None);
+
+        let replaced = plays.ask();
+        let newest = plays.ask();
+        assert!(!plays.sends(replaced));
+        plays.stop();
+        assert!(!plays.sends(newest));
     }
 
     /// A reload that shows no play stops the running one, and one during a request that waits
@@ -373,19 +565,22 @@ mod tests {
         let mut plays = Plays::default();
         let number = plays.ask();
         let id = SoundPlayId::generate();
-        assert_eq!(plays.accepted(number, id, at(epoch, 50)), Acceptance::Start);
-        plays.started(own(id, at(epoch, 50), 1));
+        assert_eq!(
+            plays.accepted(number, id, Some(at(epoch, 50))),
+            Acceptance::Start
+        );
+        plays.started(id, Some(at(epoch, 50)), 1);
         assert_eq!(plays.stated(None, at(epoch, 40)), None);
         assert_eq!(
-            plays.stated(None, at(epoch, 60)),
-            Some(own(id, at(epoch, 50), 1))
+            plays.stated(None, at(epoch, 60)).map(|own| own.engine_play),
+            Some(1)
         );
 
         let number = plays.ask();
         let id = SoundPlayId::generate();
         assert_eq!(plays.stated(None, at(epoch, 90)), None);
         assert_eq!(
-            plays.accepted(number, id, at(epoch, 80)),
+            plays.accepted(number, id, Some(at(epoch, 80))),
             Acceptance::Drop { stop: false }
         );
     }

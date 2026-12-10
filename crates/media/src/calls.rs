@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use junto_client_core::api::{ApiError, ErrorCategory};
+use junto_client_core::api::{ApiError, ErrorCategory, ServerApi};
 use junto_client_core::book::Membership;
 use junto_client_core::flow::FlowError;
 use junto_client_core::live::{Missed, Notice, Notices, StreamStatus};
@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
-use self::soundboard::{Acceptance, Accepted, OwnSound, PlayReply, Plays};
+use self::soundboard::{Acceptance, Answered, PlayReply, Plays};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -1962,6 +1962,8 @@ fn start(
     if let Some(cursor) = answer.cursor {
         place.told(cursor.position);
     }
+    let mut plays = Plays::default();
+    plays.epoch(read_at.epoch);
     let session = Session {
         inner: inner.clone(),
         key,
@@ -2005,10 +2007,17 @@ fn start(
         #[cfg(test)]
         sent_controls: Vec::new(),
         timing,
-        plays: Plays::default(),
-        sound_answers: None,
+        plays,
+        lane: Lane::default(),
+        notice_epoch: None,
         #[cfg(test)]
         told_stops: Vec::new(),
+        #[cfg(test)]
+        errands: None,
+        #[cfg(test)]
+        hold: None,
+        #[cfg(test)]
+        reports_for_test: false,
     };
     let mut session = session;
     if let Some(hand_raised) = granted {
@@ -2070,6 +2079,11 @@ impl<T: PartialEq + Clone> Reporter<T> {
         self.sent = Some(value);
         self.last = Some(now);
         self.in_flight = true;
+    }
+
+    /// Whether `wanted` is not the value that was sent last.
+    pub(crate) fn differs(&self, wanted: &T) -> bool {
+        self.sent.as_ref() != Some(wanted)
     }
 
     /// Retains statements received during a request: a later reset can precede its answer.
@@ -2620,6 +2634,10 @@ const CAUSE_WAIT: Duration = Duration::from_millis(500);
 enum Done {
     AfkMode(Box<Result<junto_client_core::protocol::call::OwnCallView, ApiError>>),
     State(bool),
+    /// The answer to a play request of the lane.
+    Played(Box<Answered>),
+    /// A stop request of the lane ended.
+    Stopped,
     Share(bool),
     Watch(bool),
     /// The answer to a request for a new token. The session confirms that it took the
@@ -2912,11 +2930,90 @@ struct Session {
     /// The plays of a soundboard of this device: the newest request, the running play and
     /// what the participant of this device states.
     plays: Plays,
-    /// Where a play that the server accepted is handed to the session.
-    sound_answers: Option<mpsc::UnboundedSender<Accepted>>,
+    /// The play and stop requests and the reports of the state of the person, sent one at a
+    /// time in the order of the person's actions.
+    lane: Lane,
+    /// The history of the event stream in which the next event notice was read: the one of
+    /// the last notice of a reload, or of the state when the notices were first read. `None`
+    /// after missed notices, until the next reload.
+    notice_epoch: Option<StreamEpoch>,
     /// The plays whose stop the session told the server, for the tests.
     #[cfg(test)]
     told_stops: Vec<SoundPlayId>,
+    /// Takes the requests of the lane in place of the server, for the tests.
+    #[cfg(test)]
+    errands: Option<mpsc::UnboundedSender<Handed>>,
+    /// Holds the loop before it takes the next message, for the tests.
+    #[cfg(test)]
+    hold: Option<Arc<Hold>>,
+    /// The state of the person is reported as by a connected engine with a running
+    /// microphone, for the tests.
+    #[cfg(test)]
+    reports_for_test: bool,
+}
+
+/// Holds the loop of a session while a test holds `gate`, before the loop takes the next
+/// message; `parked` counts the times the loop waited.
+#[cfg(test)]
+pub(crate) struct Hold {
+    pub gate: tokio::sync::Mutex<()>,
+    pub parked: watch::Sender<u64>,
+}
+
+/// A request of the lane of a session.
+enum Errand {
+    Play {
+        number: u64,
+        request: junto_client_core::protocol::soundboard::PlaySound,
+        sound: SoundToPlay,
+        reply: PlayReply,
+    },
+    Stop(SoundPlayId),
+    State((bool, bool)),
+}
+
+/// What a request of the lane asks the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Play(junto_client_core::protocol::soundboard::PlaySound),
+    Stop(SoundPlayId),
+    State(bool, bool),
+}
+
+/// What the server answered to a request of the lane.
+pub(crate) enum Told {
+    Played(junto_client_core::protocol::soundboard::SoundPlayed),
+    Done,
+}
+
+/// A request of the lane that a test answers in place of the server: the test sends the
+/// answer, and `queued` ends when the session has the outcome.
+#[cfg(test)]
+pub(crate) struct Handed {
+    pub sent: Sent,
+    pub answer: oneshot::Sender<Result<Told, ApiError>>,
+    pub queued: oneshot::Receiver<()>,
+}
+
+/// The requests of a session that wait, and whether one is on its way.
+#[derive(Default)]
+struct Lane {
+    waiting: std::collections::VecDeque<Errand>,
+    busy: bool,
+    /// What each request asked, in the order in which it was sent, for the tests.
+    #[cfg(test)]
+    sent: Vec<Sent>,
+}
+
+async fn send_errand(api: &ServerApi, sent: &Sent) -> Result<Told, ApiError> {
+    match sent {
+        Sent::Play(request) => api.play_sound(request).await.map(Told::Played),
+        Sent::Stop(play_id) => api.stop_sound(*play_id).await.map(|()| Told::Done),
+        Sent::State(muted, deafened) => api
+            .report_call_state(*muted, *deafened)
+            .await
+            .map(|()| Told::Done),
+    }
 }
 
 /// A move of the person of this device that has no outcome yet.
@@ -2992,9 +3089,7 @@ impl Session {
         let mut notices = self.server.live().notices();
         self.subscribed(self.server.live().view().model.as_deref());
         let (done, mut finished) = mpsc::unbounded_channel::<Done>();
-        let (sound_answers, mut accepted_sounds) = mpsc::unbounded_channel::<Accepted>();
-        self.sound_answers = Some(sound_answers);
-        let (reason, ended) = loop {
+        let (reason, ended) = 'session: loop {
             if std::mem::take(&mut self.review) {
                 self.fate = self.read_server();
             }
@@ -3002,6 +3097,13 @@ impl Session {
                 break (Some(reason.clone()), None);
             }
             let wake = self.work(Instant::now(), &done);
+            #[cfg(test)]
+            if let Some(hold) = self.hold.clone()
+                && hold.gate.try_lock().is_err()
+            {
+                hold.parked.send_modify(|parked| *parked += 1);
+                drop(hold.gate.lock().await);
+            }
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(SessionCommand::End { done }) => break (None, Some(done)),
@@ -3048,8 +3150,18 @@ impl Session {
                     None => {}
                 },
                 cursor = refreshed(&mut self.refresh) => self.reloaded_at(cursor),
-                Some(result) = finished.recv() => self.finished(result),
-                Some(accepted) = accepted_sounds.recv() => self.sound_accepted(accepted),
+                Some(result) = finished.recv() => {
+                    if matches!(result, Done::Played(_)) {
+                        // A command of the person that waits is taken before a play answer.
+                        while let Ok(command) = commands.try_recv() {
+                            match command {
+                                SessionCommand::End { done } => break 'session (None, Some(done)),
+                                command => self.command(command),
+                            }
+                        }
+                    }
+                    self.finished(result);
+                }
                 () = tokio::time::sleep_until(wake) => self.review = true,
             }
         };
@@ -3155,14 +3267,21 @@ impl Session {
                     && participant.identity == self.place.identity()
                 {
                     self.watch_report.stated(participant.watching);
-                    let at = Cursor {
-                        epoch: self.grants.cursor.epoch,
-                        position: *id,
-                    };
-                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id), at);
+                    if let Some(epoch) = self.notice_epoch {
+                        let at = Cursor {
+                            epoch,
+                            position: *id,
+                        };
+                        self.sound_stated(
+                            participant.sound.as_ref().map(|sound| sound.play_id),
+                            at,
+                        );
+                    }
                 }
             }
             Notice::Reloaded { cursor } => {
+                self.notice_epoch = Some(cursor.epoch);
+                self.sound_epoch(cursor.epoch);
                 self.invalidate_afk();
                 if self.grants.cursor.epoch != cursor.epoch {
                     self.grants.restarted(*cursor);
@@ -3185,6 +3304,7 @@ impl Session {
     /// A state that the session asked for is loaded: its cursor.
     fn reloaded_at(&mut self, cursor: Cursor) {
         self.refresh = None;
+        self.sound_epoch(cursor.epoch);
         if self.accepted.epoch != cursor.epoch {
             self.microphone_block = None;
             self.sound_block = None;
@@ -3213,6 +3333,7 @@ impl Session {
     /// notices of the events between the answer of the server and the state were given to
     /// nobody.
     fn subscribed(&mut self, held: Option<&ServerModel>) {
+        self.notice_epoch = held.map(|model| model.cursor.epoch);
         if let Some(model) = held
             && model.cursor.epoch == self.grants.cursor.epoch
             && model.cursor.position > self.grants.cursor.position
@@ -3225,6 +3346,9 @@ impl Session {
     /// it; a grant and the reason of an end are in no state, so the session decides without
     /// them in the direction that opens nothing (ADR 0785).
     fn missed(&mut self) {
+        // A reload can be among the missed notices: the history of the next events is not
+        // known until the next reload.
+        self.notice_epoch = None;
         self.invalidate_afk();
         self.grants.missed();
         self.end_kept_block();
@@ -3942,67 +4066,175 @@ impl Session {
         self.show_with(state);
     }
 
-    /// Asks the server for a play, and on its acceptance reads the samples and hands them
-    /// to the session.
+    /// Puts a play request into the lane. The state of the person that the server holds is
+    /// reported before it when it differs from the one of now, whatever the spacing of the
+    /// reports: an unmute reaches the server before the play that follows it.
     fn play_sound(&mut self, sound: SoundToPlay, reply: PlayReply) {
-        let Some(answers) = self.sound_answers.clone() else {
-            let _ = reply.send(Err(PlayError::Ended));
-            return;
-        };
-        let api = self.server.api();
-        let server_id = self.target.server_id;
         let number = self.plays.ask();
         let request = sound.request(self.grants.call_id);
-        self.inner.runtime.spawn(async move {
-            let played = match api.play_sound(&request).await {
-                Ok(played) => played,
-                Err(error) => {
-                    let _ = reply.send(Err(PlayError::Refused(error)));
-                    return;
-                }
-            };
-            let samples = tokio::task::spawn_blocking(move || sound.samples(server_id))
-                .await
-                .ok()
-                .flatten();
-            let Some(samples) = samples else {
-                let _ = api.stop_sound(played.play_id).await;
-                let _ = reply.send(Err(PlayError::Unreadable));
+        if let Some(wanted) = self.reported_state()
+            && self.state_report.differs(&wanted)
+        {
+            self.state_report.sending(wanted, Instant::now());
+            self.lane.waiting.push_back(Errand::State(wanted));
+        }
+        self.lane.waiting.push_back(Errand::Play {
+            number,
+            request,
+            sound,
+            reply,
+        });
+    }
+
+    /// Sends the next requests of the lane, one at a time. A play that a newer play or a stop
+    /// followed before its turn is not sent.
+    fn send_errands(&mut self, done: &mpsc::UnboundedSender<Done>) {
+        while !self.lane.busy {
+            let Some(errand) = self.lane.waiting.pop_front() else {
                 return;
             };
-            let accepted = Accepted {
-                number,
-                play_id: played.play_id,
-                cursor: played.cursor,
-                samples,
-                reply,
+            let (sent, play) = match errand {
+                Errand::Play {
+                    number,
+                    request,
+                    sound,
+                    reply,
+                } => {
+                    if !self.plays.sends(number) {
+                        let _ = reply.send(Err(PlayError::Cancelled));
+                        continue;
+                    }
+                    (Sent::Play(request), Some((number, sound, reply)))
+                }
+                Errand::Stop(play_id) => (Sent::Stop(play_id), None),
+                Errand::State((muted, deafened)) => (Sent::State(muted, deafened), None),
             };
-            if let Err(refused) = answers.send(accepted) {
-                let _ = api.stop_sound(played.play_id).await;
-                let _ = refused.0.reply.send(Err(PlayError::Ended));
-            }
-        });
+            self.lane.busy = true;
+            #[cfg(test)]
+            self.lane.sent.push(sent.clone());
+            #[cfg(test)]
+            let hook = self.errands.clone();
+            let (api, done) = (self.server.api(), done.clone());
+            let server_id = self.target.server_id;
+            self.inner.runtime.spawn(async move {
+                #[cfg(test)]
+                let (answer, queued) = match hook {
+                    Some(hook) => {
+                        let (answer, answered) = oneshot::channel();
+                        let (queued, waited) = oneshot::channel();
+                        let handed = Handed {
+                            sent: sent.clone(),
+                            answer,
+                            queued: waited,
+                        };
+                        let _ = hook.send(handed);
+                        let answer = answered.await.unwrap_or(Err(ApiError::Stopped));
+                        (answer, Some(queued))
+                    }
+                    None => (send_errand(&api, &sent).await, None),
+                };
+                #[cfg(not(test))]
+                let answer = send_errand(&api, &sent).await;
+                let outcome = match play {
+                    Some((number, sound, reply)) => {
+                        let answer = match answer {
+                            Ok(Told::Played(played)) => Ok(played),
+                            Ok(Told::Done) => Err(ApiError::InvalidResponse {
+                                status: 200,
+                                reason: "a play answer without a play",
+                            }),
+                            Err(error) => Err(error),
+                        };
+                        let samples = match answer {
+                            Ok(_) => tokio::task::spawn_blocking(move || sound.samples(server_id))
+                                .await
+                                .ok()
+                                .flatten(),
+                            Err(_) => None,
+                        };
+                        Done::Played(Box::new(Answered {
+                            number,
+                            answer,
+                            samples,
+                            reply,
+                        }))
+                    }
+                    None if matches!(sent, Sent::State(..)) => Done::State(answer.is_ok()),
+                    None => {
+                        if let Err(error) = answer {
+                            tracing::debug!(%error, "the stop of a sound was not told");
+                        }
+                        Done::Stopped
+                    }
+                };
+                if let Err(refused) = done.send(outcome)
+                    && let Done::Played(answered) = refused.0
+                {
+                    // The call ended before the session took the answer.
+                    if let Ok(played) = &answered.answer {
+                        let _ = api.stop_sound(played.play_id).await;
+                    }
+                    let _ = answered.reply.send(Err(PlayError::Ended));
+                }
+                #[cfg(test)]
+                if let Some(queued) = queued {
+                    let _ = queued.send(());
+                }
+            });
+        }
+    }
+
+    /// The state of the person as the server is told it: `None` while it is not told.
+    fn reported_state(&self) -> Option<(bool, bool)> {
+        let state = self.engine.state();
+        let state = state.borrow();
+        let connected = state.connection == Connection::Connected;
+        let running = matches!(
+            state.microphone,
+            MicrophoneState::Running | MicrophoneState::Closed
+        );
+        #[cfg(test)]
+        let (connected, running) = (
+            connected || self.reports_for_test,
+            running || self.reports_for_test,
+        );
+        if !connected || !self.admitted {
+            return None;
+        }
+        // A person whose microphone cannot be used is told to the others as muted.
+        let silent = self.controls.muted || self.listen_only || !running;
+        Some((silent, self.controls.deafened))
     }
 
     /// Starts a play that the server accepted when it is the newest request, no stop came
     /// after it and the server has not ended it. An answer that does not start tells the
     /// server to stop its play when a stop or a newer request came after it.
-    fn sound_accepted(&mut self, accepted: Accepted) {
-        let Accepted {
+    fn play_answered(&mut self, answered: Answered) {
+        let Answered {
             number,
-            play_id,
-            cursor,
+            answer,
             samples,
             reply,
-        } = accepted;
-        match self.plays.accepted(number, play_id, cursor) {
+        } = answered;
+        let played = match answer {
+            Ok(played) => played,
+            Err(error) => {
+                self.plays.unanswered(number);
+                let _ = reply.send(Err(PlayError::Refused(error)));
+                return;
+            }
+        };
+        let play_id = played.play_id;
+        let Some(samples) = samples else {
+            self.plays.unanswered(number);
+            self.tell_sound_stopped(play_id);
+            let _ = reply.send(Err(PlayError::Unreadable));
+            return;
+        };
+        match self.plays.accepted(number, play_id, played.cursor) {
             Acceptance::Start => {
                 let engine_play = self.engine.start_sound_play(samples);
-                self.plays.started(OwnSound {
-                    play_id,
-                    cursor,
-                    engine_play,
-                });
+                self.plays.started(play_id, played.cursor, engine_play);
             }
             Acceptance::Drop { stop } => {
                 if stop {
@@ -4014,22 +4246,27 @@ impl Session {
     }
 
     /// Takes the play that the participant of this device states in a state at `at`: from an
-    /// event, a state of the call or a reload. A play that the server ended stops sending.
+    /// event, a state of the call, a reload or the answer to a request for a new token. A play
+    /// that the server ended stops sending.
     fn sound_stated(&mut self, stated: Option<SoundPlayId>, at: Cursor) {
         if let Some(own) = self.plays.stated(stated, at) {
             self.engine.stop_sound_play(own.engine_play);
         }
     }
 
+    /// The history of the event stream is `epoch` from now on: a play that was accepted in
+    /// another one stops, and the server is told.
+    fn sound_epoch(&mut self, epoch: StreamEpoch) {
+        if let Some(own) = self.plays.epoch(epoch) {
+            self.engine.stop_sound_play(own.engine_play);
+            self.tell_sound_stopped(own.play_id);
+        }
+    }
+
     fn tell_sound_stopped(&mut self, play_id: SoundPlayId) {
         #[cfg(test)]
         self.told_stops.push(play_id);
-        let api = self.server.api();
-        self.inner.runtime.spawn(async move {
-            if let Err(error) = api.stop_sound(play_id).await {
-                tracing::debug!(%error, "the stop of a sound was not told");
-            }
-        });
+        self.lane.waiting.push_back(Errand::Stop(play_id));
     }
 
     /// Takes the replacements of the input device that the engine made. The engine closed
@@ -4075,7 +4312,15 @@ impl Session {
                     _ => {}
                 }
             }
-            Done::State(taken) => self.state_report.done(taken, REPORT_RETRY, now),
+            Done::State(taken) => {
+                self.lane.busy = false;
+                self.state_report.done(taken, REPORT_RETRY, now);
+            }
+            Done::Played(answered) => {
+                self.lane.busy = false;
+                self.play_answered(*answered);
+            }
+            Done::Stopped => self.lane.busy = false,
             Done::Share(taken) => self.share_reports.done(taken, REPORT_RETRY, now),
             Done::Watch(taken) => self.watch_report.done(taken, REPORT_RETRY, now),
             Done::Rejoined(answer, taken) => {
@@ -4143,6 +4388,18 @@ impl Session {
                             if new_seat {
                                 self.place.given(cursor.position);
                             }
+                        }
+                        // The answer states the play of the participant at its position, as a
+                        // state does.
+                        if let Some(cursor) = answer.cursor
+                            && let Some(own) = answer
+                                .call
+                                .participants
+                                .iter()
+                                .find(|person| person.identity == answer.identity)
+                        {
+                            let stated = own.sound.as_ref().map(|sound| sound.play_id);
+                            self.sound_stated(stated, cursor);
                         }
                         if self.place.void().is_some() {
                             // The seat is not used (ADR 0785). The call ends at the next
@@ -4257,6 +4514,12 @@ impl Session {
 
     /// Starts what is due now and returns when the next thing is due.
     fn work(&mut self, now: Instant, done: &mpsc::UnboundedSender<Done>) -> Instant {
+        let wake = self.work_due(now, done);
+        self.send_errands(done);
+        wake
+    }
+
+    fn work_due(&mut self, now: Instant, done: &mpsc::UnboundedSender<Done>) -> Instant {
         let mut wake = far();
         if self.afk_dirty && !self.afk_reading {
             if now >= self.afk_read_at {
@@ -4303,26 +4566,16 @@ impl Session {
                 )));
             }
         }
-        let state = self.engine.state().borrow().clone();
-        if state.connection != Connection::Connected || !self.admitted {
+        let Some(wanted) = self.reported_state() else {
             return wake;
-        }
-        // A person whose microphone cannot be used is told to the others as muted.
-        let silent = self.controls.muted
-            || self.listen_only
-            || !matches!(
-                state.microphone,
-                MicrophoneState::Running | MicrophoneState::Closed
-            );
-        let wanted = (silent, self.controls.deafened);
+        };
+        let state = self.engine.state().borrow().clone();
         match self.state_report.step(&wanted, now) {
             Step::Send => {
+                // The report takes its place in the lane, after the plays and stops that
+                // came before it.
                 self.state_report.sending(wanted, now);
-                let (api, done) = (self.server.api(), done.clone());
-                self.inner.runtime.spawn(async move {
-                    let taken = api.report_call_state(wanted.0, wanted.1).await.is_ok();
-                    let _ = done.send(Done::State(taken));
-                });
+                self.lane.waiting.push_back(Errand::State(wanted));
             }
             Step::Wait(at) => wake = wake.min(at),
             Step::Idle => {}

@@ -29271,13 +29271,19 @@
         "type": "object",
         "description": "The answer to [`PlaySound`].",
         "required": [
-          "play_id",
-          "cursor"
+          "play_id"
         ],
         "properties": {
           "cursor": {
-            "$ref": "#/components/schemas/Cursor",
-            "description": "A position of the event stream at which the participant shows the play. A state of\nthe call at or after it that shows no play or another one tells that this play ended."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Cursor",
+                "description": "The position after the change that started the play, in the event stream of the\ncaller. A state of the call after it that shows no play or another one tells that this\nplay ended. Absent when the server could not read it after the commit; the play is\nstarted all the same."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "play_id": {
             "$ref": "#/components/schemas/SoundPlayId"

@@ -707,7 +707,10 @@ pub async fn play_sound(
         let log = events::log::state(connection).await?;
         log.cursor(log.head)
     })?;
-    Ok(Json(SoundPlayed { play_id, cursor }))
+    Ok(Json(SoundPlayed {
+        play_id,
+        cursor: Some(cursor),
+    }))
 }
 
 /// Ends a play at its stored end, unless something ended it before. The admission check

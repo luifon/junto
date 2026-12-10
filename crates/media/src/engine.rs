@@ -476,6 +476,12 @@ impl Engine {
             .clone()
     }
 
+    /// The record of [`Engine::asked`], which a test reads after the engine moved.
+    #[cfg(test)]
+    pub(crate) fn asked_record(&self) -> Arc<Mutex<Vec<Asked>>> {
+        self.asked.clone()
+    }
+
     pub fn start_camera(&self, device: Option<String>) {
         #[cfg(test)]
         self.asked_for(Asked::Camera);
