@@ -32,6 +32,8 @@ struct Source {
     queue: VecDeque<i16>,
     gain: f32,
     playing: bool,
+    /// Nothing more is pushed: what waits is played, also below the start amount.
+    finished: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl Mixer {
             queue: VecDeque::new(),
             gain: gain.clamp(0.0, MAX_GAIN),
             playing: false,
+            finished: false,
         });
         SourceHandle {
             mixer: self.clone(),
@@ -128,7 +131,12 @@ impl Mixer {
         let sound_off = state.sound_off;
         let mut sounded = false;
         for source in &mut state.sources {
-            if !source.playing && source.queue.len() >= START_BLOCKS * BLOCK_SAMPLES {
+            let start = if source.finished {
+                BLOCK_SAMPLES
+            } else {
+                START_BLOCKS * BLOCK_SAMPLES
+            };
+            if !source.playing && source.queue.len() >= start {
                 source.playing = true;
             }
             if !source.playing {
@@ -185,6 +193,14 @@ impl SourceHandle {
             let keep = START_BLOCKS * BLOCK_SAMPLES;
             let drop = (source.queue.len() - keep) / BLOCK_SAMPLES * BLOCK_SAMPLES;
             source.queue.drain(..drop);
+        }
+    }
+
+    /// Nothing more is pushed: the frames that wait are played, however few they are.
+    pub fn finish(&self) {
+        let mut state = self.mixer.lock();
+        if let Some(source) = state.sources.iter_mut().find(|held| held.id == self.id) {
+            source.finished = true;
         }
     }
 

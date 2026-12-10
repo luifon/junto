@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
-use self::soundboard::{Accepted, OwnSound, PlayReply, Stated};
+use self::soundboard::{Acceptance, Accepted, OwnSound, PlayReply, Plays};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -408,6 +408,8 @@ struct ActiveHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     /// The gate of the microphone of the engine of the call.
     gate: Arc<CaptureLink>,
+    /// The sound of a soundboard that the engine of the call sends.
+    sound: Arc<crate::engine::OwnPlay>,
     /// The identity of the device in the room of the call.
     identity: String,
 }
@@ -538,6 +540,7 @@ impl Shared {
     fn step(&mut self, event: MicrophoneEvent) -> Stepped {
         let before = self.microphone;
         let gate = self.active.as_ref().map(|active| active.gate.clone());
+        let sound = self.active.as_ref().map(|active| active.sound.clone());
         let device_changed = match gate.as_deref() {
             Some(gate) if event == MicrophoneEvent::Unmute => {
                 let _replacing = gate.hold_replacements();
@@ -547,6 +550,13 @@ impl Shared {
             }
             gate => self.step_at(event, gate),
         };
+        // A sound of a soundboard ends with the setting, at once (ADR 0709).
+        if !before.muted
+            && self.microphone.muted
+            && let Some(sound) = sound
+        {
+            sound.fence(crate::engine::PlayEnd::Muted);
+        }
         Stepped {
             before,
             after: self.microphone,
@@ -1942,6 +1952,7 @@ fn start(
         target,
         commands,
         gate: engine.gate(),
+        sound: engine.own_play(),
         identity: answer.identity.clone(),
     });
     drop(shared);
@@ -1990,12 +2001,14 @@ fn start(
         moving: None,
         probes: Vec::new(),
         sent_open: None,
+        sent_fences: 0,
         #[cfg(test)]
         sent_controls: Vec::new(),
         timing,
-        own_sound: None,
-        stated_sound: Stated::default(),
+        plays: Plays::default(),
         sound_answers: None,
+        #[cfg(test)]
+        told_stops: Vec::new(),
     };
     let mut session = session;
     if let Some(hand_raised) = granted {
@@ -2890,16 +2903,20 @@ struct Session {
     /// The count of the gate with which the last controls that the engine was given open
     /// the microphone.
     sent_open: Option<u64>,
+    /// The number of fences of the sound of a soundboard that the last controls carried.
+    sent_fences: u64,
     /// The controls that the session gave the engine, with their count, for the tests.
     #[cfg(test)]
     sent_controls: Vec<(bool, u64)>,
     timing: CallTiming,
-    /// The sound of a soundboard that this device plays.
-    own_sound: Option<OwnSound>,
-    /// What the participant of this device states of its play.
-    stated_sound: Stated,
+    /// The plays of a soundboard of this device: the newest request, the running play and
+    /// what the participant of this device states.
+    plays: Plays,
     /// Where a play that the server accepted is handed to the session.
     sound_answers: Option<mpsc::UnboundedSender<Accepted>>,
+    /// The plays whose stop the session told the server, for the tests.
+    #[cfg(test)]
+    told_stops: Vec<SoundPlayId>,
 }
 
 /// A move of the person of this device that has no outcome yet.
@@ -3138,7 +3155,11 @@ impl Session {
                     && participant.identity == self.place.identity()
                 {
                     self.watch_report.stated(participant.watching);
-                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id));
+                    let at = Cursor {
+                        epoch: self.grants.cursor.epoch,
+                        position: *id,
+                    };
+                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id), at);
                 }
             }
             Notice::Reloaded { cursor } => {
@@ -3395,7 +3416,7 @@ impl Session {
             SessionCommand::StopWatching => self.engine.stop_watching(),
             SessionCommand::PlaySound(sound, reply) => self.play_sound(sound, reply),
             SessionCommand::StopSound => {
-                if let Some(own) = self.own_sound.take() {
+                if let Some(own) = self.plays.stop() {
                     self.engine.stop_sound_play(own.engine_play);
                     self.tell_sound_stopped(own.play_id);
                 }
@@ -3482,16 +3503,22 @@ impl Session {
         // The count is read with the setting, under the lock of the steps of the microphone:
         // controls that open carry the count of the step that opened, so a close that follows
         // it, also one of the engine, keeps the gate closed. A block closes the gate at once,
-        // and the setting keeps its permission.
-        let (muted, deafened, open) = {
+        // and the setting keeps its permission. A close of the setting or a block ends a sound
+        // of a soundboard at once, and the engine starts none until it holds the controls
+        // read after that end.
+        let (muted, deafened, open, fences) = {
             let mut shared = self.inner.shared();
             if microphone_blocked && !self.controls.microphone_blocked {
                 shared.step(MicrophoneEvent::Fence);
+                self.engine
+                    .own_play()
+                    .fence(crate::engine::PlayEnd::Withdrawn);
             }
             (
                 shared.microphone.muted,
                 shared.deafened,
                 shared.microphone.open,
+                self.engine.own_play().fences(),
             )
         };
         let controls = Controls {
@@ -3507,14 +3534,15 @@ impl Session {
         };
         // An open gives the engine its count also when the controls are the same: the gate
         // opens only with it.
-        if controls != self.controls || open != self.sent_open {
+        if controls != self.controls || open != self.sent_open || fences != self.sent_fences {
             self.controls = controls;
             self.sent_open = open;
+            self.sent_fences = fences;
             let stops = open.unwrap_or_else(|| self.engine.stops());
             #[cfg(test)]
             self.sent_controls
                 .push((controls.muted || controls.microphone_blocked, stops));
-            self.engine.set_controls_counted(controls, stops);
+            self.engine.set_controls_counted(controls, stops, fences);
         }
     }
 
@@ -3645,6 +3673,7 @@ impl Session {
             return;
         };
         let newly_inside = !std::mem::replace(&mut self.admitted, true);
+        self.sound_stated(own.sound.as_ref().map(|sound| sound.play_id), cursor);
         let blocks = (own.microphone_block.clone(), own.sound_block.clone());
         let hand_raised = own.hand_raised;
         // The state can still list the person with the place of another device of the
@@ -3900,9 +3929,8 @@ impl Session {
         }
         self.note_replacements(self.engine.gate().replacements());
         if let Some(ended) = state.ended_play
-            && let Some(own) = self.own_sound.filter(|own| own.engine_play == ended.play)
+            && let Some(own) = self.plays.engine_ended(ended.play)
         {
-            self.own_sound = None;
             // A stop was told already, and a newer play replaced this one at the server. Every
             // other end is told: the server may not know it, as the end of the capture, or know
             // it later, as the end of the sound by its time.
@@ -3923,8 +3951,10 @@ impl Session {
         };
         let api = self.server.api();
         let server_id = self.target.server_id;
+        let number = self.plays.ask();
+        let request = sound.request(self.grants.call_id);
         self.inner.runtime.spawn(async move {
-            let played = match api.play_sound(&sound.request()).await {
+            let played = match api.play_sound(&request).await {
                 Ok(played) => played,
                 Err(error) => {
                     let _ = reply.send(Err(PlayError::Refused(error)));
@@ -3941,7 +3971,9 @@ impl Session {
                 return;
             };
             let accepted = Accepted {
+                number,
                 play_id: played.play_id,
+                cursor: played.cursor,
                 samples,
                 reply,
             };
@@ -3952,31 +3984,46 @@ impl Session {
         });
     }
 
-    /// Starts a play that the server accepted, unless the server ended it already.
+    /// Starts a play that the server accepted when it is the newest request, no stop came
+    /// after it and the server has not ended it. An answer that does not start tells the
+    /// server to stop its play when a stop or a newer request came after it.
     fn sound_accepted(&mut self, accepted: Accepted) {
-        if !self.stated_sound.ended(accepted.play_id) {
-            let engine_play = self.engine.start_sound_play(accepted.samples);
-            self.own_sound = Some(OwnSound {
-                play_id: accepted.play_id,
-                engine_play,
-            });
+        let Accepted {
+            number,
+            play_id,
+            cursor,
+            samples,
+            reply,
+        } = accepted;
+        match self.plays.accepted(number, play_id, cursor) {
+            Acceptance::Start => {
+                let engine_play = self.engine.start_sound_play(samples);
+                self.plays.started(OwnSound {
+                    play_id,
+                    cursor,
+                    engine_play,
+                });
+            }
+            Acceptance::Drop { stop } => {
+                if stop {
+                    self.tell_sound_stopped(play_id);
+                }
+            }
         }
-        let _ = accepted.reply.send(Ok(accepted.play_id));
+        let _ = reply.send(Ok(play_id));
     }
 
-    /// Takes the play that the participant of this device states: a play that the server
-    /// ended stops sending.
-    fn sound_stated(&mut self, stated: Option<SoundPlayId>) {
-        self.stated_sound.take(stated);
-        if let Some(own) = self.own_sound
-            && self.stated_sound.ended(own.play_id)
-        {
+    /// Takes the play that the participant of this device states in a state at `at`: from an
+    /// event, a state of the call or a reload. A play that the server ended stops sending.
+    fn sound_stated(&mut self, stated: Option<SoundPlayId>, at: Cursor) {
+        if let Some(own) = self.plays.stated(stated, at) {
             self.engine.stop_sound_play(own.engine_play);
-            self.own_sound = None;
         }
     }
 
-    fn tell_sound_stopped(&self, play_id: SoundPlayId) {
+    fn tell_sound_stopped(&mut self, play_id: SoundPlayId) {
+        #[cfg(test)]
+        self.told_stops.push(play_id);
         let api = self.server.api();
         self.inner.runtime.spawn(async move {
             if let Err(error) = api.stop_sound(play_id).await {

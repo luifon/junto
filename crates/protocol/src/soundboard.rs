@@ -250,6 +250,9 @@ pub enum SoundKind {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PlaySound {
+    /// The call in which the device plays the sound. The server refuses the play when the
+    /// device is in another call now.
+    pub call_id: crate::ids::CallId,
     pub kind: SoundKind,
     /// The sound of the server soundboard; absent for a sound of the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +271,9 @@ pub struct PlaySound {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SoundPlayed {
     pub play_id: SoundPlayId,
+    /// A position of the event stream at which the participant shows the play. A state of
+    /// the call at or after it that shows no play or another one tells that this play ended.
+    pub cursor: crate::events::Cursor,
 }
 
 /// The sound that a person in a call plays now.

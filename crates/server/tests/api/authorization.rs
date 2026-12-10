@@ -1291,7 +1291,7 @@ async fn world() -> World {
             Method::POST,
             "/api/v1/call/sound",
             &[],
-            json!({ "kind": "user", "duration_ms": 1000, "emoji": "🔔" }),
+            json!({ "call_id": seat.join.call.id, "kind": "user", "duration_ms": 1000, "emoji": "🔔" }),
             &forbidden,
         ),
         operation(

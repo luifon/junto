@@ -240,11 +240,12 @@ fn fixture() -> Fixture {
         moving: None,
         probes: Vec::new(),
         sent_open: None,
+        sent_fences: 0,
         sent_controls: Vec::new(),
         timing,
-        own_sound: None,
-        stated_sound: super::soundboard::Stated::default(),
+        plays: super::soundboard::Plays::default(),
         sound_answers: None,
+        told_stops: Vec::new(),
     };
     Fixture {
         session,
@@ -548,6 +549,14 @@ async fn a_meeting_grant_notice_still_requires_unmute_after_a_newer_model_ended_
 // (ADR 0785).
 
 /// The controls that the engine was told from its request number `from` on.
+/// A sound of a soundboard without an engine.
+fn spare_sound() -> Arc<crate::engine::OwnPlay> {
+    Arc::new(crate::engine::OwnPlay::new(
+        crate::audio::playout::Mixer::shared(),
+        |_| {},
+    ))
+}
+
 fn told_from(f: &Fixture, from: usize) -> Vec<Controls> {
     f.session
         .engine
@@ -556,7 +565,12 @@ fn told_from(f: &Fixture, from: usize) -> Vec<Controls> {
         .skip(from)
         .filter_map(|asked| match asked {
             Asked::Controls(controls) => Some(controls),
-            Asked::Camera | Asked::Microphone | Asked::Share | Asked::Talking(..) => None,
+            Asked::Camera
+            | Asked::Microphone
+            | Asked::Share
+            | Asked::Talking(..)
+            | Asked::SoundStart(_)
+            | Asked::SoundStop(_) => None,
         })
         .collect()
 }
@@ -1297,6 +1311,7 @@ async fn an_unmute_without_a_call_is_for_no_call() {
         target: f.session.target,
         commands,
         gate: Arc::default(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     calls.unmute_in(None);
@@ -1603,6 +1618,7 @@ async fn a_pause_of_strong_noise_suppression_is_shown_until_the_person_chooses_i
         target: f.session.target,
         commands,
         gate: Arc::default(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     told(&mut f, false).await;
@@ -1678,6 +1694,7 @@ async fn closing_the_microphone_stops_the_gate_of_the_call_at_once() {
         target: f.session.target,
         commands,
         gate: gate.clone(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     let before = gate.stops();
@@ -1722,6 +1739,7 @@ async fn a_press_of_the_talk_key_does_not_open_after_its_release() {
         target: f.session.target,
         commands,
         gate: gate.clone(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     // The person presses the key and releases it before the session has taken the press.
@@ -1871,6 +1889,7 @@ fn looping(mut f: Fixture) -> Looping {
         target: f.session.target,
         commands: commands.clone(),
         gate: f.session.engine.gate(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     f.session.review = true;
@@ -3137,6 +3156,7 @@ fn active_calls(f: &mut Fixture) -> (Calls, mpsc::UnboundedReceiver<SessionComma
         target: f.session.target,
         commands,
         gate: f.session.engine.gate(),
+        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     // The session gives the engine the controls of the open microphone.
@@ -3480,6 +3500,7 @@ async fn a_replacement_during_an_open_sends_no_frame_of_the_replaced_device() {
             target,
             commands,
             gate: link.clone(),
+            sound: spare_sound(),
             identity: "seat".into(),
         });
         let lock = || shared.lock().unwrap();
@@ -3619,6 +3640,173 @@ async fn an_unmute_after_a_replacement_opens_once_and_keeps_its_notice() {
     assert!(
         !microphone(&f).muted && gate_sends(&f),
         "the replacement was counted again after the unmute"
+    );
+    f.session.engine.close().await;
+}
+
+// The sound of a soundboard of the session (ADR 0709, ADR 0524).
+
+/// A mute and an unmute that both come before the session has taken the mute end the sound
+/// of a soundboard at once, as the mute closes the gate, and the controls that the engine
+/// takes next carry that end. The release of push-to-talk ends nothing; a block ends it.
+#[tokio::test]
+async fn a_mute_and_an_unmute_before_the_session_takes_them_end_the_sound_at_once() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    f.session.apply_controls();
+    let sound = f.session.engine.own_play();
+    let calls = Calls {
+        inner: f.session.inner.clone(),
+    };
+    let (commands, mut told) = mpsc::unbounded_channel();
+    f.session.inner.shared().start(ActiveHandle {
+        key: f.session.key,
+        target: f.session.target,
+        commands,
+        gate: f.session.engine.gate(),
+        sound: sound.clone(),
+        identity: "seat".into(),
+    });
+    let before = sound.fences();
+    calls.inner.set_muted(true);
+    calls.inner.set_muted(false);
+    assert_eq!(
+        sound.fences(),
+        before + 1,
+        "the mute did not end the sound at once"
+    );
+    assert_eq!(sound.fenced(), Some(crate::engine::PlayEnd::Muted));
+    while let Ok(command) = told.try_recv() {
+        f.session.command(command);
+    }
+    assert!(!f.session.controls.muted);
+    assert_eq!(
+        f.session.sent_fences,
+        before + 1,
+        "the controls for the engine do not carry the end"
+    );
+    calls.set_talking(true);
+    calls.set_talking(false);
+    assert_eq!(
+        sound.fences(),
+        before + 1,
+        "the release of push-to-talk ended the sound"
+    );
+    f.session
+        .set_blocks((Some(a_block(AccountId::generate())), None));
+    assert_eq!(sound.fences(), before + 2, "a block did not end the sound");
+    f.session.inner.shared().end();
+    f.session.engine.close().await;
+}
+
+type Replied = oneshot::Receiver<Result<SoundPlayId, super::soundboard::PlayError>>;
+
+/// The answer of the server to the request `number`, with the position `position`.
+fn answer(f: &Fixture, number: u64, position: u64) -> (Accepted, Replied) {
+    let (reply, replied) = oneshot::channel();
+    let accepted = Accepted {
+        number,
+        play_id: SoundPlayId::generate(),
+        cursor: Cursor {
+            epoch: f.model.cursor.epoch,
+            position,
+        },
+        samples: Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES]),
+        reply,
+    };
+    (accepted, replied)
+}
+
+fn sounds_asked(f: &Fixture, from: usize) -> Vec<Asked> {
+    f.session
+        .engine
+        .asked()
+        .into_iter()
+        .skip(from)
+        .filter(|asked| matches!(asked, Asked::SoundStart(_) | Asked::SoundStop(_)))
+        .collect()
+}
+
+fn started(f: &Fixture, from: usize) -> u64 {
+    match sounds_asked(f, from).last() {
+        Some(Asked::SoundStart(play)) => *play,
+        other => panic!("no sound started: {other:?}"),
+    }
+}
+
+/// A stop between the request of a play and its answer: no sound starts, and the server is
+/// told to stop the play. A stop while a play runs and a newer one waits ends both.
+#[tokio::test]
+async fn a_stop_before_the_answer_of_a_play_starts_nothing_and_stops_it_at_the_server() {
+    let mut f = fixture();
+    let from = f.session.engine.asked().len();
+    let number = f.session.plays.ask();
+    f.session.command(SessionCommand::StopSound);
+    let (accepted, mut replied) = answer(&f, number, 50);
+    let first = accepted.play_id;
+    f.session.sound_accepted(accepted);
+    assert_eq!(sounds_asked(&f, from), [], "a stopped play started");
+    assert_eq!(f.session.told_stops, [first]);
+    assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == first));
+
+    let number = f.session.plays.ask();
+    let (accepted, _replied) = answer(&f, number, 60);
+    let running = accepted.play_id;
+    f.session.sound_accepted(accepted);
+    let engine_play = started(&f, from);
+    let waiting = f.session.plays.ask();
+    f.session.command(SessionCommand::StopSound);
+    let (accepted, _replied) = answer(&f, waiting, 70);
+    let pending = accepted.play_id;
+    f.session.sound_accepted(accepted);
+    assert_eq!(
+        sounds_asked(&f, from),
+        [
+            Asked::SoundStart(engine_play),
+            Asked::SoundStop(engine_play)
+        ]
+    );
+    assert_eq!(f.session.told_stops, [first, running, pending]);
+    f.session.engine.close().await;
+}
+
+/// A reload that shows the participant without a play, after the position of its answer,
+/// stops the running play, also when no event told its start; one during a request that
+/// waits keeps that play from starting.
+#[tokio::test]
+async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let from = f.session.engine.asked().len();
+    let number = f.session.plays.ask();
+    let (accepted, _replied) = answer(&f, number, 50);
+    f.session.sound_accepted(accepted);
+    let engine_play = started(&f, from);
+    let reloaded = |f: &mut Fixture, position: u64| {
+        f.call().participants[0].sound = None;
+        f.model.cursor.position = position;
+        let cursor = f.model.cursor;
+        f.session.note(&Notice::Reloaded { cursor });
+        f.session.read_blocks(&f.model);
+    };
+    reloaded(&mut f, 60);
+    assert_eq!(
+        sounds_asked(&f, from),
+        [
+            Asked::SoundStart(engine_play),
+            Asked::SoundStop(engine_play)
+        ],
+        "a play that the reloaded state does not show was sent on"
+    );
+
+    let number = f.session.plays.ask();
+    reloaded(&mut f, 80);
+    let (accepted, _replied) = answer(&f, number, 70);
+    f.session.sound_accepted(accepted);
+    assert_eq!(
+        sounds_asked(&f, from).len(),
+        2,
+        "a play that the server ended started"
     );
     f.session.engine.close().await;
 }

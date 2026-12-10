@@ -636,7 +636,7 @@ async fn every_request_that_changes_a_call_is_limited() {
         (
             Method::POST,
             "/api/v1/call/sound".to_owned(),
-            json!({ "kind": "user", "duration_ms": 500 }),
+            json!({ "call_id": absent, "kind": "user", "duration_ms": 500 }),
         ),
         (
             Method::DELETE,

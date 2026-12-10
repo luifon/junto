@@ -582,17 +582,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_play_states_the_sound_without_its_name_and_a_stop_names_the_play() {
-        use junto_protocol::ids::SoundPlayId;
+        use junto_protocol::events::Cursor;
+        use junto_protocol::ids::{CallId, SoundPlayId, StreamEpoch};
         use junto_protocol::soundboard::{PlaySound, SoundKind, SoundPlayed};
-        let play_id = SoundPlayId::generate();
-        let (seen, api) = server(&SoundPlayed { play_id });
+        let (play_id, call_id) = (SoundPlayId::generate(), CallId::generate());
+        let cursor = Cursor {
+            epoch: StreamEpoch::generate(),
+            position: 7,
+        };
+        let (seen, api) = server(&SoundPlayed { play_id, cursor });
         let request = PlaySound {
+            call_id,
             kind: SoundKind::User,
             sound_id: None,
             emoji: Some("🔔".to_owned()),
             duration_ms: Some(1_500),
         };
-        assert_eq!(api.play_sound(&request).await.unwrap().play_id, play_id);
+        let played = api.play_sound(&request).await.unwrap();
+        assert_eq!((played.play_id, played.cursor), (play_id, cursor));
         {
             let requests = seen.seen.lock().unwrap();
             assert_eq!(requests[0].method, Method::Post);
@@ -601,7 +608,12 @@ mod tests {
             let sent: serde_json::Value = serde_json::from_slice(&body.bytes).unwrap();
             assert_eq!(
                 sent,
-                serde_json::json!({ "kind": "user", "emoji": "🔔", "duration_ms": 1500 })
+                serde_json::json!({
+                    "call_id": call_id,
+                    "kind": "user",
+                    "emoji": "🔔",
+                    "duration_ms": 1500
+                })
             );
         }
 

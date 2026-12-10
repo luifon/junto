@@ -2,10 +2,10 @@
 
 use std::time::{Duration as Wait, Instant};
 
-use junto_protocol::call::CallParticipant;
+use junto_protocol::call::{CallJoin, CallParticipant};
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
-use junto_protocol::ids::{AccountId, ChannelId, SoundPlayId};
+use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundPlayId};
 use junto_protocol::snapshot::Snapshot;
 use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundKind, SoundPlayed};
 use junto_protocol::{ServerPermission, WorkspacePermission};
@@ -14,6 +14,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use time::Duration;
 
+use crate::calls_review2::move_to;
 use crate::calls_support::{Scene, Seat};
 use crate::soundboard::tone;
 use crate::support::{Member, Reply, Scratch, TestServer};
@@ -57,7 +58,17 @@ impl Board {
     }
 }
 
-async fn play(server: &TestServer, member: &Member, body: Value) -> Reply {
+/// Asks for a play. A body that names no call names the call of the member now, or an
+/// invented one outside a call.
+async fn play(server: &TestServer, member: &Member, mut body: Value) -> Reply {
+    if body.get("call_id").is_none() {
+        let call_id = server
+            .own_call(member)
+            .await
+            .call
+            .map_or_else(CallId::generate, |own| own.call.id);
+        body["call_id"] = json!(call_id);
+    }
     server.post(member, "/api/v1/call/sound", &body).await
 }
 
@@ -480,6 +491,47 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
     play(server, ann, user(5_000))
         .await
         .error(ErrorCode::Conflict);
+}
+
+/// A play that names the call of the device before a move is refused, and nothing is
+/// announced in the call of now.
+#[tokio::test]
+async fn a_play_that_names_the_call_before_a_move_is_refused_and_announces_nothing() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let lounge = scene.voice.id;
+    let garden = server.voice(owner, scene.workspace_id, "garden").await.id;
+    let before = server.enter_call(ann, lounge).await.join.call.id;
+    server.enter_call(ben, garden).await;
+    let pending = move_to(server, owner, lounge, ann.account_id, garden).await;
+    let join: CallJoin = server
+        .post(
+            ann,
+            &format!("/api/v1/call/moves/{}/join", pending.id),
+            &Value::Null,
+        )
+        .await
+        .ok(StatusCode::OK);
+    server.connect(join);
+    server.check().await;
+    let now = server.own_call(ann).await.call.unwrap().call.id;
+    assert_ne!(now, before);
+    let mut to_ben = server.full_stream(ben).await;
+
+    play(
+        server,
+        ann,
+        json!({ "call_id": before, "kind": "user", "duration_ms": 500 }),
+    )
+    .await
+    .error(ErrorCode::NotInCall);
+    assert_eq!(server.count("call_sound_plays").await, 0);
+    assert_eq!(sound_of(server, ben, garden, ann.account_id).await, None);
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(announced(&events, ann.account_id), []);
+
+    played(server, ann, user(500)).await;
 }
 
 /// Plays do not use up the requests of a stop: after thirty play requests in the window the

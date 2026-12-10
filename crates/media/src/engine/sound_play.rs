@@ -2,7 +2,8 @@
 //! frames of the microphone after the gate, in the pump, and never pass the processing or the
 //! voice gate. The engine task decides whether a sound may be sent; the pump adds it frame by
 //! frame and gives the same samples to a source of the playout mix, so that the person hears
-//! what is sent, when it is sent.
+//! what is sent, when it is sent. A close of the microphone for a mute or a block, and the
+//! close of the engine, end the sound at once, before the engine task takes them.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -46,25 +47,36 @@ struct State {
     /// The person is not muted and the microphone track is published. The engine task sets
     /// it; without it nothing of a sound is added.
     sendable: bool,
+    /// The fences from outside the engine task, the number of them that the engine task has
+    /// taken, and the reason of the last one. Nothing of a sound is added and no sound starts
+    /// while the engine task has not taken every fence.
+    fences: u64,
+    fences_taken: u64,
+    fence_end: Option<PlayEnd>,
     playing: Option<Playing>,
-    /// The playout source of the last sound. It stays until the next sound, so that the
-    /// frames that wait in it are heard after the last one was sent.
+    /// The playout source of the running sound.
     heard: Option<SourceHandle>,
+    /// The playout source of a sound that was played out, so that the frames that wait in it
+    /// are heard after the last one was sent. It stays until the next sound.
+    tail: Option<SourceHandle>,
     /// The frames handed to the audio source, while a test records them.
     #[cfg(any(test, feature = "test-support"))]
     recorded: Option<Vec<Vec<i16>>>,
 }
 
-/// The sound that this device sends, shared by the engine task and the pump.
+/// The sound that this device sends, shared by the engine task, the pump and the calls.
 pub(crate) struct OwnPlay {
     mixer: Arc<Mixer>,
+    /// Tells the engine task an end that a fence made.
+    told: Box<dyn Fn(EndedPlay) + Send + Sync>,
     state: Mutex<State>,
 }
 
 impl OwnPlay {
-    pub(crate) fn new(mixer: Arc<Mixer>) -> Self {
+    pub(crate) fn new(mixer: Arc<Mixer>, told: impl Fn(EndedPlay) + Send + Sync + 'static) -> Self {
         Self {
             mixer,
+            told: Box::new(told),
             state: Mutex::default(),
         }
     }
@@ -77,23 +89,60 @@ impl OwnPlay {
         self.lock().sendable = sendable;
     }
 
+    /// Ends the running sound at once, from any thread, for `end`: the microphone closed for
+    /// a mute or a block, or the engine closes. The engine task is told the end. Until the
+    /// engine task has taken the fence ([`OwnPlay::take_fences`]) nothing of a sound is added
+    /// and no sound starts. Returns the number of fences.
+    pub(crate) fn fence(&self, end: PlayEnd) -> u64 {
+        let mut state = self.lock();
+        state.fences += 1;
+        state.fence_end = Some(end);
+        if let Some(running) = state.playing.take() {
+            state.heard = None;
+            (self.told)(EndedPlay {
+                play: running.play,
+                end,
+            });
+        }
+        state.fences
+    }
+
+    /// The number of fences, for the controls that the engine task takes.
+    pub(crate) fn fences(&self) -> u64 {
+        self.lock().fences
+    }
+
+    /// The engine task holds controls that were read when the number of fences was `fences`.
+    pub(crate) fn take_fences(&self, fences: u64) {
+        let mut state = self.lock();
+        state.fences_taken = state.fences_taken.max(fences);
+    }
+
+    /// The reason of a fence that the engine task has not taken.
+    pub(crate) fn fenced(&self) -> Option<PlayEnd> {
+        let state = self.lock();
+        (state.fences_taken < state.fences)
+            .then_some(state.fence_end)
+            .flatten()
+    }
+
     /// Starts a sound in place of the running one. Returns the number of the one it replaced.
     pub(crate) fn start(&self, play: u64, samples: Arc<[i16]>) -> Option<u64> {
         let heard = self.mixer.add(1.0);
         let mut state = self.lock();
-        state.heard = Some(heard);
-        state
-            .playing
-            .replace(Playing {
-                play,
-                samples,
-                at: 0,
-            })
-            .map(|replaced| replaced.play)
+        let replaced = state.playing.take().map(|replaced| replaced.play);
+        let before = state.heard.replace(heard);
+        state.tail = if replaced.is_some() { None } else { before };
+        state.playing = Some(Playing {
+            play,
+            samples,
+            at: 0,
+        });
+        replaced
     }
 
-    /// Ends the running sound, or only the sound `play` when one is named. Returns the
-    /// number of the sound that ended.
+    /// Ends the running sound, or only the sound `play` when one is named, and drops what of
+    /// it waits in the playout mix. Returns the number of the sound that ended.
     pub(crate) fn clear(&self, play: Option<u64>) -> Option<u64> {
         let mut state = self.lock();
         let running = state.playing.as_ref()?.play;
@@ -101,6 +150,7 @@ impl OwnPlay {
             return None;
         }
         state.playing = None;
+        state.heard = None;
         Some(running)
     }
 
@@ -109,7 +159,7 @@ impl OwnPlay {
     /// of the sound when this frame held its last sample.
     pub(crate) fn mix_into(&self, frame: &mut [i16]) -> Option<u64> {
         let mut state = self.lock();
-        let sendable = state.sendable;
+        let sendable = state.sendable && state.fences_taken == state.fences;
         let State { playing, heard, .. } = &mut *state;
         let running = playing.as_mut().filter(|_| sendable)?;
         let end = (running.at + FRAME_SAMPLES).min(running.samples.len());
@@ -131,6 +181,9 @@ impl OwnPlay {
         }
         let ended = running.play;
         *playing = None;
+        if let Some(heard) = heard {
+            heard.finish();
+        }
         Some(ended)
     }
 

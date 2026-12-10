@@ -634,7 +634,8 @@ async fn requested_sound(
 
 /// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of
 /// a session counts toward a bound of the requests. The server then checks, in this order: the
-/// permission `use_soundboard`; that the calling device is inside the call;
+/// permission `use_soundboard`; that the calling device is inside the call that the request
+/// names;
 /// that the microphone of the account may be sent there (no block of a moderator or of
 /// meeting mode, and the permission to speak in the channel); that the account did not report
 /// itself muted; the sound; and at most 5 play requests of the account in 10 seconds. The play
@@ -662,6 +663,12 @@ pub async fn play_sound(
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Request::Server(ServerPermission::UseSoundboard))?;
         let (call, member) = own(connection, &access).await?;
+        if call.id != body.call_id {
+            return Err(ApiError::new(
+                ErrorCode::NotInCall,
+                "the device is in another call than the one that the play names",
+            ));
+        }
         if !store::is_inside(connection, call.id, access.account_id).await? {
             return Err(not_in_call());
         }
@@ -695,7 +702,12 @@ pub async fn play_sound(
         account_id,
         play_id,
     ));
-    Ok(Json(SoundPlayed { play_id }))
+    // The position is read after the commit: the event of the play is at or below it.
+    let cursor = read!(app, |connection| {
+        let log = events::log::state(connection).await?;
+        log.cursor(log.head)
+    })?;
+    Ok(Json(SoundPlayed { play_id, cursor }))
 }
 
 /// Ends a play at its stored end, unless something ended it before. The admission check

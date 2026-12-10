@@ -10,7 +10,7 @@ use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::soundboard::UserSoundboard;
-use junto_media::audio::synthetic::Tone;
+use junto_media::audio::synthetic::{Tone, tone_level};
 use junto_media::audio::{AudioError, DeviceId, FRAME_SAMPLES, SAMPLE_RATE};
 use junto_media::calls::{PlayError, SoundToPlay};
 use junto_media::engine::{
@@ -356,6 +356,7 @@ async fn a_refused_play_sends_nothing_and_an_accepted_one_is_heard_without_the_v
         ben.until_receiving(&ann).await;
         assert!(ben.hears(ann.hz) < ABSENT_DBFS, "{}", ben.hears(ann.hz));
 
+        let requested = tokio::time::Instant::now();
         let refused = ben
             .calls
             .play_sound(own_sound(&ben, SOUND_HZ, 48_000))
@@ -366,8 +367,19 @@ async fn a_refused_play_sends_nothing_and_an_accepted_one_is_heard_without_the_v
             }
             other => panic!("{other:?}"),
         }
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert!(ann.hears(SOUND_HZ) < ABSENT_DBFS, "{}", ann.hears(SOUND_HZ));
+        // Everything that Ann played from the request until a second after the length of the
+        // clip, in parts of 100 ms: no part holds its tone.
+        tokio::time::sleep_until(requested + Duration::from_millis(2_000)).await;
+        let (played, rate) = ann.host.played(requested.elapsed());
+        assert!(!played.is_empty());
+        for (index, part) in played.chunks(rate as usize / 10).enumerate() {
+            let level = tone_level(part, rate, SOUND_HZ);
+            assert!(
+                level < ABSENT_DBFS,
+                "the tone of the refused clip was heard {} ms after the request: {level}",
+                index * 100
+            );
+        }
 
         may_play(&ann_at, &ann_at).await;
         let play = ann
@@ -460,6 +472,53 @@ async fn the_end_of_the_capture_tells_the_server_that_the_play_stopped() {
             broken.elapsed() < Duration::from_secs(5),
             "{:?}",
             broken.elapsed()
+        );
+        assert!(!ann.calls.view().muted);
+    })
+    .await;
+}
+
+/// A mute and an unmute in quick succession, before the call has taken the mute, end a
+/// sound: the other person stops hearing it and the participant no longer states it, long
+/// before the end of the clip, and the person stays unmuted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn a_quick_mute_and_unmute_end_the_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Soundboard quick mute", &ann, "Ann").await;
+        let ben_at = room.member(&ann_at, &ben, "Ben").await;
+        let place = room.target.place;
+        may_play(&ann_at, &ann_at).await;
+        ann.calls.set_voice(VoiceConfig {
+            push_to_talk: true,
+            ..plain_voice()
+        });
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ben.until_receiving(&ann).await;
+
+        let play = ann
+            .calls
+            .play_sound(own_sound(&ann, SOUND_HZ, 10 * 48_000))
+            .await
+            .unwrap();
+        ben.until_level(SOUND_HZ, "the sound arrives", |level| level > HEARD_DBFS)
+            .await;
+        shown_play(&ben_at, &place, account(&ann_at), Some(play)).await;
+        let muted = tokio::time::Instant::now();
+        ann.calls.set_muted(true);
+        ann.calls.set_muted(false);
+        ben.until_level(SOUND_HZ, "the sound has stopped", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        shown_play(&ben_at, &place, account(&ann_at), None).await;
+        assert!(
+            muted.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            muted.elapsed()
         );
         assert!(!ann.calls.view().muted);
     })

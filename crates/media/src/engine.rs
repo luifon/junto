@@ -58,7 +58,7 @@ pub use share::{
     watched,
 };
 use share::{MAX_SLOTS, OwnShare, Pictures, RemotePicture, RemoteSound, ShareTrack, View};
-use sound_play::OwnPlay;
+pub(crate) use sound_play::OwnPlay;
 pub use sound_play::{EndedPlay, PlayEnd};
 #[cfg(feature = "test-support")]
 pub use statistics::{CameraCheck, CameraPublication, HeldEngine, RemoteCameraCheck};
@@ -271,8 +271,9 @@ enum Command {
     /// The number is the count of camera stops when the start was asked for.
     StartCamera(Option<String>, u64),
     StopCamera,
-    /// The number is the count of closes of the microphone when the controls were sent.
-    Controls(Controls, u64),
+    /// The numbers are the count of closes of the microphone when the controls were sent, and
+    /// the number of fences of the sound of a soundboard when they were read.
+    Controls(Controls, u64, u64),
     /// The number is the count of closes of the microphone when the key state was sent.
     Talking(bool, u64),
     Volume(AccountId, f32),
@@ -364,8 +365,9 @@ enum Internal {
     /// number of the wait.
     CameraIdle(u64),
     SharePictureSize(TrackSid, (u32, u32)),
-    /// The pump sent the last sample of a sound.
-    PlayedOut(u64),
+    /// A sound ended outside the engine task: the pump handed its last sample, or a fence
+    /// ended it.
+    PlayEnded(u64, PlayEnd),
 }
 
 /// What an engine was asked for, as a test of the calls reads it.
@@ -378,6 +380,9 @@ pub(crate) enum Asked {
     Camera,
     Microphone,
     Share,
+    /// A sound of a soundboard, by its number.
+    SoundStart(u64),
+    SoundStop(u64),
 }
 
 /// True when the microphone that opened took the place of the microphone of the call
@@ -471,6 +476,11 @@ impl Engine {
     pub(crate) fn gate(&self) -> Arc<CaptureLink> {
         self.link.clone()
     }
+
+    /// The sound of a soundboard of this engine. Who fences it ends the sound at once.
+    pub(crate) fn own_play(&self) -> Arc<OwnPlay> {
+        self.own_play.clone()
+    }
     pub fn camera_pictures(&self) -> watch::Receiver<HashMap<Person, Arc<VideoPicture>>> {
         self.camera_pictures.clone()
     }
@@ -522,7 +532,12 @@ impl Engine {
         let link = Arc::new(CaptureLink::default());
         let stops = Arc::new(Stops::default());
         let mixer = Mixer::shared();
-        let own_play = Arc::new(OwnPlay::new(mixer.clone()));
+        let own_play = Arc::new(OwnPlay::new(mixer.clone(), {
+            let internal = internal.clone();
+            move |ended: EndedPlay| {
+                let _ = internal.send(Internal::PlayEnded(ended.play, ended.end));
+            }
+        }));
         let pump = runtime.spawn(pump(
             FrameQueue::new(link.clone(), frames_taken),
             source.clone(),
@@ -725,12 +740,16 @@ impl Engine {
     /// the voice gate (ADR 0709).
     pub fn start_sound_play(&self, samples: Arc<[i16]>) -> u64 {
         let play = self.next_play.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.asked_for(Asked::SoundStart(play));
         let _ = self.commands.send(Command::StartSoundPlay(play, samples));
         play
     }
 
     /// Ends the sound `play` when it runs.
     pub fn stop_sound_play(&self, play: u64) {
+        #[cfg(test)]
+        self.asked_for(Asked::SoundStop(play));
         let _ = self.commands.send(Command::StopSoundPlay(play));
     }
 
@@ -778,17 +797,29 @@ impl Engine {
         self.asked_for(Asked::Controls(controls));
         let closes = controls.muted || controls.microphone_blocked;
         let stops = self.link.count_for(closes, read);
-        let _ = self.commands.send(Command::Controls(controls, stops));
+        if controls.muted {
+            self.own_play.fence(PlayEnd::Muted);
+        } else if controls.microphone_blocked {
+            self.own_play.fence(PlayEnd::Withdrawn);
+        }
+        let fences = self.own_play.fences();
+        let _ = self
+            .commands
+            .send(Command::Controls(controls, stops, fences));
     }
 
     /// As [`Engine::set_controls_at`], for the controls of a call whose closes of the
     /// microphone the calls made on the gate already, also those of a block: the controls
     /// carry `stops`, the count with which the calls opened the microphone, and the gate
-    /// opens only while no close came after it (ADR 0794).
-    pub fn set_controls_counted(&self, controls: Controls, stops: u64) {
+    /// opens only while no close came after it (ADR 0794). They also carry `fences`, the
+    /// number of fences of the sound of a soundboard ([`OwnPlay::fence`]) that the calls read
+    /// with them.
+    pub(crate) fn set_controls_counted(&self, controls: Controls, stops: u64, fences: u64) {
         #[cfg(test)]
         self.asked_for(Asked::Controls(controls));
-        let _ = self.commands.send(Command::Controls(controls, stops));
+        let _ = self
+            .commands
+            .send(Command::Controls(controls, stops, fences));
     }
 
     /// The count of closes of the microphone from outside the engine task.
@@ -846,6 +877,7 @@ impl Engine {
     /// Leaves the room and closes the devices. Nothing of this device is sent from now on.
     pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
         self.link.stop_now();
+        self.own_play.fence(PlayEnd::CaptureEnded);
         self.stops.camera.fetch_add(1, Ordering::Relaxed);
         self.stops.stop_shares(None);
         let (done, closed) = oneshot::channel();
@@ -885,9 +917,7 @@ async fn pump<S: FrameSink>(
         let Some(current) = current else {
             continue;
         };
-        if let Some(play) = own_play.mix_into(&mut samples) {
-            let _ = internal.send(Internal::PlayedOut(play));
-        }
+        let played_out = own_play.mix_into(&mut samples);
         #[cfg(any(test, feature = "test-support"))]
         own_play.handed(&samples);
         let frame = AudioFrame {
@@ -901,6 +931,9 @@ async fn pump<S: FrameSink>(
             Err(error) => {
                 tracing::debug!(%error, "a frame of the microphone was not taken");
             }
+        }
+        if let Some(play) = played_out {
+            let _ = internal.send(Internal::PlayEnded(play, PlayEnd::PlayedOut));
         }
     }
 }
@@ -1212,7 +1245,7 @@ impl Actor {
         match command {
             Command::StartCamera(device, stops) => self.start_camera(device, stops),
             Command::StopCamera => self.end_camera(None),
-            Command::Controls(controls, stops) => {
+            Command::Controls(controls, stops, fences) => {
                 let before = std::mem::replace(&mut self.controls, controls);
                 if controls.muted && self.input_held {
                     // The person's own setting is closed: it holds the microphone now. The
@@ -1224,6 +1257,7 @@ impl Actor {
                     self.sync_microphone();
                     self.sync_share_sound();
                 }
+                self.own_play.take_fences(fences);
                 self.sync_gate();
                 self.link.take_stops(stops);
                 self.sync_sound();
@@ -1434,7 +1468,7 @@ impl Actor {
                 }
             }
             Internal::SharePictureSize(sid, size) => self.picture_size(&sid, size),
-            Internal::PlayedOut(play) => self.play_ended(play, PlayEnd::PlayedOut),
+            Internal::PlayEnded(play, end) => self.play_ended(play, end),
             Internal::CameraIdle(wait) => {
                 if self.camera_wait == (wait, true) {
                     self.camera_wait.1 = false;
@@ -1982,7 +2016,7 @@ impl Actor {
     }
 
     fn start_sound_play(&self, play: u64, samples: Arc<[i16]>) {
-        if let Some(end) = self.play_held() {
+        if let Some(end) = self.own_play.fenced().or_else(|| self.play_held()) {
             self.play_ended(play, end);
             return;
         }
