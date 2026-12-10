@@ -119,6 +119,7 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
 const SUBFORMAT_TAIL: [u8; 14] = [
     0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
 ];
+const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
 
 /// The format of a WAV file in the plain form: tag 1 for integer PCM or 3 for float.
@@ -137,16 +138,20 @@ impl WaveFormat {
 }
 
 /// Reads a `fmt ` chunk: 1 or 2 channels, integer PCM of 8, 16, 24 or 32 bits or float of 32
-/// bits, a rate in the range, and the block align that these give. A chunk longer than 16 bytes
-/// holds its extension size, and the extension inside it. An extensible chunk is read as the
-/// plain form of its subformat, and only when its valid bits fill its samples.
+/// bits, a rate in the range, and the block align that these give. A chunk of tag 3 or of the
+/// extensible form longer than 16 bytes holds its extension size, and the extension inside it;
+/// tag 1 ignores the bytes after the first 16, as WAVEFORMATEX does. An extensible chunk is read
+/// as the plain form of its subformat, and only when its valid bits fill its samples.
 fn check_format(chunk: &[u8]) -> Option<WaveFormat> {
     let mut tag = le_u16(chunk, 0)?;
     let channels = le_u16(chunk, 2)?;
     let rate = le_u32(chunk, 4)?;
     let block_align = le_u16(chunk, 12)?;
     let bits = le_u16(chunk, 14)?;
-    if chunk.len() > 16 && usize::from(le_u16(chunk, 16)?) + 18 > chunk.len() {
+    if tag != WAVE_FORMAT_PCM
+        && chunk.len() > 16
+        && usize::from(le_u16(chunk, 16)?) + 18 > chunk.len()
+    {
         return None;
     }
     if tag == WAVE_FORMAT_EXTENSIBLE {

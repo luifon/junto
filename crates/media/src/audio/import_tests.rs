@@ -703,9 +703,9 @@ fn a_list_chunk_of_many_subchunks_imports_quickly() {
     assert!(took < std::time::Duration::from_secs(2), "{took:?}");
 }
 
-/// The extension size of a `fmt ` chunk longer than 16 bytes must fit in the chunk: 22
-/// extension bytes in a 40-byte extensible chunk, not 23; a plain chunk with excess bytes and no
-/// extension size before them is refused too.
+/// The extension size of an extensible or float `fmt ` chunk longer than 16 bytes must fit in
+/// the chunk: 22 extension bytes in a 40-byte extensible chunk, not 23; a float chunk with
+/// excess bytes and no extension size before them is refused too. Tag 1 ignores them.
 #[test]
 fn a_fmt_chunk_whose_extension_passes_the_chunk_is_refused() {
     let plain = wav(Encoding::Integer24, 2, 44_100, 4_410, 0.05);
@@ -716,10 +716,57 @@ fn a_fmt_chunk_whose_extension_passes_the_chunk_is_refused() {
     format[16..18].copy_from_slice(&23u16.to_le_bytes());
     let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&plain))]);
     assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
-    let mut hidden = plain_format(1, 2, 44_100, 24);
-    hidden.extend_from_slice(b"data");
-    hidden.extend_from_slice(&4u32.to_le_bytes());
-    let bytes = riff(&[(b"fmt ", &hidden), (b"data", data_of(&plain))]);
+    let float = wav(Encoding::Float32, 2, 44_100, 4_410, 0.05);
+    for (tag, tone) in [(3, &float), (1, &plain)] {
+        let bits = if tag == 3 { 32 } else { 24 };
+        let mut hidden = plain_format(tag, 2, 44_100, bits);
+        hidden.extend_from_slice(b"data");
+        hidden.extend_from_slice(&4u32.to_le_bytes());
+        let bytes = riff(&[(b"fmt ", &hidden), (b"data", data_of(tone))]);
+        let expected = if tag == 3 {
+            Err(ImportError::Unsupported)
+        } else {
+            import_sound(tone)
+        };
+        assert_eq!(import_sound(&bytes), expected);
+    }
+}
+
+/// A `fmt ` chunk of 18 bytes: the plain form of `tag` and the extension size `extension`.
+fn format_of_18_bytes(tag: u16, bits: u16, extension: u16) -> Vec<u8> {
+    let mut chunk = plain_format(tag, 1, 48_000, bits);
+    chunk.extend_from_slice(&extension.to_le_bytes());
+    chunk
+}
+
+/// WAVEFORMATEX ignores `cbSize` for `WAVE_FORMAT_PCM`: an 18-byte chunk of tag 1 with an
+/// extension size of 5 imports as the same chunk with 0 and as the 16-byte form.
+#[test]
+fn a_plain_pcm_fmt_chunk_ignores_its_extension_size() {
+    let tone = wav(Encoding::Integer16, 1, 48_000, 24_000, 0.05);
+    let clean = import_sound(&tone).unwrap();
+    assert_canonical(&clean, 0.5);
+    for extension in [0, 5, u16::MAX] {
+        let format = format_of_18_bytes(1, 16, extension);
+        let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&tone))]);
+        assert_eq!(
+            import_sound(&bytes),
+            Ok(clean.clone()),
+            "cbSize {extension}"
+        );
+    }
+}
+
+/// A float chunk of 18 bytes holds its extension: an extension size of 1 is refused, 0 imports.
+#[test]
+fn a_float_fmt_chunk_whose_extension_size_passes_the_chunk_is_refused() {
+    let tone = wav(Encoding::Float32, 1, 48_000, 4_800, 0.05);
+    let format = format_of_18_bytes(3, 32, 0);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&tone))]);
+    assert_eq!(import_sound(&bytes), import_sound(&tone));
+    assert!(import_sound(&tone).is_ok());
+    let format = format_of_18_bytes(3, 32, 1);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&tone))]);
     assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
 }
 
