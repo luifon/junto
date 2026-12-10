@@ -361,7 +361,8 @@ async fn an_older_list_that_arrives_after_a_newer_one_deletes_nothing() {
 /// An older list has passed its check and holds the lock before it deletes the files that it
 /// no longer names. A newer turn, taken on another thread, waits until the older list has
 /// deleted them: Horn, which neither list names, and Bell, which the newer list names again
-/// and fetches again.
+/// and fetches again. The lock does not pass to the waiting thread, so the older fetch can take
+/// it again for its last check before the newer turn: either value of its `stopped` is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_turn_waits_until_an_older_list_has_made_its_change() {
     let directory = tempfile::tempdir().unwrap();
@@ -403,7 +404,6 @@ async fn a_newer_turn_waits_until_an_older_list_has_made_its_change() {
     newer.join().unwrap();
     let (list, older_fetched) = older.await.unwrap().unwrap();
     assert_eq!(list, std::slice::from_ref(&drum));
-    assert!(older_fetched.stopped);
     assert!(older_fetched.downloaded.is_empty() && older_fetched.failed.is_empty());
     assert!(!bell_path.exists());
 
