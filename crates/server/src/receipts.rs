@@ -21,6 +21,8 @@ struct Receipt {
     clock: Arc<dyn crate::clock::Clock>,
     /// The header value of the cursor, made when the cursor was read.
     cursor: Option<HeaderValue>,
+    /// The cursor itself.
+    position: Option<Cursor>,
 }
 
 tokio::task_local! {
@@ -59,8 +61,12 @@ pub async fn committed(connection: &mut PgConnection) {
         return;
     };
     match read_cursor(connection, account, clock.as_ref(), live_since).await {
-        Ok(Some(cursor)) => {
-            let _ = RECEIPT.try_with(|receipt| receipt.borrow_mut().cursor = Some(cursor));
+        Ok(Some((cursor, value))) => {
+            let _ = RECEIPT.try_with(|receipt| {
+                let mut receipt = receipt.borrow_mut();
+                receipt.cursor = Some(value);
+                receipt.position = Some(cursor);
+            });
         }
         Ok(None) => {}
         Err(error) => {
@@ -68,6 +74,7 @@ pub async fn committed(connection: &mut PgConnection) {
                 let mut receipt = receipt.borrow_mut();
                 receipt.failed = true;
                 receipt.cursor = None;
+                receipt.position = None;
             });
             tracing::warn!(%error, "request committed but its event receipt could not be read; responding without a cursor");
         }
@@ -82,7 +89,22 @@ pub fn committed_unread() {
         receipt.committed = true;
         receipt.failed = true;
         receipt.cursor = None;
+        receipt.position = None;
     });
+}
+
+/// The cursor of the receipt of the last commit of this request: the position after the
+/// change that the commit wrote, when the caller may receive one of its events. `None`
+/// when the commit wrote no event that the caller receives, when the receipt was not read,
+/// and for a caller without a session (ADR 0214).
+pub fn cursor() -> Option<Cursor> {
+    RECEIPT
+        .try_with(|receipt| {
+            let receipt = receipt.borrow();
+            receipt.position.filter(|_| !receipt.failed)
+        })
+        .ok()
+        .flatten()
 }
 
 /// The header value of `cursor`: its JSON, which holds only the hexadecimal digits and
@@ -101,7 +123,7 @@ async fn read_cursor(
     account: AccountId,
     clock: &dyn crate::clock::Clock,
     live_since: Option<OffsetDateTime>,
-) -> Result<Option<HeaderValue>, sqlx::Error> {
+) -> Result<Option<(Cursor, HeaderValue)>, sqlx::Error> {
     let change: Option<i64> = sqlx::query_scalar(
         "select nullif(current_setting('junto.event_cursor', true), '')::bigint",
     )
@@ -124,7 +146,9 @@ async fn read_cursor(
     let cursor = result.map_err(|error| {
         sqlx::Error::Protocol(format!("receipt delivery decision failed: {error:?}"))
     })?;
-    cursor.map(header_value).transpose()
+    cursor
+        .map(|cursor| header_value(cursor).map(|value| (cursor, value)))
+        .transpose()
 }
 
 pub async fn middleware(State(app): State<AppState>, request: Request, next: Next) -> Response {
@@ -140,6 +164,7 @@ pub async fn middleware(State(app): State<AppState>, request: Request, next: Nex
                 account: None,
                 streams: app.streams.clone(),
                 cursor: None,
+                position: None,
                 clock: app.clock.clone(),
             }),
             async move {

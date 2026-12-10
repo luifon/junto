@@ -559,6 +559,14 @@ async fn apply(
                 }
                 None => {
                     allowed.insert(member.identity.clone());
+                    // A member that the media server does not list for a moment keeps a
+                    // play only while its microphone may be sent.
+                    let wanted =
+                        store::publishing_of(&mut *connection, &call, member.account_id).await?;
+                    if !wanted.allows(TrackSource::Microphone) {
+                        super::plays::end(&mut *connection, now, &call, member.account_id, None)
+                            .await?;
+                    }
                 }
             }
             continue;

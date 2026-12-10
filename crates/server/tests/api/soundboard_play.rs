@@ -632,3 +632,131 @@ async fn the_timer_ends_a_play_at_its_stored_end() {
         tokio::time::sleep(Wait::from_millis(20)).await;
     }
 }
+
+/// The position of the change in a stream that shows the play `play_id` on the participant
+/// of `account_id`, and the position of the first change after it that shows the participant
+/// without it.
+fn shown_and_ended(
+    events: &[(u64, Event)],
+    account_id: AccountId,
+    play_id: SoundPlayId,
+) -> (u64, u64) {
+    let sound = |event: &Event| match event {
+        Event::CallParticipantUpdated { participant, .. }
+            if participant.account_id == account_id =>
+        {
+            Some(participant.sound.as_ref().map(|sound| sound.play_id))
+        }
+        _ => None,
+    };
+    let shown = events
+        .iter()
+        .find(|(_, event)| sound(event) == Some(Some(play_id)))
+        .map(|(position, _)| *position)
+        .unwrap();
+    let ended = events
+        .iter()
+        .find(|(position, event)| *position > shown && sound(event) == Some(None))
+        .map(|(position, _)| *position)
+        .unwrap();
+    (shown, ended)
+}
+
+/// The answer names the position after the change of the play itself: the end of the play
+/// and a change of another person that commit before the answer leaves do not move it.
+#[tokio::test]
+async fn the_answer_names_the_change_of_the_play_and_not_a_later_one() {
+    use crate::support::drive_until;
+
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+    let mut to_ben = server.full_stream(ben).await;
+    let mut body = user(5_000);
+    body["call_id"] = json!(server.own_call(ann).await.call.unwrap().call.id);
+
+    server.gate().hold_after_next_commit();
+    let mut playing = Box::pin(play(server, ann, body));
+    drive_until(&mut playing, server.gate().arrived()).await;
+    let play_id: SoundPlayId = sqlx::query_scalar("select play_id from call_sound_plays")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    stop(server, ann, play_id).await;
+    report_state(server, ben, true).await;
+    server.gate().release();
+    let answer: SoundPlayed = playing.await.ok(StatusCode::OK);
+    assert_eq!(answer.play_id, play_id);
+
+    let events = server.traffic(ben, &mut to_ben).await;
+    let (shown, ended) = shown_and_ended(&events, ann.account_id, play_id);
+    let cursor = answer.cursor.unwrap();
+    assert_eq!(cursor.position, shown | 0xffff, "{events:?}");
+    assert!(cursor.position < ended);
+}
+
+/// A play whose commit applied and then ended with a database error is answered as a play,
+/// without a position, and shows on the participant.
+#[tokio::test]
+async fn a_play_whose_commit_ended_with_an_error_after_it_applied_is_answered_as_played() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+
+    server.gate().err_after_next_commit(1);
+    let reply = play(server, ann, user(5_000)).await;
+    let answer: SoundPlayed = reply.ok(StatusCode::OK);
+    assert_eq!(answer.cursor, None);
+    assert_eq!(reply.header("junto-event-cursor"), None);
+    assert_eq!(
+        sound_of(server, ben, voice, ann.account_id)
+            .await
+            .map(|sound| sound.play_id),
+        Some(answer.play_id)
+    );
+    let ordinary: SoundPlayed = play(server, ann, user(5_000)).await.ok(StatusCode::OK);
+    assert!(ordinary.cursor.is_some());
+}
+
+/// A member whom the media server does not list for a moment, within the grace of an
+/// absence, loses the permission to speak: the room check ends the play of the member.
+#[tokio::test]
+async fn a_lost_permission_to_speak_ends_the_play_of_a_member_who_is_briefly_absent() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    let seat = server.enter_call(ann, voice).await;
+    server.enter_call(ben, voice).await;
+    played(server, ann, user(5_000)).await;
+    server.fake().leave(&seat.room, &seat.identity);
+    server.check().await;
+    assert_eq!(server.count("call_sound_plays").await, 1);
+
+    let speak = 1_i64 << WorkspacePermission::Speak as u8;
+    sqlx::query(
+        "insert into channel_person_overrides (channel_id, workspace_id, account_id, allow, deny)
+         values ($1, $2, $3, 0, $4)",
+    )
+    .bind(voice)
+    .bind(scene.workspace_id)
+    .bind(ann.account_id)
+    .bind(speak)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    server.check().await;
+    assert_eq!(server.count("call_sound_plays").await, 0);
+    let member: i64 = sqlx::query_scalar("select count(*) from call_members where account_id = $1")
+        .bind(ann.account_id)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(member, 1, "the absent member left the call");
+}

@@ -563,8 +563,8 @@ fn play_refused(message: &'static str) -> ApiError {
 async fn requested_sound(
     connection: &mut PgConnection,
     body: &PlaySound,
+    play_id: SoundPlayId,
 ) -> ApiResult<(PlayingSound, u32)> {
-    let play_id = SoundPlayId::generate();
     match body.kind {
         SoundKind::Server => {
             if body.duration_ms.is_some() {
@@ -658,43 +658,62 @@ pub async fn play_sound(
 ) -> ApiResult<Json<SoundPlayed>> {
     let now = app.now();
     proof::limit(&app.calls.sound_requests, bearer.0, now)?;
+    let play_id = SoundPlayId::generate();
     let mut counted = false;
-    let (call_id, account_id, play_id, ends_at) = transact!(app, |connection| {
-        let access = Access::open(connection, &bearer, now).await?;
-        access.require(Request::Server(ServerPermission::UseSoundboard))?;
-        let (call, member) = own(connection, &access).await?;
-        if call.id != body.call_id {
-            return Err(ApiError::new(
-                ErrorCode::NotInCall,
-                "the device is in another call than the one that the play names",
-            ));
+    let started = async {
+        transact!(app, |connection| {
+            let access = Access::open(connection, &bearer, now).await?;
+            access.require(Request::Server(ServerPermission::UseSoundboard))?;
+            let (call, member) = own(connection, &access).await?;
+            if call.id != body.call_id {
+                return Err(ApiError::new(
+                    ErrorCode::NotInCall,
+                    "the device is in another call than the one that the play names",
+                ));
+            }
+            if !store::is_inside(connection, call.id, access.account_id).await? {
+                return Err(not_in_call());
+            }
+            let publishing = store::publishing_of(connection, &call, access.account_id).await?;
+            if !publishing.sources.contains(&TrackSource::Microphone) {
+                return Err(ApiError::new(
+                    ErrorCode::Forbidden,
+                    "a sound needs a microphone that may be sent: it is blocked, or the channel \
+                     does not allow the person to speak",
+                ));
+            }
+            if member.self_muted {
+                return Err(ApiError::conflict(
+                    "a sound is not played while the microphone is muted",
+                ));
+            }
+            let (sound, duration_ms) = requested_sound(connection, &body, play_id).await?;
+            if !counted {
+                proof::limit(&app.calls.sound_plays, access.account_id, now)?;
+                counted = true;
+            }
+            let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
+            let ends_at = now + lasts;
+            plays::start(connection, now, &call, access.account_id, &sound, ends_at).await?;
+            Ok((call.id, access.account_id, ends_at))
+        })
+    }
+    .await;
+    // Once the change of the play is committed the answer is its success: a commit that
+    // applied and ended with an error answers the play without its position.
+    let (call_id, account_id, ends_at) = match started {
+        Ok(started) => started,
+        Err(error) if error.is_answered_commit() => {
+            match plays::committed_play(&app, play_id).await {
+                Ok(Some(stored)) => {
+                    crate::receipts::committed_unread();
+                    stored
+                }
+                _ => return Err(error),
+            }
         }
-        if !store::is_inside(connection, call.id, access.account_id).await? {
-            return Err(not_in_call());
-        }
-        let publishing = store::publishing_of(connection, &call, access.account_id).await?;
-        if !publishing.sources.contains(&TrackSource::Microphone) {
-            return Err(ApiError::new(
-                ErrorCode::Forbidden,
-                "a sound needs a microphone that may be sent: it is blocked, or the channel \
-                 does not allow the person to speak",
-            ));
-        }
-        if member.self_muted {
-            return Err(ApiError::conflict(
-                "a sound is not played while the microphone is muted",
-            ));
-        }
-        let (sound, duration_ms) = requested_sound(connection, &body).await?;
-        if !counted {
-            proof::limit(&app.calls.sound_plays, access.account_id, now)?;
-            counted = true;
-        }
-        let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
-        let ends_at = now + lasts;
-        plays::start(connection, now, &call, access.account_id, &sound, ends_at).await?;
-        Ok((call.id, access.account_id, sound.play_id, ends_at))
-    })?;
+        Err(error) => return Err(error),
+    };
     tokio::spawn(end_play_after(
         app.downgrade(),
         ends_at,
@@ -702,14 +721,11 @@ pub async fn play_sound(
         account_id,
         play_id,
     ));
-    // The position is read after the commit: the event of the play is at or below it.
-    let cursor = read!(app, |connection| {
-        let log = events::log::state(connection).await?;
-        log.cursor(log.head)
-    })?;
+    // The position of the change of the play, from the receipt of its own commit: a later
+    // change of another request is not in it.
     Ok(Json(SoundPlayed {
         play_id,
-        cursor: Some(cursor),
+        cursor: crate::receipts::cursor(),
     }))
 }
 
