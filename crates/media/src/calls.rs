@@ -8,6 +8,9 @@
 
 mod capture_stop;
 mod microphone;
+mod soundboard;
+
+pub use self::soundboard::{PlayError, SoundToPlay};
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -28,7 +31,7 @@ use junto_client_core::protocol::call::{
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::{Cursor, Event};
 use junto_client_core::protocol::ids::{
-    AccountId, CallId, CallInvitationId, CallMoveId, DeviceId, ServerId, StreamEpoch,
+    AccountId, CallId, CallInvitationId, CallMoveId, DeviceId, ServerId, SoundPlayId, StreamEpoch,
 };
 use junto_client_core::{Client, ServerHandle};
 use livekit::prelude::{Room, RoomOptions};
@@ -38,6 +41,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
+use self::soundboard::{Accepted, OwnSound, PlayReply, Stated};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -371,6 +375,8 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
+    PlaySound(SoundToPlay, PlayReply),
+    StopSound,
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
     #[cfg(feature = "test-support")]
@@ -1234,6 +1240,31 @@ impl Calls {
         self.inner.tell(SessionCommand::StopWatching);
     }
 
+    /// Plays a sound of a soundboard in the call of this device (ADR 0524). The server is
+    /// asked first: on its refusal nothing is sent and the answer is its reason; on its
+    /// acceptance the samples are read and the microphone sends them. Answers the identifier
+    /// of the play. A new play replaces the one that runs.
+    pub fn play_sound(&self, sound: SoundToPlay) -> Pending<Result<SoundPlayId, PlayError>> {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.inner.shared().active.as_ref().is_some_and(|active| {
+            active
+                .commands
+                .send(SessionCommand::PlaySound(sound, reply))
+                .is_ok()
+        });
+        Box::pin(async move {
+            if !sent {
+                return Err(PlayError::NotInCall);
+            }
+            answer.await.unwrap_or(Err(PlayError::Ended))
+        })
+    }
+
+    /// Stops the sound that this device plays, and tells the server.
+    pub fn stop_sound(&self) {
+        self.inner.tell(SessionCommand::StopSound);
+    }
+
     /// The volume of the sound of the watched share: 1.0 is 100 %, and 0.0 keeps the
     /// picture without its sound.
     pub fn set_share_volume(&self, gain: f32) {
@@ -1962,6 +1993,9 @@ fn start(
         #[cfg(test)]
         sent_controls: Vec::new(),
         timing,
+        own_sound: None,
+        stated_sound: Stated::default(),
+        sound_answers: None,
     };
     let mut session = session;
     if let Some(hand_raised) = granted {
@@ -2860,6 +2894,12 @@ struct Session {
     #[cfg(test)]
     sent_controls: Vec<(bool, u64)>,
     timing: CallTiming,
+    /// The sound of a soundboard that this device plays.
+    own_sound: Option<OwnSound>,
+    /// What the participant of this device states of its play.
+    stated_sound: Stated,
+    /// Where a play that the server accepted is handed to the session.
+    sound_answers: Option<mpsc::UnboundedSender<Accepted>>,
 }
 
 /// A move of the person of this device that has no outcome yet.
@@ -2935,6 +2975,8 @@ impl Session {
         let mut notices = self.server.live().notices();
         self.subscribed(self.server.live().view().model.as_deref());
         let (done, mut finished) = mpsc::unbounded_channel::<Done>();
+        let (sound_answers, mut accepted_sounds) = mpsc::unbounded_channel::<Accepted>();
+        self.sound_answers = Some(sound_answers);
         let (reason, ended) = loop {
             if std::mem::take(&mut self.review) {
                 self.fate = self.read_server();
@@ -2990,6 +3032,7 @@ impl Session {
                 },
                 cursor = refreshed(&mut self.refresh) => self.reloaded_at(cursor),
                 Some(result) = finished.recv() => self.finished(result),
+                Some(accepted) = accepted_sounds.recv() => self.sound_accepted(accepted),
                 () = tokio::time::sleep_until(wake) => self.review = true,
             }
         };
@@ -3095,6 +3138,7 @@ impl Session {
                     && participant.identity == self.place.identity()
                 {
                     self.watch_report.stated(participant.watching);
+                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id));
                 }
             }
             Notice::Reloaded { cursor } => {
@@ -3349,6 +3393,13 @@ impl Session {
             SessionCommand::ForgetShareEnd(generation) => self.engine.forget_share_end(generation),
             SessionCommand::Watch(choice) => self.engine.watch(choice),
             SessionCommand::StopWatching => self.engine.stop_watching(),
+            SessionCommand::PlaySound(sound, reply) => self.play_sound(sound, reply),
+            SessionCommand::StopSound => {
+                if let Some(own) = self.own_sound.take() {
+                    self.engine.stop_sound_play(own.engine_play);
+                    self.tell_sound_stopped(own.play_id);
+                }
+            }
             SessionCommand::ShareVolume(gain) => self.engine.set_share_volume(gain),
             SessionCommand::ShareSound(share, sound) => self.engine.set_share_sound(share, sound),
             SessionCommand::ShareSoundDefault(account, sound) => {
@@ -3848,7 +3899,88 @@ impl Session {
             self.close_setting(MicrophoneClosed::DeviceChanged);
         }
         self.note_replacements(self.engine.gate().replacements());
+        if let Some(ended) = state.ended_play
+            && let Some(own) = self.own_sound.filter(|own| own.engine_play == ended.play)
+        {
+            self.own_sound = None;
+            // The server learns the other ends by itself: a mute and a withdrawal from the
+            // reports and the rules, the end of the sound from its time.
+            if ended.end == crate::engine::PlayEnd::CaptureEnded {
+                self.tell_sound_stopped(own.play_id);
+            }
+        }
         self.show_with(state);
+    }
+
+    /// Asks the server for a play, and on its acceptance reads the samples and hands them
+    /// to the session.
+    fn play_sound(&mut self, sound: SoundToPlay, reply: PlayReply) {
+        let Some(answers) = self.sound_answers.clone() else {
+            let _ = reply.send(Err(PlayError::Ended));
+            return;
+        };
+        let api = self.server.api();
+        let server_id = self.target.server_id;
+        self.inner.runtime.spawn(async move {
+            let played = match api.play_sound(&sound.request()).await {
+                Ok(played) => played,
+                Err(error) => {
+                    let _ = reply.send(Err(PlayError::Refused(error)));
+                    return;
+                }
+            };
+            let samples = tokio::task::spawn_blocking(move || sound.samples(server_id))
+                .await
+                .ok()
+                .flatten();
+            let Some(samples) = samples else {
+                let _ = api.stop_sound(played.play_id).await;
+                let _ = reply.send(Err(PlayError::Unreadable));
+                return;
+            };
+            let accepted = Accepted {
+                play_id: played.play_id,
+                samples,
+                reply,
+            };
+            if let Err(refused) = answers.send(accepted) {
+                let _ = api.stop_sound(played.play_id).await;
+                let _ = refused.0.reply.send(Err(PlayError::Ended));
+            }
+        });
+    }
+
+    /// Starts a play that the server accepted, unless the server ended it already.
+    fn sound_accepted(&mut self, accepted: Accepted) {
+        if !self.stated_sound.ended(accepted.play_id) {
+            let engine_play = self.engine.start_sound_play(accepted.samples);
+            self.own_sound = Some(OwnSound {
+                play_id: accepted.play_id,
+                engine_play,
+            });
+        }
+        let _ = accepted.reply.send(Ok(accepted.play_id));
+    }
+
+    /// Takes the play that the participant of this device states: a play that the server
+    /// ended stops sending.
+    fn sound_stated(&mut self, stated: Option<SoundPlayId>) {
+        self.stated_sound.take(stated);
+        if let Some(own) = self.own_sound
+            && self.stated_sound.ended(own.play_id)
+        {
+            self.engine.stop_sound_play(own.engine_play);
+            self.own_sound = None;
+        }
+    }
+
+    fn tell_sound_stopped(&self, play_id: SoundPlayId) {
+        let api = self.server.api();
+        self.inner.runtime.spawn(async move {
+            if let Err(error) = api.stop_sound(play_id).await {
+                tracing::debug!(%error, "the stop of a sound was not told");
+            }
+        });
     }
 
     /// Takes the replacements of the input device that the engine made. The engine closed

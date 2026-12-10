@@ -4,15 +4,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use junto_client_core::ServerHandle;
+use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::call::CallPlace;
+use junto_client_core::protocol::error::ErrorCode;
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
+use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::soundboard::UserSoundboard;
 use junto_media::audio::synthetic::Tone;
 use junto_media::audio::{AudioError, DeviceId, FRAME_SAMPLES, SAMPLE_RATE};
+use junto_media::calls::{PlayError, SoundToPlay};
 use junto_media::engine::{
     Controls, EndedPlay, Engine, EngineOptions, EngineState, MediaJoin, PlayEnd, VoiceConfig,
     Watching,
 };
 
 use crate::limit::limited;
-use crate::scene::{PATIENCE, Person, Room, media_server_shared, plain_voice};
+use crate::scene::{
+    ABSENT_DBFS, HEARD_DBFS, PATIENCE, Person, Room, account, media_server_shared, model_when,
+    plain_voice,
+};
 
 /// A sound of a soundboard: a tone of `samples` samples.
 pub fn sound(hz: f32, samples: usize) -> Arc<[i16]> {
@@ -271,6 +281,187 @@ async fn a_sound_is_sent_during_the_hold_of_a_replaced_microphone() {
         let frames = engine.sent_frames();
         assert_eq!(sound_frames(&frames, &played), chunks(&played));
         engine.close().await;
+    })
+    .await;
+}
+
+/// A sound of the soundboard of the person: a tone of `samples` samples.
+fn own_sound(person: &Person, hz: f32, samples: usize) -> SoundToPlay {
+    let board = UserSoundboard::new(person.device.client.data_dir().clone());
+    let encoded = junto_client_core::protocol::soundboard::encode(&sound(hz, samples));
+    let added = board
+        .add(&encoded, &format!("Tone {hz}"), Some("🔔"))
+        .unwrap();
+    SoundToPlay::User {
+        board,
+        sound: added,
+    }
+}
+
+/// Gives the account of `member` the permission to use the soundboard.
+async fn may_play(owner: &ServerHandle, member: &ServerHandle) {
+    let api = owner.api();
+    let role = api
+        .create_server_role(&CreateServerRole {
+            color: None,
+            hoist: false,
+            name: "Players".to_owned(),
+            permissions: vec![ServerPermission::UseSoundboard],
+        })
+        .await
+        .unwrap();
+    api.assign_server_role(account(member), role.id)
+        .await
+        .unwrap();
+}
+
+/// The play that `viewer` sees on the participant of `account_id`.
+async fn shown_play(
+    viewer: &ServerHandle,
+    place: &CallPlace,
+    account_id: AccountId,
+    play: Option<SoundPlayId>,
+) {
+    model_when(viewer, "the play shows on the participant", |model| {
+        model.call_at(place).is_some_and(|call| {
+            call.participant(account_id).is_some_and(|participant| {
+                participant.sound.as_ref().map(|sound| sound.play_id) == play
+            })
+        })
+    })
+    .await;
+}
+
+const SOUND_HZ: f32 = 1_760.0;
+
+/// A refused play sends nothing. An accepted one is sent while push-to-talk keeps the voice
+/// off: the other person hears the sound and not the tone of the microphone, and sees the
+/// play until it is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn a_refused_play_sends_nothing_and_an_accepted_one_is_heard_without_the_voice() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Soundboard plays", &ann, "Ann").await;
+        let ben_at = room.member(&ann_at, &ben, "Ben").await;
+        let place = room.target.place;
+        ann.calls.set_voice(VoiceConfig {
+            push_to_talk: true,
+            ..plain_voice()
+        });
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ann.until_heard(&ben).await;
+        ben.until_receiving(&ann).await;
+        assert!(ben.hears(ann.hz) < ABSENT_DBFS, "{}", ben.hears(ann.hz));
+
+        let refused = ben
+            .calls
+            .play_sound(own_sound(&ben, SOUND_HZ, 48_000))
+            .await;
+        match refused {
+            Err(PlayError::Refused(error)) => {
+                assert_eq!(error.code(), Some(ErrorCode::Forbidden), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(ann.hears(SOUND_HZ) < ABSENT_DBFS, "{}", ann.hears(SOUND_HZ));
+
+        may_play(&ann_at, &ann_at).await;
+        let play = ann
+            .calls
+            .play_sound(own_sound(&ann, SOUND_HZ, 8 * 48_000))
+            .await
+            .unwrap();
+        ben.until_level(SOUND_HZ, "the sound arrives", |level| level > HEARD_DBFS)
+            .await;
+        assert!(ben.hears(ann.hz) < ABSENT_DBFS, "{}", ben.hears(ann.hz));
+        shown_play(&ben_at, &place, account(&ann_at), Some(play)).await;
+
+        ann.calls.stop_sound();
+        ben.until_level(SOUND_HZ, "the sound has stopped", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        shown_play(&ben_at, &place, account(&ann_at), None).await;
+    })
+    .await;
+}
+
+/// The server ends a play at its stated time: the participant no longer states it, and the
+/// device stops sending a sound that would last longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn a_play_that_the_participant_no_longer_states_stops_sending() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Soundboard ends", &ann, "Ann").await;
+        room.member(&ann_at, &ben, "Ben").await;
+        may_play(&ann_at, &ann_at).await;
+        ann.calls.set_voice(VoiceConfig {
+            push_to_talk: true,
+            ..plain_voice()
+        });
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ben.until_receiving(&ann).await;
+
+        let mut long = own_sound(&ann, SOUND_HZ, 9 * 48_000);
+        if let SoundToPlay::User { sound, .. } = &mut long {
+            sound.duration_ms = 1_500;
+        }
+        let asked = tokio::time::Instant::now();
+        ann.calls.play_sound(long).await.unwrap();
+        ben.until_level(SOUND_HZ, "the sound arrives", |level| level > HEARD_DBFS)
+            .await;
+        ben.until_level(SOUND_HZ, "the sound has stopped", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert!(!ann.calls.view().muted);
+    })
+    .await;
+}
+
+/// The end of the capture ends the sound on the device, which tells the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn the_end_of_the_capture_tells_the_server_that_the_play_stopped() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Soundboard capture", &ann, "Ann").await;
+        let ben_at = room.member(&ann_at, &ben, "Ben").await;
+        let place = room.target.place;
+        may_play(&ann_at, &ann_at).await;
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ben.until_receiving(&ann).await;
+
+        let play = ann
+            .calls
+            .play_sound(own_sound(&ann, SOUND_HZ, 10 * 48_000))
+            .await
+            .unwrap();
+        shown_play(&ben_at, &place, account(&ann_at), Some(play)).await;
+        let broken = tokio::time::Instant::now();
+        ann.host
+            .break_input(AudioError::Failed("disconnected".to_owned()));
+        shown_play(&ben_at, &place, account(&ann_at), None).await;
+        assert!(
+            broken.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            broken.elapsed()
+        );
+        assert!(!ann.calls.view().muted);
     })
     .await;
 }

@@ -1,7 +1,9 @@
 //! The routes of the soundboard of the server (ADR 0524).
 
-use junto_protocol::ids::SoundId;
-use junto_protocol::soundboard::{ChangeServerSound, LARGEST_FILE_BYTES, ServerSound};
+use junto_protocol::ids::{SoundId, SoundPlayId};
+use junto_protocol::soundboard::{
+    ChangeServerSound, LARGEST_FILE_BYTES, PlaySound, ServerSound, SoundPlayed,
+};
 
 use super::client::read_json;
 use super::error::ApiError;
@@ -18,6 +20,19 @@ impl ServerApi {
     /// "use soundboard" or "manage soundboard".
     pub async fn server_sounds(&self) -> Result<Vec<ServerSound>, ApiError> {
         self.get("/server/sounds".to_owned()).await
+    }
+
+    /// Asks to play a sound in the call of this device (ADR 0524). The client sends the
+    /// sound only after this answer; a refusal carries the reason of the server.
+    pub async fn play_sound(&self, request: &PlaySound) -> Result<SoundPlayed, ApiError> {
+        self.send(Method::Post, "/call/sound".to_owned(), request)
+            .await
+    }
+
+    /// Ends a play of this account. A play that has ended already changes nothing.
+    pub async fn stop_sound(&self, play_id: SoundPlayId) -> Result<(), ApiError> {
+        self.act(Method::Delete, format!("/call/sound/{play_id}"))
+            .await
     }
 
     /// The file of one sound. An answer larger than a canonical file is refused; the caller

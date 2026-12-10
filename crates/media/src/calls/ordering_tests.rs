@@ -242,6 +242,9 @@ fn fixture() -> Fixture {
         sent_open: None,
         sent_controls: Vec::new(),
         timing,
+        own_sound: None,
+        stated_sound: super::soundboard::Stated::default(),
+        sound_answers: None,
     };
     Fixture {
         session,
