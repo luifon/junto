@@ -8,6 +8,9 @@ const TONE_MP3_FRAMES: usize = 40;
 const LOUD_MP3: &[u8] = include_bytes!("../../tests/fixtures/tone-128k.mp3");
 const LOUD_MP3_FRAMES: usize = 21;
 const MP3_FRAME_SAMPLES: usize = 1_152;
+/// Half a second of a tone at 44.1 kHz, one channel, 64 kbit/s, written by LAME 3.100 with
+/// error protection from a generated sine: a CRC-protected Info frame, then 21 protected frames.
+const PROTECTED_MP3: &[u8] = include_bytes!("../../tests/fixtures/tone-protected.mp3");
 
 #[derive(Clone, Copy)]
 enum Encoding {
@@ -664,6 +667,7 @@ fn a_fmt_chunk_with_excess_bytes_imports_by_its_checked_chunks() {
     hidden.extend_from_slice(&[0xff, 0x7f].repeat(8));
     assert_eq!(hidden.len(), 24);
     let mut plain = plain_format(1, 1, 48_000, 16);
+    plain.extend_from_slice(&(hidden.len() as u16).to_le_bytes());
     plain.extend_from_slice(&hidden);
     let mut extensible = extensible_format(1, 1, 48_000, 16, 16);
     extensible.extend_from_slice(&hidden);
@@ -673,8 +677,9 @@ fn a_fmt_chunk_with_excess_bytes_imports_by_its_checked_chunks() {
     }
 }
 
-/// One `LIST` chunk of 300,000 empty subchunks is never read: the import takes less than
-/// two seconds and gives the sound of the `data` chunk.
+/// One `LIST` chunk of 300,000 empty subchunks never reaches symphonia: the reader gets the
+/// rebuilt file of the `fmt ` and `data` chunks alone, the import takes less than two seconds
+/// and gives the sound of the `data` chunk.
 #[test]
 fn a_list_chunk_of_many_subchunks_imports_quickly() {
     let tone = wav(Encoding::Integer16, 1, 48_000, 4_800, 0.05);
@@ -690,11 +695,32 @@ fn a_list_chunk_of_many_subchunks_imports_quickly() {
         (b"data", data_of(&tone)),
     ]);
     assert!(bytes.len() < LARGEST_INPUT_BYTES);
+    assert_eq!(reader_wave(&bytes), Ok(tone.clone()));
     let started = std::time::Instant::now();
     let sound = import_sound(&bytes);
     let took = started.elapsed();
     assert_eq!(sound, import_sound(&tone));
     assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
+/// The extension size of a `fmt ` chunk longer than 16 bytes must fit in the chunk: 22
+/// extension bytes in a 40-byte extensible chunk, not 23; a plain chunk with excess bytes and no
+/// extension size before them is refused too.
+#[test]
+fn a_fmt_chunk_whose_extension_passes_the_chunk_is_refused() {
+    let plain = wav(Encoding::Integer24, 2, 44_100, 4_410, 0.05);
+    let mut format = extensible_format(1, 2, 44_100, 24, 24);
+    assert_eq!(format.len(), 40);
+    let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&plain))]);
+    assert_eq!(import_sound(&bytes), import_sound(&plain));
+    format[16..18].copy_from_slice(&23u16.to_le_bytes());
+    let bytes = riff(&[(b"fmt ", &format), (b"data", data_of(&plain))]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    let mut hidden = plain_format(1, 2, 44_100, 24);
+    hidden.extend_from_slice(b"data");
+    hidden.extend_from_slice(&4u32.to_le_bytes());
+    let bytes = riff(&[(b"fmt ", &hidden), (b"data", data_of(&plain))]);
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
 }
 
 #[test]
@@ -908,6 +934,28 @@ fn a_protected_frame_imports_only_with_its_crc() {
     }
 }
 
+/// LAME writes the Info frame of a protected file with its CRC: the import compares it, as
+/// it does for every frame that the reader returns.
+#[test]
+fn a_protected_info_frame_imports_only_with_its_crc() {
+    let frames = mp3_frames(PROTECTED_MP3);
+    assert!(frames.iter().all(|frame| frame[1] & 1 == 0));
+    assert_eq!(&frames[0][21..25], b"Info");
+    assert!(is_description(frames[0]));
+    let decoded = decode(PROTECTED_MP3).unwrap();
+    assert_eq!(decoded.mono.len(), (frames.len() - 1) * MP3_FRAME_SAMPLES);
+    let sound = import_sound(PROTECTED_MP3).unwrap();
+    assert_canonical(
+        &sound,
+        ((frames.len() - 1) * MP3_FRAME_SAMPLES) as f64 / 44_100.0,
+    );
+    for bit in [0, 9] {
+        let mut flipped = PROTECTED_MP3.to_vec();
+        flipped[4 + bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(import_sound(&flipped), Err(ImportError::Unsupported));
+    }
+}
+
 fn id3v1(title: &[u8]) -> Vec<u8> {
     let mut tag = b"TAG".to_vec();
     tag.extend_from_slice(title);
@@ -915,29 +963,51 @@ fn id3v1(title: &[u8]) -> Vec<u8> {
     tag
 }
 
-/// An APEv2 tag of one item, with a header when `header` is true.
-fn ape(header: bool) -> Vec<u8> {
-    let mut items = 4u32.to_le_bytes().to_vec();
-    items.extend_from_slice(&0u32.to_le_bytes());
-    items.extend_from_slice(b"Title\0Tone");
+/// An APEv2 item: value size, flags, key, a zero byte and the value.
+fn ape_item(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut item = (value.len() as u32).to_le_bytes().to_vec();
+    item.extend_from_slice(&0u32.to_le_bytes());
+    item.extend_from_slice(key);
+    item.push(0);
+    item.extend_from_slice(value);
+    item
+}
+
+/// The header or footer of an APEv2 tag of version 2000.
+fn ape_part(size: u32, count: u32, flags: u32) -> Vec<u8> {
+    let mut part = b"APETAGEX".to_vec();
+    for value in [2000, size, count, flags] {
+        part.extend_from_slice(&value.to_le_bytes());
+    }
+    part.resize(32, 0);
+    part
+}
+
+/// An APEv2 tag of `items` that states `count` of them, with a header when `header` is true.
+fn ape_of(items: &[u8], count: u32, header: bool, footer_flags: u32) -> Vec<u8> {
     let size = (items.len() + 32) as u32;
-    let part = |flags: u32| {
-        let mut part = b"APETAGEX".to_vec();
-        for value in [2000, size, 1, flags] {
-            part.extend_from_slice(&value.to_le_bytes());
-        }
-        part.resize(32, 0);
-        part
-    };
-    let flags = if header { 0x8000_0000 } else { 0 };
     let mut tag = if header {
-        part(flags | 0x2000_0000)
+        ape_part(size, count, 0xa000_0000)
     } else {
         Vec::new()
     };
-    tag.extend_from_slice(&items);
-    tag.extend_from_slice(&part(flags));
+    tag.extend_from_slice(items);
+    let has_header = if header { 0x8000_0000 } else { 0 };
+    tag.extend_from_slice(&ape_part(size, count, has_header | footer_flags));
     tag
+}
+
+fn two_ape_items() -> Vec<u8> {
+    [
+        ape_item(b"Title", b"Tone"),
+        ape_item(b"Artist", b"Generator"),
+    ]
+    .concat()
+}
+
+/// A well-formed APEv2 tag of two text items, with a header when `header` is true.
+fn ape(header: bool) -> Vec<u8> {
+    ape_of(&two_ape_items(), 2, header, 0)
 }
 
 #[test]
@@ -978,6 +1048,54 @@ fn an_apev2_tag_larger_than_the_stream_is_refused() {
     let mut no_header = [TONE_MP3, &ape(true)].concat();
     no_header[TONE_MP3.len()] = b'X';
     assert_eq!(import_sound(&no_header), Err(ImportError::Unsupported));
+}
+
+/// An empty APEv2 footer whose size reaches back over the last frame would cut that frame
+/// from the stream. Only a well-formed tag is cut; any other APEv2 footer refuses the file.
+#[test]
+fn a_malformed_apev2_tag_is_refused() {
+    let last = mp3_frames(TONE_MP3)[TONE_MP3_FRAMES - 1];
+    let covering = ape_part(32 + last.len() as u32, 0, 0);
+    let bytes = [TONE_MP3, &covering].concat();
+    assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    let items = two_ape_items();
+    let mut past_footer = items.clone();
+    past_footer[ape_item(b"Title", b"Tone").len()..][..4].copy_from_slice(&10u32.to_le_bytes());
+    let mut short_key = items.clone();
+    short_key.extend_from_slice(&ape_item(b"K", b"v"));
+    let mut control_key = items.clone();
+    control_key.extend_from_slice(&ape_item(b"Ke\ny", b"v"));
+    for (header, tag) in [false, true].into_iter().flat_map(|header| {
+        [
+            ape_of(&items, 2, header, 0x4000_0000),
+            ape_of(&items, 2, header, 0x2000_0000),
+            ape_of(&past_footer, 2, header, 0),
+            ape_of(&items, 3, header, 0),
+            ape_of(&items, 1, header, 0),
+            ape_of(&short_key, 3, header, 0),
+            ape_of(&control_key, 3, header, 0),
+        ]
+        .map(|tag| (header, tag))
+    }) {
+        for tail in [tag.clone(), [tag, id3v1(b"Tone")].concat()] {
+            let bytes = [TONE_MP3, &tail].concat();
+            assert_eq!(
+                import_sound(&bytes),
+                Err(ImportError::Unsupported),
+                "header {header}"
+            );
+        }
+    }
+    let size = (items.len() + 32) as u32;
+    for header in [
+        ape_part(size, 2, 0x8000_0000),
+        ape_part(size, 1, 0xa000_0000),
+        ape_part(size + 1, 2, 0xa000_0000),
+    ] {
+        let tail = [&header[..], &items, &ape_part(size, 2, 0x8000_0000)].concat();
+        let bytes = [TONE_MP3, &tail].concat();
+        assert_eq!(import_sound(&bytes), Err(ImportError::Unsupported));
+    }
 }
 
 #[test]

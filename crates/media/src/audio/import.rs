@@ -137,14 +137,18 @@ impl WaveFormat {
 }
 
 /// Reads a `fmt ` chunk: 1 or 2 channels, integer PCM of 8, 16, 24 or 32 bits or float of 32
-/// bits, a rate in the range, and the block align that these give. An extensible chunk is
-/// read as the plain form of its subformat, and only when its valid bits fill its samples.
+/// bits, a rate in the range, and the block align that these give. A chunk longer than 16 bytes
+/// holds its extension size, and the extension inside it. An extensible chunk is read as the
+/// plain form of its subformat, and only when its valid bits fill its samples.
 fn check_format(chunk: &[u8]) -> Option<WaveFormat> {
     let mut tag = le_u16(chunk, 0)?;
     let channels = le_u16(chunk, 2)?;
     let rate = le_u32(chunk, 4)?;
     let block_align = le_u16(chunk, 12)?;
     let bits = le_u16(chunk, 14)?;
+    if chunk.len() > 16 && usize::from(le_u16(chunk, 16)?) + 18 > chunk.len() {
+        return None;
+    }
     if tag == WAVE_FORMAT_EXTENSIBLE {
         let extension = le_u16(chunk, 16)?;
         let valid_bits = le_u16(chunk, 18)?;
@@ -238,8 +242,82 @@ fn rebuilt_wave(format: WaveFormat, data: &[u8]) -> Result<Vec<u8>, ImportError>
     Ok(bytes)
 }
 
+/// The WAV file that symphonia reads in place of a given WAV file: its checked chunks, rebuilt.
+fn reader_wave(bytes: &[u8]) -> Result<Vec<u8>, ImportError> {
+    let (format, data) = check_wave(bytes)?;
+    rebuilt_wave(format, data)
+}
+
+/// The flags of an APEv2 tag: the tag has a header, it has no footer, this part is the header.
+const APE_HAS_HEADER: u32 = 1 << 31;
+const APE_NO_FOOTER: u32 = 1 << 30;
+const APE_IS_HEADER: u32 = 1 << 29;
+
+/// The size, the item count and the flags of an APEv2 header or footer of version 2000.
+fn ape_part(part: &[u8]) -> Option<(u32, u32, u32)> {
+    if !part.starts_with(b"APETAGEX") || le_u32(part, 8)? != 2000 {
+        return None;
+    }
+    Some((le_u32(part, 12)?, le_u32(part, 16)?, le_u32(part, 20)?))
+}
+
+/// Whether `items` holds exactly `count` APEv2 items back to back: a value size, flags, a key
+/// of 2 to 255 printable ASCII bytes ended by a zero byte, and the value.
+fn ape_items(mut items: &[u8], count: u32) -> bool {
+    for _ in 0..count {
+        let Some(size) = le_u32(items, 0).and_then(|size| usize::try_from(size).ok()) else {
+            return false;
+        };
+        let Some(key) = items
+            .get(8..)
+            .and_then(|rest| rest.iter().take(256).position(|byte| *byte == 0))
+        else {
+            return false;
+        };
+        if !(2..=255).contains(&key)
+            || !items[8..8 + key]
+                .iter()
+                .all(|byte| (0x20..=0x7e).contains(byte))
+        {
+            return false;
+        }
+        let Some(rest) = (8 + key + 1)
+            .checked_add(size)
+            .and_then(|end| items.get(end..))
+        else {
+            return false;
+        };
+        items = rest;
+    }
+    items.is_empty()
+}
+
+/// The start of the APEv2 tag whose footer ends `bytes`, when the tag is well formed: a footer
+/// of version 2000 without the flags of a header and of a tag without footer, a size of the
+/// items and the footer, exactly the stated count of items, and the header that it states.
+fn ape_start(bytes: &[u8], footer: usize) -> Option<usize> {
+    let (size, count, flags) = ape_part(&bytes[footer..])?;
+    if flags & (APE_NO_FOOTER | APE_IS_HEADER) != 0 {
+        return None;
+    }
+    let items = usize::try_from(size)
+        .ok()?
+        .checked_sub(APE_FOOTER_BYTES)
+        .and_then(|length| footer.checked_sub(length))?;
+    if !ape_items(&bytes[items..footer], count) {
+        return None;
+    }
+    if flags & APE_HAS_HEADER == 0 {
+        return Some(items);
+    }
+    let header = items.checked_sub(APE_FOOTER_BYTES)?;
+    let (header_size, header_count, header_flags) = ape_part(&bytes[header..items])?;
+    (header_size == size && header_count == count && header_flags & APE_IS_HEADER != 0)
+        .then_some(header)
+}
+
 /// The MP3 stream without the tags at its end, which the reader does not see: an ID3v1 tag,
-/// and before it an APEv2 tag, whose stated size must lie inside the stream.
+/// and before it an APEv2 tag, which must be well formed.
 fn before_end_tags(mut bytes: &[u8]) -> Result<&[u8], ImportError> {
     if let Some(at) = bytes.len().checked_sub(ID3V1_BYTES)
         && bytes[at..].starts_with(b"TAG")
@@ -248,25 +326,8 @@ fn before_end_tags(mut bytes: &[u8]) -> Result<&[u8], ImportError> {
     }
     if let Some(at) = bytes.len().checked_sub(APE_FOOTER_BYTES)
         && bytes[at..].starts_with(b"APETAGEX")
-        && le_u32(bytes, at + 8) == Some(2000)
     {
-        let size = le_u32(bytes, at + 12).ok_or(ImportError::Unsupported)?;
-        let flags = le_u32(bytes, at + 20).ok_or(ImportError::Unsupported)?;
-        let header = if flags & 0x8000_0000 != 0 {
-            APE_FOOTER_BYTES
-        } else {
-            0
-        };
-        let start = usize::try_from(size)
-            .ok()
-            .filter(|size| *size >= APE_FOOTER_BYTES)
-            .and_then(|size| size.checked_add(header))
-            .and_then(|total| bytes.len().checked_sub(total))
-            .ok_or(ImportError::Unsupported)?;
-        if header != 0 && !bytes[start..].starts_with(b"APETAGEX") {
-            return Err(ImportError::Unsupported);
-        }
-        bytes = &bytes[..start];
+        bytes = &bytes[..ape_start(bytes, at).ok_or(ImportError::Unsupported)?];
     }
     Ok(bytes)
 }
@@ -375,15 +436,19 @@ fn after_zeros(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Where the first frame that the reader returns must start: after zero bytes and at most
-/// one Xing, Info or VBRI frame, which zero bytes may follow too.
-fn first_frame_start(stream: &[u8]) -> usize {
+/// one Xing, Info or VBRI frame, which zero bytes may follow too. A protected description
+/// frame must match its CRC.
+fn first_frame_start(stream: &[u8]) -> Result<usize, ImportError> {
     let at = after_zeros(stream, 0);
     let description = layer3_length(&stream[at..])
         .and_then(|length| stream.get(at..at.checked_add(length)?))
         .filter(|frame| is_description(frame));
     match description {
-        Some(frame) => after_zeros(stream, at + frame.len()),
-        None => at,
+        Some(frame) => {
+            check_crc(frame)?;
+            Ok(after_zeros(stream, at + frame.len()))
+        }
+        None => Ok(at),
     }
 }
 
@@ -403,9 +468,9 @@ fn mpeg_crc(parts: &[&[u8]]) -> u16 {
     crc
 }
 
-/// Checks one frame that the reader returned: a layer III frame whose CRC, when it has one,
-/// matches its header and side information. The first frame refers to no byte before it.
-fn check_frame(frame: &[u8], first: bool) -> Result<(), ImportError> {
+/// The side information of a layer III frame, after its CRC when it has one, and checks that
+/// the CRC matches bytes 2 and 3 of the header and the side information.
+fn check_crc(frame: &[u8]) -> Result<(Layer3, &[u8]), ImportError> {
     let fields = layer3(frame).ok_or(ImportError::Unsupported)?;
     let side_start = if fields.protected { 6 } else { 4 };
     let side = frame
@@ -416,6 +481,13 @@ fn check_frame(frame: &[u8], first: bool) -> Result<(), ImportError> {
     {
         return Err(ImportError::Unsupported);
     }
+    Ok((fields, side))
+}
+
+/// Checks one frame that the reader returned: a layer III frame whose CRC, when it has one,
+/// matches its header and side information. The first frame refers to no byte before it.
+fn check_frame(frame: &[u8], first: bool) -> Result<(), ImportError> {
+    let (fields, side) = check_crc(frame)?;
     let main_data_begin = if fields.mpeg1 {
         u16::from_be_bytes([side[0], side[1]]) >> 7
     } else {
@@ -484,9 +556,8 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
     let options = AudioDecoderOptions::default().gapless(false);
     let mut frames = None;
     let (reader, decoder): (Box<dyn FormatReader + '_>, Box<dyn AudioDecoder>) = if is_wave(bytes) {
-        let (format, data) = check_wave(bytes)?;
         let rebuilt = MediaSourceStream::new(
-            Box::new(std::io::Cursor::new(rebuilt_wave(format, data)?)),
+            Box::new(std::io::Cursor::new(reader_wave(bytes)?)),
             MediaSourceStreamOptions::default(),
         );
         let reader = WavReader::try_new(rebuilt, FormatOptions::default())
@@ -508,7 +579,7 @@ fn open(bytes: &[u8]) -> Result<Opened<'_>, ImportError> {
         let tagless = before_end_tags(after_id3(bytes)?)?;
         frames = Some(Frames {
             stream: tagless,
-            next: first_frame_start(tagless),
+            next: first_frame_start(tagless)?,
             first: true,
         });
         let reader = MpaReader::try_new(stream(tagless), FormatOptions::default())
