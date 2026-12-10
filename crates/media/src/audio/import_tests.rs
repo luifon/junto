@@ -726,7 +726,9 @@ fn a_fmt_chunk_whose_extension_passes_the_chunk_is_refused() {
         let expected = if tag == 3 {
             Err(ImportError::Unsupported)
         } else {
-            import_sound(tone)
+            let reference = import_sound(tone);
+            assert!(reference.is_ok(), "{reference:?}");
+            reference
         };
         assert_eq!(import_sound(&bytes), expected);
     }
