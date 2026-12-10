@@ -7,7 +7,7 @@ use livekit::webrtc::audio_frame::AudioFrame;
 use tokio::sync::mpsc;
 
 use super::super::{FrameSink, Internal, pump};
-use super::{EndedPlay, OwnPlay, PlayEnd};
+use super::{EndedPlay, OwnPlay, PlayEnd, Step};
 use crate::audio::capture::{CaptureChain, CaptureLink, FrameQueue};
 use crate::audio::playout::{BLOCK_SAMPLES, Mixer};
 use crate::audio::processing::Processor;
@@ -187,7 +187,7 @@ async fn with_the_gate_closed_by_push_to_talk_the_frames_are_the_sound_exactly()
             .all(|sample| *sample == 0)
     );
     let played = sound(1_000.0, 8_000.0, FRAME_SAMPLES * 7 + 100);
-    assert_eq!(bench.play.start(7, played.clone()), None);
+    assert_eq!(bench.play.start(7, played.clone()), Ok(None));
     let sent = bench.send(&tone[FRAME_SAMPLES * 2..]).await;
     let mut expected = chunks(&played);
     expected.resize(10, vec![0; FRAME_SAMPLES]);
@@ -216,7 +216,7 @@ async fn with_the_gate_open_the_frames_are_the_saturated_sum() {
     let voiced = reference(true, &tone).await;
     let played = sound(1_000.0, 30_000.0, FRAME_SAMPLES * 10);
     let mut bench = Bench::new(true);
-    bench.play.start(1, played.clone());
+    bench.play.start(1, played.clone()).unwrap();
     let sent = bench.send(&tone).await;
     let mut saturated = 0;
     for ((sent, voice), sound) in sent.iter().zip(&voiced).zip(chunks(&played)) {
@@ -240,7 +240,7 @@ async fn a_sound_that_may_not_be_sent_adds_nothing() {
     let tone = voice(440.0, 0.5, 6);
     let mut bench = Bench::new(false);
     let played = sound(1_000.0, 8_000.0, FRAME_SAMPLES * 4);
-    bench.play.start(3, played.clone());
+    bench.play.start(3, played.clone()).unwrap();
     bench.play.set_sendable(false);
     let sent = bench.send(&tone[..FRAME_SAMPLES * 2]).await;
     assert!(sent.iter().flatten().all(|sample| *sample == 0));
@@ -256,7 +256,7 @@ async fn the_player_hears_what_is_sent_on_both_channels() {
     let tone = voice(440.0, 0.5, 8);
     let mut bench = Bench::new(false);
     let played = sound(700.0, 12_000.0, FRAME_SAMPLES * 8);
-    bench.play.start(2, played);
+    bench.play.start(2, played).unwrap();
     let sent = bench.send(&tone[..FRAME_SAMPLES * 4]).await;
     for frame in &sent {
         let mut block = [0i16; BLOCK_SAMPLES];
@@ -284,10 +284,10 @@ async fn a_new_sound_replaces_the_running_one_and_a_stop_ends_it() {
     let mut bench = Bench::new(false);
     let first = sound(500.0, 8_000.0, FRAME_SAMPLES * 6);
     let second = sound(900.0, 8_000.0, FRAME_SAMPLES * 6);
-    bench.play.start(1, first.clone());
+    bench.play.start(1, first.clone()).unwrap();
     let sent = bench.send(&tone[..FRAME_SAMPLES * 2]).await;
     assert_eq!(sent, chunks(&first)[..2]);
-    assert_eq!(bench.play.start(2, second.clone()), Some(1));
+    assert_eq!(bench.play.start(2, second.clone()), Ok(Some(1)));
     let sent = bench
         .send(&tone[FRAME_SAMPLES * 2..FRAME_SAMPLES * 4])
         .await;
@@ -301,7 +301,7 @@ async fn a_new_sound_replaces_the_running_one_and_a_stop_ends_it() {
     assert_eq!(bench.played_out(), [0u64; 0]);
 
     let short = sound(300.0, 8_000.0, FRAME_SAMPLES + 1);
-    bench.play.start(3, short.clone());
+    bench.play.start(3, short.clone()).unwrap();
     let sent = bench
         .send(&tone[FRAME_SAMPLES * 6..FRAME_SAMPLES * 9])
         .await;
@@ -321,7 +321,7 @@ async fn a_fence_ends_the_sound_at_once_and_holds_until_the_engine_takes_it() {
     let tone = voice(440.0, 0.5, 12);
     let mut bench = Bench::new(false);
     let played = sound(1_000.0, 8_000.0, FRAME_SAMPLES * 20);
-    bench.play.start(4, played.clone());
+    bench.play.start(4, played.clone()).unwrap();
     let sent = bench.send(&tone[..FRAME_SAMPLES * 2]).await;
     assert_eq!(sent, chunks(&played)[..2]);
     assert_eq!(bench.mixer.queues(), [(false, 2)]);
@@ -341,7 +341,7 @@ async fn a_fence_ends_the_sound_at_once_and_holds_until_the_engine_takes_it() {
     assert_eq!(bench.play.clear(None), None);
 
     let next = sound(600.0, 8_000.0, FRAME_SAMPLES * 2);
-    bench.play.start(5, next.clone());
+    assert_eq!(bench.play.start(5, next.clone()), Err(PlayEnd::Muted));
     let sent = bench
         .send(&tone[FRAME_SAMPLES * 5..FRAME_SAMPLES * 7])
         .await;
@@ -350,6 +350,14 @@ async fn a_fence_ends_the_sound_at_once_and_holds_until_the_engine_takes_it() {
     assert_eq!(bench.play.fenced(), None);
     let sent = bench
         .send(&tone[FRAME_SAMPLES * 7..FRAME_SAMPLES * 9])
+        .await;
+    assert!(
+        sent.iter().flatten().all(|sample| *sample == 0),
+        "a sound that a fence refused started after the fence was taken"
+    );
+    bench.play.start(6, next.clone()).unwrap();
+    let sent = bench
+        .send(&tone[FRAME_SAMPLES * 9..FRAME_SAMPLES * 11])
         .await;
     assert_eq!(sent, chunks(&next));
 }
@@ -362,7 +370,8 @@ async fn an_end_other_than_the_last_sample_drops_the_queued_sound() {
     let mut bench = Bench::new(false);
     bench
         .play
-        .start(1, sound(500.0, 8_000.0, FRAME_SAMPLES * 10));
+        .start(1, sound(500.0, 8_000.0, FRAME_SAMPLES * 10))
+        .unwrap();
     bench.send(&tone[..FRAME_SAMPLES * 2]).await;
     assert_eq!(bench.mixer.queues(), [(false, 2)]);
     assert_eq!(bench.play.clear(Some(1)), Some(1));
@@ -370,13 +379,15 @@ async fn an_end_other_than_the_last_sample_drops_the_queued_sound() {
 
     bench
         .play
-        .start(2, sound(500.0, 8_000.0, FRAME_SAMPLES * 10));
+        .start(2, sound(500.0, 8_000.0, FRAME_SAMPLES * 10))
+        .unwrap();
     bench
         .send(&tone[FRAME_SAMPLES * 2..FRAME_SAMPLES * 4])
         .await;
     bench
         .play
-        .start(3, sound(500.0, 8_000.0, FRAME_SAMPLES * 2));
+        .start(3, sound(500.0, 8_000.0, FRAME_SAMPLES * 2))
+        .unwrap();
     assert_eq!(
         bench.mixer.queues(),
         [(false, 0)],
@@ -389,7 +400,8 @@ async fn an_end_other_than_the_last_sample_drops_the_queued_sound() {
     assert_eq!(bench.mixer.queues(), [(false, 2)]);
     bench
         .play
-        .start(4, sound(500.0, 8_000.0, FRAME_SAMPLES * 2));
+        .start(4, sound(500.0, 8_000.0, FRAME_SAMPLES * 2))
+        .unwrap();
     assert_eq!(
         bench.mixer.queues(),
         [(false, 2), (false, 0)],
@@ -406,7 +418,7 @@ async fn the_player_hears_a_sound_of_one_sample_and_one_of_two_frames() {
     let one: Arc<[i16]> = Arc::from(vec![9_000i16]);
     let two = sound(900.0, 12_000.0, FRAME_SAMPLES * 2);
     for (number, played, from) in [(1, one, 0), (2, two, 3)] {
-        bench.play.start(number, played.clone());
+        bench.play.start(number, played.clone()).unwrap();
         let mut heard = Vec::new();
         for frame in from..from + 3 {
             bench
@@ -476,7 +488,8 @@ async fn the_last_sample_is_told_after_its_frame_was_taken() {
         play.clone(),
         sender,
     ));
-    play.start(6, sound(800.0, 8_000.0, FRAME_SAMPLES + 10));
+    play.start(6, sound(800.0, 8_000.0, FRAME_SAMPLES + 10))
+        .unwrap();
     for frame in voice(440.0, 0.5, 2).chunks(FRAME_SAMPLES) {
         chain.deliver(frame, MONO);
     }
@@ -499,4 +512,155 @@ async fn the_last_sample_is_told_after_its_frame_was_taken() {
     ));
     assert_eq!(sink.taken.lock().unwrap().len(), 2);
     pump.abort();
+}
+
+/// Waits for the end of a sound that the pump or a fence tells.
+async fn told_end(internal: &mut mpsc::UnboundedReceiver<Internal>) -> (u64, PlayEnd) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), internal.recv()).await {
+            Ok(Some(Internal::PlayEnded(play, end))) => return (play, end),
+            Ok(Some(_)) => {}
+            other => panic!("no end was told: {}", other.is_ok()),
+        }
+    }
+}
+
+/// A mute that comes between the check of the fences and the start of a sound keeps the
+/// sound from starting: after the unmute that follows, nothing of it is sent or heard.
+#[tokio::test]
+async fn a_mute_between_the_check_and_the_start_keeps_the_sound_off_after_the_unmute() {
+    let tone = voice(440.0, 0.5, 4);
+    let mut bench = Bench::new(false);
+    bench.play.at_step(|play, step| {
+        if step == Step::Start {
+            play.fence(PlayEnd::Muted);
+        }
+    });
+    let started = bench
+        .play
+        .start(1, sound(1_000.0, 8_000.0, FRAME_SAMPLES * 4));
+    bench.play.take_fences(bench.play.fences());
+    let sent = bench.send(&tone).await;
+    assert!(
+        sent.iter().flatten().all(|sample| *sample == 0),
+        "the sound from before the mute was sent after the unmute"
+    );
+    assert_eq!(started, Err(PlayEnd::Muted));
+    assert_eq!(
+        bench.mixer.queues(),
+        [],
+        "the sound from before the mute is heard"
+    );
+}
+
+/// A mute between the mix of a frame and its handoff takes the sound out of that frame. On
+/// the last frame of a sound the end is the mute, not the last sample.
+#[tokio::test]
+async fn a_mute_between_the_mix_and_the_handoff_takes_the_sound_out_of_the_frame() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tone = voice(440.0, 0.5, 2);
+    for frames in [2, 4] {
+        let mut bench = Bench::new(false);
+        let played = sound(1_000.0, 8_000.0, FRAME_SAMPLES * frames);
+        bench.play.start(1, played.clone()).unwrap();
+        let sent = bench.send(&tone[..FRAME_SAMPLES]).await;
+        assert_eq!(sent, chunks(&played)[..1]);
+        let once = Arc::new(AtomicBool::new(false));
+        bench.play.at_step(move |play, step| {
+            if step == Step::Mixed && !once.swap(true, Ordering::SeqCst) {
+                play.fence(PlayEnd::Muted);
+            }
+        });
+        let sent = bench.send(&tone[FRAME_SAMPLES..]).await;
+        assert!(
+            sent.iter().flatten().all(|sample| *sample == 0),
+            "a frame of a sound of {frames} frames that was mixed before the mute was sent \
+             with the sound"
+        );
+        assert_eq!(told_end(&mut bench.internal).await, (1, PlayEnd::Muted));
+        assert_eq!(
+            bench.mixer.queues(),
+            [],
+            "the sound is heard after the mute"
+        );
+    }
+}
+
+/// An audio source that takes no frame.
+#[derive(Clone)]
+struct RefusingSink;
+
+impl FrameSink for RefusingSink {
+    async fn take(&self, _frame: &AudioFrame<'_>) -> Result<(), String> {
+        Err("refused".to_owned())
+    }
+}
+
+/// A sound whose last frame the audio source did not take ends as failed, not as played out.
+#[tokio::test]
+async fn a_last_frame_that_the_source_does_not_take_ends_the_sound_as_failed() {
+    let link = Arc::new(CaptureLink::default());
+    let (frames, taken) = mpsc::channel(1000);
+    let mut chain = CaptureChain::new(
+        link.clone(),
+        Arc::new(Processor::new(Processing::OFF)),
+        frames,
+    );
+    let (sender, mut internal) = mpsc::unbounded_channel();
+    let play = Arc::new(OwnPlay::new(Mixer::shared(), told(&sender)));
+    play.set_sendable(true);
+    let pump = tokio::spawn(pump(
+        FrameQueue::new(link, taken),
+        Arc::new(Mutex::new(Some(RefusingSink))),
+        play.clone(),
+        sender,
+    ));
+    play.start(2, sound(800.0, 8_000.0, FRAME_SAMPLES)).unwrap();
+    chain.deliver(&voice(440.0, 0.5, 1), MONO);
+    assert_eq!(told_end(&mut internal).await, (2, PlayEnd::Failed));
+    pump.abort();
+}
+
+/// The end of a sound that was played out is heard to its last frame also when the sounds
+/// after it are cut: the second sound is replaced by a third while it runs.
+#[tokio::test]
+async fn a_played_out_sound_is_heard_to_its_end_when_later_sounds_are_cut() {
+    let tone = voice(440.0, 0.5, 6);
+    let mut bench = Bench::new(false);
+    bench
+        .play
+        .start(1, sound(500.0, 8_000.0, FRAME_SAMPLES * 2))
+        .unwrap();
+    bench.send(&tone[..FRAME_SAMPLES * 3]).await;
+    assert_eq!(bench.played_out(), [1]);
+    assert_eq!(bench.mixer.queues(), [(false, 2)]);
+    bench
+        .play
+        .start(2, sound(500.0, 8_000.0, FRAME_SAMPLES * 10))
+        .unwrap();
+    bench
+        .send(&tone[FRAME_SAMPLES * 3..FRAME_SAMPLES * 4])
+        .await;
+    assert_eq!(
+        bench
+            .play
+            .start(3, sound(500.0, 8_000.0, FRAME_SAMPLES * 10)),
+        Ok(Some(2))
+    );
+    assert_eq!(
+        bench.mixer.queues(),
+        [(false, 2), (false, 0)],
+        "the end of the played out sound was cut"
+    );
+    for _ in 0..2 {
+        let mut block = [0i16; BLOCK_SAMPLES];
+        bench.mixer.mix(&mut block);
+        assert!(block.iter().any(|sample| *sample != 0));
+    }
+    bench
+        .play
+        .start(4, sound(500.0, 8_000.0, FRAME_SAMPLES))
+        .unwrap();
+    assert_eq!(bench.mixer.queues(), [(false, 0)]);
 }

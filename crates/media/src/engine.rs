@@ -212,8 +212,23 @@ pub struct EngineState {
     pub watched: Option<ShareId>,
     /// The sound of a soundboard that this device sends now, by its number (ADR 0709).
     pub sound_play: Option<u64>,
-    /// How the last sound of this device ended.
+    /// How the newest sound of this device that ended ended. The end of an older sound that
+    /// comes later does not take its place.
     pub ended_play: Option<EndedPlay>,
+}
+
+impl EngineState {
+    pub(crate) fn play_ended(&mut self, ended: EndedPlay) {
+        if self.sound_play == Some(ended.play) {
+            self.sound_play = None;
+        }
+        if self
+            .ended_play
+            .is_none_or(|newest| newest.play <= ended.play)
+        {
+            self.ended_play = Some(ended);
+        }
+    }
 }
 
 /// The level of one person: the share of a meter from 0 to 1, and whether the person
@@ -917,7 +932,8 @@ async fn pump<S: FrameSink>(
         let Some(current) = current else {
             continue;
         };
-        let played_out = own_play.mix_into(&mut samples);
+        let mixed = own_play.mix_into(&mut samples);
+        let (samples, ended) = own_play.handoff(mixed, samples);
         #[cfg(any(test, feature = "test-support"))]
         own_play.handed(&samples);
         let frame = AudioFrame {
@@ -926,14 +942,22 @@ async fn pump<S: FrameSink>(
             num_channels: 1,
             samples_per_channel: FRAME_SAMPLES as u32,
         };
-        match current.take(&frame).await {
-            Ok(()) => frames.taken(),
+        let taken = match current.take(&frame).await {
+            Ok(()) => {
+                frames.taken();
+                true
+            }
             Err(error) => {
                 tracing::debug!(%error, "a frame of the microphone was not taken");
+                false
             }
-        }
-        if let Some(play) = played_out {
-            let _ = internal.send(Internal::PlayEnded(play, PlayEnd::PlayedOut));
+        };
+        if let Some(ended) = ended {
+            let end = match ended.end {
+                PlayEnd::PlayedOut if !taken => PlayEnd::Failed,
+                end => end,
+            };
+            let _ = internal.send(Internal::PlayEnded(ended.play, end));
         }
     }
 }
@@ -2016,7 +2040,7 @@ impl Actor {
     }
 
     fn start_sound_play(&self, play: u64, samples: Arc<[i16]>) {
-        if let Some(end) = self.own_play.fenced().or_else(|| self.play_held()) {
+        if let Some(end) = self.play_held() {
             self.play_ended(play, end);
             return;
         }
@@ -2024,20 +2048,20 @@ impl Actor {
             self.play_ended(play, PlayEnd::PlayedOut);
             return;
         }
-        if let Some(replaced) = self.own_play.start(play, samples) {
-            self.play_ended(replaced, PlayEnd::Replaced);
+        match self.own_play.start(play, samples) {
+            Err(end) => {
+                self.play_ended(play, end);
+                return;
+            }
+            Ok(Some(replaced)) => self.play_ended(replaced, PlayEnd::Replaced),
+            Ok(None) => {}
         }
         self.change(|state| state.sound_play = Some(play));
     }
 
     fn play_ended(&self, play: u64, end: PlayEnd) {
         tracing::info!(play, ?end, "a sound of the soundboard ended");
-        self.change(|state| {
-            if state.sound_play == Some(play) {
-                state.sound_play = None;
-            }
-            state.ended_play = Some(EndedPlay { play, end });
-        });
+        self.change(|state| state.play_ended(EndedPlay { play, end }));
     }
 
     /// Publishes or withdraws the microphone track by what holds now: it is published

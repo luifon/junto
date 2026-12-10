@@ -26,6 +26,8 @@ pub enum PlayEnd {
     Withdrawn,
     /// The capture stream of the microphone ended, or none runs.
     CaptureEnded,
+    /// The audio source did not take the frame with its last sample.
+    Failed,
 }
 
 /// The end of one sound: the number that [`super::Engine::start_sound_play`] gave it, and
@@ -56,9 +58,9 @@ struct State {
     playing: Option<Playing>,
     /// The playout source of the running sound.
     heard: Option<SourceHandle>,
-    /// The playout source of a sound that was played out, so that the frames that wait in it
-    /// are heard after the last one was sent. It stays until the next sound.
-    tail: Option<SourceHandle>,
+    /// The playout sources of sounds that were played out, so that the frames that wait in
+    /// them are heard after the last one was sent. Each stays until it has played out.
+    tails: Vec<SourceHandle>,
     /// The frames handed to the audio source, while a test records them.
     #[cfg(any(test, feature = "test-support"))]
     recorded: Option<Vec<Vec<i16>>>,
@@ -70,6 +72,29 @@ pub(crate) struct OwnPlay {
     /// Tells the engine task an end that a fence made.
     told: Box<dyn Fn(EndedPlay) + Send + Sync>,
     state: Mutex<State>,
+    /// Runs before a start is installed and between the mix of a frame and its handoff.
+    #[cfg(test)]
+    step: Mutex<Option<StepHook>>,
+}
+
+#[cfg(test)]
+type StepHook = Box<dyn Fn(&OwnPlay, Step) + Send + Sync>;
+
+/// A step at which a test acts on a sound.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Start,
+    Mixed,
+}
+
+/// The part of a frame that the pump took from a sound: the frame before the sound was
+/// added, the number of fences then, and the number of the sound when the frame held its
+/// last sample.
+pub(crate) struct Mixed {
+    dry: Vec<i16>,
+    fences: u64,
+    last: Option<u64>,
 }
 
 impl OwnPlay {
@@ -78,6 +103,21 @@ impl OwnPlay {
             mixer,
             told: Box::new(told),
             state: Mutex::default(),
+            #[cfg(test)]
+            step: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at_step(&self, step: impl Fn(&OwnPlay, Step) + Send + Sync + 'static) {
+        *self.step.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(step));
+    }
+
+    #[cfg(test)]
+    fn step(&self, step: Step) {
+        let held = self.step.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(act) = held.as_ref() {
+            act(self, step);
         }
     }
 
@@ -119,6 +159,7 @@ impl OwnPlay {
     }
 
     /// The reason of a fence that the engine task has not taken.
+    #[cfg(test)]
     pub(crate) fn fenced(&self) -> Option<PlayEnd> {
         let state = self.lock();
         (state.fences_taken < state.fences)
@@ -126,19 +167,30 @@ impl OwnPlay {
             .flatten()
     }
 
-    /// Starts a sound in place of the running one. Returns the number of the one it replaced.
-    pub(crate) fn start(&self, play: u64, samples: Arc<[i16]>) -> Option<u64> {
+    /// Starts a sound in place of the running one, unless a fence that the engine task has
+    /// not taken holds: the check and the start are one step. Returns the number of the one
+    /// it replaced, or the reason of the fence.
+    pub(crate) fn start(&self, play: u64, samples: Arc<[i16]>) -> Result<Option<u64>, PlayEnd> {
         let heard = self.mixer.add(1.0);
+        #[cfg(test)]
+        self.step(Step::Start);
         let mut state = self.lock();
+        if state.fences_taken < state.fences {
+            return Err(state.fence_end.unwrap_or(PlayEnd::Withdrawn));
+        }
         let replaced = state.playing.take().map(|replaced| replaced.play);
         let before = state.heard.replace(heard);
-        state.tail = if replaced.is_some() { None } else { before };
+        let mixer = self.mixer.clone();
+        state.tails.retain(|tail| mixer.waiting(tail) > 0);
+        if replaced.is_none() {
+            state.tails.extend(before);
+        }
         state.playing = Some(Playing {
             play,
             samples,
             at: 0,
         });
-        replaced
+        Ok(replaced)
     }
 
     /// Ends the running sound, or only the sound `play` when one is named, and drops what of
@@ -155,13 +207,15 @@ impl OwnPlay {
     }
 
     /// Adds the next frame of the running sound to `frame`, saturated, while the sound may be
-    /// sent, and gives the same samples to the playout mix on both channels. Returns the number
-    /// of the sound when this frame held its last sample.
-    pub(crate) fn mix_into(&self, frame: &mut [i16]) -> Option<u64> {
+    /// sent, and gives the same samples to the playout mix on both channels. Returns what the
+    /// pump needs to hand the frame over ([`OwnPlay::handoff`]), when a sound was added.
+    pub(crate) fn mix_into(&self, frame: &mut [i16]) -> Option<Mixed> {
         let mut state = self.lock();
         let sendable = state.sendable && state.fences_taken == state.fences;
+        let fences = state.fences;
         let State { playing, heard, .. } = &mut *state;
         let running = playing.as_mut().filter(|_| sendable)?;
+        let dry = frame.to_vec();
         let end = (running.at + FRAME_SAMPLES).min(running.samples.len());
         let part = running.samples.get(running.at..end).unwrap_or_default();
         let mut stereo = [0i16; FRAME_SAMPLES * 2];
@@ -177,14 +231,51 @@ impl OwnPlay {
         }
         running.at = end;
         if end < running.samples.len() {
-            return None;
+            return Some(Mixed {
+                dry,
+                fences,
+                last: None,
+            });
         }
         let ended = running.play;
         *playing = None;
         if let Some(heard) = heard {
             heard.finish();
         }
-        Some(ended)
+        Some(Mixed {
+            dry,
+            fences,
+            last: Some(ended),
+        })
+    }
+
+    /// The frame that the pump hands to the audio source after [`OwnPlay::mix_into`], and the
+    /// end of a sound that the frame ends. A fence after the mix takes the sound out of the
+    /// frame: the frame goes without it, and a sound whose last sample it held ends by the
+    /// fence.
+    pub(crate) fn handoff(
+        &self,
+        mixed: Option<Mixed>,
+        frame: Vec<i16>,
+    ) -> (Vec<i16>, Option<EndedPlay>) {
+        #[cfg(test)]
+        self.step(Step::Mixed);
+        let Some(mixed) = mixed else {
+            return (frame, None);
+        };
+        let mut state = self.lock();
+        if state.fences == mixed.fences {
+            let ended = mixed.last.map(|play| EndedPlay {
+                play,
+                end: PlayEnd::PlayedOut,
+            });
+            return (frame, ended);
+        }
+        if mixed.last.is_some() && state.playing.is_none() {
+            state.heard = None;
+        }
+        let end = state.fence_end.unwrap_or(PlayEnd::Withdrawn);
+        (mixed.dry, mixed.last.map(|play| EndedPlay { play, end }))
     }
 
     /// Keeps a copy of each frame that the pump hands to the audio source from now on.
