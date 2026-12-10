@@ -79,12 +79,14 @@ impl Lists {
     }
 }
 
-/// One list of a server, taken before the list is requested. A list that is not the newest
-/// of its server writes and deletes nothing.
+/// One list of a server, taken before the list is requested, with the generation of the
+/// entry of the server in the book at that time. A list that is not the newest of its server,
+/// or whose entry left the book, writes and deletes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListTurn {
     server_id: ServerId,
     number: u64,
+    generation: Option<u64>,
 }
 
 impl ListTurn {
@@ -154,25 +156,50 @@ impl SoundCache {
     }
 
     /// Starts a list of a server: it becomes the newest one. Take it before the list is
-    /// requested, so that a list that was requested earlier and answered later is older.
-    pub fn list_turn(&self, server_id: ServerId) -> ListTurn {
+    /// requested, so that a list that was requested earlier and answered later is older. The
+    /// turn is taken under the lock of the data directory, which every check of a turn and the
+    /// change after it hold, so that no newer turn starts between the two. A turn of a server
+    /// that is not in the book changes nothing.
+    pub fn list_turn(&self, server_id: ServerId) -> Result<ListTurn, StorageError> {
+        let _lock = self.data_dir.lock()?;
+        let generation = ServerBook::new(self.data_dir.clone())
+            .entry(server_id)?
+            .map(|entry| entry.generation);
         let mut state = self.data_dir.sound_lists().state();
         state.0 += 1;
         let number = state.0;
         state.1.insert(server_id, number);
-        ListTurn { server_id, number }
+        Ok(ListTurn {
+            server_id,
+            number,
+            generation,
+        })
     }
 
     /// Whether a list may change the files of its server: it is the newest list of the
-    /// server, and the server is in the book. The caller holds the lock of the data
-    /// directory, which a removal from the book holds too.
+    /// server, and the book holds the entry of the server that it held when the turn was
+    /// taken. The caller holds the lock of the data directory, which a turn and a change of
+    /// the book take too.
     fn may_change(&self, turn: ListTurn) -> Result<bool, StorageError> {
         let newest =
             self.data_dir.sound_lists().state().1.get(&turn.server_id) == Some(&turn.number);
-        Ok(newest
+        let may = newest
+            && turn.generation.is_some()
             && ServerBook::new(self.data_dir.clone())
                 .entry(turn.server_id)?
-                .is_some())
+                .map(|entry| entry.generation)
+                == turn.generation;
+        #[cfg(test)]
+        if may {
+            pause_after_check(&self.data_dir);
+        }
+        Ok(may)
+    }
+
+    /// Whether a list may still change the files of its server, under the lock.
+    fn may_still_change(&self, turn: ListTurn) -> Result<bool, StorageError> {
+        let _lock = self.data_dir.lock()?;
+        self.may_change(turn)
     }
 
     /// Deletes the files of a server that its list no longer names. The files of other
@@ -199,12 +226,14 @@ impl SoundCache {
         Ok(true)
     }
 
-    /// Fetches the files of a list that the cache does not hold or that fail their checks,
-    /// after it deleted the files of the server that the list no longer names. A file is
-    /// written only after its SHA-256 and its form passed; one that fails, or an answer that
-    /// is not a valid file, is fetched once more. Each write and the deletion happen only
-    /// while the list may change the files of its server: when a newer list of the server
-    /// started or the server left the book, the fetch ends there with `stopped`.
+    /// Fetches the files of a list that the cache does not hold, that fail their checks or
+    /// that cannot be read, after it deleted the files of the server that the list no longer
+    /// names. A file is written only after its SHA-256 and its form passed; one that fails, or
+    /// an answer that is not a valid file, is fetched once more. A file that cannot be written
+    /// is failed, and the fetch goes on. Each write and the deletion happen only while the list
+    /// may change the files of its server, which is checked again after each download and
+    /// before the fetch returns: when a newer list of the server started or the server left
+    /// the book, the fetch ends with `stopped`.
     pub async fn fetch(
         &self,
         api: &ServerApi,
@@ -222,27 +251,29 @@ impl SoundCache {
                 fetched.failed.push(sound.id);
                 continue;
             };
-            if let Content::Bytes(bytes) = content(&directory, &name)?
+            if let Ok(Content::Bytes(bytes)) = content(&directory, &name)
                 && passes(&bytes, &sound.sha256)
             {
                 continue;
             }
             let mut stored = false;
             for _ in 0..2 {
-                let bytes = match api.server_sound_file(sound.id).await {
-                    Ok(bytes) => bytes,
+                let answer = match api.server_sound_file(sound.id).await {
                     Err(error) if error.is_unavailable() => return Err(error.into()),
+                    answer => answer,
+                };
+                let _lock = self.data_dir.lock()?;
+                if !self.may_change(turn)? {
+                    fetched.stopped = true;
+                    return Ok(fetched);
+                }
+                let bytes = match answer {
+                    Ok(bytes) => bytes,
                     Err(ApiError::InvalidResponse { .. }) => continue,
                     Err(_) => break,
                 };
                 if passes(&bytes, &sound.sha256) {
-                    let _lock = self.data_dir.lock()?;
-                    if !self.may_change(turn)? {
-                        fetched.stopped = true;
-                        return Ok(fetched);
-                    }
-                    directory.write(&name, &bytes)?;
-                    stored = true;
+                    stored = directory.write(&name, &bytes).is_ok();
                     break;
                 }
             }
@@ -252,6 +283,7 @@ impl SoundCache {
                 fetched.failed.push(sound.id);
             }
         }
+        fetched.stopped = !self.may_still_change(turn)?;
         Ok(fetched)
     }
 
@@ -262,7 +294,7 @@ impl SoundCache {
         api: &ServerApi,
         server_id: ServerId,
     ) -> Result<(Vec<ServerSound>, Fetched), CacheError> {
-        let turn = self.list_turn(server_id);
+        let turn = self.list_turn(server_id)?;
         let list = api.server_sounds().await?;
         let fetched = self.fetch(api, turn, &list).await?;
         Ok((list, fetched))
@@ -316,6 +348,47 @@ fn remove_files_where(
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+/// A pause of the next list of a data directory that passes its check, under the lock and
+/// before its change: it tells `paused` and waits for `resume`. One slot per data directory.
+#[cfg(test)]
+type CheckPause = (
+    std::path::PathBuf,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+#[cfg(test)]
+static CHECK_PAUSES: Mutex<Vec<CheckPause>> = Mutex::new(Vec::new());
+
+/// Pauses the next list of `data_dir` that passes its check, before its change. Returns the
+/// receiver that tells that it paused and the sender that resumes it.
+#[cfg(test)]
+pub(crate) fn pause_after_next_check(
+    data_dir: &DataDir,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (paused, has_paused) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    CHECK_PAUSES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((data_dir.root().to_owned(), paused, resumed));
+    (has_paused, resume)
+}
+
+#[cfg(test)]
+fn pause_after_check(data_dir: &DataDir) {
+    let pause = {
+        let mut pauses = CHECK_PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+        pauses
+            .iter()
+            .position(|(root, ..)| root == data_dir.root())
+            .map(|index| pauses.remove(index))
+    };
+    if let Some((_, paused, resume)) = pause {
+        let _ = paused.send(());
+        let _ = resume.recv();
+    }
 }
 
 #[cfg(test)]

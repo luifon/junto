@@ -89,6 +89,25 @@ async fn the_cache_fetches_the_sounds_of_a_server_and_follows_their_removal() {
         48_000
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bell_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&bell_file).is_err() {
+            let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+            assert_eq!(fetched.downloaded, [bell.id]);
+            assert!(fetched.failed.is_empty() && !fetched.stopped);
+            let files = cached(&device);
+            eprintln!(
+                "after the cached Bell lost its read permission and the list was read again: {files:?}"
+            );
+            assert_eq!(files, expected);
+        } else {
+            eprintln!("this user reads a file without read permission; the step is skipped");
+            std::fs::set_permissions(&bell_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     api.remove_server_sound(drum.id).await.unwrap();
     let (list, fetched) = cache.refresh(&api, server_id).await.unwrap();
     assert_eq!(list, std::slice::from_ref(&bell));
