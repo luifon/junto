@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::sounds::fake::SoundServer;
+use crate::api::sounds::fake::{Failure, SoundServer};
 use crate::book::testing::entry;
 use junto_protocol::soundboard::encode;
 use std::time::Duration;
@@ -358,10 +358,10 @@ async fn an_older_list_that_arrives_after_a_newer_one_deletes_nothing() {
     assert!(path(&data_dir, server_id, &bell).exists());
 }
 
-/// An older list has passed its check and holds the lock before it deletes a file. A newer
-/// turn, taken on another thread, waits until the older list has made its change, so the
-/// older list changes nothing once the newer turn exists, and the file that the newer list
-/// names is fetched again by the newer list.
+/// An older list has passed its check and holds the lock before it deletes the files that it
+/// no longer names. A newer turn, taken on another thread, waits until the older list has
+/// deleted them: Horn, which neither list names, and Bell, which the newer list names again
+/// and fetches again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_turn_waits_until_an_older_list_has_made_its_change() {
     let directory = tempfile::tempdir().unwrap();
@@ -370,12 +370,15 @@ async fn a_newer_turn_waits_until_an_older_list_has_made_its_change() {
     let server_id = booked(&data_dir, "one.example.test");
     let drum = server.add("Drum", encode(&[100; 480]));
     let bell = server.add("Bell", encode(&[7; 480]));
+    let horn = server.add("Horn", encode(&[-9; 480]));
     let api = server.api(server_id);
     cache.refresh(&api, server_id).await.unwrap();
     let bell_path = path(&data_dir, server_id, &bell);
-    assert!(bell_path.exists());
+    let horn_path = path(&data_dir, server_id, &horn);
+    assert!(bell_path.exists() && horn_path.exists());
 
     server.remove(bell.id);
+    server.remove(horn.id);
     let (has_paused, resume) = super::pause_after_next_check(&data_dir);
     let older = {
         let (cache, api) = (cache.clone(), api.clone());
@@ -392,20 +395,25 @@ async fn a_newer_turn_waits_until_an_older_list_has_made_its_change() {
         turn.recv_timeout(Duration::from_millis(300)).is_err(),
         "a newer turn started while the older list held its check"
     );
+    assert!(bell_path.exists() && horn_path.exists());
     resume.send(()).unwrap();
     let newer_turn = turn.recv_timeout(Duration::from_secs(10)).unwrap();
-    let bell_at_newer_turn = bell_path.exists();
+    assert!(!horn_path.exists(), "the older list did not delete Horn");
+    assert!(!bell_path.exists(), "the older list did not delete Bell");
     newer.join().unwrap();
     let (list, older_fetched) = older.await.unwrap().unwrap();
     assert_eq!(list, std::slice::from_ref(&drum));
+    assert!(older_fetched.stopped);
     assert!(older_fetched.downloaded.is_empty() && older_fetched.failed.is_empty());
-    assert_eq!(bell_path.exists(), bell_at_newer_turn);
+    assert!(!bell_path.exists());
 
     let list = api.server_sounds().await.unwrap();
     let newer_fetched = cache.fetch(&api, newer_turn, &list).await.unwrap();
     assert!(!newer_fetched.stopped);
+    assert_eq!(newer_fetched.downloaded, [list[1].id]);
     assert!(bell_path.exists());
     assert!(path(&data_dir, server_id, &drum).exists());
+    assert!(!horn_path.exists());
 }
 
 /// The server leaves the book and is added again while a list of the removed entry is
@@ -460,7 +468,8 @@ async fn a_list_of_a_removed_entry_changes_nothing_after_the_server_is_added_aga
 }
 
 /// A newer turn starts while a download of an older list is held, and the download then
-/// fails or finds the sound gone: the older fetch reports that it stopped.
+/// fails or finds the sound gone: the older fetch reports that it stopped, and asks the server
+/// nothing more, neither a second attempt nor the next sound.
 #[tokio::test]
 async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped() {
     let directory = tempfile::tempdir().unwrap();
@@ -468,6 +477,7 @@ async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped
     let server = SoundServer::default();
     let server_id = booked(&data_dir, "one.example.test");
     let drum = server.add("Drum", encode(&[100; 480]));
+    let bell = server.add("Bell", encode(&[7; 480]));
     let api = server.api(server_id);
 
     server
@@ -485,10 +495,13 @@ async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped
     let (_, fetched) = older.await.unwrap().unwrap();
     assert!(fetched.stopped);
     assert!(fetched.downloaded.is_empty());
+    assert_eq!(server.state().requests.len(), 2);
     assert!(!path(&data_dir, server_id, &drum).exists());
+    assert!(!path(&data_dir, server_id, &bell).exists());
 
     let server = SoundServer::default();
     let gone = server.add("Gone", encode(&[5; 480]));
+    let kept = server.add("Kept", encode(&[6; 480]));
     let api = server.api(server_id);
     let list_permits = server.hold_answer("/api/v1/server/sounds");
     let file_permits = server.hold_answer("/file");
@@ -503,10 +516,49 @@ async fn a_fetch_whose_download_fails_after_a_newer_turn_reports_that_it_stopped
     cache.list_turn(server_id).unwrap();
     file_permits.add_permits(1);
     let (list, fetched) = older.await.unwrap().unwrap();
-    assert_eq!(list, std::slice::from_ref(&gone));
+    assert_eq!(list, [gone.clone(), kept.clone()]);
     assert!(fetched.stopped);
     assert!(fetched.downloaded.is_empty());
+    assert_eq!(server.state().requests.len(), 2);
     assert!(cached(&data_dir).is_empty());
+}
+
+/// A newer turn starts while a download of an older list is held, and the download then
+/// fails with a server error or a cut connection: the older fetch reports that it stopped,
+/// not the error, and asks the server nothing more. A fetch whose list may still change the
+/// files returns the error.
+#[tokio::test]
+async fn an_unavailable_download_after_a_newer_turn_reports_that_it_stopped() {
+    for failure in [Failure::Status(503), Failure::Transport] {
+        let directory = tempfile::tempdir().unwrap();
+        let (data_dir, cache) = open(&directory);
+        let server = SoundServer::default();
+        let server_id = booked(&data_dir, "one.example.test");
+        server.add("Drum", encode(&[100; 480]));
+        server.add("Bell", encode(&[7; 480]));
+        let api = server.api(server_id);
+        server.state().failing.push(failure);
+        let permits = server.hold_answer("/file");
+        let older = {
+            let (cache, api) = (cache.clone(), api.clone());
+            tokio::spawn(async move { cache.refresh(&api, server_id).await })
+        };
+        requested(&server, 2).await;
+        cache.list_turn(server_id).unwrap();
+        permits.add_permits(1);
+        let (_, fetched) = older.await.unwrap().unwrap();
+        assert!(fetched.stopped, "{failure:?}");
+        assert!(fetched.downloaded.is_empty() && fetched.failed.is_empty());
+        assert_eq!(server.state().requests.len(), 2, "{failure:?}");
+        assert!(cached(&data_dir).is_empty());
+
+        server.state().failing.push(failure);
+        match cache.refresh(&api, server_id).await {
+            Err(CacheError::Api(error)) => assert!(error.is_unavailable(), "{error:?}"),
+            other => panic!("{failure:?}: {other:?}"),
+        }
+        assert_eq!(server.state().requests.len(), 4, "{failure:?}");
+    }
 }
 
 /// A cached file that cannot be read counts as a damaged one: the fetch downloads the sound

@@ -231,9 +231,10 @@ impl SoundCache {
     /// names. A file is written only after its SHA-256 and its form passed; one that fails, or
     /// an answer that is not a valid file, is fetched once more. A file that cannot be written
     /// is failed, and the fetch goes on. Each write and the deletion happen only while the list
-    /// may change the files of its server, which is checked again after each download and
-    /// before the fetch returns: when a newer list of the server started or the server left
-    /// the book, the fetch ends with `stopped`.
+    /// may change the files of its server, which is checked again after each download attempt
+    /// and before the fetch returns: when a newer list of the server started or the server left
+    /// the book, the fetch ends with `stopped`, also after a download that failed. A server that
+    /// does not answer ends a fetch whose list may still change the files with its error.
     pub async fn fetch(
         &self,
         api: &ServerApi,
@@ -258,10 +259,7 @@ impl SoundCache {
             }
             let mut stored = false;
             for _ in 0..2 {
-                let answer = match api.server_sound_file(sound.id).await {
-                    Err(error) if error.is_unavailable() => return Err(error.into()),
-                    answer => answer,
-                };
+                let answer = api.server_sound_file(sound.id).await;
                 let _lock = self.data_dir.lock()?;
                 if !self.may_change(turn)? {
                     fetched.stopped = true;
@@ -269,6 +267,7 @@ impl SoundCache {
                 }
                 let bytes = match answer {
                     Ok(bytes) => bytes,
+                    Err(error) if error.is_unavailable() => return Err(error.into()),
                     Err(ApiError::InvalidResponse { .. }) => continue,
                     Err(_) => break,
                 };

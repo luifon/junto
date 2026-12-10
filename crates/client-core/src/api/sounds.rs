@@ -80,10 +80,19 @@ pub(crate) mod fake {
     use crate::address::ServerAddress;
     use crate::api::{
         ApiClient, HttpRequest, HttpResponse, Method, RetryPolicy, ServerApi, Transport,
-        TransportFuture,
+        TransportError, TransportErrorKind, TransportFuture,
     };
     use crate::secret::SecretToken;
     use crate::version::SupportedVersions;
+
+    /// How a download fails in place of its answer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Failure {
+        /// An answer of this status without an error body.
+        Status(u16),
+        /// A connection cut after the request was sent.
+        Transport,
+    }
 
     #[derive(Default)]
     pub(crate) struct State {
@@ -92,6 +101,8 @@ pub(crate) mod fake {
         pub(crate) downloads: Vec<String>,
         /// The next downloads answer these bytes in place of the file.
         pub(crate) garbled: Vec<Vec<u8>>,
+        /// The next downloads fail in these ways, before `garbled` is used.
+        pub(crate) failing: Vec<Failure>,
         pub(crate) requests: Vec<(Method, String, Option<String>)>,
         /// The answers held until the test adds a permit, by the end of their path.
         pub(crate) held: Vec<(String, Arc<tokio::sync::Semaphore>)>,
@@ -155,7 +166,7 @@ pub(crate) mod fake {
             .with_token(SecretToken::new("jst_test".to_owned()))
         }
 
-        fn answer(&self, request: &HttpRequest) -> (u16, Vec<u8>) {
+        fn answer(&self, request: &HttpRequest) -> Result<(u16, Vec<u8>), TransportError> {
             let mut state = self.state();
             let path = request
                 .url
@@ -173,7 +184,7 @@ pub(crate) mod fake {
                 br#"{"error":{"code":"not_found","message":"no"}}"#.to_vec(),
             );
             let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-            match (request.method, parts.as_slice()) {
+            Ok(match (request.method, parts.as_slice()) {
                 (Method::Get, []) => {
                     let list: Vec<ServerSound> = state
                         .sounds
@@ -184,6 +195,15 @@ pub(crate) mod fake {
                 }
                 (Method::Get, [id, "file"]) => {
                     state.downloads.push(path.clone());
+                    if !state.failing.is_empty() {
+                        return match state.failing.remove(0) {
+                            Failure::Status(status) => Ok((status, b"unavailable".to_vec())),
+                            Failure::Transport => Err(TransportError::new(
+                                TransportErrorKind::Interrupted,
+                                "the connection was cut",
+                            )),
+                        };
+                    }
                     let found = state
                         .sounds
                         .iter()
@@ -256,7 +276,7 @@ pub(crate) mod fake {
                     }
                 }
                 _ => missing,
-            }
+            })
         }
     }
 
@@ -266,7 +286,7 @@ pub(crate) mod fake {
 
     impl Transport for SoundServer {
         fn send(&self, request: HttpRequest) -> TransportFuture {
-            let (status, body) = self.answer(&request);
+            let answer = self.answer(&request);
             let held = {
                 let mut state = self.state();
                 let path = request.url.path();
@@ -280,6 +300,7 @@ pub(crate) mod fake {
                 if let Some(permits) = held {
                     let _ = permits.acquire().await;
                 }
+                let (status, body) = answer?;
                 Ok(HttpResponse {
                     status,
                     retry_after: None,
