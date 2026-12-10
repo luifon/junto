@@ -356,6 +356,13 @@ async fn a_refused_play_sends_nothing_and_an_accepted_one_is_heard_without_the_v
         ben.until_receiving(&ann).await;
         assert!(ben.hears(ann.hz) < ABSENT_DBFS, "{}", ben.hears(ann.hz));
 
+        // Ben's voice is off, so that what Ann plays can hold only a sound that Ben sends.
+        ben.calls.set_voice(VoiceConfig {
+            push_to_talk: true,
+            ..plain_voice()
+        });
+        ann.until_level(ben.hz, "Ben's voice is off", |level| level < ABSENT_DBFS)
+            .await;
         let requested = tokio::time::Instant::now();
         let refused = ben
             .calls
