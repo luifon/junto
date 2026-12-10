@@ -1,0 +1,276 @@
+//! A sound of a soundboard in the frames of the microphone of a real call (ADR 0709).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use junto_client_core::ServerHandle;
+use junto_media::audio::synthetic::Tone;
+use junto_media::audio::{AudioError, DeviceId, FRAME_SAMPLES, SAMPLE_RATE};
+use junto_media::engine::{
+    Controls, EndedPlay, Engine, EngineOptions, EngineState, MediaJoin, PlayEnd, VoiceConfig,
+    Watching,
+};
+
+use crate::limit::limited;
+use crate::scene::{PATIENCE, Person, Room, media_server_shared, plain_voice};
+
+/// A sound of a soundboard: a tone of `samples` samples.
+pub fn sound(hz: f32, samples: usize) -> Arc<[i16]> {
+    (0..samples)
+        .map(|index| {
+            let time = index as f32 / SAMPLE_RATE as f32;
+            (8_000.0 * (std::f32::consts::TAU * hz * time).sin()) as i16
+        })
+        .collect()
+}
+
+fn chunks(samples: &[i16]) -> Vec<Vec<i16>> {
+    samples
+        .chunks(FRAME_SAMPLES)
+        .map(|part| {
+            let mut frame = part.to_vec();
+            frame.resize(FRAME_SAMPLES, 0);
+            frame
+        })
+        .collect()
+}
+
+fn silent(frames: &[Vec<i16>]) -> bool {
+    frames.iter().flatten().all(|sample| *sample == 0)
+}
+
+/// An engine of `person` in the call of the room, started with the answer of a join.
+async fn engine(
+    person: &Person,
+    handle: &ServerHandle,
+    room: &Room,
+    config: VoiceConfig,
+) -> Engine {
+    let answer = handle.api().join_channel_call(room.voice).await.unwrap();
+    Engine::start(
+        &tokio::runtime::Handle::current(),
+        EngineOptions {
+            camera: Arc::new(person.camera.clone()),
+            host: Arc::new(person.host.clone()),
+            permission: Arc::new(person.permission.clone()),
+            capture: Arc::new(person.capture.clone()),
+        },
+        MediaJoin {
+            url: answer.media_url,
+            token: answer.token,
+            shares: answer.shares.unwrap_or(1),
+        },
+        config,
+        Controls::default(),
+        Default::default(),
+        Watching::default(),
+    )
+}
+
+async fn until(engine: &Engine, what: &str, holds: impl FnMut(&EngineState) -> bool) {
+    let mut state = engine.state();
+    if tokio::time::timeout(PATIENCE, state.wait_for(holds))
+        .await
+        .is_err()
+    {
+        panic!(
+            "after {PATIENCE:?} this did not hold: {what}; the state is {:?}",
+            *engine.state().borrow()
+        );
+    }
+}
+
+async fn until_ended(engine: &Engine, play: u64, end: PlayEnd) {
+    until(engine, "the sound ended", |state| {
+        state.ended_play == Some(EndedPlay { play, end }) && state.sound_play.is_none()
+    })
+    .await;
+}
+
+/// Waits until the recorded frames hold a frame of a sound, and returns them.
+async fn until_sounding(engine: &Engine) -> Vec<Vec<i16>> {
+    let mut frames = Vec::new();
+    let started = tokio::time::Instant::now();
+    while silent(&frames) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "no frame of the sound was sent"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        frames.extend(engine.sent_frames());
+    }
+    frames
+}
+
+/// The frames of a whole sound from the first one that is not silence, with the frames
+/// before it silence.
+fn sound_frames(frames: &[Vec<i16>], played: &[i16]) -> Vec<Vec<i16>> {
+    let first = frames
+        .iter()
+        .position(|frame| frame.iter().any(|sample| *sample != 0))
+        .expect("a frame of the sound");
+    assert!(silent(&frames[..first]));
+    let expected = chunks(played);
+    // The first chunk of a sine starts at zero but is not silence as a whole.
+    frames[first..]
+        .iter()
+        .take(expected.len())
+        .cloned()
+        .collect()
+}
+
+/// With push-to-talk and the key not held the voice gate is closed: every frame of the
+/// sound is sent exactly as it is, and nothing of the tone at the microphone. A mute ends a
+/// sound, and nothing of it is sent afterwards.
+#[tokio::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn a_sound_is_sent_without_the_voice_and_a_mute_ends_it() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let person = Person::new(440.0);
+        let (room, handle) = Room::new("Soundboard frames", &person, "One").await;
+        let config = VoiceConfig {
+            push_to_talk: true,
+            ..plain_voice()
+        };
+        let engine = engine(&person, &handle, &room, config).await;
+        until(&engine, "the microphone is published", |state| {
+            state.published
+        })
+        .await;
+
+        engine.record_sent_frames();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let played = sound(1_000.0, FRAME_SAMPLES * 30 + 123);
+        let play = engine.start_sound_play(played.clone());
+        until_ended(&engine, play, PlayEnd::PlayedOut).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let frames = engine.sent_frames();
+        assert_eq!(sound_frames(&frames, &played), chunks(&played));
+        let first = frames
+            .iter()
+            .position(|frame| !silent(std::slice::from_ref(frame)));
+        let after = first.unwrap() + chunks(&played).len();
+        assert!(
+            silent(&frames[after..]),
+            "something was sent after the sound"
+        );
+
+        let long = sound(700.0, SAMPLE_RATE as usize * 5);
+        let play = engine.start_sound_play(long);
+        until_sounding(&engine).await;
+        engine.set_controls(Controls {
+            muted: true,
+            ..Controls::default()
+        });
+        until_ended(&engine, play, PlayEnd::Muted).await;
+        let _ = engine.sent_frames();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let later = engine.sent_frames();
+        assert!(!later.is_empty());
+        assert!(
+            silent(&later),
+            "a frame of the sound was sent after the mute"
+        );
+
+        // A sound does not start while the person is muted.
+        let play = engine.start_sound_play(sound(700.0, SAMPLE_RATE as usize));
+        until_ended(&engine, play, PlayEnd::Muted).await;
+        engine.close().await;
+    })
+    .await;
+}
+
+/// The end of the capture stream and the withdrawal of the microphone track each end a
+/// sound with their reason.
+#[tokio::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn the_end_of_the_capture_and_the_withdrawal_of_the_track_end_a_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let person = Person::new(440.0);
+        let (room, handle) = Room::new("Soundboard ends", &person, "One").await;
+        let engine = engine(&person, &handle, &room, plain_voice()).await;
+        until(&engine, "the microphone is published", |state| {
+            state.published
+        })
+        .await;
+
+        engine.record_sent_frames();
+        let play = engine.start_sound_play(sound(700.0, SAMPLE_RATE as usize * 5));
+        until_sounding(&engine).await;
+        person
+            .host
+            .break_input(AudioError::Failed("disconnected".to_owned()));
+        until_ended(&engine, play, PlayEnd::CaptureEnded).await;
+
+        until(&engine, "the microphone runs again", |state| {
+            state.published && state.input_device.is_some()
+        })
+        .await;
+        let _ = engine.sent_frames();
+        let play = engine.start_sound_play(sound(700.0, SAMPLE_RATE as usize * 5));
+        until_sounding(&engine).await;
+        engine.set_controls(Controls {
+            microphone_blocked: true,
+            ..Controls::default()
+        });
+        until_ended(&engine, play, PlayEnd::Withdrawn).await;
+        until(&engine, "the track is withdrawn", |state| !state.published).await;
+        engine.close().await;
+    })
+    .await;
+}
+
+/// While the microphone runs on a device that replaced the chosen one, the voice gate holds
+/// the voice back; a sound is sent all the same, and nothing of the voice with it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn a_sound_is_sent_during_the_hold_of_a_replaced_microphone() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let person = Person::new(440.0);
+        person
+            .host
+            .add_input("desk", "Desk microphone", Tone::new(660.0));
+        let (room, handle) = Room::new("Soundboard hold", &person, "One").await;
+        let config = VoiceConfig {
+            input_device: Some(DeviceId("desk".to_owned())),
+            ..plain_voice()
+        };
+        let engine = engine(&person, &handle, &room, config).await;
+        until(&engine, "the desk microphone is published", |state| {
+            state.published
+                && state
+                    .input_device
+                    .as_ref()
+                    .is_some_and(|device| device.id.0 == "desk")
+        })
+        .await;
+        engine.record_sent_frames();
+        let voiced = until_sounding(&engine).await;
+        assert!(!silent(&voiced));
+
+        person.host.remove_input("desk");
+        person
+            .host
+            .break_input(AudioError::Failed("disconnected".to_owned()));
+        until(&engine, "the replaced microphone is held", |state| {
+            state.input_replaced && state.published
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = engine.sent_frames();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(silent(&engine.sent_frames()), "the held voice was sent");
+
+        let played = sound(1_000.0, FRAME_SAMPLES * 20);
+        let play = engine.start_sound_play(played.clone());
+        until_ended(&engine, play, PlayEnd::PlayedOut).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let frames = engine.sent_frames();
+        assert_eq!(sound_frames(&frames, &played), chunks(&played));
+        engine.close().await;
+    })
+    .await;
+}

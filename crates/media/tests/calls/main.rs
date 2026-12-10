@@ -28,6 +28,7 @@ mod servers;
 mod share;
 mod signal_proxy;
 mod sound;
+mod soundboard;
 mod statistics;
 
 mod camera;
