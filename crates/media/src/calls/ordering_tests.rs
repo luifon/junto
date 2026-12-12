@@ -4363,3 +4363,39 @@ async fn a_newer_play_or_a_stop_that_waits_with_a_state_answer_goes_before_the_w
         }
     }
 }
+
+/// The report of an unmute fails after its retries while a play waits behind it: the play is
+/// not sent to a server that still holds the mute, and it fails with the reason that the state
+/// of the microphone did not reach the server.
+#[tokio::test]
+async fn a_play_behind_a_failed_report_of_an_unmute_is_not_sent_and_says_why() {
+    let mut l = laned(true).await;
+    let first = l.next().await;
+    let _ = first.answer.send(Ok(Told::Done));
+    l.looping.calls.set_muted(true);
+    let muted = l.next().await;
+    assert_eq!(muted.sent, Sent::State(true, false));
+    let _ = muted.answer.send(Ok(Told::Done));
+    let _ = muted.queued.await;
+    l.looping.calls.set_muted(false);
+    let replied = l.play();
+    let unmuted = l.next().await;
+    assert_eq!(unmuted.sent, Sent::State(false, false));
+    let _ = unmuted.answer.send(Err(ApiError::OutcomeUnknown));
+    let sent = tokio::time::timeout(Duration::from_millis(500), l.handed.recv())
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        !matches!(
+            sent.as_ref().map(|handed| &handed.sent),
+            Some(Sent::Play(_))
+        ),
+        "the play was sent to a server that holds the mute"
+    );
+    assert!(
+        matches!(replied_with(replied).await, Err(PlayError::StateNotTold(_))),
+        "the play did not fail with the reason of the report"
+    );
+    l.looping.end().await;
+}

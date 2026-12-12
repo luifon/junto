@@ -85,6 +85,10 @@ pub enum PlayError {
     /// The server refused the play; the error carries its reason.
     #[error(transparent)]
     Refused(ApiError),
+    /// The state of the microphone that the play followed did not reach the server, which
+    /// would refuse the play: it was not sent. The error is the one of the report.
+    #[error("the state of the microphone did not reach the server: {0}")]
+    StateNotTold(ApiError),
     /// The server accepted the play and the file could not be read: the play was stopped.
     #[error("the file of the sound could not be read")]
     Unreadable,

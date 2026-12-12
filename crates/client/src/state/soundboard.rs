@@ -694,6 +694,9 @@ impl super::AppState {
             Err(PlayError::Unreadable) => {
                 self.known.soundboard.refused = Some(text::soundboard::UNREADABLE.to_owned());
             }
+            Err(PlayError::StateNotTold(_)) => {
+                self.known.soundboard.refused = Some(text::soundboard::STATE_NOT_TOLD.to_owned());
+            }
             Err(PlayError::NotInCall | PlayError::Cancelled | PlayError::Ended) => {}
         }
         cx.notify();

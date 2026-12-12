@@ -2673,7 +2673,8 @@ const CAUSE_WAIT: Duration = Duration::from_millis(500);
 
 enum Done {
     AfkMode(Box<Result<junto_client_core::protocol::call::OwnCallView, ApiError>>),
-    State(bool),
+    /// A report of the state of the person ended: its error when the server did not take it.
+    State(Option<Box<ApiError>>),
     /// The answer to a play request of the lane.
     Played(Box<Answered>),
     /// A stop request of the lane ended.
@@ -4211,7 +4212,9 @@ impl Session {
                             reply,
                         }))
                     }
-                    None if matches!(sent, Sent::State(..)) => Done::State(answer.is_ok()),
+                    None if matches!(sent, Sent::State(..)) => {
+                        Done::State(answer.err().map(Box::new))
+                    }
                     None => {
                         if let Err(error) = answer {
                             tracing::debug!(%error, "the stop of a sound was not told");
@@ -4316,6 +4319,34 @@ impl Session {
         }
     }
 
+    /// A report of the state failed after its retries: the plays that wait behind it, up to
+    /// the next report, are not sent, because the server holds another state than the one
+    /// that the person played in. The newest fails with the error of the report.
+    fn fail_plays_behind(&mut self, error: ApiError) {
+        let mut error = Some(error);
+        let mut kept = std::collections::VecDeque::new();
+        let mut behind = true;
+        while let Some(errand) = self.lane.waiting.pop_front() {
+            match errand {
+                Errand::State(_) => {
+                    behind = false;
+                    kept.push_back(errand);
+                }
+                Errand::Play { number, reply, .. } if behind => {
+                    let newest = self.plays.sends(number, self.engine.own_play().fences());
+                    self.plays.unanswered(number);
+                    let failed = match newest.then(|| error.take()).flatten() {
+                        Some(error) => PlayError::StateNotTold(error),
+                        None => PlayError::Cancelled,
+                    };
+                    let _ = reply.send(Err(failed));
+                }
+                errand => kept.push_back(errand),
+            }
+        }
+        self.lane.waiting = kept;
+    }
+
     fn tell_sound_stopped(&mut self, play_id: SoundPlayId) {
         #[cfg(test)]
         self.told_stops.push(play_id);
@@ -4365,9 +4396,12 @@ impl Session {
                     _ => {}
                 }
             }
-            Done::State(taken) => {
+            Done::State(failed) => {
                 self.lane.busy = false;
-                self.state_report.done(taken, REPORT_RETRY, now);
+                self.state_report.done(failed.is_none(), REPORT_RETRY, now);
+                if let Some(error) = failed {
+                    self.fail_plays_behind(*error);
+                }
             }
             Done::Played(answered) => {
                 self.lane.busy = false;

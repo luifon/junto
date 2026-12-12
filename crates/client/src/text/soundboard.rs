@@ -26,6 +26,9 @@ pub const REMOVED: &str = "This sound is not on the server any more.";
 pub const NOT_DOWNLOADED: &str =
     "The file of this sound could not be downloaded. Open the soundboard again to try again.";
 pub const UNREADABLE: &str = "The file of this sound could not be read, so it was not played.";
+/// A play that waited behind a report of the microphone that did not reach the server.
+pub const STATE_NOT_TOLD: &str =
+    "Your microphone setting did not reach the server, so the sound was not played.";
 pub const NOT_READ: &str = "Your sounds could not be read from this computer.";
 pub const NOT_STORED: &str = "The sounds of this server could not be stored on this computer.";
 pub const PLAYS_A_SOUND: &str = "Playing a sound";
