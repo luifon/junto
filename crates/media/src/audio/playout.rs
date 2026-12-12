@@ -94,6 +94,35 @@ impl Mixer {
         }
     }
 
+    /// Adds mono samples at 48 kHz that are played once, whole, on both channels: a sound of
+    /// a soundboard that the person listens to during a call (ADR 0709). The queue of such a
+    /// source is not cut, and it plays from its first frame. It leaves the mix when the value
+    /// is dropped.
+    pub fn add_clip(self: &Arc<Self>, mono: &[i16]) -> SourceHandle {
+        let mut queue: VecDeque<i16> = mono
+            .iter()
+            .flat_map(|sample| std::iter::repeat_n(*sample, PLAYOUT_CHANNELS))
+            .collect();
+        let rest = queue.len() % BLOCK_SAMPLES;
+        if rest != 0 {
+            queue.extend(std::iter::repeat_n(0, BLOCK_SAMPLES - rest));
+        }
+        let mut state = self.lock();
+        let id = state.next;
+        state.next += 1;
+        state.sources.push(Source {
+            id,
+            queue,
+            gain: 1.0,
+            playing: false,
+            finished: true,
+        });
+        SourceHandle {
+            mixer: self.clone(),
+            id,
+        }
+    }
+
     /// The person turned the sound off, or a moderator blocked it (ADR 0503). The tracks
     /// are still taken, so that nothing old is played when the sound returns.
     pub fn set_sound_off(&self, off: bool) {
@@ -391,6 +420,37 @@ mod tests {
             );
         }
         assert!(mixed(&mixer).iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn a_clip_plays_whole_once_on_both_channels_and_is_not_cut() {
+        let mixer = Mixer::shared();
+        let frames = MAX_BLOCKS * 3;
+        let mono: Vec<i16> = (0..frames * FRAME_SAMPLES + 7)
+            .map(|index| (index / FRAME_SAMPLES) as i16 + 1)
+            .collect();
+        let clip = mixer.add_clip(&mono);
+        for frame in 0..frames {
+            let block = mixed(&mixer);
+            assert!(
+                block.iter().all(|sample| *sample == frame as i16 + 1),
+                "frame {frame}"
+            );
+        }
+        let last = mixed(&mixer);
+        assert!(
+            last[..7 * PLAYOUT_CHANNELS]
+                .iter()
+                .all(|sample| *sample == frames as i16 + 1)
+        );
+        assert!(
+            last[7 * PLAYOUT_CHANNELS..]
+                .iter()
+                .all(|sample| *sample == 0)
+        );
+        assert!(mixed(&mixer).iter().all(|sample| *sample == 0));
+        drop(clip);
+        assert!(mixer.queues().is_empty());
     }
 
     #[test]

@@ -272,8 +272,48 @@ pub fn render(sound: Sound, sample_rate: u32) -> Vec<f32> {
     samples
 }
 
-/// A sound, its device, and the generation of the player when it was asked for.
-type Request = (Sound, Option<DeviceId>, u64);
+/// What the player plays once: a sound of an event, or given samples.
+#[derive(Clone)]
+enum Clip {
+    Event(Sound),
+    /// One channel at 48 kHz, as `junto_protocol::soundboard::validate` checks them: a sound
+    /// of a soundboard that the person listens to (ADR 0709).
+    Samples(Arc<[i16]>),
+}
+
+/// The rate of [`Clip::Samples`].
+const SAMPLES_RATE: u32 = 48_000;
+
+impl Clip {
+    fn length(&self) -> Duration {
+        match self {
+            Clip::Event(sound) => sound.length(),
+            Clip::Samples(samples) => {
+                Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLES_RATE))
+            }
+        }
+    }
+
+    /// The sample at a time from the start, or `None` after the end. Given samples are read
+    /// between their two neighbours, so that a device of another rate plays them at their
+    /// speed.
+    fn at(&self, at: f64) -> Option<f32> {
+        match self {
+            Clip::Event(sound) => sample_at(sound.parts(), at),
+            Clip::Samples(samples) => {
+                let position = at * f64::from(SAMPLES_RATE);
+                let index = position.floor() as usize;
+                let first = f32::from(*samples.get(index)?);
+                let second = samples.get(index + 1).copied().map_or(first, f32::from);
+                let part = (position - position.floor()) as f32;
+                Some((first + (second - first) * part) / f32::from(i16::MAX))
+            }
+        }
+    }
+}
+
+/// A clip, its device, and the generation of the player when it was asked for.
+type Request = (Clip, Option<DeviceId>, u64);
 
 pub struct SoundPlayer {
     thread: Option<Sender<Request>>,
@@ -305,7 +345,18 @@ impl SoundPlayer {
     pub fn play(&self, sound: Sound, device: Option<&DeviceId>) {
         if let Some(thread) = &self.thread {
             let generation = self.generation.load(Ordering::Acquire);
-            let _ = thread.send((sound, device.cloned(), generation));
+            let _ = thread.send((Clip::Event(sound), device.cloned(), generation));
+        }
+    }
+
+    /// Plays mono samples at 48 kHz once on a device, or on the default device of the
+    /// system, after the sounds that were asked for before them. It returns at once. A sound
+    /// of a soundboard that the person listens to outside a call plays so: nothing of it is
+    /// sent (ADR 0709).
+    pub fn play_samples(&self, samples: Arc<[i16]>, device: Option<&DeviceId>) {
+        if let Some(thread) = &self.thread {
+            let generation = self.generation.load(Ordering::Acquire);
+            let _ = thread.send((Clip::Samples(samples), device.cloned(), generation));
         }
     }
 
@@ -321,13 +372,19 @@ fn play_requests(host: &dyn AudioHost, requests: &Receiver<Request>, current: &A
     while let Ok(first) = requests.recv() {
         let mut waiting = vec![first];
         while let Ok(next) = requests.try_recv() {
-            if !waiting.iter().any(|(sound, _, _)| *sound == next.0) {
+            let repeated = match &next.0 {
+                Clip::Event(sound) => waiting
+                    .iter()
+                    .any(|(held, _, _)| matches!(held, Clip::Event(other) if other == sound)),
+                Clip::Samples(_) => false,
+            };
+            if !repeated {
                 waiting.push(next);
             }
         }
-        for (sound, device, generation) in waiting.into_iter().take(MOST_WAITING) {
+        for (clip, device, generation) in waiting.into_iter().take(MOST_WAITING) {
             if generation == current.load(Ordering::Acquire) {
-                play_once(host, sound, device.as_ref(), current.clone(), generation);
+                play_once(host, clip, device.as_ref(), current.clone(), generation);
             }
         }
     }
@@ -335,19 +392,20 @@ fn play_requests(host: &dyn AudioHost, requests: &Receiver<Request>, current: &A
 
 fn play_once(
     host: &dyn AudioHost,
-    sound: Sound,
+    clip: Clip,
     device: Option<&DeviceId>,
     current: Arc<AtomicU64>,
     generation: u64,
 ) {
     let (finished, ended) = sync_channel(1);
+    let length = clip.length();
     match host.open_output(
         device,
-        Box::new(fill(sound, finished, current, generation)),
+        Box::new(fill(clip, finished, current, generation)),
         Box::new(|error| tracing::debug!(%error, "a call sound stopped")),
     ) {
         Ok(stream) => {
-            let _ = ended.recv_timeout(sound.length() + WAIT);
+            let _ = ended.recv_timeout(length + WAIT);
             drop(stream);
         }
         Err(error) => tracing::debug!(%error, "a call sound could not start"),
@@ -357,12 +415,12 @@ fn play_once(
 /// The samples of the device: the sound, then silence. It tells when the sound and the
 /// tail after it have been given to the device.
 fn fill(
-    sound: Sound,
+    clip: Clip,
     finished: SyncSender<()>,
     current: Arc<AtomicU64>,
     generation: u64,
 ) -> impl FnMut(&mut [f32], Format) + Send + 'static {
-    let end = sound.length().as_secs_f64() + TAIL;
+    let end = clip.length().as_secs_f64() + TAIL;
     let mut elapsed = 0.0_f64;
     let mut told = false;
     move |samples, format| {
@@ -373,7 +431,7 @@ fn fill(
         }
         let step = 1.0 / f64::from(format.sample_rate.max(1));
         for frame in samples.chunks_mut(usize::from(format.channels.max(1))) {
-            frame.fill(sample_at(sound.parts(), elapsed).unwrap_or(0.0));
+            frame.fill(clip.at(elapsed).unwrap_or(0.0));
             elapsed += step;
         }
         if !told && elapsed >= end {
@@ -648,6 +706,43 @@ mod tests {
             highest > LEVEL * 0.9 && highest <= LEVEL,
             "the peak is {highest}"
         );
+        assert_eq!(host.opened_outputs(), vec![None]);
+    }
+
+    #[test]
+    fn given_samples_reach_the_output_once_at_their_level_and_length() {
+        let host = SyntheticHost::with_tone(700.0);
+        let (closed, close) = channel();
+        let player = SoundPlayer::new(Arc::new(TestOutput {
+            host: host.clone(),
+            release: None,
+            closed,
+        }));
+        let samples: Arc<[i16]> = (0..24_000)
+            .map(|index| {
+                let phase = index as f32 * std::f32::consts::TAU * 1_000.0 / 48_000.0;
+                (phase.sin() * 8_000.0) as i16
+            })
+            .collect();
+        player.play_samples(samples, None);
+        close
+            .recv_timeout(PATIENCE)
+            .expect("the output closed after the samples");
+        let (played, rate) = host.played_since_clear();
+        let length = heard_length(&played, rate);
+        assert!(
+            (Duration::from_millis(490)..=Duration::from_millis(510)).contains(&length),
+            "the samples lasted {length:?}"
+        );
+        let highest = peak(&played);
+        let expected = 8_000.0 / f32::from(i16::MAX);
+        assert!(
+            (highest - expected).abs() < expected * 0.05,
+            "the peak is {highest}"
+        );
+        let heard = tones(&played, rate);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!((heard[0].pitch() - 1_000.0).abs() < 20.0, "{heard:?}");
         assert_eq!(host.opened_outputs(), vec![None]);
     }
 

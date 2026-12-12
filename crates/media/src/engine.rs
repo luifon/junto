@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use crate::audio::capture::{CaptureChain, CaptureLink, Frame, FrameQueue};
 use crate::audio::host::usable;
 use crate::audio::level::{self, LevelCell, Speaking};
-use crate::audio::playout::{MAX_GAIN, Mixer, PlayoutChain};
+use crate::audio::playout::{MAX_GAIN, Mixer, PlayoutChain, SourceHandle};
 use crate::audio::processing::Processor;
 use crate::audio::{
     AudioError, AudioHost, DeviceId, DeviceInfo, FRAME_SAMPLES, OpenStream, PLAYOUT_CHANNELS,
@@ -440,6 +440,10 @@ pub struct Engine {
     stops: Arc<Stops>,
     own_play: Arc<OwnPlay>,
     next_play: AtomicU64,
+    /// The mix of the playout, and the sound of a soundboard that the person listens to in
+    /// it (ADR 0709).
+    mixer: Arc<Mixer>,
+    listened: Mutex<Option<SourceHandle>>,
     #[cfg(test)]
     asked: Arc<Mutex<Vec<Asked>>>,
     #[cfg(test)]
@@ -587,7 +591,7 @@ impl Engine {
             levels,
             internal,
             processor: processor.clone(),
-            mixer,
+            mixer: mixer.clone(),
             own_play: own_play.clone(),
             link: link.clone(),
             stops: stops.clone(),
@@ -649,6 +653,8 @@ impl Engine {
             stops,
             own_play,
             next_play: AtomicU64::new(1),
+            mixer,
+            listened: Mutex::new(None),
             #[cfg(test)]
             asked: Arc::default(),
             #[cfg(test)]
@@ -765,6 +771,19 @@ impl Engine {
         self.asked_for(Asked::SoundStart(play));
         let _ = self.commands.send(Command::StartSoundPlay(play, samples));
         play
+    }
+
+    /// Plays mono samples at 48 kHz once as a source of the playout mix, in place of the
+    /// samples that were listened to before: the person hears them with the call, the echo
+    /// canceller has them as its reference, and nothing of them is sent (ADR 0709).
+    pub fn listen(&self, samples: &[i16]) {
+        let clip = self.mixer.add_clip(samples);
+        let before = self
+            .listened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(clip);
+        drop(before);
     }
 
     /// Ends the sound `play` when it runs.

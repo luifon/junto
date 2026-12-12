@@ -377,6 +377,7 @@ enum SessionCommand {
     CameraViews(HashMap<Person, (u32, u32)>),
     PlaySound(SoundToPlay, PlayReply),
     StopSound,
+    Listen(Arc<[i16]>),
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
     #[cfg(feature = "test-support")]
@@ -1267,6 +1268,18 @@ impl Calls {
                 return Err(PlayError::NotInCall);
             }
             answer.await.unwrap_or(Err(PlayError::Ended))
+        })
+    }
+
+    /// Plays mono samples at 48 kHz once in the playout of the call of this device, so that
+    /// the person hears a sound of a soundboard without sending it (ADR 0709). Returns false
+    /// without a call: the caller plays them through an output of its own.
+    pub fn listen(&self, samples: Arc<[i16]>) -> bool {
+        self.inner.shared().active.as_ref().is_some_and(|active| {
+            active
+                .commands
+                .send(SessionCommand::Listen(samples))
+                .is_ok()
         })
     }
 
@@ -3539,6 +3552,7 @@ impl Session {
             SessionCommand::Watch(choice) => self.engine.watch(choice),
             SessionCommand::StopWatching => self.engine.stop_watching(),
             SessionCommand::PlaySound(sound, reply) => self.play_sound(sound, reply),
+            SessionCommand::Listen(samples) => self.engine.listen(&samples),
             SessionCommand::StopSound => {
                 if let Some(own) = self.plays.stop() {
                     self.engine.stop_sound_play(own.engine_play);
