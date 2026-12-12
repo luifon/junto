@@ -41,17 +41,20 @@ pub enum SettingsSection {
     Keybinds,
     Notifications,
     Sounds,
+    /// The sounds of the person for the soundboard of a call (ADR 0709).
+    Soundboard,
     Devices,
     Permissions,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Profile,
         Self::Appearance,
         Self::VoiceAndVideo,
         Self::Sounds,
+        Self::Soundboard,
         Self::Notifications,
         Self::Keybinds,
         Self::Devices,
@@ -67,6 +70,7 @@ impl SettingsSection {
             Self::Keybinds => text::KEYBINDS,
             Self::Notifications => text::NOTIFICATIONS,
             Self::Sounds => text::SOUNDS,
+            Self::Soundboard => text::soundboard::SOUNDBOARD,
             Self::Devices => text::account::DEVICES_SECTION,
             Self::Permissions => text::permissions::PERMISSIONS,
             Self::About => text::ABOUT,
@@ -81,6 +85,7 @@ impl SettingsSection {
             Self::Keybinds => Icon::Keyboard,
             Self::Notifications => Icon::Bell,
             Self::Sounds => Icon::Speaker,
+            Self::Soundboard => Icon::Speaker,
             Self::Devices => Icon::Devices,
             Self::Permissions => Icon::Lock,
             Self::About => Icon::Document,
@@ -96,6 +101,7 @@ impl SettingsSection {
             Self::Keybinds => "settings-section-keybinds",
             Self::Notifications => "settings-section-notifications",
             Self::Sounds => "settings-section-sounds",
+            Self::Soundboard => "settings-section-soundboard",
             Self::Devices => "settings-section-devices",
             Self::Permissions => "settings-section-permissions",
             Self::About => "settings-section-about",
@@ -329,6 +335,9 @@ impl Shell {
             if section == SettingsSection::VoiceAndVideo {
                 state.read_system_sound(cx);
             }
+            if section == SettingsSection::Soundboard {
+                state.read_user_sounds(cx);
+            }
             if matches!(
                 section,
                 SettingsSection::Permissions | SettingsSection::Notifications
@@ -468,6 +477,7 @@ impl Shell {
             SettingsSection::Keybinds => self.render_keybinds_section(&theme, cx),
             SettingsSection::Notifications => self.render_notifications_section(&theme, cx),
             SettingsSection::Sounds => self.render_sounds_section(&theme, cx),
+            SettingsSection::Soundboard => self.render_soundboard_section(&theme, window, cx),
             SettingsSection::Devices => self.render_devices_settings(&theme, cx),
             SettingsSection::Permissions => self.render_permissions_section(&theme, cx),
             SettingsSection::About => self.render_about_section(&theme, window, cx),

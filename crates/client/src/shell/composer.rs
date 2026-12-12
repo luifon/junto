@@ -500,6 +500,10 @@ impl Composer {
     }
 }
 
+/// What a press on an emoji of the emoji choices does.
+pub(crate) type TakeEmoji =
+    std::rc::Rc<dyn Fn(&mut Shell, &'static str, &mut Window, &mut Context<Shell>)>;
+
 impl Shell {
     /// The call window gives the texts of its composer to another window (ADR 0772).
     pub(crate) fn hand_over_drafts(&mut self, to: HandTo, cx: &mut gpui::App) {
@@ -1739,13 +1743,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_layer(Layer::Emoji(target), window, cx);
+        self.reset_emoji_choices(window, cx);
+    }
+
+    /// Empties the search of the emoji choices, shows their first group and focuses the
+    /// search: the picker or a form of a row opens them (ADR 0709).
+    pub(crate) fn reset_emoji_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
             .emoji_find
             .update(cx, |find, cx| find.set_value("", window, cx));
         self.composer.emoji_drawings = Drawings::of(cx);
         self.composer.emoji_group = 0;
         self.composer.emoji_scroll = ScrollHandle::new();
-        self.open_layer(Layer::Emoji(target), window, cx);
         self.focus_field(&self.composer.emoji_find.clone(), window, cx);
     }
 
@@ -1783,6 +1793,26 @@ impl Shell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let take: TakeEmoji =
+            std::rc::Rc::new(|this: &mut Self, sign, window, cx| this.take_emoji(sign, window, cx));
+        let choices = self.emoji_choices(take, cx);
+        Dialog::new(text::EMOJI, self.layer_focus())
+            .selector("emoji-picker")
+            .on_close(Self::handler(cx, |this, window, cx| {
+                this.close_layer(window, cx);
+            }))
+            .children(choices)
+            .into_any_element()
+    }
+
+    /// The content of the emoji picker: the search, the tabs of the groups, the name of the
+    /// open group and the grid. The picker of a reaction or a composer and the form of the
+    /// emoji of a sound draw it (ADR 0709); a press on an emoji runs `take`.
+    pub(crate) fn emoji_choices(
+        &mut self,
+        take: TakeEmoji,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let theme = theme(cx);
         let colors = theme.colors;
         let find = self.composer.emoji_find.read(cx).value().to_string();
@@ -1862,9 +1892,10 @@ impl Shell {
                         style.shadow(focus_ring_inside(colors.terracotta_deep, ring_width))
                     })
                     .tooltip(tooltip(emoji.name()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.take_emoji(sign, window, cx);
-                    }))
+                    .on_click({
+                        let take = take.clone();
+                        cx.listener(move |this, _, window, cx| take(this, sign, window, cx))
+                    })
                     .child(sign)
             })
             .collect();
@@ -1895,52 +1926,50 @@ impl Shell {
                         style.shadow(focus_ring_inside(colors.terracotta_deep, ring_width))
                     })
                     .tooltip(tooltip(emoji.name()))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.take_emoji(sign, window, cx)),
-                    )
+                    .on_click({
+                        let take = take.clone();
+                        cx.listener(move |this, _, window, cx| take(this, sign, window, cx))
+                    })
                     .child(sign)
                     .into_any_element()
             })
             .collect();
-        Dialog::new(text::EMOJI, self.layer_focus())
-            .selector("emoji-picker")
-            .on_close(Self::handler(cx, |this, window, cx| {
-                this.close_layer(window, cx);
-            }))
-            .child(
-                Field::new(&self.composer.emoji_find, text::FIND_EMOJI)
-                    .kind(FieldKind::Find)
-                    .selector("find-emoji"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(u(2.0))
-                    .mt(u(8.0))
-                    .children(groups),
-            )
-            .child(
-                div()
-                    .mt(u(6.0))
-                    .typeface(theme.types.small, &theme)
-                    .ink(colors.ink_2)
-                    .debug_selector(|| "emoji-group-name".to_owned())
-                    .child(crate::ui::paint_text(
-                        if !recent.is_empty() {
-                            text::RECENT_EMOJI
-                        } else if searching {
-                            text::EMOJI_FOUND
-                        } else {
-                            open.and_then(|index| emojis::Group::iter().nth(index))
-                                .map_or("", |group| group_tab(group).0)
-                        }
-                        .into(),
-                        None,
-                    )),
-            )
-            .child(div().flex().flex_col().mt(u(4.0)).h(u(260.0)).child(
-                if shown.is_empty() && recent.is_empty() {
+        vec![
+            Field::new(&self.composer.emoji_find, text::FIND_EMOJI)
+                .kind(FieldKind::Find)
+                .selector("find-emoji")
+                .into_any_element(),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(u(2.0))
+                .mt(u(8.0))
+                .children(groups)
+                .into_any_element(),
+            div()
+                .mt(u(6.0))
+                .typeface(theme.types.small, &theme)
+                .ink(colors.ink_2)
+                .debug_selector(|| "emoji-group-name".to_owned())
+                .child(crate::ui::paint_text(
+                    if !recent.is_empty() {
+                        text::RECENT_EMOJI
+                    } else if searching {
+                        text::EMOJI_FOUND
+                    } else {
+                        open.and_then(|index| emojis::Group::iter().nth(index))
+                            .map_or("", |group| group_tab(group).0)
+                    }
+                    .into(),
+                    None,
+                ))
+                .into_any_element(),
+            div()
+                .flex()
+                .flex_col()
+                .mt(u(4.0))
+                .h(u(260.0))
+                .child(if shown.is_empty() && recent.is_empty() {
                     div()
                         .typeface(theme.types.small, &theme)
                         .ink(colors.ink_2)
@@ -1983,9 +2012,9 @@ impl Shell {
                                 .child(div().flex().flex_wrap().gap(u(2.0)).children(cells)),
                         )
                         .into_any_element()
-                },
-            ))
-            .into_any_element()
+                })
+                .into_any_element(),
+        ]
     }
 
     /// The composer of a pane (view A of the design): of the place of the main area, or

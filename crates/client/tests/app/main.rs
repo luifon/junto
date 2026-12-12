@@ -128,6 +128,7 @@ mod scroll;
 mod search;
 mod servers;
 mod settings;
+mod soundboard_settings;
 mod states;
 mod system_permissions;
 mod thread_actions;

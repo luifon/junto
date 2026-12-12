@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext as _, Context, Task};
+use gpui::{Context, Task};
 use junto_client_core::flow::FlowError;
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
@@ -77,6 +77,8 @@ pub struct SoundboardKnown {
     pub play: Option<OwnPlay>,
     /// Why the last play was refused.
     pub refused: Option<String>,
+    /// The section "Soundboard" of the settings (ADR 0709).
+    pub board: super::board::BoardSettings,
 }
 
 /// The work of the soundboard: the number of the last request, and the timers of the play.
@@ -321,17 +323,7 @@ impl super::AppState {
             cx.notify();
             return;
         }
-        let board = UserSoundboard::new(self.client.data_dir().clone());
-        let reading = cx.background_spawn(async move { board.list() });
-        cx.spawn(async move |this, cx| {
-            let listed = reading.await;
-            let _ = this.update(cx, |this, cx| {
-                this.known.soundboard.user =
-                    Some(listed.map_err(|_| text::soundboard::NOT_READ.to_owned()));
-                cx.notify();
-            });
-        })
-        .detach();
+        self.read_user_sounds(cx);
         self.fetch_server_sounds(cx);
         cx.notify();
     }

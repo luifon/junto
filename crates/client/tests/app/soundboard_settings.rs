@@ -1,0 +1,404 @@
+//! The section "Soundboard" of the settings (ADR 0709): it works without a server and
+//! without a call, adds a WAV and an MP3 file, states each refusal under the control that
+//! caused it, changes a name and an emoji in the row of the sound, removes a sound, plays a
+//! sound to the person alone, and takes every action from the keyboard.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{Bounds, Pixels, TestAppContext};
+use junto_client_core::paths::DataDir;
+use junto_client_core::protocol::soundboard::encode;
+use junto_client_core::soundboard::{UserSound, UserSoundboard};
+
+use crate::harness::{ABSENT_DBFS, Window, heard, named, open, selector};
+
+/// The pitch of the sounds that the tests make.
+const PITCH: f32 = 1_000.0;
+
+/// A tone of `millis` milliseconds as a WAV file of the canonical form.
+fn wav(millis: u32) -> Vec<u8> {
+    let samples: Vec<i16> = (0..48 * millis)
+        .map(|index| {
+            let phase = index as f32 * std::f32::consts::TAU * PITCH / 48_000.0;
+            (phase.sin() * 12_000.0) as i16
+        })
+        .collect();
+    encode(&samples)
+}
+
+/// Silent MPEG-1 layer III frames, mono at 44.1 kHz and 128 kbit/s: about one second.
+fn mp3() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..40 {
+        bytes.extend_from_slice(&[0xff, 0xfb, 0x90, 0xc0]);
+        bytes.extend(std::iter::repeat_n(0u8, 413));
+    }
+    bytes
+}
+
+fn write(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = folder.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn data_dir(window: &mut Window) -> DataDir {
+    window
+        .state
+        .read_with(&window.cx, |state, _| state.client().data_dir().clone())
+}
+
+fn stored(window: &mut Window) -> Vec<UserSound> {
+    UserSoundboard::new(data_dir(window)).list().unwrap()
+}
+
+fn sound_named(window: &mut Window, name: &str) -> UserSound {
+    stored(window)
+        .into_iter()
+        .find(|sound| sound.name == name)
+        .unwrap_or_else(|| panic!("no sound named {name}"))
+}
+
+fn of(kind: &str, sound: &UserSound) -> &'static str {
+    selector(format!("soundboard-{kind}:{}", sound.id))
+}
+
+fn bounds(window: &mut Window, selector: &'static str) -> Bounds<Pixels> {
+    window
+        .cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"))
+}
+
+fn open_section(window: &mut Window) {
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+}
+
+/// Chooses a file, as the file dialog does, and waits for its import.
+fn choose(window: &mut Window, file: PathBuf) {
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(file, cx));
+    window.until("the file is read", |window| {
+        !window.shows("soundboard-reading-file")
+    });
+}
+
+fn type_new_name(window: &mut Window, name: &str) {
+    let name = name.to_owned();
+    window.in_shell(move |shell, w, cx| shell.type_new_sound_name(&name, w, cx));
+}
+
+/// Adds a file with a name, and waits until the list holds it.
+fn add(window: &mut Window, file: PathBuf, name: &str) {
+    choose(window, file);
+    assert!(window.shows("soundboard-new"), "the form of the new sound");
+    type_new_name(window, name);
+    window.click("soundboard-new-add");
+    let wanted = name.to_owned();
+    window.until("the sound is listed", move |window| {
+        stored(window).iter().any(|sound| sound.name == wanted) && !window.shows("soundboard-new")
+    });
+}
+
+#[gpui::test]
+fn the_section_opens_without_a_server_and_a_call_with_its_line_and_no_sound(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.until("the list is read", |window| {
+        window.shows("soundboard-settings-empty")
+    });
+    assert!(window.shows("soundboard-settings-help"));
+    assert!(window.shows("soundboard-add-file"));
+    assert_eq!(
+        junto_client::text::soundboard::SETTINGS_HELP,
+        "Your sounds play in calls on servers where you may use the soundboard."
+    );
+    assert_eq!(
+        junto_client::text::soundboard::SETTINGS_EMPTY,
+        "You have no sounds yet."
+    );
+    assert!(window.view().servers.is_empty());
+}
+
+#[gpui::test]
+fn a_wav_and_an_mp3_are_listed_with_name_emoji_and_length_and_stay_after_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let files = tempfile::tempdir().unwrap();
+    let (directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    choose(
+        &mut window,
+        write(files.path(), "Door bell.wav", &wav(1_500)),
+    );
+    let suggested = window.in_shell(|shell, _, cx| shell.board_new_name(cx));
+    assert_eq!(suggested, "Door bell");
+    window.click("soundboard-new-emoji");
+    assert!(window.shows("soundboard-emoji-form"));
+    window.type_into("find-emoji", "bell");
+    window.click("emoji:🔔");
+    assert!(!window.shows("soundboard-emoji-form"));
+    window.click("soundboard-new-add");
+    window.until("the WAV is listed", |window| stored(window).len() == 1);
+    add(&mut window, write(files.path(), "rain.mp3", &mp3()), "Rain");
+    let sounds = stored(&mut window);
+    assert_eq!(sounds.len(), 2);
+    let bell = sound_named(&mut window, "Door bell");
+    let rain = sound_named(&mut window, "Rain");
+    assert_eq!(bell.emoji.as_deref(), Some("🔔"));
+    assert_eq!(rain.emoji, None);
+    assert!((1_450..=1_550).contains(&bell.duration_ms), "{bell:?}");
+    assert!((950..=1_150).contains(&rain.duration_ms), "{rain:?}");
+    let texts = texts(&mut window);
+    for wanted in ["Door bell", "Rain"] {
+        assert!(texts.contains(wanted), "{wanted} in {texts}");
+    }
+    assert!(window.shows(of("row-emoji", &bell)));
+    assert_eq!(
+        junto_client::text::soundboard::duration(bell.duration_ms),
+        "1.5 s"
+    );
+    window.close();
+    let mut window = open(cx, directory.path());
+    open_section(&mut window);
+    window.until("the sounds are listed again", |window| {
+        window.shows(of("row", &bell)) && window.shows(of("row", &rain))
+    });
+}
+
+#[gpui::test]
+fn each_refusal_is_stated_where_it_belongs_and_moves_no_control(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.until("the list is read", |window| {
+        window.shows("soundboard-settings-empty")
+    });
+    let refused = |window: &mut Window, file: PathBuf, text: &str| {
+        let add = bounds(window, "soundboard-add-file");
+        choose(window, file);
+        assert!(window.shows("soundboard-import-refused"));
+        assert_eq!(refusal(window).as_deref(), Some(text));
+        assert_eq!(bounds(window, "soundboard-add-file"), add);
+        assert!(!window.shows("soundboard-new"));
+    };
+    let mut large = wav(1_000);
+    large.resize(10 * 1024 * 1024 + 1, 0);
+    refused(
+        &mut window,
+        write(files.path(), "large.wav", &large),
+        "This file is larger than 10 MB.",
+    );
+    refused(
+        &mut window,
+        write(files.path(), "notes.txt", b"not a sound"),
+        "Only .wav and .mp3 files can be added.",
+    );
+    refused(
+        &mut window,
+        write(files.path(), "long.wav", &wav(10_500)),
+        "This sound is longer than 10 seconds.",
+    );
+    add(
+        &mut window,
+        write(files.path(), "gong.wav", &wav(400)),
+        "Gong",
+    );
+    let named_refusal = |window: &mut Window, name: &str, text: &str| {
+        choose(window, write(files.path(), "next.wav", &wav(400)));
+        type_new_name(window, name);
+        let button = bounds(window, "soundboard-new-add");
+        let field = bounds(window, "soundboard-new-name");
+        window.click("soundboard-new-add");
+        window.until("the refusal", |window| {
+            window.shows("soundboard-new-refused")
+        });
+        assert_eq!(refusal(window).as_deref(), Some(text));
+        assert_eq!(bounds(window, "soundboard-new-add"), button);
+        assert_eq!(bounds(window, "soundboard-new-name"), field);
+        window.click("soundboard-new-cancel");
+    };
+    named_refusal(&mut window, "   ", "A name has 1 to 32 characters.");
+    named_refusal(
+        &mut window,
+        &"x".repeat(33),
+        "A name has 1 to 32 characters.",
+    );
+    named_refusal(
+        &mut window,
+        "GONG",
+        "You have a sound with this name already.",
+    );
+    let board = UserSoundboard::new(data_dir(&mut window));
+    for index in 1..50 {
+        board
+            .add(&wav(100), &format!("Sound {index}"), None)
+            .unwrap();
+    }
+    window.click("app-settings");
+    open_section(&mut window);
+    window.until("50 sounds", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            matches!(&state.known_soundboard().user, Some(Ok(sounds)) if sounds.len() == 50)
+        })
+    });
+    named_refusal(
+        &mut window,
+        "One more",
+        "You have 50 sounds, which is the most. Remove one first.",
+    );
+    assert_eq!(stored(&mut window).len(), 50);
+}
+
+#[gpui::test]
+fn a_name_and_an_emoji_change_in_the_row_and_a_sound_is_removed(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    let board = UserSoundboard::new(data_dir(&mut window));
+    board.add(&wav(300), "Applause", Some("👏")).unwrap();
+    board.add(&wav(300), "Drum roll", None).unwrap();
+    open_section(&mut window);
+    let applause = sound_named(&mut window, "Applause");
+    let drum = sound_named(&mut window, "Drum roll");
+    window.until("listed", |window| window.shows(of("row", &drum)));
+    window.click(of("rename", &applause));
+    assert!(window.shows("soundboard-rename-name"));
+    window.in_shell(|shell, w, cx| shell.type_sound_rename("Cheers", w, cx));
+    window.click("soundboard-rename-save");
+    window.until("renamed", |window| {
+        stored(window).iter().any(|sound| sound.name == "Cheers")
+    });
+    window.until("the form closes", |window| {
+        !window.shows("soundboard-rename-name")
+    });
+    window.click(of("emoji", &drum));
+    assert!(window.shows("soundboard-emoji-form"));
+    let drum_row = bounds(&mut window, of("row", &drum));
+    let applause_row = bounds(&mut window, of("row", &applause));
+    window.type_into("find-emoji", "drum");
+    window.click("emoji:🥁");
+    window.until("the emoji is stored", |window| {
+        sound_named(window, "Drum roll").emoji.as_deref() == Some("🥁")
+    });
+    assert!(!window.shows("soundboard-emoji-form"));
+    assert_eq!(bounds(&mut window, of("row", &drum)), drum_row);
+    assert_eq!(bounds(&mut window, of("row", &applause)), applause_row);
+    window.click(of("emoji", &applause));
+    window.click("soundboard-no-emoji");
+    window.until("the emoji is removed", |window| {
+        sound_named(window, "Cheers").emoji.is_none()
+    });
+    window.click(of("remove", &applause));
+    window.click("soundboard-remove-confirm");
+    window.until("removed", |window| stored(window).len() == 1);
+    assert!(!window.shows(of("row", &applause)));
+    assert!(window.shows(of("row", &drum)));
+}
+
+#[gpui::test]
+fn escape_puts_away_the_emoji_form_of_a_row_and_keeps_the_settings(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    let board = UserSoundboard::new(data_dir(&mut window));
+    board.add(&wav(300), "Applause", None).unwrap();
+    open_section(&mut window);
+    let applause = sound_named(&mut window, "Applause");
+    window.until("listed", |window| window.shows(of("row", &applause)));
+    window.click(of("emoji", &applause));
+    assert!(window.shows("soundboard-emoji-form"));
+    window.press("escape");
+    assert!(!window.shows("soundboard-emoji-form"));
+    assert!(window.shows("settings-dialog"));
+    assert!(window.shows(of("row", &applause)));
+    assert_eq!(sound_named(&mut window, "Applause").emoji, None);
+}
+
+#[gpui::test]
+fn listen_plays_the_sound_on_the_output_of_the_window_without_a_server(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    let board = UserSoundboard::new(data_dir(&mut window));
+    board.add(&wav(2_000), "Tone", None).unwrap();
+    open_section(&mut window);
+    let tone = sound_named(&mut window, "Tone");
+    window.until("listed", |window| window.shows(of("listen", &tone)));
+    assert!(heard(&window.tones, PITCH) < ABSENT_DBFS);
+    window.click(of("listen", &tone));
+    window.until("the tone is heard", |window| {
+        heard(&window.tones, PITCH) > -30.0
+    });
+    assert!(window.view().servers.is_empty());
+}
+
+#[gpui::test]
+fn every_action_of_the_section_is_taken_from_the_keyboard(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.until("read", |window| window.shows("soundboard-settings-empty"));
+    window.tab_to("soundboard-add-file");
+    choose(&mut window, write(files.path(), "bell.wav", &wav(300)));
+    window.press("secondary-a");
+    window.holding(|this| this.cx.simulate_input("Bell"));
+    window.tab_to("soundboard-new-emoji");
+    window.press("enter");
+    assert!(window.shows("soundboard-emoji-form"));
+    window.holding(|this| this.cx.simulate_input("bell"));
+    window.tab_to("soundboard-emoji-cancel");
+    window.press("shift-tab enter");
+    assert!(!window.shows("soundboard-emoji-form"));
+    window.tab_to("soundboard-new-add");
+    window.press("enter");
+    window.until("added", |window| stored(window).len() == 1);
+    let bell = sound_named(&mut window, "Bell");
+    assert!(bell.emoji.is_some(), "{bell:?}");
+    window.until("listed", |window| window.shows(of("rename", &bell)));
+    window.tab_to(of("rename", &bell));
+    window.press("enter");
+    window.press("secondary-a");
+    window.holding(|this| this.cx.simulate_input("Chime"));
+    window.press("enter");
+    window.until("renamed", |window| sound_named_opt(window, "Chime"));
+    window.until("the form closes", |window| window.shows(of("emoji", &bell)));
+    window.tab_to(of("emoji", &bell));
+    window.press("enter");
+    window.tab_to("soundboard-no-emoji");
+    window.press("enter");
+    window.until("no emoji", |window| {
+        sound_named(window, "Chime").emoji.is_none()
+    });
+    window.until("the row is back", |window| {
+        window.shows(of("listen", &bell))
+    });
+    window.tab_to(of("listen", &bell));
+    window.press("enter");
+    window.tab_to(of("remove", &bell));
+    window.press("enter");
+    window.tab_to("soundboard-remove-confirm");
+    window.press("enter");
+    window.until("removed", |window| stored(window).is_empty());
+}
+
+fn sound_named_opt(window: &mut Window, name: &str) -> bool {
+    stored(window).iter().any(|sound| sound.name == name)
+}
+
+/// The texts that the window draws, in one string.
+fn texts(window: &mut Window) -> String {
+    crate::admin_pages::drawn_text(window)
+        .into_iter()
+        .map(|text| text.text.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The refusal that the section states, as the window holds it.
+fn refusal(window: &mut Window) -> Option<String> {
+    window.state.read_with(&window.cx, |state, _| {
+        state
+            .known_soundboard()
+            .board
+            .refused
+            .as_ref()
+            .map(|(_, reason)| reason.clone())
+    })
+}

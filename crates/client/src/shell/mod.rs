@@ -8,6 +8,7 @@ mod account_menus;
 pub mod add_server;
 pub mod admin;
 mod arrange;
+mod board;
 mod book;
 pub mod call;
 mod call_identity_targets;
@@ -94,6 +95,7 @@ use junto_client_core::keybinds::KeyAction;
 use junto_client_core::protocol::ids::{AccountId, ServerId};
 use junto_client_core::voice::InputMode;
 
+pub use board::BoardForm;
 use call::{CallTab, DeviceKind, VolumeControl};
 pub use search::FilterKind;
 pub use settings::{SettingsSection, sound_kind_selector};
@@ -743,6 +745,8 @@ pub struct Shell {
     pub(crate) quiet_zone_open: bool,
     /// The fields and the open forms of the administration.
     pub(crate) admin: admin::AdminUi,
+    /// The fields and the open form of the section "Soundboard" of the settings.
+    pub(crate) board: board::BoardUi,
     /// The fields and the open form of the account layer.
     pub(crate) account: account::AccountUi,
     /// The fields of the link on all servers.
@@ -841,6 +845,7 @@ impl Shell {
                 this.feed_scrolled(Pane::Thread, cx);
             }));
         let (admin, admin_subscriptions) = admin::AdminUi::new(window, cx);
+        let (board, board_subscriptions) = board::BoardUi::new(window, cx);
         let (transcript_edit, transcript_subscription) =
             transcript_edit::TranscriptEdit::new(window, cx);
         draft_storage::register(cx.entity().downgrade(), cx);
@@ -1161,6 +1166,7 @@ impl Shell {
             })
         });
         subscriptions.extend(admin_subscriptions);
+        subscriptions.extend(board_subscriptions);
         subscriptions.push(transcript_subscription);
         subscriptions.extend(account_subscriptions);
         subscriptions.extend(linking_subscriptions);
@@ -1324,6 +1330,7 @@ impl Shell {
             quiet_zone_search,
             quiet_zone_open: false,
             admin,
+            board,
             account,
             linking,
             book,

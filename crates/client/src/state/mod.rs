@@ -15,6 +15,7 @@ mod history;
 mod typing;
 pub use call_keys::KeybindChange;
 pub mod afk;
+pub mod board;
 mod call_sounds;
 pub mod channel_recordings;
 pub mod contacts;
@@ -463,6 +464,7 @@ type CallWindowClosing = Box<dyn FnOnce(&mut gpui::App)>;
 pub struct AppState {
     afk: afk::AfkState,
     soundboard: soundboard::SoundboardWork,
+    board_work: board::BoardWork,
     talking_windows: HashSet<gpui::EntityId>,
     /// The source of the system holds the key of push to talk (ADR 0776).
     talking_globally: bool,
@@ -1108,6 +1110,7 @@ impl AppState {
             afk: afk::AfkState::default(),
             talking_windows: HashSet::new(),
             soundboard: soundboard::SoundboardWork::default(),
+            board_work: board::BoardWork::default(),
             talking_globally: false,
             global_keys: junto_client_core::global_keys::GlobalKeys::none(),
             #[cfg(feature = "test-support")]

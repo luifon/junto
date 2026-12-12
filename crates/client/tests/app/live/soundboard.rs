@@ -710,3 +710,97 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
         });
     scene.leave();
 }
+
+/// A sound of `millis` milliseconds at `hz`, apart from the tones of the microphones.
+fn pitched(millis: u32, hz: f32) -> Vec<u8> {
+    let samples: Vec<i16> = (0..48 * millis)
+        .map(|index| {
+            let phase = index as f32 * std::f32::consts::TAU * hz / 48_000.0;
+            (phase.sin() * 12_000.0) as i16
+        })
+        .collect();
+    encode(&samples)
+}
+
+/// The pitch of a sound that the person listens to in the settings.
+const LISTENED_HZ: f32 = 1_000.0;
+
+/// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
+/// the call of this device, and sends nothing: the other person hears nothing of it, and
+/// the server lists no sound of the person.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let member_id = own_account(&mut scene.window);
+    let sound = UserSoundboard::new(data_dir(&mut scene.window))
+        .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
+        .unwrap();
+    let window = &mut scene.window;
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+    let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
+    window.until("the sound is listed", |window| window.shows(listen));
+    assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
+    window.click(listen);
+    window.until("the own playout plays the sound", |window| {
+        heard(&window.sound, LISTENED_HZ) > -40.0
+    });
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(2_500) {
+        window.run_tasks();
+        assert!(
+            heard(&scene.caller.sound, LISTENED_HZ) < ABSENT_DBFS,
+            "the other person hears the listened sound"
+        );
+        assert!(
+            listed_sound(&scene.caller, &scene.target, member_id).is_none(),
+            "the server lists a sound of the person"
+        );
+        scene
+            .world
+            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert!(heard(&scene.caller.sound, WINDOW_TONE_HZ) > HEARD_DBFS);
+    window.press("escape");
+    scene.leave();
+}
+
+/// Step 7b, test 2: a sound added in the settings is in "My sounds" of the panel.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_sound_added_in_the_settings_is_in_my_sounds_of_the_panel(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let mut scene = scene(cx, true);
+    let window = &mut scene.window;
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+    let file = files.path().join("Whistle.wav");
+    std::fs::write(&file, pitched(600, LISTENED_HZ)).unwrap();
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(file, cx));
+    window.until("the form of the new sound", |window| {
+        window.shows("soundboard-new-add")
+    });
+    window.click("soundboard-new-add");
+    let store = UserSoundboard::new(data_dir(window));
+    window.until("stored", |_| store.list().unwrap().len() == 1);
+    let whistle = store.list().unwrap().remove(0);
+    window.press("escape");
+    window.until("the settings are closed", |window| {
+        !window.shows("settings-dialog")
+    });
+    open_panel(window);
+    window.until("My sounds lists it", |window| {
+        window.shows(user_key(&whistle))
+    });
+    assert!(
+        control(window, user_key(&whistle))
+            .unwrap()
+            .0
+            .contains("Whistle")
+    );
+    window.press("escape");
+    scene.leave();
+}

@@ -1,7 +1,8 @@
 //! The screens of the soundboard of a call (ADR 0524): its panel with sounds and empty, each
 //! state that refuses a play with its reason, a play with its progress and Stop, a refused
 //! play, the controls of a person without "use soundboard", and the mark of a person who
-//! plays a sound on the tile and the row.
+//! plays a sound on the tile and the row. The section "Soundboard" of the settings
+//! (ADR 0709): empty, with sounds, each refusal, and the forms of a row.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +18,10 @@ use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKi
 use junto_client_core::soundboard::UserSound;
 use junto_media::calls::Phase;
 use junto_media::engine::MicrophoneState;
+
+use junto_client::shell::{BoardForm, Open, SettingsSection};
+use junto_client::state::board::{BoardPlace, BoardSettings, Import, ImportedFile};
+use junto_client::text::soundboard as txt;
 
 use super::{
     MediaSnapshot, Screen, Studio, acme_with_luca, harbor, id, in_call, person, select_channel,
@@ -70,6 +75,7 @@ fn filled() -> SoundboardKnown {
         .collect(),
         play: None,
         refused: None,
+        board: Default::default(),
     }
 }
 
@@ -89,6 +95,7 @@ fn empty() -> SoundboardKnown {
         .collect(),
         play: None,
         refused: None,
+        board: Default::default(),
     }
 }
 
@@ -221,6 +228,105 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
             board(filled(), false),
         )?;
     }
+    draw_settings(studio)
+}
+
+fn imported() -> ImportedFile {
+    ImportedFile {
+        bytes: Arc::from(vec![0u8; 16]),
+        duration_ms: 2_400,
+        suggested: "Door bell".to_owned(),
+    }
+}
+
+/// The settings at the section "Soundboard", with this soundboard, and then `then`.
+fn settings(
+    known: SoundboardKnown,
+    then: impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) + 'static,
+) -> impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) {
+    move |shell, window, cx| {
+        shell.state().update(cx, |state, cx| {
+            state.show_soundboard_fixture(known, cx);
+        });
+        shell.open(Open::Settings, window, cx);
+        shell.open_settings_section(SettingsSection::Soundboard, window, cx);
+        then(shell, window, cx);
+    }
+}
+
+fn with_board(board: BoardSettings) -> SoundboardKnown {
+    SoundboardKnown { board, ..filled() }
+}
+
+fn draw_settings(studio: &mut Studio) -> Result<(), String> {
+    let nothing = |_: &mut Shell, _: &mut gpui::Window, _: &mut gpui::Context<Shell>| {};
+    studio.draw(
+        Screen::new("settings-soundboard-empty", vec![]),
+        settings(empty(), nothing),
+    )?;
+    studio.draw(
+        Screen::new("settings-soundboard", vec![]),
+        settings(filled(), nothing),
+    )?;
+    for (name, reason) in [
+        (
+            "settings-soundboard-refused-large",
+            "This file is larger than 10 MB.",
+        ),
+        (
+            "settings-soundboard-refused-type",
+            "Only .wav and .mp3 files can be added.",
+        ),
+        (
+            "settings-soundboard-refused-long",
+            "This sound is longer than 10 seconds.",
+        ),
+    ] {
+        let board = BoardSettings {
+            refused: Some((BoardPlace::Import, reason.to_owned())),
+            ..BoardSettings::default()
+        };
+        studio.draw(
+            Screen::new(name, vec![]),
+            settings(with_board(board), nothing),
+        )?;
+    }
+    let new = BoardSettings {
+        import: Some(Import::Ready(imported())),
+        ..BoardSettings::default()
+    };
+    studio.draw(
+        Screen::new("settings-soundboard-new", vec![]),
+        settings(with_board(new), nothing),
+    )?;
+    for (name, reason) in [
+        ("settings-soundboard-refused-name-empty", txt::NAME_LENGTH),
+        ("settings-soundboard-refused-name-long", txt::NAME_LENGTH),
+        ("settings-soundboard-refused-name-taken", txt::NAME_TAKEN),
+        ("settings-soundboard-refused-full", txt::FULL),
+    ] {
+        let board = BoardSettings {
+            import: Some(Import::Ready(imported())),
+            refused: Some((BoardPlace::New, reason.to_owned())),
+            ..BoardSettings::default()
+        };
+        studio.draw(
+            Screen::new(name, vec![]),
+            settings(with_board(board), nothing),
+        )?;
+    }
+    studio.draw(
+        Screen::new("settings-soundboard-rename", vec![]),
+        settings(filled(), |shell, window, cx| {
+            shell.open_board_form(Some(BoardForm::Rename(id(901))), window, cx);
+        }),
+    )?;
+    studio.draw(
+        Screen::new("settings-soundboard-emoji", vec![]),
+        settings(filled(), |shell, window, cx| {
+            shell.open_board_form(Some(BoardForm::Emoji(id(901))), window, cx);
+        }),
+    )?;
     Ok(())
 }
 
