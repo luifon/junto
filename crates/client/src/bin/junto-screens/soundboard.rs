@@ -232,8 +232,105 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
             board(filled(), false),
         )?;
     }
+    draw_fixes(studio)?;
     draw_settings(studio)?;
     draw_admin(studio)
+}
+
+/// Twelve sounds of Luca and the sounds of "Acme Studio".
+fn twelve() -> SoundboardKnown {
+    let names = [
+        "Applause",
+        "Drum roll",
+        "Door bell",
+        "Cheer",
+        "Laugh",
+        "Whistle",
+        "Thunder",
+        "Horn",
+        "Chime",
+        "Bells",
+        "Clock",
+        "Rooster",
+    ];
+    SoundboardKnown {
+        user: Some(Ok(names
+            .iter()
+            .zip(1..)
+            .map(|(name, number)| user_sound(number, name, (number % 4 != 0).then_some("🔔")))
+            .collect())),
+        ..filled()
+    }
+}
+
+fn draw_fixes(studio: &mut Studio) -> Result<(), String> {
+    let detached = |known: SoundboardKnown| {
+        move |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {
+            board(known, false)(shell, window, cx);
+            shell.show_cameras_fixture(std::collections::HashMap::new(), false, true, cx);
+            shell.open_call_layer_fixture("soundboard", window, cx);
+        }
+    };
+    studio.draw(
+        Screen::call("soundboard-detached-smallest", connected())
+            .servers(players(|_| {}))
+            .size(480.0, 320.0),
+        detached(twelve()),
+    )?;
+    let refused_twelve = SoundboardKnown {
+        refused: Some(txt::REMOVED.to_owned()),
+        ..twelve()
+    };
+    studio.draw(
+        Screen::call("soundboard-detached-smallest-refused", connected())
+            .servers(players(|_| {}))
+            .size(480.0, 320.0),
+        detached(refused_twelve),
+    )?;
+    let asking = with_call(connected(), |call| {
+        call.microphone = MicrophoneState::Asking;
+    });
+    for (name, media) in [
+        ("soundboard-disabled-joining", in_call(Phase::Connecting)),
+        (
+            "soundboard-disabled-reconnecting",
+            in_call(Phase::Reconnecting),
+        ),
+        ("soundboard-disabled-asking", asking),
+    ] {
+        studio.draw(
+            Screen::call(name, media).servers(players(|_| {})),
+            board(filled(), true),
+        )?;
+    }
+    for (name, reason) in [
+        ("soundboard-refused-removed", txt::REMOVED),
+        ("soundboard-refused-blocked", txt::BLOCKED),
+    ] {
+        let refused = SoundboardKnown {
+            refused: Some(reason.to_owned()),
+            ..filled()
+        };
+        studio.draw(
+            Screen::call(name, connected()).servers(players(|_| {})),
+            board(refused, true),
+        )?;
+    }
+    // The menu of Ana open: its row has the background of a hovered row.
+    studio.draw_after(
+        Screen::call("soundboard-row-mark-menu-open", connected()).servers(players(|call| {
+            for participant in &mut call.participants {
+                if participant.account_id == person("Ana") {
+                    participant.sound = Some(playing(Some("🎺")));
+                }
+            }
+        })),
+        Box::new(|shell, window, cx| {
+            board(filled(), false)(shell, window, cx);
+            shell.open_person_menu(id(34), person("Ana"), window, cx);
+        }),
+        |shell| shell.person_menu_of().is_some(),
+    )
 }
 
 fn imported() -> ImportedFile {
