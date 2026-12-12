@@ -2675,7 +2675,10 @@ enum Done {
     AfkMode(Box<Result<junto_client_core::protocol::call::OwnCallView, ApiError>>),
     /// A report of the state of the person ended: its error when the server did not take it.
     State(Option<Box<ApiError>>),
-    /// The answer to a play request of the lane.
+    /// The server accepted a play request of the lane, whose samples are read now.
+    Accepted,
+    /// The answer to a play request of the lane: a refusal, or an accepted play with its
+    /// samples after they were read.
     Played(Box<Answered>),
     /// A stop request of the lane ended.
     Stopped,
@@ -2689,7 +2692,11 @@ enum Done {
 impl Done {
     /// The end of a request of the lane: the lane can send its next one.
     fn frees_the_lane(&self) -> bool {
-        matches!(self, Self::State(_) | Self::Played(_) | Self::Stopped)
+        match self {
+            Self::State(_) | Self::Accepted | Self::Stopped => true,
+            Self::Played(answered) => answered.answer.is_err(),
+            _ => false,
+        }
     }
 }
 
@@ -3199,7 +3206,7 @@ impl Session {
                 },
                 cursor = refreshed(&mut self.refresh) => self.reloaded_at(cursor),
                 Some(result) = finished.recv() => {
-                    if result.frees_the_lane() {
+                    if result.frees_the_lane() || matches!(result, Done::Played(_)) {
                         // A command of the person that waits is taken before a play answer,
                         // and before the lane sends its next request.
                         while let Ok(command) = commands.try_recv() {
@@ -4198,12 +4205,16 @@ impl Session {
                             }),
                             Err(error) => Err(error),
                         };
+                        // The lane is free once the server answered: the file of an
+                        // accepted play is read after that, so no file work holds the lane.
                         let samples = match answer {
-                            Ok(_) => tokio::task::spawn_blocking(move || sound.samples(server_id))
-                                .await
-                                .ok()
-                                .flatten(),
-                            Err(_) => None,
+                            Ok(_) if done.send(Done::Accepted).is_ok() => {
+                                tokio::task::spawn_blocking(move || sound.samples(server_id))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                            Ok(_) | Err(_) => None,
                         };
                         Done::Played(Box::new(Answered {
                             number,
@@ -4403,8 +4414,11 @@ impl Session {
                     self.fail_plays_behind(*error);
                 }
             }
+            Done::Accepted => self.lane.busy = false,
             Done::Played(answered) => {
-                self.lane.busy = false;
+                if answered.answer.is_err() {
+                    self.lane.busy = false;
+                }
                 self.play_answered(*answered);
             }
             Done::Stopped => self.lane.busy = false,

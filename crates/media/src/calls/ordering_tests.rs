@@ -3935,6 +3935,9 @@ async fn a_late_end_of_an_older_play_does_not_hide_the_end_of_the_running_one() 
 /// of its engine and the hold of its loop.
 struct Laned {
     looping: Looping,
+    /// The data directory of the client, and the server of the call.
+    root: std::path::PathBuf,
+    server_id: ServerId,
     handed: mpsc::UnboundedReceiver<Handed>,
     asked: Arc<Mutex<Vec<Asked>>>,
     hold: Arc<Hold>,
@@ -3956,7 +3959,11 @@ async fn laned(reports: bool) -> Laned {
     });
     f.session.hold = Some(hold.clone());
     let asked = f.session.engine.asked_record();
+    let root = f._directory.path().join("client");
+    let server_id = f.session.target.server_id;
     let laned = Laned {
+        root,
+        server_id,
         looping: looping(f),
         handed,
         asked,
@@ -4397,5 +4404,102 @@ async fn a_play_behind_a_failed_report_of_an_unmute_is_not_sent_and_says_why() {
         matches!(replied_with(replied).await, Err(PlayError::StateNotTold(_))),
         "the play did not fail with the reason of the report"
     );
+    l.looping.end().await;
+}
+
+/// A cached server sound whose file is damaged is played while another program holds the lock
+/// of the data directory, which the read waits for to delete the file. The person mutes after
+/// the server accepted the play: the report of the mute goes out at once. When the lock is
+/// given back, the play fails as unreadable and the server is told to stop it.
+#[tokio::test]
+async fn a_damaged_cached_sound_that_waits_for_the_data_lock_does_not_hold_the_lane() {
+    use junto_client_core::protocol::ids::SoundId;
+    use junto_client_core::protocol::soundboard::ServerSound;
+    let mut l = laned(true).await;
+    let first = l.next().await;
+    let _ = first.answer.send(Ok(Told::Done));
+    let _ = first.queued.await;
+    let sha256 = "ab".repeat(32);
+    let cache = l.root.join("sound-cache");
+    {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory.create(&cache).unwrap();
+        let mut file = std::fs::File::options();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        file.mode(0o600);
+        file.open(
+            cache.join(junto_client_core::sound_cache::file_name(l.server_id, &sha256).unwrap()),
+        )
+        .unwrap()
+        .write_all(b"not a sound")
+        .unwrap();
+    }
+    // The data directory takes its lock when it opens.
+    let data_dir = junto_client_core::paths::DataDir::open(&l.root).unwrap();
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(l.root.join("lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+    let sound = SoundToPlay::Server {
+        cache: junto_client_core::sound_cache::SoundCache::new(data_dir),
+        sound: ServerSound {
+            id: SoundId::generate(),
+            name: "Gong".into(),
+            emoji: None,
+            duration_ms: 100,
+            size: 9_644,
+            sha256,
+        },
+    };
+    let (reply, replied) = oneshot::channel();
+    let fences = l.fences();
+    l.looping
+        .commands
+        .send(SessionCommand::PlaySound(sound, reply, fences))
+        .unwrap();
+    let handed = l.next().await;
+    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
+    let play_id = SoundPlayId::generate();
+    let played = junto_client_core::protocol::soundboard::SoundPlayed {
+        play_id,
+        cursor: None,
+    };
+    let _ = handed.answer.send(Ok(Told::Played(played)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    l.looping.calls.set_muted(true);
+    let reported = tokio::time::timeout(Duration::from_secs(1), l.handed.recv())
+        .await
+        .ok()
+        .flatten();
+    let reported_sent = reported.as_ref().map(|handed| handed.sent.clone());
+    if let Some(reported) = reported {
+        let _ = reported.answer.send(Ok(Told::Done));
+    }
+    held.unlock().unwrap();
+    assert_eq!(
+        reported_sent,
+        Some(Sent::State(true, false)),
+        "the report of the mute waited for the file of the sound"
+    );
+    assert!(matches!(
+        replied_with(replied).await,
+        Err(PlayError::Unreadable)
+    ));
+    assert!(
+        l.drain(Duration::from_millis(1_000))
+            .await
+            .contains(&Sent::Stop(play_id))
+    );
+    assert_eq!(l.starts(), 0);
     l.looping.end().await;
 }
