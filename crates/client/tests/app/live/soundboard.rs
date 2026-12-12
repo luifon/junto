@@ -1125,8 +1125,10 @@ fn a_revoked_use_soundboard_stops_the_fetch_of_the_server_sounds(cx: &mut TestAp
             ServerPermission::ManageSoundboard,
         ],
     );
-    for name in ["One", "Two", "Three", "Four"] {
-        add_server_sound(&scene.world, &scene.admin, name, None, 300);
+    // Sounds of different lengths have different files: the cache keeps a file by its
+    // SHA-256, so each sound needs a request of its own.
+    for (name, millis) in [("One", 300), ("Two", 400), ("Three", 500), ("Four", 600)] {
+        add_server_sound(&scene.world, &scene.admin, name, None, millis);
     }
     scene.proxy().hold_ending("/file");
     open_panel(&mut scene.window);
