@@ -131,8 +131,9 @@ impl OwnPlay {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn set_sendable(&self, sendable: bool) {
-        self.lock().sendable = sendable;
+    /// Sets whether a sound may be added, and returns whether it could before.
+    pub(crate) fn set_sendable(&self, sendable: bool) -> bool {
+        std::mem::replace(&mut self.lock().sendable, sendable)
     }
 
     /// Ends the running sound at once, from any thread, for `end`: the microphone closed for
@@ -141,6 +142,22 @@ impl OwnPlay {
     /// and no sound starts. Returns the number of fences.
     pub(crate) fn fence(&self, end: PlayEnd) -> u64 {
         let mut state = self.lock();
+        self.fence_in(&mut state, end)
+    }
+
+    /// A fence of the engine task itself, for an end of the capture or of the published
+    /// track: a play that was asked before it never starts. The engine task takes it at once,
+    /// unless a fence from outside still waits to be taken.
+    pub(crate) fn fence_own(&self, end: PlayEnd) {
+        let mut state = self.lock();
+        let taken = state.fences_taken == state.fences;
+        let fences = self.fence_in(&mut state, end);
+        if taken {
+            state.fences_taken = fences;
+        }
+    }
+
+    fn fence_in(&self, state: &mut State, end: PlayEnd) -> u64 {
         state.fences += 1;
         state.fence_end = Some(end);
         if let Some(running) = state.playing.take() {

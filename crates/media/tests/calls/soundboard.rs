@@ -232,6 +232,79 @@ async fn the_end_of_the_capture_and_the_withdrawal_of_the_track_end_a_sound() {
     .await;
 }
 
+/// Review R3: a play is asked, and its file is still read, when the microphone fails and opens
+/// again on the same device. The end of the capture fences the sound: the play, which carries
+/// the number of fences from before, never starts after the recovery.
+#[tokio::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn the_end_of_the_capture_fences_a_play_that_was_asked_before_its_recovery() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let person = Person::new(440.0);
+        let (room, handle) = Room::new("Soundboard recovery", &person, "One").await;
+        let engine = engine(&person, &handle, &room, plain_voice()).await;
+        until(&engine, "the microphone is published", |state| {
+            state.published && state.input_device.is_some()
+        })
+        .await;
+        // A running sound shows when the engine took the end of the capture.
+        let running = engine.start_sound_play(sound(700.0, SAMPLE_RATE as usize * 5));
+        until(&engine, "the sound runs", |state| {
+            state.sound_play == Some(running)
+        })
+        .await;
+        let asked = engine.sound_fences();
+        person
+            .host
+            .break_input(AudioError::Failed("disconnected".to_owned()));
+        until_ended(&engine, running, PlayEnd::CaptureEnded).await;
+        until(&engine, "the microphone runs again", |state| {
+            state.published && state.input_device.is_some()
+        })
+        .await;
+        assert!(
+            engine.sound_fences() > asked,
+            "a play asked before the end of the capture can start after its recovery"
+        );
+        engine.close().await;
+    })
+    .await;
+}
+
+/// Review R3: the call library withdraws the microphone track and publishes it again, while a
+/// play is asked and its file is still read. The withdrawal fences the sound: the play never
+/// starts on the track that returns.
+#[tokio::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+async fn the_withdrawal_of_the_track_fences_a_play_that_was_asked_before_it_returns() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let person = Person::new(440.0);
+        let (room, handle) = Room::new("Soundboard return", &person, "One").await;
+        let engine = engine(&person, &handle, &room, plain_voice()).await;
+        until(&engine, "the microphone is published", |state| {
+            state.published
+        })
+        .await;
+        // A running sound shows when the engine took the withdrawal of the track.
+        let running = engine.start_sound_play(sound(700.0, SAMPLE_RATE as usize * 5));
+        until(&engine, "the sound runs", |state| {
+            state.sound_play == Some(running)
+        })
+        .await;
+        let asked = engine.sound_fences();
+        engine.simulate_full_reconnect();
+        until_ended(&engine, running, PlayEnd::Withdrawn).await;
+        until(&engine, "the track returns", |state| state.published).await;
+        assert!(
+            engine.sound_fences() > asked,
+            "a play asked before the withdrawal of the track can start on the track that returns"
+        );
+        engine.close().await;
+    })
+    .await;
+}
+
 /// While the microphone runs on a device that replaced the chosen one, the voice gate holds
 /// the voice back; a sound is sent all the same, and nothing of the voice with it.
 #[tokio::test]

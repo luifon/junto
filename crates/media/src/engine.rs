@@ -806,6 +806,13 @@ impl Engine {
         self.own_play.recorded()
     }
 
+    /// The number of fences of the sound of a soundboard, for a test: a play that was asked
+    /// with a smaller number never starts ([`Engine::set_controls_counted`]).
+    #[cfg(feature = "test-support")]
+    pub fn sound_fences(&self) -> u64 {
+        self.own_play.fences()
+    }
+
     /// Makes the call library connect anew and publish its tracks again, for a test.
     #[cfg(feature = "test-support")]
     pub fn simulate_full_reconnect(&self) {
@@ -2048,7 +2055,18 @@ impl Actor {
     /// Sets the send state of a sound, and ends the running sound when it may not be sent.
     fn sync_sound_play(&self) {
         let held = self.play_held();
-        self.own_play.set_sendable(held.is_none());
+        let was = self.own_play.set_sendable(held.is_none());
+        // The end of the capture or of the published track fences the sound, as a mute and a
+        // block do before they reach the engine task: a play asked before it never starts
+        // when the microphone or the track returns.
+        let ended = matches!(held, Some(PlayEnd::CaptureEnded))
+            || (matches!(held, Some(PlayEnd::Withdrawn)) && self.microphone_wanted());
+        if was
+            && ended
+            && let Some(end) = held
+        {
+            self.own_play.fence_own(end);
+        }
         if let Some(end) = held
             && let Some(play) = self.own_play.clear(None)
         {
