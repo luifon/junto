@@ -126,7 +126,13 @@ async fn sound_of(
 }
 
 /// The stored play of each member: account, play, kind, server sound and emoji.
-type StoredPlay = (AccountId, SoundPlayId, String, Option<SoundId>, Option<String>);
+type StoredPlay = (
+    AccountId,
+    SoundPlayId,
+    String,
+    Option<SoundId>,
+    Option<String>,
+);
 
 async fn stored(server: &TestServer) -> Vec<StoredPlay> {
     sqlx::query_as(
@@ -431,7 +437,10 @@ async fn a_block_and_meeting_mode_refuse_the_next_play_and_leave_the_stored_one(
         .error(ErrorCode::Forbidden);
     let events = server.call_events(ben, &mut to_ben).await;
     let shown = announced(&events, ann.account_id);
-    assert!(!shown.is_empty() && shown.iter().all(Option::is_none), "{shown:?}");
+    assert!(
+        !shown.is_empty() && shown.iter().all(Option::is_none),
+        "{shown:?}"
+    );
 }
 
 async fn share(server: &TestServer, member: &Member, seat: &Seat) {
@@ -660,7 +669,10 @@ async fn the_answer_of_a_play_names_no_position() {
     assert_eq!(reply.header("junto-event-cursor"), Some("null"));
     let answer: SoundPlayed = reply.ok(StatusCode::OK);
     assert_eq!(answer.cursor, None);
-    assert_eq!(stored_play(server, ann.account_id).await, Some(answer.play_id));
+    assert_eq!(
+        stored_play(server, ann.account_id).await,
+        Some(answer.play_id)
+    );
     stop(server, ann, answer.play_id).await;
     let events = server.call_events(ben, &mut to_ben).await;
     assert_eq!(announced(&events, ann.account_id), []);
@@ -682,9 +694,15 @@ async fn a_play_whose_commit_ended_with_an_error_after_it_applied_is_answered_as
     let answer: SoundPlayed = reply.ok(StatusCode::OK);
     assert_eq!(answer.cursor, None);
     assert_eq!(reply.header("junto-event-cursor"), None);
-    assert_eq!(stored_play(server, ann.account_id).await, Some(answer.play_id));
+    assert_eq!(
+        stored_play(server, ann.account_id).await,
+        Some(answer.play_id)
+    );
     let ordinary: SoundPlayed = play(server, ann, user(5_000)).await.ok(StatusCode::OK);
-    assert_eq!(stored_play(server, ann.account_id).await, Some(ordinary.play_id));
+    assert_eq!(
+        stored_play(server, ann.account_id).await,
+        Some(ordinary.play_id)
+    );
 }
 
 /// A member whom the media server does not list for a moment, within the grace of an

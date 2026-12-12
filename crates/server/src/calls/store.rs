@@ -973,7 +973,13 @@ pub async fn publishing_of(
     let publishing = if blocked || by_meeting {
         Publishing::pictures_only()
     } else {
-        Publishing::open()
+        let mut open = Publishing::open();
+        let plays = crate::access::Access::of_account(connection, account_id).await?;
+        let soundboard = junto_authz::Request::Server(junto_authz::ServerPermission::UseSoundboard);
+        if plays.is_some_and(|access| access.allows(soundboard)) {
+            open.sources.insert(crate::media::TrackSource::Unknown);
+        }
+        open
     };
     allowed_publishing(connection, call, account_id, publishing).await
 }
@@ -1022,7 +1028,7 @@ async fn allowed_publishing(
             TrackSource::Camera => holds(W::Video),
             TrackSource::ScreenShare => holds(W::ShareScreen),
             TrackSource::ScreenShareAudio => holds(W::Speak) && holds(W::ShareScreen),
-            TrackSource::Unknown => false,
+            TrackSource::Unknown => holds(W::Speak),
         });
     }
     Ok(publishing)

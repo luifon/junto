@@ -624,3 +624,69 @@ async fn a_notification_of_livekit_is_verified_and_starts_a_check() {
     })
     .await;
 }
+
+/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): LiveKit lists
+/// the permission of the join token with it, and the admission check, which compares that
+/// list with `publishing_of`, orders no update.
+#[tokio::test]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
+    limited(async {
+        let scene = scene().await;
+        let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
+        let voice = scene.voice.id;
+        server
+            .grant_server(
+                owner,
+                ann,
+                &[junto_protocol::ServerPermission::UseSoundboard],
+            )
+            .await;
+        until("the first check has reached LiveKit", async || {
+            server.state.calls.reachable() == Some(true)
+        })
+        .await;
+
+        let join = server.join_call(ann, voice).await;
+        let room = room_of(&join);
+        let client = Client::publisher(&join, &["--mic-hz", "440"]);
+        client.until("joined").await;
+        until("the person is in the call", async || {
+            server.occupants(owner, voice).await == [ann.account_id]
+        })
+        .await;
+
+        let mut granted = Publishing::open();
+        granted.sources.insert(TrackSource::Unknown);
+        let participants = listed(server, &room).await;
+        assert_eq!(participants.len(), 1);
+        assert_eq!(participants[0].publishing, Some(granted.clone()));
+        let mut connection = server.db.acquire().await.unwrap();
+        let call = junto_server::calls::store::call(
+            &mut connection,
+            junto_server::calls::store::By::Id(join.call.id),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let wanted =
+            junto_server::calls::store::publishing_of(&mut connection, &call, ann.account_id)
+                .await
+                .unwrap();
+        drop(connection);
+        assert_eq!(wanted, granted);
+        for _ in 0..3 {
+            assert_eq!(
+                server.check().await,
+                junto_server::calls::admission::Outcome::Checked {
+                    removed: 0,
+                    updated: 0
+                }
+            );
+        }
+        assert_eq!(listed(server, &room).await[0].publishing, Some(granted));
+        assert!(!client.saw("disconnected"), "{:?}", client.lines());
+    })
+    .await;
+}

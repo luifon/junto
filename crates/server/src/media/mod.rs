@@ -152,8 +152,8 @@ fn share_slot(name: &str) -> u8 {
     }
 }
 
-/// The sources that a participant may publish. The list is always explicit, so a track of an
-/// unknown source is never accepted.
+/// The sources that a participant may publish. The list is always explicit: it names an
+/// unknown source only for the second track of the soundboard (ADR 0524).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Publishing {
     pub sources: BTreeSet<TrackSource>,

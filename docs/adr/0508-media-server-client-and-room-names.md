@@ -31,7 +31,7 @@ Settings:
 Join token:
 
 - A join token names one room and one identity, lets the participant subscribe, and lists the sources that the participant may publish: microphone, camera, screen, and the sound of a screen share.
-- The list of sources is always explicit, so a track of an unknown source is refused.
+- The list of sources is always explicit. It names the source `unknown` only for a holder of the server permission `use_soundboard` who may send the microphone, for the second track of the soundboard (ADR 0524); every other participant's track of an unknown source is refused.
 - A join token does not let the participant send data messages, change its own metadata, create or administer a room.
 - A join token has a stated lifetime of 60 seconds. The server treats it as usable for 120 seconds (ADR 0506).
 
