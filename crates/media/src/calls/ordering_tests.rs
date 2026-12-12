@@ -3995,8 +3995,13 @@ impl Laned {
     }
 
     fn play(&self) -> Replied {
+        self.play_frames(10)
+    }
+
+    /// A play of a sound of `frames` frames of 10 ms.
+    fn play_frames(&self, frames: usize) -> Replied {
         let (reply, replied) = oneshot::channel();
-        let samples = Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES * 10]);
+        let samples = Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES * frames]);
         self.looping
             .commands
             .send(SessionCommand::PlaySound(
@@ -4305,4 +4310,56 @@ async fn a_preview_outside_a_call_stops_when_the_person_enters_a_call() {
     );
     assert!(end_active(&inner).await.is_some());
     f.session.engine.close().await;
+}
+
+/// Play A waits in the lane behind a report of the state. A newer play B, or a stop, waits in
+/// the inbox when the answer of the report frees the lane: it is taken before A is sent, so A
+/// is not sent.
+#[tokio::test]
+async fn a_newer_play_or_a_stop_that_waits_with_a_state_answer_goes_before_the_waiting_play() {
+    for stop in [false, true] {
+        for _ in 0..6 {
+            let mut l = laned(true).await;
+            let report = l.next().await;
+            assert!(matches!(report.sent, Sent::State(..)), "{:?}", report.sent);
+            let older = l.play();
+            assert_eq!(l.quiet(Duration::from_millis(300)).await, None);
+            let guard = l.park().await;
+            let _ = report.answer.send(Ok(Told::Done));
+            let _ = report.queued.await;
+            let newer = if stop {
+                l.looping.commands.send(SessionCommand::StopSound).unwrap();
+                None
+            } else {
+                Some(l.play_frames(20))
+            };
+            drop(guard);
+            let handed = tokio::time::timeout(Duration::from_millis(500), l.handed.recv())
+                .await
+                .ok()
+                .flatten();
+            let duration = |handed: &Option<Handed>| match handed.as_ref().map(|h| &h.sent) {
+                Some(Sent::Play(request)) => request.duration_ms,
+                _ => None,
+            };
+            assert_ne!(
+                duration(&handed),
+                Some(100),
+                "the waiting play was sent before the command that followed it (stop: {stop})"
+            );
+            assert!(matches!(
+                replied_with(older).await,
+                Err(PlayError::Cancelled)
+            ));
+            match newer {
+                Some(newer) => {
+                    assert_eq!(duration(&handed), Some(200));
+                    let newer_id = accept(handed.unwrap()).await;
+                    assert!(matches!(replied_with(newer).await, Ok(id) if id == newer_id));
+                }
+                None => assert!(handed.is_none(), "a request was sent after the stop"),
+            }
+            l.looping.end().await;
+        }
+    }
 }

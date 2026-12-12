@@ -2685,6 +2685,13 @@ enum Done {
     Rejoined(Box<Result<CallJoin, ApiError>>, oneshot::Sender<()>),
 }
 
+impl Done {
+    /// The end of a request of the lane: the lane can send its next one.
+    fn frees_the_lane(&self) -> bool {
+        matches!(self, Self::State(_) | Self::Played(_) | Self::Stopped)
+    }
+}
+
 /// Asks the server for a new token for the place of a session, in its turn: for the seat
 /// that the session holds, or with `None` for a place, after the server stated that the
 /// seat ended because no media connection used it (ADR 0520).
@@ -3191,8 +3198,9 @@ impl Session {
                 },
                 cursor = refreshed(&mut self.refresh) => self.reloaded_at(cursor),
                 Some(result) = finished.recv() => {
-                    if matches!(result, Done::Played(_)) {
-                        // A command of the person that waits is taken before a play answer.
+                    if result.frees_the_lane() {
+                        // A command of the person that waits is taken before a play answer,
+                        // and before the lane sends its next request.
                         while let Ok(command) = commands.try_recv() {
                             match command {
                                 SessionCommand::End { done } => break 'session (None, Some(done)),
