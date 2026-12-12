@@ -12,7 +12,7 @@ use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
 use junto_protocol::ids::{
     AccountId, CallId, CallInvitationId, CallMoveId, ChannelId, ConversationId, DeviceId,
-    EntryRequestId, SoundId, SoundPlayId, WorkspaceId,
+    EntryRequestId, WorkspaceId,
 };
 use junto_protocol::structure::Channel;
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -639,10 +639,6 @@ struct ParticipantRecord {
     sound_blocked_by: Option<AccountId>,
     watching_account_id: Option<AccountId>,
     watching_slot: i16,
-    play_id: Option<SoundPlayId>,
-    play_kind: Option<String>,
-    play_sound_id: Option<SoundId>,
-    play_emoji: Option<String>,
 }
 
 fn participant(
@@ -674,12 +670,7 @@ fn participant(
                 account_id,
                 slot: u8::try_from(record.watching_slot).unwrap_or_default(),
             }),
-        sound: crate::calls::plays::playing(
-            record.play_id,
-            record.play_kind,
-            record.play_sound_id,
-            record.play_emoji,
-        )?,
+        sound: None,
     })
 }
 
@@ -692,8 +683,6 @@ pub const PARTICIPANTS: &str =
                 m.hand_raised_at is not null as hand_raised,
                 mb.blocked_by as microphone_blocked_by, mb.reason as microphone_block_reason,
                 sb.blocked_by as sound_blocked_by, m.watching_account_id, m.watching_slot,
-                sp.play_id, sp.kind as play_kind, sp.sound_id as play_sound_id,
-                sp.emoji as play_emoji,
                 (select jsonb_build_object(
                     'hash', encode(av.hash, 'hex'), 'media_type', av.media_type,
                     'bytes', octet_length(av.content), 'width', av.width, 'height', av.height)
@@ -703,8 +692,6 @@ pub const PARTICIPANTS: &str =
              on mb.call_id = m.call_id and mb.account_id = m.account_id
          left join call_sound_blocks sb
              on sb.call_id = m.call_id and sb.account_id = m.account_id
-         left join call_sound_plays sp
-             on sp.call_id = m.call_id and sp.account_id = m.account_id
          where m.call_id = $1 and m.connected_at is not null
            and ($2::uuid is null or m.account_id = $2)
          order by m.connected_at, m.account_id";
@@ -1171,9 +1158,9 @@ async fn block_for_meeting(
     .bind(presenter)
     .bind(now)
     .bind(only)
-    .execute(&mut *connection)
+    .execute(connection)
     .await?;
-    crate::calls::plays::end_blocked(connection, now, call_id).await
+    Ok(())
 }
 
 pub async fn start_meeting(

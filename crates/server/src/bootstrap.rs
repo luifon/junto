@@ -114,7 +114,7 @@ pub async fn start(
     })?;
     // A sound plays only on the device that sends it: none goes on through a start.
     transact!(database, |connection| {
-        crate::calls::plays::end_due(connection, now, true)
+        crate::calls::plays::end_every(connection)
             .await
             .map_err(|error| StartError::Plays(format!("{error:?}")))
     })?;

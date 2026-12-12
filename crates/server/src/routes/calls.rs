@@ -303,9 +303,6 @@ pub async fn report_call_state(
             .bind(member.self_muted)
             .execute(&mut *connection)
             .await?;
-            if body.muted {
-                plays::remove(connection, call.id, access.account_id, None).await?;
-            }
             store::announce_participant(connection, now, &call, access.account_id).await?;
         }
         Ok(())
@@ -694,7 +691,7 @@ pub async fn play_sound(
             }
             let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
             let ends_at = now + lasts;
-            plays::start(connection, now, &call, access.account_id, &sound, ends_at).await?;
+            plays::start(connection, now, call.id, access.account_id, &sound, ends_at).await?;
             Ok((call.id, access.account_id, ends_at))
         })
     }
@@ -729,8 +726,8 @@ pub async fn play_sound(
     }))
 }
 
-/// Ends a play at its stored end, unless something ended it before. The admission check
-/// ends a play whose time passed when this did not run.
+/// Ends a play at its stored end, unless something ended it before. The start of the server
+/// ends every play that this did not end.
 async fn end_play_after(
     app: WeakState,
     ends_at: OffsetDateTime,
@@ -748,13 +745,9 @@ async fn end_play_after(
     let Some(app) = app.upgrade() else {
         return;
     };
-    let now = app.now();
     let ending = async {
         transact!(app.background(), |connection| {
-            let Some(call) = store::call(connection, By::Id(call_id), true).await? else {
-                return Ok(false);
-            };
-            plays::end(connection, now, &call, account_id, Some(play_id)).await
+            plays::end(connection, call_id, account_id, Some(play_id)).await
         })
     };
     let ended: ApiResult<bool> = ending.await;
@@ -783,7 +776,7 @@ pub async fn stop_sound(
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Request::OwnAccount)?;
         let (call, _) = own(connection, &access).await?;
-        plays::end(connection, now, &call, access.account_id, Some(play_id)).await?;
+        plays::end(connection, call.id, access.account_id, Some(play_id)).await?;
         Ok(())
     })?;
     Ok(StatusCode::NO_CONTENT)
@@ -2114,9 +2107,6 @@ async fn set_block(
             };
         if set.rows_affected() == 0 {
             return Ok(());
-        }
-        if block == Block::Microphone {
-            plays::remove(connection, call.id, account_id, None).await?;
         }
         app.calls.mark(call.room.as_str());
         let blocked = match block {

@@ -1,13 +1,14 @@
-//! The play of a sound of a soundboard in a call and its ends (ADR 0524).
+//! The play of a sound of a soundboard in a call and its ends (ADR 0524). The play is
+//! stored apart from the participant: no read, snapshot or event of the call shows it.
 
 use std::time::{Duration as Wait, Instant};
 
 use junto_protocol::call::{CallJoin, CallParticipant};
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
-use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundPlayId};
+use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundId, SoundPlayId};
 use junto_protocol::snapshot::Snapshot;
-use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundKind, SoundPlayed};
+use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundPlayed};
 use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::media::{TrackKind, TrackSource};
 use reqwest::StatusCode;
@@ -124,6 +125,27 @@ async fn sound_of(
         .sound
 }
 
+/// The stored play of each member: account, play, kind, server sound and emoji.
+type StoredPlay = (AccountId, SoundPlayId, String, Option<SoundId>, Option<String>);
+
+async fn stored(server: &TestServer) -> Vec<StoredPlay> {
+    sqlx::query_as(
+        "select account_id, play_id, kind, sound_id, emoji from call_sound_plays
+         order by account_id",
+    )
+    .fetch_all(&server.db)
+    .await
+    .unwrap()
+}
+
+async fn stored_play(server: &TestServer, account_id: AccountId) -> Option<SoundPlayId> {
+    sqlx::query_scalar("select play_id from call_sound_plays where account_id = $1")
+        .bind(account_id)
+        .fetch_optional(&server.db)
+        .await
+        .unwrap()
+}
+
 fn announced(events: &[Event], account_id: AccountId) -> Vec<Option<PlayingSound>> {
     events
         .iter()
@@ -150,7 +172,7 @@ fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<PlayingSoun
 }
 
 #[tokio::test]
-async fn a_play_shows_on_the_participant_in_events_reads_and_the_snapshot_until_it_stops() {
+async fn a_play_is_stored_apart_from_the_participant_until_it_stops() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
@@ -166,41 +188,39 @@ async fn a_play_shows_on_the_participant_in_events_reads_and_the_snapshot_until_
         json!({ "kind": "server", "sound_id": bell.id }),
     )
     .await;
-    let shown = PlayingSound {
-        play_id: first,
-        kind: SoundKind::Server,
-        sound_id: Some(bell.id),
-        emoji: bell.emoji.clone(),
-    };
     assert_eq!(
-        sound_of(server, ben, voice, ann.account_id).await,
-        Some(shown.clone())
+        stored(server).await,
+        [(
+            ann.account_id,
+            first,
+            "server".to_owned(),
+            Some(bell.id),
+            bell.emoji.clone()
+        )]
     );
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
     assert_eq!(
         in_snapshot(&server.snapshot(ben).await, ann.account_id),
-        Some(shown.clone())
+        None
     );
 
     let second = played(server, ann, user(2_000)).await;
-    let own = PlayingSound {
-        play_id: second,
-        kind: SoundKind::User,
-        sound_id: None,
-        emoji: Some("🔔".to_owned()),
-    };
     assert_eq!(
-        sound_of(server, ben, voice, ann.account_id).await,
-        Some(own.clone())
+        stored(server).await,
+        [(
+            ann.account_id,
+            second,
+            "user".to_owned(),
+            None,
+            Some("🔔".to_owned())
+        )]
     );
-    assert_eq!(server.count("call_sound_plays").await, 1);
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
 
     stop(server, ann, first).await;
-    assert_eq!(
-        sound_of(server, ben, voice, ann.account_id).await,
-        Some(own.clone())
-    );
+    assert_eq!(stored_play(server, ann.account_id).await, Some(second));
     stop(server, ann, second).await;
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, None);
     stop(server, ann, second).await;
     assert_eq!(
         in_snapshot(&server.snapshot(ben).await, ann.account_id),
@@ -208,10 +228,7 @@ async fn a_play_shows_on_the_participant_in_events_reads_and_the_snapshot_until_
     );
 
     let events = server.call_events(ben, &mut to_ben).await;
-    assert_eq!(
-        announced(&events, ann.account_id),
-        [Some(shown), Some(own), None]
-    );
+    assert_eq!(announced(&events, ann.account_id), []);
     assert_eq!(server.count("call_sound_plays").await, 0);
 }
 
@@ -329,8 +346,9 @@ async fn the_sixth_play_in_ten_seconds_is_refused_while_the_other_call_actions_p
     played(server, ann, user(5_000)).await;
 }
 
+/// The timer ends a play at its time. The room check does not read the plays.
 #[tokio::test]
-async fn a_play_ends_at_its_time_by_the_timer_and_by_the_room_check() {
+async fn a_play_ends_at_its_time_by_the_timer_and_not_by_the_room_check() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
@@ -340,7 +358,7 @@ async fn a_play_ends_at_its_time_by_the_timer_and_by_the_room_check() {
 
     played(server, ann, user(50)).await;
     let started = Instant::now();
-    while sound_of(server, ben, voice, ann.account_id).await.is_some() {
+    while stored_play(server, ann.account_id).await.is_some() {
         assert!(
             started.elapsed() < Wait::from_secs(10),
             "the timer did not end the play"
@@ -350,24 +368,18 @@ async fn a_play_ends_at_its_time_by_the_timer_and_by_the_room_check() {
     assert!(started.elapsed() >= Wait::from_millis(250));
 
     let long = played(server, ann, user(10_000)).await;
-    server.clock.advance(Duration::seconds(10));
-    server.check().await;
-    assert_eq!(
-        sound_of(server, ben, voice, ann.account_id)
-            .await
-            .map(|sound| sound.play_id),
-        Some(long)
-    );
     let mut to_ben = server.full_stream(ben).await;
-    server.clock.advance(Duration::milliseconds(250));
+    server.clock.advance(Duration::milliseconds(10_250));
     server.check().await;
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(long));
     let events = server.call_events(ben, &mut to_ben).await;
-    assert_eq!(announced(&events, ann.account_id), [None]);
+    assert_eq!(announced(&events, ann.account_id), []);
 }
 
+/// A block and meeting mode refuse the next play; neither they nor a report of the own state
+/// touch the stored play, which ends at its time.
 #[tokio::test]
-async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next() {
+async fn a_block_and_meeting_mode_refuse_the_next_play_and_leave_the_stored_one() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
@@ -376,7 +388,7 @@ async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next(
     let ben_seat = server.enter_call(ben, voice).await;
     let mut to_ben = server.full_stream(ben).await;
 
-    played(server, ann, user(5_000)).await;
+    let first = played(server, ann, user(5_000)).await;
     server
         .put(
             ann,
@@ -385,12 +397,11 @@ async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next(
         )
         .await
         .empty(StatusCode::NO_CONTENT);
-    assert!(sound_of(server, ben, voice, ann.account_id).await.is_some());
     report_state(server, ann, true).await;
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(first));
     report_state(server, ann, false).await;
 
-    played(server, ann, user(5_000)).await;
+    let second = played(server, ann, user(5_000)).await;
     let block = format!(
         "/api/v1/channels/{voice}/call/participants/{}/microphone-block",
         ann.account_id
@@ -399,7 +410,7 @@ async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next(
         .put_empty(owner, &block)
         .await
         .empty(StatusCode::NO_CONTENT);
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(second));
     play(server, ann, user(5_000))
         .await
         .error(ErrorCode::Forbidden);
@@ -407,21 +418,20 @@ async fn a_muted_report_a_block_and_meeting_mode_end_a_play_and_refuse_the_next(
         .delete(owner, &block)
         .await
         .empty(StatusCode::NO_CONTENT);
-    let events = server.call_events(ben, &mut to_ben).await;
-    let shown = announced(&events, ann.account_id);
-    assert!(shown.contains(&None), "{shown:?}");
 
-    played(server, ann, user(5_000)).await;
+    let third = played(server, ann, user(5_000)).await;
     share(server, ben, &ben_seat).await;
     server
         .put_empty(ben, &format!("/api/v1/channels/{voice}/call/meeting"))
         .await
         .empty(StatusCode::NO_CONTENT);
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(third));
     play(server, ann, user(5_000))
         .await
         .error(ErrorCode::Forbidden);
-    assert_eq!(server.count("call_sound_plays").await, 0);
+    let events = server.call_events(ben, &mut to_ben).await;
+    let shown = announced(&events, ann.account_id);
+    assert!(!shown.is_empty() && shown.iter().all(Option::is_none), "{shown:?}");
 }
 
 async fn share(server: &TestServer, member: &Member, seat: &Seat) {
@@ -483,11 +493,11 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
             .flat_map(|call| &call.participants)
             .find(|participant| participant.account_id == ann.account_id)
             .and_then(|participant| participant.sound.clone())
-            .map(|sound| sound.play_id)
     };
-    assert_eq!(shown(server.snapshot(ann).await), Some(play_id));
+    assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
+    assert_eq!(shown(server.snapshot(ben).await), None);
     report_state(server, ann, true).await;
-    assert_eq!(shown(server.snapshot(ann).await), None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     play(server, ann, user(5_000))
         .await
         .error(ErrorCode::Conflict);
@@ -554,46 +564,47 @@ async fn a_stop_after_many_play_requests_ends_the_play() {
             .error(ErrorCode::RateLimited);
     }
     let running = running.unwrap();
+    assert_eq!(stored_play(server, ann.account_id).await, Some(running));
     let mut to_ben = server.full_stream(ben).await;
     stop(server, ann, running).await;
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, None);
     let events = server.call_events(ben, &mut to_ben).await;
-    assert_eq!(announced(&events, ann.account_id), [None]);
+    assert_eq!(announced(&events, ann.account_id), []);
 }
 
-/// The channel no longer lets the person speak: the room check that withdraws the
-/// microphone ends the play and announces the participant.
+/// The channel no longer lets the person speak: the next play is refused. The room check
+/// that withdraws the microphone leaves the stored play to its end.
 #[tokio::test]
-async fn a_lost_permission_to_speak_ends_the_play_at_the_room_check() {
+async fn a_lost_permission_to_speak_refuses_the_next_play() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
     let voice = scene.voice.id;
     server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
-    played(server, ann, user(5_000)).await;
-    let mut to_ben = server.full_stream(ben).await;
+    let play_id = played(server, ann, user(5_000)).await;
 
+    deny_speak(server, scene, ann).await;
+    server.check().await;
+    assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Forbidden);
+}
+
+async fn deny_speak(server: &TestServer, scene: &Scene, member: &Member) {
     let speak = 1_i64 << WorkspacePermission::Speak as u8;
     sqlx::query(
         "insert into channel_person_overrides (channel_id, workspace_id, account_id, allow, deny)
          values ($1, $2, $3, 0, $4)",
     )
-    .bind(voice)
+    .bind(scene.voice.id)
     .bind(scene.workspace_id)
-    .bind(ann.account_id)
+    .bind(member.account_id)
     .bind(speak)
     .execute(&server.db)
     .await
     .unwrap();
-    server.check().await;
-    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
-    assert_eq!(server.count("call_sound_plays").await, 0);
-    let events = server.call_events(ben, &mut to_ben).await;
-    assert_eq!(announced(&events, ann.account_id).last(), Some(&None));
-    play(server, ann, user(5_000))
-        .await
-        .error(ErrorCode::Forbidden);
 }
 
 /// The timer ends a play at the end that the server stored when the request began, also
@@ -620,11 +631,11 @@ async fn the_timer_ends_a_play_at_its_stored_end() {
     let (play_id, ()) = tokio::join!(played(server, ann, user(2_000)), held);
     let answered = Instant::now();
     loop {
-        let shown = sound_of(server, ben, voice, ann.account_id).await;
+        let shown = stored_play(server, ann.account_id).await;
         if shown.is_none() {
             break;
         }
-        assert_eq!(shown.map(|sound| sound.play_id), Some(play_id));
+        assert_eq!(shown, Some(play_id));
         assert!(
             answered.elapsed() < Wait::from_millis(1_000),
             "the play did not end at its stored end"
@@ -633,41 +644,10 @@ async fn the_timer_ends_a_play_at_its_stored_end() {
     }
 }
 
-/// The position of the change in a stream that shows the play `play_id` on the participant
-/// of `account_id`, and the position of the first change after it that shows the participant
-/// without it.
-fn shown_and_ended(
-    events: &[(u64, Event)],
-    account_id: AccountId,
-    play_id: SoundPlayId,
-) -> (u64, u64) {
-    let sound = |event: &Event| match event {
-        Event::CallParticipantUpdated { participant, .. }
-            if participant.account_id == account_id =>
-        {
-            Some(participant.sound.as_ref().map(|sound| sound.play_id))
-        }
-        _ => None,
-    };
-    let shown = events
-        .iter()
-        .find(|(_, event)| sound(event) == Some(Some(play_id)))
-        .map(|(position, _)| *position)
-        .unwrap();
-    let ended = events
-        .iter()
-        .find(|(position, event)| *position > shown && sound(event) == Some(None))
-        .map(|(position, _)| *position)
-        .unwrap();
-    (shown, ended)
-}
-
-/// The answer names the position after the change of the play itself: the end of the play
-/// and a change of another person that commit before the answer leaves do not move it.
+/// A play writes no event, so its answer names no position and its receipt is `null`
+/// (ADR 0214).
 #[tokio::test]
-async fn the_answer_names_the_change_of_the_play_and_not_a_later_one() {
-    use crate::support::drive_until;
-
+async fn the_answer_of_a_play_names_no_position() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
@@ -675,31 +655,19 @@ async fn the_answer_names_the_change_of_the_play_and_not_a_later_one() {
     server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
     let mut to_ben = server.full_stream(ben).await;
-    let mut body = user(5_000);
-    body["call_id"] = json!(server.own_call(ann).await.call.unwrap().call.id);
 
-    server.gate().hold_after_next_commit();
-    let mut playing = Box::pin(play(server, ann, body));
-    drive_until(&mut playing, server.gate().arrived()).await;
-    let play_id: SoundPlayId = sqlx::query_scalar("select play_id from call_sound_plays")
-        .fetch_one(&server.db)
-        .await
-        .unwrap();
-    stop(server, ann, play_id).await;
-    report_state(server, ben, true).await;
-    server.gate().release();
-    let answer: SoundPlayed = playing.await.ok(StatusCode::OK);
-    assert_eq!(answer.play_id, play_id);
-
-    let events = server.traffic(ben, &mut to_ben).await;
-    let (shown, ended) = shown_and_ended(&events, ann.account_id, play_id);
-    let cursor = answer.cursor.unwrap();
-    assert_eq!(cursor.position, shown | 0xffff, "{events:?}");
-    assert!(cursor.position < ended);
+    let reply = play(server, ann, user(5_000)).await;
+    assert_eq!(reply.header("junto-event-cursor"), Some("null"));
+    let answer: SoundPlayed = reply.ok(StatusCode::OK);
+    assert_eq!(answer.cursor, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(answer.play_id));
+    stop(server, ann, answer.play_id).await;
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert_eq!(announced(&events, ann.account_id), []);
 }
 
 /// A play whose commit applied and then ended with a database error is answered as a play,
-/// without a position, and shows on the participant.
+/// without a position, and is stored.
 #[tokio::test]
 async fn a_play_whose_commit_ended_with_an_error_after_it_applied_is_answered_as_played() {
     let board = Board::open().await;
@@ -714,49 +682,37 @@ async fn a_play_whose_commit_ended_with_an_error_after_it_applied_is_answered_as
     let answer: SoundPlayed = reply.ok(StatusCode::OK);
     assert_eq!(answer.cursor, None);
     assert_eq!(reply.header("junto-event-cursor"), None);
-    assert_eq!(
-        sound_of(server, ben, voice, ann.account_id)
-            .await
-            .map(|sound| sound.play_id),
-        Some(answer.play_id)
-    );
+    assert_eq!(stored_play(server, ann.account_id).await, Some(answer.play_id));
     let ordinary: SoundPlayed = play(server, ann, user(5_000)).await.ok(StatusCode::OK);
-    assert!(ordinary.cursor.is_some());
+    assert_eq!(stored_play(server, ann.account_id).await, Some(ordinary.play_id));
 }
 
 /// A member whom the media server does not list for a moment, within the grace of an
-/// absence, loses the permission to speak: the room check ends the play of the member.
+/// absence, loses the permission to speak: the room check keeps the member and the stored
+/// play, and the next play is refused.
 #[tokio::test]
-async fn a_lost_permission_to_speak_ends_the_play_of_a_member_who_is_briefly_absent() {
+async fn a_lost_permission_to_speak_of_a_member_who_is_briefly_absent_refuses_the_next_play() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
     let voice = scene.voice.id;
     let seat = server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
-    played(server, ann, user(5_000)).await;
+    let play_id = played(server, ann, user(5_000)).await;
     server.fake().leave(&seat.room, &seat.identity);
     server.check().await;
-    assert_eq!(server.count("call_sound_plays").await, 1);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
 
-    let speak = 1_i64 << WorkspacePermission::Speak as u8;
-    sqlx::query(
-        "insert into channel_person_overrides (channel_id, workspace_id, account_id, allow, deny)
-         values ($1, $2, $3, 0, $4)",
-    )
-    .bind(voice)
-    .bind(scene.workspace_id)
-    .bind(ann.account_id)
-    .bind(speak)
-    .execute(&server.db)
-    .await
-    .unwrap();
+    deny_speak(server, scene, ann).await;
     server.check().await;
-    assert_eq!(server.count("call_sound_plays").await, 0);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     let member: i64 = sqlx::query_scalar("select count(*) from call_members where account_id = $1")
         .bind(ann.account_id)
         .fetch_one(&server.db)
         .await
         .unwrap();
     assert_eq!(member, 1, "the absent member left the call");
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Forbidden);
 }

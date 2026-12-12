@@ -77,6 +77,9 @@ Added with the play request.
 
 The protocol already has its types: `PlaySound` and `SoundPlayed`, and the optional `sound` of `CallParticipant` (a play identifier, the kind `user` or `server`, the identifier of a server sound, and the emoji). A client of 0.4.0 or earlier ignores the field; the server of this release sends none.
 
+- A play is stored in `call_sound_plays` (migration 0069), one row per member of a call, which the next play of the member replaces. Only the play route, the stop route, the timer of a play (its end plus 250 ms) and the removal of every play at the start of the server read or change the table. A member who leaves the call loses the row through its foreign key (`on delete cascade`).
+- A play is not part of the participant: the server sets `CallParticipant.sound` to none in every read, snapshot and event, announces no change of a play, and so answers a play with the receipt `null` (ADR 0214) and without `SoundPlayed.cursor`. A block, meeting mode, a report of the own state and the admission check do not read or end a play. Reason: a call in which nobody plays a sound runs no line of the soundboard, and what a member may send is decided by the grant of the media server, not by the row.
+
 ## Consequences
 
 - Every client receives the same bytes and plays them without decoding.
