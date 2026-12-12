@@ -152,6 +152,9 @@ pub struct Colors {
     pub soundboard: Rgba,
     /// The sign of a sound on the ground of `soundboard`.
     pub on_soundboard: Rgba,
+    /// The edge of the mark of a sound on a row, which keeps it apart from a hovered row or
+    /// a row with its menu open.
+    pub soundboard_edge: Rgba,
     pub bronze: Rgba,
     pub ochre: Rgba,
     /// Red: recording, leaving a call, errors and do not disturb.
@@ -408,6 +411,7 @@ impl Theme {
                 olive_bright: hex(0xA9BC62),
                 soundboard: hex(0x3B78D0),
                 on_soundboard: hex(0xFFF4E4),
+                soundboard_edge: hex(0x2C5FA8),
                 bronze: hex(0x6B4F24),
                 ochre: hex(0xC79A45),
                 cinnabar: hex(0xC5311F),
@@ -540,6 +544,7 @@ impl Theme {
             olive_bright: hex(0x3DDC7A),
             soundboard: hex(0x5B8CFF),
             on_soundboard: hex(0x0D0F11),
+            soundboard_edge: hex(0x5B8CFF),
             bronze: hex(0xA3ABB0),
             ochre: hex(0xE0B85A),
             cinnabar: hex(0xFF3B30),
@@ -811,6 +816,21 @@ mod tests {
             let pairs = [
                 ("edge of a tile", c.soundboard, c.basalt_2),
                 ("mark in the channel column", c.soundboard, c.limestone),
+                (
+                    "edge of the mark in the channel column",
+                    c.soundboard_edge,
+                    c.limestone,
+                ),
+                (
+                    "edge of the mark on a hovered row",
+                    c.soundboard_edge,
+                    c.limestone_hover,
+                ),
+                (
+                    "edge of the mark on a row with its menu open",
+                    c.soundboard_edge,
+                    c.limestone_hover,
+                ),
                 ("sign on the mark", c.on_soundboard, c.soundboard),
             ];
             for (name, part, ground) in pairs {

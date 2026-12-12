@@ -1040,6 +1040,8 @@ impl RenderOnce for OccupantRow {
                     .h(u(18.0))
                     .px(u(3.0))
                     .rounded(u(theme.metrics.radius_small))
+                    .border_1()
+                    .border_color(Hsla::from(colors.soundboard_edge))
                     .bg(Hsla::from(colors.soundboard))
                     .typeface(theme.types.small, &theme)
                     .map(|mark| match emoji {
