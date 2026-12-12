@@ -2414,10 +2414,15 @@ impl Place {
         self.events = Some(history);
     }
 
-    /// Takes an event of the server with its number.
-    pub(crate) fn note(&mut self, id: u64, event: &Event) {
-        if self.events.is_some() && self.history.is_some() && self.events != self.history {
-            // An event of the history before the one of the state.
+    /// Takes an event of the server with its number and its history. An event of another
+    /// history than the one of the state, or than the one that a reload or a refresh named
+    /// before a state arrived, tells nothing.
+    pub(crate) fn note(&mut self, id: u64, epoch: StreamEpoch, event: &Event) {
+        if self
+            .history
+            .or(self.events)
+            .is_some_and(|history| history != epoch)
+        {
             return;
         }
         self.read = self.read.max(Some(id));
@@ -2821,8 +2826,10 @@ impl MeetingHistory {
         self.untold.is_some_and(|untold| untold > seen)
     }
 
-    fn note(&mut self, id: u64, event: &Event, identity: &str) -> Option<bool> {
-        if id <= self.cursor.position {
+    /// Takes an event of the history `epoch`. An event of another history than the one of
+    /// the grants tells nothing and moves no position.
+    fn note(&mut self, id: u64, epoch: StreamEpoch, event: &Event, identity: &str) -> Option<bool> {
+        if epoch != self.cursor.epoch || id <= self.cursor.position {
             return None;
         }
         if self.untold == Some(u64::MAX) {
@@ -3247,8 +3254,11 @@ impl Session {
         let reason = match reason {
             Some(EndReason::Server(None)) => {
                 let cause = first_within(CAUSE_WAIT, &mut notices, |notice| {
-                    if let Ok(Notice::Event { id, event, .. }) = notice {
-                        place.note(id, &event);
+                    if let Ok(Notice::Event {
+                        id, epoch, event, ..
+                    }) = notice
+                    {
+                        place.note(id, epoch, &event);
                     }
                     place.cause()
                 })
@@ -3293,11 +3303,13 @@ impl Session {
             Notice::Event {
                 id, epoch, event, ..
             } => {
-                if let Some(hand_raised) = self.grants.note(*id, event, self.place.identity()) {
+                if let Some(hand_raised) =
+                    self.grants.note(*id, *epoch, event, self.place.identity())
+                {
                     self.close_for_grant(*id, hand_raised);
                 }
                 self.end_kept_block();
-                self.place.note(*id, event);
+                self.place.note(*id, *epoch, event);
                 self.note_move(event);
                 if let Event::WorkspaceAfkChanged { workspace_id } = &**event
                     && matches!(self.target.place, CallPlace::Channel { workspace_id: current, .. } if current == *workspace_id)
@@ -3366,7 +3378,9 @@ impl Session {
             self.place.shown = None;
             self.place.read = None;
             self.place.history = None;
-            self.place.events = None;
+            // The events that follow belong to the history of the refresh: one of the
+            // earlier history that still waits tells nothing.
+            self.place.events = Some(cursor.epoch);
         }
         if self.grants.cursor.epoch != cursor.epoch {
             self.grants.restarted(cursor);
@@ -5427,9 +5441,13 @@ mod tests {
         static HISTORY: StreamEpoch = StreamEpoch::generate();
     }
 
+    fn history() -> StreamEpoch {
+        HISTORY.with(|history| *history)
+    }
+
     /// A current state of the server at an event of the history of the test.
     fn at(position: u64, own: Option<&OwnCall>) -> Option<(Cursor, Option<&OwnCall>)> {
-        let epoch = HISTORY.with(|history| *history);
+        let epoch = history();
         Some((Cursor { epoch, position }, own))
     }
 
@@ -5474,8 +5492,12 @@ mod tests {
         let start = Instant::now();
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         assert_eq!(place.fate(at(7, None), false, start), Fate::Undecided);
-        place.note(6, &changed(Some(own("ours")), None));
-        place.note(7, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(6, history(), &changed(Some(own("ours")), None));
+        place.note(
+            7,
+            history(),
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         let removed = ended(Some(LeaveReason::Disconnected));
         assert_eq!(place.fate(at(7, None), false, start), removed);
         // The events decide without a current state too.
@@ -5485,15 +5507,19 @@ mod tests {
         // The leave of the call before this one is no end of this one: its event comes
         // before the event of the join.
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
-        place.note(4, &changed(None, Some(LeaveReason::Switched)));
+        place.note(4, history(), &changed(None, Some(LeaveReason::Switched)));
         assert_eq!(place.fate(at(4, None), false, start), Fate::Undecided);
-        place.note(5, &changed(Some(own("ours")), None));
+        place.note(5, history(), &changed(Some(own("ours")), None));
         let ours = own("ours");
         assert_eq!(place.fate(at(5, Some(&ours)), false, start), Fate::Held);
         // The end of this place, before its event is read: the cause is not known yet.
         assert_eq!(place.fate(at(6, None), false, start), ended(None));
         assert_eq!(place.cause(), None);
-        place.note(6, &changed(None, Some(LeaveReason::ConnectionLost)));
+        place.note(
+            6,
+            history(),
+            &changed(None, Some(LeaveReason::ConnectionLost)),
+        );
         assert_eq!(place.cause(), Some(LeaveReason::ConnectionLost));
     }
 
@@ -5505,12 +5531,16 @@ mod tests {
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         let ours = own("ours");
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
-        place.note(4, &changed(None, Some(LeaveReason::Switched)));
-        place.note(5, &changed(Some(own("ours")), None));
+        place.note(4, history(), &changed(None, Some(LeaveReason::Switched)));
+        place.note(5, history(), &changed(Some(own("ours")), None));
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // An event after that state ends the place.
-        place.note(10, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(
+            10,
+            history(),
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         assert_eq!(
             place.fate(at(9, Some(&ours)), false, start),
             ended(Some(LeaveReason::Disconnected))
@@ -5533,12 +5563,20 @@ mod tests {
         assert_eq!(place.fate(state, false, start), Fate::Held);
         // An event of the earlier history is read after that: a removal that the
         // restored server does not hold.
-        place.note(101, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(
+            101,
+            history(),
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         assert_eq!(place.fate(state, false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // The events of the new history follow the notice of the reload, and count.
         place.reloaded(restored.epoch);
-        place.note(51, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(
+            51,
+            restored.epoch,
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         assert_eq!(
             place.fate(state, false, start),
             ended(Some(LeaveReason::Disconnected))

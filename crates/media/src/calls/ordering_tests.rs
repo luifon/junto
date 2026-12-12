@@ -1515,7 +1515,9 @@ async fn a_removal_that_the_events_tell_ends_the_call_with_its_reason_while_a_st
     // The new state arrives after the event: the reason of the end is the one of the event.
     let mut f = fixture();
     lose(&mut f);
-    f.session.place.note(41, &ended(removed));
+    f.session
+        .place
+        .note(41, f.model.cursor.epoch, &ended(removed));
     let cursor = Cursor {
         epoch: f.model.cursor.epoch,
         position: 45,
@@ -2097,6 +2099,7 @@ async fn renewal_waits_for_its_answer_when_the_old_seat_ends() {
     );
     place.note(
         41,
+        f.model.cursor.epoch,
         &Event::OwnCallChanged {
             call: None,
             left: Some(LeaveReason::ConnectionLost),
@@ -2233,12 +2236,12 @@ async fn a_new_history_does_not_compare_its_grants_with_old_positions() {
     let mut f = fixture();
     let presenter = AccountId::generate();
     // The server starts another history, whose positions are lower than the ones before.
-    f.session.note(&Notice::Reloaded {
-        cursor: Cursor {
-            epoch: StreamEpoch::generate(),
-            position: 5,
-        },
-    });
+    let cursor = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 5,
+    };
+    f.session.note(&Notice::Reloaded { cursor });
+    f.model.cursor = cursor;
     let events = a_grant(&mut f, presenter, 6);
     tell(&mut f, events);
     assert!(f.session.inner.shared().microphone.muted);
@@ -3903,6 +3906,84 @@ async fn a_stream_that_catches_up_with_the_history_of_the_join_keeps_its_plays()
         f.session.told_stops
     );
     assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == play_id));
+    f.session.engine.close().await;
+}
+
+/// Review R4, the grants: a refresh into history B is taken while an event of the older A
+/// waits. The A event changes no grant and moves no cursor, so the events of B that follow
+/// are read.
+#[tokio::test]
+async fn an_event_of_a_replaced_history_after_a_refresh_changes_no_grant() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let old = f.model.cursor.epoch;
+    let call_id = f.call().id;
+    let place = f.call().place;
+    let refreshed = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 10,
+    };
+    f.model.cursor = refreshed;
+    f.session.reloaded_at(refreshed);
+    f.session.note(&Notice::Event {
+        id: 1_000,
+        at: OffsetDateTime::UNIX_EPOCH,
+        epoch: old,
+        event: Arc::new(Event::CallMeetingStarted {
+            call_id,
+            place,
+            meeting: Meeting {
+                presenter: AccountId::generate(),
+                started_at: OffsetDateTime::UNIX_EPOCH,
+            },
+        }),
+    });
+    assert!(!f.session.grants.blocked, "an event of A set a block");
+    f.session.note(&Notice::Event {
+        id: 20,
+        at: OffsetDateTime::UNIX_EPOCH,
+        epoch: refreshed.epoch,
+        event: Arc::new(Event::CallMeetingEnded {
+            call_id,
+            place,
+            reason: MeetingEnd::TurnedOff,
+        }),
+    });
+    assert_eq!(
+        f.session.grants.unblocked,
+        Some(20),
+        "an event of B was ignored after an event of A"
+    );
+    f.session.engine.close().await;
+}
+
+/// Review R4, the place: a refresh into history B is taken while an event of the older A that
+/// tells the end of the place waits. That event ends nothing.
+#[tokio::test]
+async fn an_event_of_a_replaced_history_after_a_refresh_ends_no_place() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    f.session.fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
+    let old = f.model.cursor.epoch;
+    let refreshed = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 10,
+    };
+    f.model.cursor = refreshed;
+    f.session.reloaded_at(refreshed);
+    f.session.note(&Notice::Event {
+        id: 1_000,
+        at: OffsetDateTime::UNIX_EPOCH,
+        epoch: old,
+        event: Arc::new(ended(Some(LeaveReason::Disconnected))),
+    });
+    assert_eq!(
+        f.session.place.cause(),
+        None,
+        "an event of A ended the place"
+    );
+    f.session.fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
+    assert_eq!(f.session.fate, Fate::Held);
     f.session.engine.close().await;
 }
 
