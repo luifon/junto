@@ -77,6 +77,15 @@ pub fn grid(count: usize, stage: (f32, f32)) -> (usize, (f32, f32)) {
     (fitted.0, (tile, (tile * 9.0 / 16.0).floor()))
 }
 
+/// The sound of the soundboard that the person of a tile plays (ADR 0524).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSound {
+    /// The emoji of the sound. Without one the tile shows the general sign of a sound.
+    pub emoji: Option<SharedString>,
+    /// The part of the names of its badge for a test.
+    pub name: SharedString,
+}
+
 type MenuHandler = Box<dyn Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
@@ -91,6 +100,7 @@ pub struct PersonTile {
     profile: Option<super::OpenProfile>,
     name_color: Option<junto_client_core::protocol::appearance::RoleColor>,
     speaking: bool,
+    sound: Option<TileSound>,
     marks: Vec<TileMark>,
     label: SharedString,
     selector: Option<SharedString>,
@@ -120,6 +130,7 @@ impl PersonTile {
             profile: None,
             name_color: None,
             speaking: false,
+            sound: None,
             marks: Vec::new(),
             label: label.into(),
             selector: None,
@@ -206,6 +217,13 @@ impl PersonTile {
         self
     }
 
+    /// The person plays a sound: the tile has the blue edge, which wins over the edge of a
+    /// person who speaks, and the badge of the sound.
+    pub fn sound(mut self, sound: Option<TileSound>) -> Self {
+        self.sound = sound;
+        self
+    }
+
     pub fn marks(mut self, marks: Vec<TileMark>) -> Self {
         self.marks = marks;
         self
@@ -275,7 +293,9 @@ impl RenderOnce for PersonTile {
             .rounded(u(theme.metrics.radius))
             .bg(Hsla::from(colors.basalt_2))
             .map(|tile| {
-                if self.speaking {
+                if self.sound.is_some() {
+                    tile.border_2().border_color(Hsla::from(colors.soundboard))
+                } else if self.speaking {
                     tile.border_2()
                         .border_color(Hsla::from(colors.olive_bright))
                 } else {
@@ -316,6 +336,38 @@ impl RenderOnce for PersonTile {
             )
             .when_some(self.camera_picture, |tile, picture| {
                 tile.child(div().absolute().size_full().child(picture.element()))
+            })
+            .when_some(self.sound, |tile, sound| {
+                let badge = format!("call-tile-sound:{}", sound.name);
+                let sign = format!("call-tile-sound-sign:{}", sound.name);
+                tile.child(
+                    div()
+                        .debug_selector(move || badge)
+                        .absolute()
+                        .top(u(4.0))
+                        .right(u(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .min_w(u(24.0))
+                        .h(u(24.0))
+                        .px(u(4.0))
+                        .rounded(u(theme.metrics.radius_small))
+                        .bg(Hsla::from(colors.soundboard))
+                        .typeface(theme.types.small, &theme)
+                        .map(|badge| match sound.emoji {
+                            Some(emoji) => badge.child(
+                                crate::emoji::Drawings::current(cx)
+                                    .shown(&emoji)
+                                    .styled(Hsla::from(colors.on_soundboard)),
+                            ),
+                            None => badge.child(div().debug_selector(move || sign).child(icon(
+                                Icon::Speaker,
+                                14.0,
+                                colors.on_soundboard,
+                            ))),
+                        }),
+                )
             })
             .child(
                 div()

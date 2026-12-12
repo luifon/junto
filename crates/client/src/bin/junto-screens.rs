@@ -126,6 +126,8 @@ mod recorded;
 mod roles;
 #[path = "junto-screens/rule_pages.rs"]
 mod rule_pages;
+#[path = "junto-screens/soundboard.rs"]
+mod soundboard;
 #[path = "junto-screens/threads.rs"]
 mod threads;
 
@@ -3832,11 +3834,13 @@ fn run(out: &Path) -> Result<(), String> {
         Some("keybinds") => draw_keybinds(&mut studio),
         Some("permissions") => draw_permissions(&mut studio),
         Some("calls") => draw_calls(&mut studio),
+        Some("soundboard") => soundboard::draw(&mut studio),
         Some("sounds") => draw_sound_settings(&mut studio),
         _ => {
-            let groups: [DrawGroup; 20] = [
+            let groups: [DrawGroup; 21] = [
                 draw_all,
                 draw_calls,
+                soundboard::draw,
                 draw_shares,
                 draw_rules,
                 direct::draw,

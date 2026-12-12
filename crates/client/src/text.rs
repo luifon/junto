@@ -34,6 +34,7 @@ pub mod permissions;
 pub mod presence;
 pub mod profile;
 pub mod search;
+pub mod soundboard;
 pub mod switcher;
 pub mod transcripts;
 pub mod tray;

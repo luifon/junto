@@ -36,6 +36,7 @@ pub(crate) use reveal::report as report_focus;
 mod rows;
 mod scroll;
 mod segmented;
+mod sound_button;
 mod text_targets;
 pub(crate) mod tile;
 mod tooltip;
@@ -102,8 +103,9 @@ pub use rows::{
 };
 pub use scroll::{ScrollArea, scroll_bar};
 pub use segmented::Segmented;
+pub use sound_button::SoundButton;
 pub use text_targets::TextTargets;
-pub use tile::{PersonTile, TileMark};
+pub use tile::{PersonTile, TileMark, TileSound};
 pub use tooltip::{focused_tooltip, tooltip};
 
 use crate::assets::Icon;

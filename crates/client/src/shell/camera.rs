@@ -295,7 +295,7 @@ impl super::Shell {
     }
 
     /// Opens a menu or window of the controls of a call for the screens: "view", "more",
-    /// "room-settings" or "record-language".
+    /// "soundboard", "room-settings" or "record-language".
     pub fn open_call_layer_fixture(
         &mut self,
         name: &str,
@@ -305,6 +305,7 @@ impl super::Shell {
         let layer = match name {
             "view" => super::Layer::ViewMenu,
             "more" => super::Layer::OwnControlsMore,
+            "soundboard" => super::Layer::Soundboard,
             "room-settings" => super::Layer::RoomSettings,
             "record-language" => super::Layer::RecordLanguage,
             _ => return,

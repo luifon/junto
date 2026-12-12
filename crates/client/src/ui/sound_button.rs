@@ -1,0 +1,198 @@
+//! The button of one sound of the soundboard (ADR 0524): its emoji and its name, the
+//! progress of its play, and Stop beside it while it plays.
+
+use std::rc::Rc;
+
+use gpui::{
+    App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    Role, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    relative,
+};
+
+use super::{Button, ButtonKind, OwnPress, StyleExt, focus_ring, icon, tooltip};
+use crate::assets::Icon;
+use crate::theme::{theme, u};
+
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The height of the button of a sound, which Stop beside it keeps.
+const HEIGHT: f32 = 30.0;
+
+#[derive(IntoElement)]
+pub struct SoundButton {
+    name: SharedString,
+    progress_name: SharedString,
+    title: SharedString,
+    emoji: Option<SharedString>,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    disabled: bool,
+    progress: Option<f32>,
+    stop_label: SharedString,
+    on_play: Option<ClickHandler>,
+    on_stop: Option<ClickHandler>,
+}
+
+impl SoundButton {
+    /// `name` names the control for a test, and `progress_name` the bar of its progress.
+    pub fn new(
+        name: impl Into<SharedString>,
+        progress_name: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        emoji: Option<SharedString>,
+        label: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            progress_name: progress_name.into(),
+            title: title.into(),
+            emoji,
+            label: label.into(),
+            tooltip: None,
+            disabled: false,
+            progress: None,
+            stop_label: SharedString::default(),
+            on_play: None,
+            on_stop: None,
+        }
+    }
+
+    /// The reason of a disabled button.
+    pub fn tooltip(mut self, text: Option<SharedString>) -> Self {
+        self.tooltip = text;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// The part of the sound that has played, while it plays.
+    pub fn progress(mut self, progress: Option<f32>) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    pub fn on_play(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_play = Some(Rc::new(handler));
+        self
+    }
+
+    /// Stop, drawn beside the button while the sound plays.
+    pub fn on_stop(
+        mut self,
+        label: impl Into<SharedString>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.stop_label = label.into();
+        self.on_stop = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SoundButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = theme(cx);
+        let colors = theme.colors;
+        let id = ElementId::Name(self.name.clone());
+        let focus = super::reveal::handle(&id, window, cx);
+        let ring = focus_ring(colors.terracotta_deep, theme.metrics.focus_ring);
+        let disabled = self.disabled || self.on_play.is_none();
+        #[cfg(feature = "test-support")]
+        let placed =
+            super::placed::placed(self.name.clone(), Some(self.label.clone()), None, disabled);
+        let name = self.name.clone();
+        let progress_name = self.progress_name.clone();
+        let wash = {
+            let mut wash = colors.soundboard;
+            wash.a = 0.3;
+            wash
+        };
+        let play = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(self.label.clone())
+            .debug_selector(move || name.to_string())
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(u(8.0))
+            .h(u(HEIGHT))
+            .px(u(9.0))
+            .overflow_hidden()
+            .rounded(u(theme.metrics.radius))
+            .border_1()
+            .border_color(Hsla::from(colors.rule))
+            .bg(Hsla::from(colors.travertine))
+            .typeface(theme.types.control, &theme)
+            .ink(if disabled { colors.ink_3 } else { colors.ink });
+        #[cfg(feature = "test-support")]
+        let play = play.child(placed);
+        let play = play
+            .when_some(self.tooltip, |play, text| play.tooltip(tooltip(text)))
+            .when(disabled, |play| play.cursor_not_allowed().own_press())
+            .when_some(self.on_play.filter(|_| !disabled), |play, handler| {
+                let hover = colors.travertine_hi;
+                play.cursor_pointer()
+                    .own_press_focusing(&focus)
+                    .track_focus(&focus)
+                    .children(super::reveal::report(&focus, window))
+                    .hover(move |style| style.bg(Hsla::from(hover)))
+                    .focus_visible(move |style| style.shadow(ring))
+                    .on_click(move |event, window, cx| handler(event, window, cx))
+            })
+            .when_some(self.progress, |play, part| {
+                play.child(
+                    div()
+                        .debug_selector(move || progress_name.to_string())
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(part))
+                        .bg(Hsla::from(wash)),
+                )
+            })
+            .child(div().flex().flex_none().items_center().map(|place| {
+                match self.emoji {
+                    Some(emoji) => place.child(
+                        crate::emoji::Drawings::current(cx)
+                            .shown(&emoji)
+                            .styled(Hsla::from(colors.ink)),
+                    ),
+                    None => place.child(icon(Icon::Speaker, 14.0, colors.ink_2)),
+                }
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(super::paint_text(self.title, Some(self.label))),
+            );
+        let stop = self
+            .on_stop
+            .filter(|_| self.progress.is_some())
+            .map(|handler| {
+                Button::new("soundboard-stop")
+                    .icon(Icon::Stop)
+                    .label(self.stop_label)
+                    .kind(ButtonKind::Default)
+                    .selector("soundboard-stop")
+                    .on_click(move |event, window, cx| handler(event, window, cx))
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap(u(6.0))
+            .w_full()
+            .h(u(HEIGHT))
+            .child(play)
+            .children(stop)
+    }
+}

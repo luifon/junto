@@ -868,6 +868,13 @@ pub enum OccupantMark {
     },
     /// A state in words, such as "reconnecting…".
     Status(SharedString),
+    /// The person plays a sound of the soundboard (ADR 0524): its emoji, or the general sign
+    /// of a sound. `name` names the mark for a test.
+    Sound {
+        emoji: Option<SharedString>,
+        label: SharedString,
+        name: SharedString,
+    },
 }
 
 impl OccupantMark {
@@ -879,7 +886,8 @@ impl OccupantMark {
             | Self::HandRaised(label)
             | Self::SoundOff(label)
             | Self::Status(label)
-            | Self::Level { label, .. } => label,
+            | Self::Level { label, .. }
+            | Self::Sound { label, .. } => label,
         }
     }
 }
@@ -1022,6 +1030,26 @@ impl RenderOnce for OccupantRow {
                     .ink(colors.ink_2)
                     .whitespace_nowrap()
                     .child(text)
+                    .into_any_element(),
+                OccupantMark::Sound { emoji, name, .. } => div()
+                    .debug_selector(move || format!("occupant-sound:{name}"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_w(u(20.0))
+                    .h(u(18.0))
+                    .px(u(3.0))
+                    .rounded(u(theme.metrics.radius_small))
+                    .bg(Hsla::from(colors.soundboard))
+                    .typeface(theme.types.small, &theme)
+                    .map(|mark| match emoji {
+                        Some(emoji) => mark.child(
+                            crate::emoji::Drawings::current(cx)
+                                .shown(&emoji)
+                                .styled(Hsla::from(colors.on_soundboard)),
+                        ),
+                        None => mark.child(icon(Icon::Speaker, 12.0, colors.on_soundboard)),
+                    })
                     .into_any_element(),
             };
             div()

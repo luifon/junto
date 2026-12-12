@@ -52,6 +52,7 @@ mod received;
 mod rules;
 mod share_controls;
 mod sound_help;
+mod soundboard;
 mod stopping;
 mod tones;
 mod tray;

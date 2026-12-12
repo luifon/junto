@@ -75,6 +75,14 @@ pub(crate) fn channel_states(voice: &VoiceState) -> Vec<ChannelState> {
 /// sound, and the microphone last.
 pub(crate) fn occupant_marks(occupant: &Occupant) -> Vec<OccupantMark> {
     let mut marks = Vec::new();
+    // The sound of the soundboard wins over the mark of speech, which stays (ADR 0524).
+    if let Some(sound) = &occupant.sound {
+        marks.push(OccupantMark::Sound {
+            emoji: sound.emoji.clone().map(SharedString::from),
+            label: text::soundboard::plays(sound.emoji.as_deref()).into(),
+            name: occupant.account_id.to_string().into(),
+        });
+    }
     if occupant.hand_raised {
         marks.push(OccupantMark::HandRaised(text::HAND_RAISED.into()));
     }
@@ -1638,6 +1646,7 @@ mod tests {
                     level: None,
                     presence: Presence::Here,
                     volume: 100,
+                    sound: None,
                 };
                 count
             ]
@@ -1690,6 +1699,7 @@ mod tests {
             level,
             presence: Presence::Here,
             volume: 100,
+            sound: None,
         };
         let meters = |occupant: &Occupant| {
             occupant_marks(occupant)

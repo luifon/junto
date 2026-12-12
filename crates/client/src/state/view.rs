@@ -329,6 +329,8 @@ pub struct Known {
     /// The groups, the order of the workspaces and what is collapsed in the server book,
     /// as the client core holds them (ADR 0775).
     pub arrangement: junto_client_core::arrangement::Arrangement,
+    /// The sounds of the soundboard and the play of this device (ADR 0524).
+    pub soundboard: super::soundboard::SoundboardKnown,
 }
 
 /// Where the fork of a thread stands that the person asked for.
@@ -850,6 +852,15 @@ pub struct Occupant {
     pub presence: Presence,
     /// The volume in percent that the person of this device set for the occupant.
     pub volume: u16,
+    /// The sound of a soundboard that the occupant plays, while the state of the call of
+    /// this device holds one (ADR 0524). Absent for the people of other calls.
+    pub sound: Option<SoundMark>,
+}
+
+/// The mark of a sound that a person plays: its emoji, or the general sound sign without one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundMark {
+    pub emoji: Option<String>,
 }
 
 /// What this device is to the call of a voice channel.
@@ -1825,6 +1836,8 @@ pub struct CallStrip {
     pub may_speak: bool,
     /// What the permissions of the voice channel do not allow the person to publish.
     pub withheld: Withheld,
+    /// The soundboard of the call. Absent while its button is absent (ADR 0790).
+    pub soundboard: Option<super::soundboard::SoundboardView>,
 }
 
 /// An invitation into a call that waits for the answer of the person (ADR 0514).
@@ -2253,6 +2266,7 @@ fn call_people(
             level: Some(media.levels.own.0),
             presence,
             volume: VOLUME_DEFAULT_PERCENT,
+            sound: listed.and_then(sound_mark),
         }
     };
     let Some(call) = call else {
@@ -2300,6 +2314,7 @@ fn call_people(
                 level: measured.map(|(level, _)| level),
                 presence: Presence::Here,
                 volume: media.voice.volume(server_id, participant.account_id),
+                sound: active.and_then(|_| sound_mark(participant)),
             }
         })
         .collect();
@@ -2309,6 +2324,15 @@ fn call_people(
         occupants.push(own_row(active, None, unlisted));
     }
     occupants
+}
+
+/// The sound of the soundboard that the state of the call lists for a person (ADR 0524).
+fn sound_mark(
+    participant: &junto_client_core::protocol::call::CallParticipant,
+) -> Option<SoundMark> {
+    participant.sound.as_ref().map(|sound| SoundMark {
+        emoji: sound.emoji.clone(),
+    })
 }
 
 /// What the window shows of the request of the person to enter one voice channel.
@@ -4507,6 +4531,12 @@ fn call_strip(servers: &[ServerSnapshot], known: &Known, shown: Shown) -> Option
             }),
         may_speak: may_speak(active, call, model, known),
         withheld: active.withheld,
+        soundboard: super::soundboard::derive(
+            &known.soundboard,
+            known.media.calls.muted,
+            active,
+            model,
+        ),
     })
 }
 

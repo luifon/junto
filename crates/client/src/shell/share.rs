@@ -3030,6 +3030,7 @@ impl Shell {
                         occupant.microphone,
                         Microphone::Open { speaking: true }
                     ))
+                    .sound(super::call::tile_sound(occupant))
                     .marks(marks)
                     .when_some(self.call_menu_trigger(occupant, cx), |tile, open| {
                         tile.on_menu(open)

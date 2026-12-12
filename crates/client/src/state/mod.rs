@@ -48,6 +48,7 @@ pub mod recording;
 pub mod recording_language;
 pub mod search;
 mod searching;
+pub mod soundboard;
 pub mod startup;
 pub mod switcher;
 mod target_links;
@@ -461,6 +462,7 @@ type CallWindowClosing = Box<dyn FnOnce(&mut gpui::App)>;
 
 pub struct AppState {
     afk: afk::AfkState,
+    soundboard: soundboard::SoundboardWork,
     talking_windows: HashSet<gpui::EntityId>,
     /// The source of the system holds the key of push to talk (ADR 0776).
     talking_globally: bool,
@@ -1105,6 +1107,7 @@ impl AppState {
         let mut state = Self {
             afk: afk::AfkState::default(),
             talking_windows: HashSet::new(),
+            soundboard: soundboard::SoundboardWork::default(),
             talking_globally: false,
             global_keys: junto_client_core::global_keys::GlobalKeys::none(),
             #[cfg(feature = "test-support")]
@@ -3282,6 +3285,7 @@ impl AppState {
         self.reconcile_direct(cx);
         self.reconcile_linking(cx);
         self.play_call_sounds();
+        self.reconcile_soundboard();
         let servers = self.client.servers();
         let ids: HashSet<ServerId> = servers.iter().map(ServerHandle::id).collect();
         self.watchers.retain(|id, _| ids.contains(id));

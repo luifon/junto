@@ -101,10 +101,21 @@ pub(crate) struct OutsideRow {
 /// used controls into its "⋮".
 const OWN_CONTROLS_WIDE: f32 = 520.0;
 
+/// The sound of the soundboard that the person of a tile plays (ADR 0524).
+pub(crate) fn tile_sound(occupant: &Occupant) -> Option<crate::ui::TileSound> {
+    occupant.sound.as_ref().map(|sound| crate::ui::TileSound {
+        emoji: sound.emoji.clone().map(SharedString::from),
+        name: occupant.account_id.to_string().into(),
+    })
+}
+
 /// The marks on the plate of the tile of a person, and the words for them.
 pub(crate) fn tile_marks(occupant: &Occupant) -> (Vec<TileMark>, String) {
     let mut marks = Vec::new();
     let mut words = vec![occupant_name(occupant).to_string()];
+    if let Some(sound) = &occupant.sound {
+        words.push(text::soundboard::plays(sound.emoji.as_deref()));
+    }
     if occupant.hand_raised {
         marks.push(TileMark::HandRaised);
         words.push(text::HAND_RAISED.to_owned());
@@ -500,6 +511,7 @@ impl Shell {
             occupant.microphone,
             Microphone::Open { speaking: true }
         ))
+        .sound(tile_sound(occupant))
         .marks(marks)
         .when_some(self.call_menu_trigger(occupant, cx), |tile, open| {
             tile.on_menu(open)
@@ -2182,6 +2194,7 @@ impl Shell {
                 )
                 .children(menu)
         });
+        let soundboard = self.render_soundboard_control(&strip, theme, cx);
         let hand = strip.hand_raised.map(|raised| {
             Button::new("own-hand")
                 .kind(if raised {
@@ -2306,6 +2319,7 @@ impl Shell {
                 .child(sound)
                 .children(camera)
                 .children(share)
+                .children(soundboard)
                 .when(!narrow, |row| {
                     row.children(hand)
                         .child(view_button)

@@ -70,6 +70,7 @@ mod search;
 mod server_menu;
 mod settings;
 pub mod share;
+mod soundboard;
 mod switcher;
 mod thread_menu;
 mod threads;
@@ -189,6 +190,9 @@ pub(crate) enum Layer {
     /// The controls of the row of own controls that a narrow stage leaves out, and the
     /// window controls of the call window (ADR 0735, ADR 0772).
     OwnControlsMore,
+    /// The panel of the soundboard of the call, at its button in the row of own controls
+    /// (ADR 0524).
+    Soundboard,
     /// The sound of the watched share of another person: its mute and its volume, at the
     /// speaker control of the line of the share (ADR 0738).
     ShareSound,
@@ -248,6 +252,7 @@ impl Layer {
             | Layer::RoomSettings
             | Layer::ViewMenu
             | Layer::OwnControlsMore
+            | Layer::Soundboard
             | Layer::ShareSound => false,
             Layer::Welcome
             | Layer::Settings
@@ -1061,6 +1066,15 @@ impl Shell {
                 |this, _, event: &crate::state::OpenFileLink, window, cx| {
                     if !this.detached {
                         this.open_layer(Layer::FileLink(Box::new(event.clone())), window, cx);
+                    }
+                },
+            ),
+            // The progress of a sound of this device is drawn again while its panel is open.
+            cx.subscribe(
+                &state,
+                |this, _, _: &crate::state::soundboard::SoundboardTick, cx| {
+                    if matches!(this.layer, Layer::Soundboard) {
+                        cx.notify();
                     }
                 },
             ),
@@ -2750,6 +2764,11 @@ impl Shell {
             Layer::RoomSettings => !matches!(view.call_room, Some(CallRoom::Channel(_))),
             // The menus of the row of own controls belong to the call of this device.
             Layer::ViewMenu | Layer::OwnControlsMore | Layer::ShareSound => view.call.is_none(),
+            // The panel goes with the button: without "use soundboard" there is none.
+            Layer::Soundboard => view
+                .call
+                .as_ref()
+                .is_none_or(|strip| strip.soundboard.is_none()),
             // The menu lists the shares of this device, and every share has ended.
             Layer::ShareMenu => view
                 .call
@@ -2848,6 +2867,7 @@ impl Shell {
             | Layer::RoomSettings
             | Layer::ViewMenu
             | Layer::OwnControlsMore
+            | Layer::Soundboard
             | Layer::ShareSound
             | Layer::ShareMenu => div().into_any_element(),
             Layer::ConfirmRemoveRecording(server_id, recording_id) => {

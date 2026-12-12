@@ -147,6 +147,11 @@ pub struct Colors {
     pub cypress_wash_rule: Rgba,
     pub olive: Rgba,
     pub olive_bright: Rgba,
+    /// The edge of a tile and the mark of a person who plays a sound of the soundboard
+    /// (ADR 0524): a blue, apart from the green of a person who speaks.
+    pub soundboard: Rgba,
+    /// The sign of a sound on the ground of `soundboard`.
+    pub on_soundboard: Rgba,
     pub bronze: Rgba,
     pub ochre: Rgba,
     /// Red: recording, leaving a call, errors and do not disturb.
@@ -401,6 +406,8 @@ impl Theme {
                 cypress_wash_rule: hex(0xB5C2A2),
                 olive: hex(0x5E6A2C),
                 olive_bright: hex(0xA9BC62),
+                soundboard: hex(0x3B78D0),
+                on_soundboard: hex(0xFFF4E4),
                 bronze: hex(0x6B4F24),
                 ochre: hex(0xC79A45),
                 cinnabar: hex(0xC5311F),
@@ -531,6 +538,8 @@ impl Theme {
             cypress_wash_rule: hex(0x1F6B3F),
             olive: hex(0x2FB563),
             olive_bright: hex(0x3DDC7A),
+            soundboard: hex(0x5B8CFF),
+            on_soundboard: hex(0x0D0F11),
             bronze: hex(0xA3ABB0),
             ochre: hex(0xE0B85A),
             cinnabar: hex(0xFF3B30),
@@ -787,6 +796,29 @@ mod tests {
             }
             assert_ne!(c.terracotta_deep, c.terracotta);
             assert_ne!(c.cinnabar_deep, c.cinnabar);
+        }
+    }
+
+    /// The blue of a person who plays a sound is seen on a tile and in the channel column,
+    /// and is another colour than the green of a person who speaks (ADR 0524).
+    #[test]
+    fn the_mark_of_a_sound_is_seen_and_differs_from_the_mark_of_speech() {
+        fn hue(colour: Rgba) -> f32 {
+            Hsla::from(colour).h * 360.0
+        }
+        for theme in [Theme::stone(), Theme::broadcast()] {
+            let c = theme.colors;
+            let pairs = [
+                ("edge of a tile", c.soundboard, c.basalt_2),
+                ("mark in the channel column", c.soundboard, c.limestone),
+                ("sign on the mark", c.on_soundboard, c.soundboard),
+            ];
+            for (name, part, ground) in pairs {
+                let ratio = contrast(part, ground);
+                assert!(ratio >= 3.0, "{name}: {ratio:.2}");
+            }
+            let apart = (hue(c.soundboard) - hue(c.olive_bright)).abs();
+            assert!(apart.min(360.0 - apart) >= 60.0, "hues {apart:.0} apart");
         }
     }
 
