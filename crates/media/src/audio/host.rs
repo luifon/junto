@@ -138,6 +138,28 @@ impl OpenStream {
         self
     }
 
+    /// Cancels delivery and waits on this thread, which needs no runtime, until the native
+    /// stream is closed or `limit` has passed. Returns whether it was closed.
+    pub(crate) fn close_within(mut self, limit: std::time::Duration) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(mut stopped) = self.stopped.take() else {
+            drop(self);
+            return true;
+        };
+        drop(self);
+        let started = std::time::Instant::now();
+        loop {
+            match stopped.try_recv() {
+                Ok(result) => return result.is_ok(),
+                Err(TryRecvError::Closed) => return false,
+                Err(TryRecvError::Empty) if started.elapsed() < limit => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+    }
+
     /// Cancels delivery and awaits bounded native cleanup.
     pub fn stop(mut self) -> Pending<Result<(), CaptureError>> {
         let stopped = self.stopped.take();

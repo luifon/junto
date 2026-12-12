@@ -1924,15 +1924,14 @@ fn start(
         .and_then(|model| Withheld::in_call(model, &target.place))
         .unwrap_or_default();
     // The samples that the person listens to outside a call are not heard in it: they stop
-    // in the lock in which a later listen finds the call.
-    if let Some(previews) = inner
+    // in the lock in which a later listen finds the call. The microphone opens after their
+    // output has stopped.
+    let previews_stopped = inner
         .previews
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-    {
-        previews.cancel();
-    }
+        .map(crate::audio::sounds::SoundPlayer::cancel_stopped);
     if answer.listen_only {
         withheld.microphone = true;
         withheld.camera = true;
@@ -2013,6 +2012,7 @@ fn start(
         fate: Fate::Undecided,
         review: true,
         engine,
+        previews_stopped,
         controls,
         microphone_block: answer.microphone_block,
         sound_block: answer.sound_block,
@@ -2674,6 +2674,9 @@ const MOVE_CONNECT_LIMIT: Duration = Duration::from_secs(15);
 const REPORT_RETRY: Duration = Duration::from_secs(3);
 /// How long the end of a call waits for the event that states its cause.
 const CAUSE_WAIT: Duration = Duration::from_millis(500);
+/// How long a session that starts waits for the output of the sounds listened to outside
+/// the call to stop before its microphone may open.
+const PREVIEW_STOP_WAIT: Duration = Duration::from_secs(3);
 
 enum Done {
     AfkMode(Box<Result<junto_client_core::protocol::call::OwnCallView, ApiError>>),
@@ -2933,6 +2936,9 @@ struct Session {
     /// The server is read again before the next step.
     review: bool,
     engine: Engine,
+    /// Tells when the output of the sounds listened to outside the call has stopped. The
+    /// microphone opens after that, or after [`PREVIEW_STOP_WAIT`].
+    previews_stopped: Option<oneshot::Receiver<()>>,
     controls: Controls,
     microphone_block: Option<MicrophoneBlock>,
     sound_block: Option<SoundBlock>,
@@ -3139,6 +3145,18 @@ fn far() -> Instant {
 
 impl Session {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
+        // The engine starts with the microphone blocked, and only this loop opens it: a
+        // sound listened to outside the call is not heard in it (ADR 0709).
+        if let Some(stopped) = self.previews_stopped.take()
+            && tokio::time::timeout(PREVIEW_STOP_WAIT, stopped)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                "the output of the sounds listened to outside the call did not stop in time; \
+                 the microphone of the call may open"
+            );
+        }
         let mut engine_state = self.engine.state();
         let mut levels = self.engine.levels();
         let mut main_picture = self.engine.main_picture();

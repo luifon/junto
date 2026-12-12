@@ -8,9 +8,9 @@
 
 use super::{AudioHost, DeviceId, Format};
 use junto_client_core::voice::SoundKind;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,6 +225,8 @@ const TAIL: f64 = 0.150;
 /// How long the player waits for the end of a sound beyond its length, for a device that
 /// takes no samples.
 const WAIT: Duration = Duration::from_secs(2);
+/// How long the player waits for the output of a sound to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// The most sounds that the player plays of the requests that arrived while it played.
 const MOST_WAITING: usize = 4;
 
@@ -320,6 +322,19 @@ pub struct SoundPlayer {
     /// Raised by [`SoundPlayer::cancel`]: a request of an earlier generation is not played,
     /// and a sound that plays goes silent.
     generation: Arc<AtomicU64>,
+    open: Arc<Mutex<Open>>,
+}
+
+/// Whether the thread of the player holds an output stream open, and who waits until it is
+/// closed. A stream opens only under this lock, for a request of the current generation.
+#[derive(Default)]
+struct Open {
+    held: bool,
+    waiting: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+fn lock(open: &Mutex<Open>) -> std::sync::MutexGuard<'_, Open> {
+    open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SoundPlayer {
@@ -327,9 +342,11 @@ impl SoundPlayer {
         let (requests, received) = channel();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
+        let open = Arc::new(Mutex::new(Open::default()));
+        let held = open.clone();
         let thread = std::thread::Builder::new()
             .name("junto-sounds".to_owned())
-            .spawn(move || play_requests(host.as_ref(), &received, &current));
+            .spawn(move || play_requests(host.as_ref(), &received, &current, &held));
         let thread = match thread {
             Ok(_) => Some(requests),
             Err(error) => {
@@ -337,7 +354,11 @@ impl SoundPlayer {
                 None
             }
         };
-        Self { thread, generation }
+        Self {
+            thread,
+            generation,
+            open,
+        }
     }
 
     /// Plays a sound once on a device, or on the default device of the system. It returns
@@ -365,10 +386,30 @@ impl SoundPlayer {
     pub fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
+
+    /// As [`SoundPlayer::cancel`], and tells when the output stream of a cancelled sound is
+    /// closed, after its last callback: at once when none is open. A call that starts opens
+    /// its microphone after that, so nothing of a sound outside the call is heard in it.
+    pub fn cancel_stopped(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (stopped, told) = tokio::sync::oneshot::channel();
+        let mut open = lock(&self.open);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if open.held {
+            open.waiting.push(stopped);
+        } else {
+            let _ = stopped.send(());
+        }
+        told
+    }
 }
 
 /// The thread of the player. It ends when the player is dropped.
-fn play_requests(host: &dyn AudioHost, requests: &Receiver<Request>, current: &Arc<AtomicU64>) {
+fn play_requests(
+    host: &dyn AudioHost,
+    requests: &Receiver<Request>,
+    current: &Arc<AtomicU64>,
+    open: &Mutex<Open>,
+) {
     while let Ok(first) = requests.recv() {
         let mut waiting = vec![first];
         while let Ok(next) = requests.try_recv() {
@@ -384,7 +425,14 @@ fn play_requests(host: &dyn AudioHost, requests: &Receiver<Request>, current: &A
         }
         for (clip, device, generation) in waiting.into_iter().take(MOST_WAITING) {
             if generation == current.load(Ordering::Acquire) {
-                play_once(host, clip, device.as_ref(), current.clone(), generation);
+                play_once(
+                    host,
+                    clip,
+                    device.as_ref(),
+                    current.clone(),
+                    generation,
+                    open,
+                );
             }
         }
     }
@@ -396,7 +444,15 @@ fn play_once(
     device: Option<&DeviceId>,
     current: Arc<AtomicU64>,
     generation: u64,
+    open: &Mutex<Open>,
 ) {
+    {
+        let mut held = lock(open);
+        if generation != current.load(Ordering::Acquire) {
+            return;
+        }
+        held.held = true;
+    }
     let (finished, ended) = sync_channel(1);
     let length = clip.length();
     match host.open_output(
@@ -406,9 +462,21 @@ fn play_once(
     ) {
         Ok(stream) => {
             let _ = ended.recv_timeout(length + WAIT);
-            drop(stream);
+            // Who waits for the stop is told after the native stream has closed, so its
+            // callback no longer runs.
+            if !stream.close_within(CLOSE_WAIT) {
+                tracing::warn!("the output of a sound did not close in time");
+            }
         }
         Err(error) => tracing::debug!(%error, "a call sound could not start"),
+    }
+    let waiting = {
+        let mut held = lock(open);
+        held.held = false;
+        std::mem::take(&mut held.waiting)
+    };
+    for stopped in waiting {
+        let _ = stopped.send(());
     }
 }
 
@@ -551,6 +619,48 @@ mod tests {
             }
             _ => Duration::ZERO,
         }
+    }
+
+    /// Review R6: the output of a preview takes long to close when it is cancelled for a call.
+    /// The player tells the stop only after the output has closed, so its callback no longer
+    /// runs, and nothing of the preview is played after that.
+    #[test]
+    fn a_cancel_for_a_call_tells_the_stop_after_the_output_closed() {
+        let host = SyntheticHost::with_tone(440.0);
+        let (release, released) = host.stall_next_stop(false);
+        let player = SoundPlayer::new(Arc::new(host.clone()));
+        let preview: Arc<[i16]> = (0..48_000 * 5)
+            .map(|index| {
+                let time = index as f32 / 48_000.0;
+                (16_000.0 * (std::f32::consts::TAU * 1_000.0 * time).sin()) as i16
+            })
+            .collect();
+        player.play_samples(preview.clone(), None);
+        player.play_samples(preview, None);
+        let started = Instant::now();
+        while peak(&host.played(Duration::from_millis(50)).0) < 0.2 {
+            assert!(started.elapsed() < PATIENCE, "the preview was not played");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stopped = player.cancel_stopped();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            stopped.try_recv().is_err(),
+            "the stop was told while the output of the preview was still open"
+        );
+        let _ = release.send(());
+        let _ = released.recv_timeout(PATIENCE);
+        let started = Instant::now();
+        while stopped.try_recv().is_err() {
+            assert!(started.elapsed() < PATIENCE, "the stop was not told");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host.clear_played();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            peak(&host.played_since_clear().0) < 0.01,
+            "the preview was played after its stop was told"
+        );
     }
 
     #[test]

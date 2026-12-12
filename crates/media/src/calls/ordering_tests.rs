@@ -202,6 +202,7 @@ fn fixture() -> Fixture {
     );
     let timing = options.timing;
     let session = Session {
+        previews_stopped: None,
         afk_dirty: false,
         afk_reading: false,
         afk_read_at: Instant::now(),
@@ -4447,6 +4448,39 @@ async fn a_preview_outside_a_call_stops_when_the_person_enters_a_call() {
     );
     assert!(end_active(&inner).await.is_some());
     f.session.engine.close().await;
+}
+
+/// Review R6: the engine of a call starts with the microphone blocked, and only the controls
+/// of the session open it. The session sends no controls before the output of the previews
+/// outside the call has stopped, and sends them once it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_microphone_of_a_call_waits_for_the_output_of_the_previews_to_stop() {
+    let mut f = fixture();
+    let (stop, stopped) = oneshot::channel();
+    f.session.previews_stopped = Some(stopped);
+    let asked = f.session.engine.asked_record();
+    let controls = move || {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| matches!(asked, Asked::Controls(_)))
+            .count()
+    };
+    let looping = looping(f);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        controls(),
+        0,
+        "the session sent controls to the engine before the previews stopped"
+    );
+    let _ = stop.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while controls() == 0 {
+        assert!(Instant::now() < deadline, "the session sent no controls");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    looping.end().await;
 }
 
 /// Play A waits in the lane behind a report of the state. A newer play B, or a stop, waits in
