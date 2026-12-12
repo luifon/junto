@@ -19,6 +19,7 @@ pub mod playout;
 pub mod processing;
 pub mod rate;
 pub mod recent;
+pub mod sound_samples;
 #[cfg(feature = "test-support")]
 pub mod synthetic;
 
