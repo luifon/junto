@@ -253,12 +253,38 @@ fn settings(
 ) -> impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) {
     move |shell, window, cx| {
         shell.state().update(cx, |state, cx| {
+            state.show_fixture(Vec::new(), cx);
             state.show_soundboard_fixture(known, cx);
         });
         shell.open(Open::Settings, window, cx);
         shell.open_settings_section(SettingsSection::Soundboard, window, cx);
         then(shell, window, cx);
     }
+}
+
+/// The most sounds that a person may have.
+fn most_sounds() -> Vec<UserSound> {
+    let names = [
+        "Applause",
+        "Drum roll",
+        "Door bell",
+        "Fanfare",
+        "Gong",
+        "Rain",
+        "Thunder",
+        "Whistle",
+        "Cheer",
+        "Laugh",
+    ];
+    (0..junto_client_core::protocol::soundboard::MOST_SOUNDS as u32)
+        .map(|number| {
+            let name = names[number as usize % names.len()];
+            let emoji = ["👏", "🥁", "🔔", "🎺", "🌧️"]
+                .get(number as usize % 7)
+                .copied();
+            user_sound(number + 1, &format!("{name} {}", number + 1), emoji)
+        })
+        .collect()
 }
 
 fn with_board(board: BoardSettings) -> SoundboardKnown {
@@ -306,20 +332,52 @@ fn draw_settings(studio: &mut Studio) -> Result<(), String> {
         Screen::new("settings-soundboard-new", vec![]),
         settings(with_board(new), nothing),
     )?;
-    for (name, reason) in [
-        ("settings-soundboard-refused-name-empty", txt::NAME_LENGTH),
-        ("settings-soundboard-refused-name-long", txt::NAME_LENGTH),
-        ("settings-soundboard-refused-name-taken", txt::NAME_TAKEN),
-        ("settings-soundboard-refused-full", txt::FULL),
+    // Each refusal of a name with the name that it refuses in the field, and the most sounds
+    // over a full list.
+    for (name, typed, reason) in [
+        (
+            "settings-soundboard-refused-name-empty",
+            "",
+            txt::NAME_LENGTH,
+        ),
+        (
+            "settings-soundboard-refused-name-long",
+            "Door bell that rings three times!",
+            txt::NAME_LENGTH,
+        ),
+        (
+            "settings-soundboard-refused-name-taken",
+            "Applause",
+            txt::NAME_TAKEN,
+        ),
+        ("settings-soundboard-refused-full", "Door bell", txt::FULL),
     ] {
-        let board = BoardSettings {
-            import: Some(Import::Ready(imported())),
-            refused: Some((BoardPlace::New, reason.to_owned())),
-            ..BoardSettings::default()
+        // One import for both fixtures: the form fills the field once for an import.
+        let file = imported();
+        let known = move || {
+            let board = BoardSettings {
+                import: Some(Import::Ready(file.clone())),
+                refused: Some((BoardPlace::New, reason.to_owned())),
+                ..BoardSettings::default()
+            };
+            let mut known = with_board(board);
+            if name == "settings-soundboard-refused-full" {
+                known.user = Some(Ok(most_sounds()));
+            }
+            known
         };
-        studio.draw(
+        let first = known();
+        // The form fills the field with the suggested name when it is first drawn: the name
+        // is typed after that drawing, and the refusal is shown again.
+        studio.draw_answered(
             Screen::new(name, vec![]),
-            settings(with_board(board), nothing),
+            settings(first, nothing),
+            move |shell, window, cx| {
+                shell.type_new_sound_name(typed, window, cx);
+                shell.state().update(cx, |state, cx| {
+                    state.show_soundboard_fixture(known(), cx);
+                });
+            },
         )?;
     }
     studio.draw(
