@@ -506,6 +506,8 @@ struct Inner {
     main_picture: watch::Sender<Option<MainPicture>>,
     small_pictures: watch::Sender<HashMap<ShareId, Arc<VideoPicture>>>,
     turns: mpsc::UnboundedSender<Turn>,
+    /// Plays the sounds that the person listens to outside a call, once one was asked for.
+    previews: Mutex<Option<crate::audio::sounds::SoundPlayer>>,
     /// Runs after a close of the setting has left the lock, for the ordering tests.
     #[cfg(test)]
     after_close: Mutex<Option<AfterClose>>,
@@ -747,6 +749,7 @@ impl Calls {
                 main_picture: watch::Sender::new(None),
                 small_pictures: watch::Sender::new(HashMap::new()),
                 turns: turns_given,
+                previews: Mutex::default(),
                 #[cfg(test)]
                 after_close: Mutex::default(),
             }),
@@ -1275,16 +1278,26 @@ impl Calls {
         })
     }
 
-    /// Plays mono samples at 48 kHz once in the playout of the call of this device, so that
-    /// the person hears a sound of a soundboard without sending it (ADR 0709). Returns false
-    /// without a call: the caller plays them through an output of its own.
-    pub fn listen(&self, samples: Arc<[i16]>) -> bool {
-        self.inner.shared().active.as_ref().is_some_and(|active| {
-            active
-                .commands
-                .send(SessionCommand::Listen(samples))
-                .is_ok()
-        })
+    /// Plays mono samples at 48 kHz once on this device, so that the person hears a sound of
+    /// a soundboard without sending it (ADR 0709): in the playout of the call of this device,
+    /// or outside a call on `device`, after the samples listened to before. A call that starts
+    /// stops the samples that play or wait outside it, before its microphone opens.
+    pub fn listen(&self, samples: Arc<[i16]>, device: Option<&crate::audio::DeviceId>) {
+        let shared = self.inner.shared();
+        if let Some(active) = &shared.active {
+            let _ = active.commands.send(SessionCommand::Listen(samples));
+            return;
+        }
+        let mut previews = self
+            .inner
+            .previews
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        previews
+            .get_or_insert_with(|| {
+                crate::audio::sounds::SoundPlayer::new(self.inner.options.host.clone())
+            })
+            .play_samples(samples, device);
     }
 
     /// Stops the sound that this device plays, and tells the server.
@@ -1910,6 +1923,16 @@ fn start(
         .as_deref()
         .and_then(|model| Withheld::in_call(model, &target.place))
         .unwrap_or_default();
+    // The samples that the person listens to outside a call are not heard in it: they stop
+    // in the lock in which a later listen finds the call.
+    if let Some(previews) = inner
+        .previews
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        previews.cancel();
+    }
     if answer.listen_only {
         withheld.microphone = true;
         withheld.camera = true;

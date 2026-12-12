@@ -291,10 +291,7 @@ impl super::AppState {
 
     /// Plays mono samples at 48 kHz on this device, as [`Self::listen_to_user_sound`] does.
     pub(crate) fn listen(&self, samples: Arc<[i16]>) {
-        if !self.calls.listen(samples.clone()) {
-            let device = self.chosen_output();
-            self.sounds.play_samples(samples, device.as_ref());
-        }
+        self.calls.listen(samples, self.chosen_output().as_ref());
     }
 }
 

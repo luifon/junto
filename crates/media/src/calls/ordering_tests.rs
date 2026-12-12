@@ -19,6 +19,7 @@ struct Fixture {
     session: Session,
     model: ServerModel,
     answer: CallJoin,
+    host: Arc<crate::audio::synthetic::SyntheticHost>,
     _directory: tempfile::TempDir,
 }
 
@@ -59,9 +60,10 @@ fn fixture() -> Fixture {
         .unwrap();
     let client = Client::open(ClientOptions::new(root)).unwrap();
     let server = client.server(server_id).unwrap();
+    let host = Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0));
     let options = MediaOptions {
         camera: Arc::new(crate::camera::synthetic::SyntheticCamera::new()),
-        host: Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0)),
+        host: host.clone(),
         permission: Arc::new(crate::permission::FixedPermission::allowed()),
         capture: Arc::new(crate::share::synthetic::SyntheticCapture::new()),
         timing: CallTiming::default(),
@@ -255,6 +257,7 @@ fn fixture() -> Fixture {
         session,
         model,
         answer,
+        host,
         _directory: directory,
     }
 }
@@ -4235,4 +4238,71 @@ async fn a_play_requested_before_a_mute_does_not_start_after_a_quick_unmute() {
         );
         l.looping.end().await;
     }
+}
+
+/// The loudest sample that the output of the host played in the last `window`.
+fn loudest(host: &crate::audio::synthetic::SyntheticHost, window: Duration) -> f32 {
+    host.played(window)
+        .0
+        .iter()
+        .fold(0.0f32, |most, sample| most.max(sample.abs()))
+}
+
+/// A long preview of a sound outside a call, with a second one queued after it, stops when the
+/// person enters a call: once the call has started, before its microphone opens, the output
+/// plays nothing more of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_outside_a_call_stops_when_the_person_enters_a_call() {
+    let f = fixture();
+    let inner = f.session.inner.clone();
+    let calls = Calls {
+        inner: inner.clone(),
+    };
+    let samples: Arc<[i16]> = (0..48_000 * 5)
+        .map(|index| {
+            let time = index as f32 / 48_000.0;
+            (16_000.0 * (std::f32::consts::TAU * 1_000.0 * time).sin()) as i16
+        })
+        .collect();
+    for _ in 0..2 {
+        calls.listen(samples.clone(), None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while loudest(&f.host, Duration::from_millis(100)) < 0.2 {
+        assert!(Instant::now() < deadline, "the preview was not played");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.session
+        .server
+        .set_access_for_test(junto_client_core::flow::access::AccessState::LoggedIn {
+            account_id: f.session.grants.account_id,
+            device_id: own_device(&f),
+            session_expires_at: OffsetDateTime::UNIX_EPOCH,
+            recoveries: Vec::new(),
+            previous_account: None,
+        });
+    let key = {
+        let mut shared = inner.shared();
+        shared.next_key += 1;
+        let key = shared.next_key;
+        shared.joining = Some(Joining {
+            key,
+            target: f.session.target,
+        });
+        key
+    };
+    assert!(start(
+        &inner,
+        key,
+        f.session.server.clone(),
+        f.session.target,
+        f.answer.clone()
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        loudest(&f.host, Duration::from_millis(300)) < 0.01,
+        "a preview from before the call plays in the call"
+    );
+    assert!(end_active(&inner).await.is_some());
+    f.session.engine.close().await;
 }

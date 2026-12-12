@@ -321,10 +321,10 @@ fn listen_plays_the_sound_on_the_output_of_the_window_without_a_server(cx: &mut 
     open_section(&mut window);
     let tone = sound_named(&mut window, "Tone");
     window.until("listed", |window| window.shows(of("listen", &tone)));
-    assert!(heard(&window.tones, PITCH) < ABSENT_DBFS);
+    assert!(heard(&window.sound, PITCH) < ABSENT_DBFS);
     window.click(of("listen", &tone));
     window.until("the tone is heard", |window| {
-        heard(&window.tones, PITCH) > -30.0
+        heard(&window.sound, PITCH) > -30.0
     });
     assert!(window.view().servers.is_empty());
 }
