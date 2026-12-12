@@ -2466,6 +2466,7 @@ impl AppState {
         self.account_noticed(server_id, Some(notice), cx);
         self.linking_noticed(server_id, notice, cx);
         self.recordings_noticed(server_id, Some(notice), cx);
+        self.soundboard_noticed(server_id, Some(notice), cx);
         let event = match notice {
             Notice::Event { event, .. } => event,
             // The state was replaced: every message can have changed meanwhile, and the
@@ -3325,6 +3326,7 @@ impl AppState {
                                 this.heard_typing(id, None, cx);
                                 this.account_noticed(id, None, cx);
                                 this.recordings_noticed(id, None, cx);
+                                this.soundboard_noticed(id, None, cx);
                                 this.people_missed(id, cx);
                                 this.followed_missed(id, cx);
                                 this.logos_missed(id, cx);

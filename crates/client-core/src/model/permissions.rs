@@ -5,12 +5,12 @@
 //! of `junto-authz` that the server uses (ADR 0790).
 
 use junto_authz::{
-    ChannelScope, HeldRole, Membership, Override, RoleKey, RoleOverride, WorkspacePermissions,
-    WorkspaceScope,
+    Actor, ChannelScope, HeldRole, Membership, Override, Position, Request, RoleKey, RoleOverride,
+    ServerOverride, ServerPermissions, WorkspacePermissions, WorkspaceScope, authorize,
 };
-use junto_protocol::WorkspacePermission;
 use junto_protocol::ids::{ChannelId, WorkspaceId};
 use junto_protocol::structure::{PermissionRule, RuleSubject};
+use junto_protocol::{ServerPermission, WorkspacePermission};
 
 use super::{ServerModel, WorkspaceModel};
 
@@ -119,6 +119,28 @@ impl ServerModel {
             }
         }
         Some(scope.usable_permissions().iter().collect())
+    }
+
+    /// True when `authorize` allows the account a server permission, from the list of server
+    /// permissions that the snapshot states and the ownership of the account (ADR 0310). An
+    /// administrator's list holds only "administrator", and passes every server permission.
+    pub fn allows_server(&self, permission: ServerPermission) -> bool {
+        let actor = Actor {
+            position: if self.account.is_owner {
+                Position::Owner
+            } else {
+                Position::Member
+            },
+            server_roles: vec![
+                self.account
+                    .server_permissions
+                    .iter()
+                    .copied()
+                    .collect::<ServerPermissions>(),
+            ],
+            server_override: ServerOverride::NONE,
+        };
+        authorize(&actor, &Request::Server(permission)).is_allowed()
     }
 
     /// True when the account holds the permission in a channel that it reads, as far as

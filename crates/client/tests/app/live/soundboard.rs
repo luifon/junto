@@ -804,3 +804,46 @@ fn a_sound_added_in_the_settings_is_in_my_sounds_of_the_panel(cx: &mut TestAppCo
     window.press("escape");
     scene.leave();
 }
+
+/// Step 7b, test 8: a holder of "use soundboard" with the panel open sees each change of the
+/// sounds of the server that another client makes, through the events of the server.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_panel_follows_the_changes_of_the_server_sounds_through_events(cx: &mut TestAppContext) {
+    let mut scene = scene(cx, true);
+    open_panel(&mut scene.window);
+    scene.window.until("the empty server part", |window| {
+        window.shows("soundboard-server-empty")
+    });
+    let gong = add_server_sound(&scene.world, &scene.admin, "Gong", None, 300);
+    scene
+        .window
+        .until("the added sound", |window| window.shows(server_key(&gong)));
+    scene
+        .world
+        .run(scene.admin.handle.api().change_server_sound(
+            gong.id,
+            &junto_client_core::protocol::soundboard::ChangeServerSound {
+                name: Some("Temple bell".to_owned()),
+                emoji: Some(Some("🔔".to_owned())),
+                replaces: Some(junto_client_core::protocol::soundboard::SoundLabel {
+                    name: "Gong".to_owned(),
+                    emoji: None,
+                }),
+            },
+        ))
+        .unwrap();
+    scene.window.until("the changed sound", |window| {
+        control(window, server_key(&gong))
+            .is_some_and(|(label, _)| label.contains("🔔 Temple bell"))
+    });
+    scene
+        .world
+        .run(scene.admin.handle.api().remove_server_sound(gong.id))
+        .unwrap();
+    scene.window.until("the removed sound", |window| {
+        !window.shows(server_key(&gong)) && window.shows("soundboard-server-empty")
+    });
+    scene.window.press("escape");
+    scene.leave();
+}

@@ -12,6 +12,7 @@ pub(crate) mod recordings;
 pub mod records;
 pub mod roles;
 mod server;
+pub mod sounds;
 pub(crate) mod structure;
 pub mod view;
 
@@ -79,6 +80,9 @@ pub enum AdminPage {
     Departure,
     /// The notification levels that the person chose on this server (ADR 0742).
     OwnNotifications,
+    /// The sounds of the soundboard of the server (ADR 0524), for a holder of "manage
+    /// soundboard" on a server that states the soundboard.
+    Soundboard,
 }
 
 impl AdminPage {
@@ -253,6 +257,11 @@ pub enum AskKind {
     MoveTerm(u32),
     /// The largest file and the number of files of a message (ADR 0408).
     AttachmentLimits,
+    /// A sound is added to the soundboard of the server (ADR 0524).
+    AddSound,
+    /// The name or the emoji of a sound of the server is changed.
+    ChangeSound(junto_client_core::protocol::ids::SoundId),
+    RemoveSound(junto_client_core::protocol::ids::SoundId),
 }
 
 /// The place of a page that tells the state of a request: one control, or one row or block
@@ -276,6 +285,8 @@ enum AskPlace {
     Logo,
     /// The terms of the glossary, which the page changes one after another (ADR 0616).
     Glossary,
+    /// One sound of the soundboard of the server: its changes and its removal.
+    Sound(junto_client_core::protocol::ids::SoundId),
 }
 
 impl AskKind {
@@ -306,6 +317,7 @@ impl AskKind {
             | AskKind::ChangeTerm(_)
             | AskKind::RemoveTerm(_)
             | AskKind::MoveTerm(_) => AskPlace::Glossary,
+            AskKind::ChangeSound(id) | AskKind::RemoveSound(id) => AskPlace::Sound(id),
             what => AskPlace::Own(what),
         }
     }
@@ -412,6 +424,8 @@ pub struct AdminState {
     /// The roles and the people that the person added to the rules of the open page and
     /// that have no rule yet (ADR 0304). They belong to the page.
     pub(crate) rules_added: Vec<RuleSubject>,
+    /// The sounds of the server of the page "Soundboard" (ADR 0524).
+    pub(crate) sounds: sounds::SoundList,
 }
 
 /// The request that an answer belongs to.
@@ -950,6 +964,7 @@ impl AppState {
             });
             self.admin.held.insert(key, task);
         }
+        self.follow_server_sounds(cx);
     }
 
     /// Reads the archived lists of workspaces of a server again after a read that failed:

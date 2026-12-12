@@ -16,6 +16,7 @@ mod person;
 pub mod records;
 pub mod roles;
 pub mod server;
+mod sounds;
 mod workspaces;
 
 use gpui::{
@@ -26,7 +27,7 @@ use gpui::{
 use gpui_base::FocusTrapElement as _;
 use gpui_base::input::InputState;
 use junto_client_core::model::{AdminPart, LoadFailure};
-use junto_client_core::protocol::ids::{CategoryId, ChannelId, ServerId, WorkspaceId};
+use junto_client_core::protocol::ids::{CategoryId, ChannelId, ServerId, SoundId, WorkspaceId};
 use junto_client_core::protocol::structure::ChannelKind;
 
 use super::{Layer, Shell};
@@ -83,6 +84,14 @@ pub enum Mode {
     Limit(server::Limit),
     /// The question before a channel takes the rules of its category again (ADR 0304).
     SyncRules,
+    /// The name of a new sound of the soundboard of the server (ADR 0524).
+    AddSound,
+    /// The emoji of the new sound is chosen in its form.
+    AddSoundEmoji,
+    RenameSound(SoundId),
+    /// The emoji of a sound is chosen in its row (ADR 0709).
+    SoundEmoji(SoundId),
+    RemoveSound(SoundId),
 }
 
 impl Mode {
@@ -109,6 +118,10 @@ impl Mode {
             Self::RemoveTerm(_) => done::TERM_REMOVED,
             Self::Limit(_) => done::LIMIT_SAVED,
             Self::SyncRules => done::RULES_SYNCED,
+            Self::AddSound | Self::AddSoundEmoji => text::soundboard::admin::SOUND_ADDED,
+            Self::RenameSound(_) => text::soundboard::admin::NAME_SAVED,
+            Self::SoundEmoji(_) => text::soundboard::admin::EMOJI_SAVED,
+            Self::RemoveSound(_) => text::soundboard::admin::SOUND_REMOVED,
         }
     }
 }
@@ -646,8 +659,13 @@ impl Shell {
                 | Mode::CreateChannel(_)
                 | Mode::RenameChannel
                 | Mode::AddTerm
-                | Mode::ChangeTerm(_),
+                | Mode::ChangeTerm(_)
+                | Mode::AddSound
+                | Mode::RenameSound(_),
             ) => self.focus_field(&self.admin.name.clone(), window, cx),
+            Some(Mode::SoundEmoji(_) | Mode::AddSoundEmoji) => {
+                self.reset_emoji_choices(window, cx);
+            }
             Some(Mode::EditChannelTopic) => self
                 .admin
                 .topic
@@ -715,6 +733,7 @@ impl Shell {
                 self.submit_glossary_form(&view, window, cx);
             }
             Some(Mode::Limit(_)) => self.submit_limit(&view, cx),
+            Some(Mode::AddSound | Mode::RenameSound(_)) => self.submit_sound_form(&view, cx),
             _ => {}
         }
     }
@@ -1529,6 +1548,7 @@ impl Shell {
             ServerPage::AuditLog(page) => self.render_audit_page(view, page, window, cx),
             ServerPage::Glossary(page) => self.render_glossary_page(view, page, window, cx),
             ServerPage::Roles(page) => self.render_roles_page(view, page, window, cx),
+            ServerPage::Soundboard(page) => self.render_sounds_page(view, page, window, cx),
             ServerPage::Account => self.render_account_page(window, cx),
             // The page states that the access ended, without a control (ADR 0761).
             ServerPage::AccessEnded => div()

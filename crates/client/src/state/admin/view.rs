@@ -538,8 +538,19 @@ pub enum ServerPage {
     Glossary(glossary::GlossaryPage),
     /// The server roles, or the roles of the shown workspace.
     Roles(roles::RolesPage),
+    /// The sounds of the soundboard of the server (ADR 0524).
+    Soundboard(SoundsPage),
     /// A page of the account, which the state of the account pages derives (ADR 0781).
     Account,
+}
+
+/// The page "Soundboard": the sounds of the server as the page read them, and the import of
+/// a new sound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundsPage {
+    pub sounds: super::sounds::Sounds,
+    pub import: Option<crate::state::board::Import>,
+    pub import_refused: Option<String>,
 }
 
 /// The settings of a category: its permission rules (ADR 0304).
@@ -811,6 +822,31 @@ pub fn nav(
     groups
 }
 
+/// Adds the page "Soundboard" to the server group, before the audit log, and the group when
+/// the person has no other page of the server.
+fn add_soundboard_page(groups: &mut Vec<NavGroup>) {
+    if let Some(group) = groups
+        .iter_mut()
+        .find(|group| matches!(group.title, NavTitle::Server))
+    {
+        let at = group
+            .pages
+            .iter()
+            .position(|page| *page == AdminPage::AuditLog)
+            .unwrap_or(group.pages.len());
+        group.pages.insert(at, AdminPage::Soundboard);
+        return;
+    }
+    groups.insert(
+        0,
+        NavGroup {
+            title: NavTitle::Server,
+            waiting: Vec::new(),
+            pages: vec![AdminPage::Soundboard],
+        },
+    );
+}
+
 /// The workspace of the workspace group of the layer: the workspace of the open channel or
 /// category, the workspace that the person chose in the selector, or the workspace that the
 /// main window shows.
@@ -921,6 +957,8 @@ pub fn needs(
             | AdminPage::Devices
             | AdminPage::Recoveries
             | AdminPage::Departure => Vec::new(),
+            // The sounds are no collection: the page reads them itself.
+            AdminPage::Soundboard => Vec::new(),
             AdminPage::Exports => {
                 // An export of an archived channel is named by the archived list.
                 let mut parts = vec![AdminPart::Exports];
@@ -1445,6 +1483,13 @@ pub fn derive(
     };
     let waiting = waiting(server_id, model, &saved, known.clock);
     let mut nav = nav(model, workspace, &waiting);
+    // The page of the sounds needs a server that states the soundboard, and "manage
+    // soundboard" as `authorize` decides it, which an administrator passes (ADR 0312).
+    if known.soundboard.supported.contains(&server_id)
+        && model.allows_server(ServerPermission::ManageSoundboard)
+    {
+        add_soundboard_page(&mut nav);
+    }
     // The chosen workspace is gone: the selector stays without a workspace until the person
     // chooses another one, and a page of the workspace states that the access ended.
     let gone = matches!(open, AdminOpen::Server { .. } | AdminOpen::Person { .. })
@@ -1595,6 +1640,11 @@ pub fn derive(
                     | AdminPage::Departure,
                     _,
                 ) => ServerPage::Account,
+                (AdminPage::Soundboard, _) => ServerPage::Soundboard(SoundsPage {
+                    sounds: admin.sounds.sounds.clone(),
+                    import: admin.sounds.import.clone(),
+                    import_refused: admin.sounds.import_refused.clone(),
+                }),
                 (AdminPage::OwnNotifications, _) => {
                     ServerPage::OwnNotifications(own_notifications::derive(server_id, model, known))
                 }

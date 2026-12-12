@@ -289,6 +289,24 @@ fn a_snapshot_gives_the_structure_the_calls_and_the_permissions_of_the_roles() {
 }
 
 #[test]
+fn a_server_permission_is_decided_by_authorize_from_the_list_and_the_ownership() {
+    let scene = scene();
+    let member = scene.model();
+    assert!(!member.allows_server(ServerPermission::ManageSoundboard));
+    let mut manager = scene.model();
+    manager.account.server_permissions = vec![ServerPermission::ManageSoundboard];
+    assert!(manager.allows_server(ServerPermission::ManageSoundboard));
+    assert!(!manager.allows_server(ServerPermission::UseSoundboard));
+    let mut administrator = scene.model();
+    administrator.account.server_permissions = vec![ServerPermission::Administrator];
+    assert!(administrator.allows_server(ServerPermission::ManageSoundboard));
+    assert!(administrator.allows_server(ServerPermission::UseSoundboard));
+    let mut owner = scene.model();
+    owner.account.is_owner = true;
+    assert!(owner.allows_server(ServerPermission::ManageSoundboard));
+}
+
+#[test]
 fn structure_events_replace_whole_objects_and_keep_the_order_of_positions() {
     let scene = scene();
     let mut model = scene.model();

@@ -29,6 +29,7 @@ mod accessibility;
 mod account;
 mod admin;
 mod admin_pages;
+mod admin_soundboard;
 mod attachment_menus;
 mod badges;
 mod book;

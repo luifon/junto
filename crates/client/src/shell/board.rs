@@ -59,6 +59,10 @@ pub(crate) struct BoardUi {
     pub(crate) space: FormSpace<BoardForm>,
     /// The import whose suggested name the field of the new sound holds.
     filled: Option<usize>,
+    /// The emoji of the new sound of the page "Soundboard" of the administration, and the
+    /// import whose name its form holds.
+    pub(crate) admin_emoji: Option<String>,
+    pub(crate) admin_filled: Option<usize>,
 }
 
 impl BoardUi {
@@ -84,6 +88,8 @@ impl BoardUi {
             new_emoji: None,
             space: FormSpace::default(),
             filled: None,
+            admin_emoji: None,
+            admin_filled: None,
         };
         (ui, subscriptions)
     }

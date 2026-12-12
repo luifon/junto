@@ -104,6 +104,7 @@ pub const fn page_name(page: AdminPage) -> &'static str {
             super::account::page_name(crate::state::account::AccountPage::Departure)
         }
         AdminPage::OwnNotifications => "Notifications",
+        AdminPage::Soundboard => "Soundboard",
     }
 }
 
@@ -126,6 +127,7 @@ pub const fn page_icon(page: AdminPage) -> Icon {
         AdminPage::Recoveries => Icon::History,
         AdminPage::Departure => Icon::Leave,
         AdminPage::OwnNotifications => Icon::Bell,
+        AdminPage::Soundboard => Icon::Speaker,
     }
 }
 
@@ -162,6 +164,7 @@ pub const fn page_selector(page: AdminPage) -> &'static str {
         AdminPage::Recoveries => "account-nav-recoveries",
         AdminPage::Departure => "account-nav-departure",
         AdminPage::OwnNotifications => "admin-nav-own-notifications",
+        AdminPage::Soundboard => "admin-nav-soundboard",
     }
 }
 

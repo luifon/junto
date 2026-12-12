@@ -1,8 +1,9 @@
 //! The screens of the soundboard of a call (ADR 0524): its panel with sounds and empty, each
 //! state that refuses a play with its reason, a play with its progress and Stop, a refused
 //! play, the controls of a person without "use soundboard", and the mark of a person who
-//! plays a sound on the tile and the row. The section "Soundboard" of the settings
-//! (ADR 0709): empty, with sounds, each refusal, and the forms of a row.
+//! plays a sound on the tile and the row. The section "Soundboard" of the settings and the
+//! page "Soundboard" of the administration (ADR 0709): empty, with sounds, each refusal, and
+//! the forms of a row.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,13 +20,18 @@ use junto_client_core::soundboard::UserSound;
 use junto_media::calls::Phase;
 use junto_media::engine::MicrophoneState;
 
+use junto_client::shell::admin::Mode;
 use junto_client::shell::{BoardForm, Open, SettingsSection};
+use junto_client::state::admin::sounds::Sounds;
+use junto_client::state::admin::{AdminPage, Ask, AskKind, AskState};
 use junto_client::state::board::{BoardPlace, BoardSettings, Import, ImportedFile};
 use junto_client::text::soundboard as txt;
+use junto_client_core::api::{ApiError, Rejection};
+use junto_client_core::flow::FlowError;
 
 use super::{
-    MediaSnapshot, Screen, Studio, acme_with_luca, harbor, id, in_call, person, select_channel,
-    with_call,
+    MediaSnapshot, Screen, Studio, acme_with_luca, admin, harbor, id, in_call, person,
+    select_channel, with_call,
 };
 
 fn user_sound(number: u32, name: &str, emoji: Option<&str>) -> UserSound {
@@ -228,7 +234,8 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
             board(filled(), false),
         )?;
     }
-    draw_settings(studio)
+    draw_settings(studio)?;
+    draw_admin(studio)
 }
 
 fn imported() -> ImportedFile {
@@ -325,6 +332,94 @@ fn draw_settings(studio: &mut Studio) -> Result<(), String> {
         Screen::new("settings-soundboard-emoji", vec![]),
         settings(filled(), |shell, window, cx| {
             shell.open_board_form(Some(BoardForm::Emoji(id(901))), window, cx);
+        }),
+    )?;
+    Ok(())
+}
+
+/// "Acme Studio" where Luca holds "manage soundboard".
+fn managers() -> Vec<ServerSnapshot> {
+    admin::servers(|model| {
+        model.account.server_permissions = vec![ServerPermission::ManageSoundboard];
+    })
+}
+
+/// The administration at the page "Soundboard" with these sounds, and then `then`.
+fn admin_page(
+    sounds: Sounds,
+    import: Option<Import>,
+    import_refused: Option<String>,
+    then: impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) + 'static,
+) -> impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) {
+    move |shell, window, cx| {
+        shell.state().update(cx, |state, cx| {
+            state.show_soundboard_fixture(filled(), cx);
+        });
+        admin::open_page(shell, AdminPage::Soundboard, window, cx);
+        shell.state().update(cx, |state, cx| {
+            state.show_server_sounds_fixture(sounds, import, import_refused, cx);
+        });
+        then(shell, window, cx);
+    }
+}
+
+fn server_list() -> Sounds {
+    Sounds::Read(vec![
+        server_sound(1, "Fanfare", Some("🎺")),
+        server_sound(2, "Rain", Some("🌧️")),
+        server_sound(3, "Gong", None),
+    ])
+}
+
+fn draw_admin(studio: &mut Studio) -> Result<(), String> {
+    let nothing = |_: &mut Shell, _: &mut gpui::Window, _: &mut gpui::Context<Shell>| {};
+    studio.draw(
+        Screen::new("admin-soundboard-empty", managers()),
+        admin_page(Sounds::Read(Vec::new()), None, None, nothing),
+    )?;
+    studio.draw(
+        Screen::new("admin-soundboard", managers()),
+        admin_page(server_list(), None, None, nothing),
+    )?;
+    studio.draw(
+        Screen::new("admin-soundboard-add", managers()),
+        admin_page(
+            server_list(),
+            Some(Import::Ready(imported())),
+            None,
+            nothing,
+        ),
+    )?;
+    studio.draw(
+        Screen::new("admin-soundboard-add-refused", managers()),
+        admin_page(
+            server_list(),
+            None,
+            Some("Only .wav and .mp3 files can be added.".to_owned()),
+            nothing,
+        ),
+    )?;
+    studio.draw(
+        Screen::new("admin-soundboard-conflict", managers()),
+        admin_page(server_list(), None, None, |shell, _, cx| {
+            let error = ApiError::Rejected(Rejection {
+                code: ErrorCode::Conflict,
+                status: ErrorCode::Conflict.http_status(),
+                retry_after: None,
+                message: String::new(),
+                left: None,
+            });
+            let ask = Ask {
+                what: AskKind::ChangeSound(id(951)),
+                state: AskState::Refused(junto_client::text::flow_error(&FlowError::from(&error))),
+            };
+            admin::tell(shell, Some(ask), None, cx);
+        }),
+    )?;
+    studio.draw(
+        Screen::new("admin-soundboard-emoji", managers()),
+        admin_page(server_list(), None, None, |shell, window, cx| {
+            shell.set_admin_mode(Some(Mode::SoundEmoji(id(951))), "", window, cx);
         }),
     )?;
     Ok(())

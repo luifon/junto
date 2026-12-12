@@ -404,6 +404,15 @@ pub(crate) fn draw(studio: &mut Studio) -> Result<(), String> {
             shell.show_role_permissions(Some(RoleRef::Server(id(MODERATORS))), cx);
         },
     )?;
+    // The last permissions of a server role: "Use soundboard" and "Manage soundboard".
+    studio.draw_answered(
+        Screen::new("roles-server-permissions-soundboard", as_steward()),
+        |shell, window, cx| {
+            open_page(shell, AdminPage::ServerRoles, window, cx);
+            shell.show_role_permissions(Some(RoleRef::Server(id(MODERATORS))), cx);
+        },
+        |shell, _, _| shell.scroll_admin_page_to_end(),
+    )?;
     // The pages of the roles after an action: a role created, renamed and deleted, and the
     // server roles of a server that has none.
     let answer = |shell: &mut Shell, _: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {

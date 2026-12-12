@@ -328,6 +328,21 @@ impl super::AppState {
         cx.notify();
     }
 
+    /// The sounds of a server may have changed: the panel of a call on it, which read them
+    /// once, reads them again (ADR 0709).
+    pub(super) fn server_sounds_changed(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
+        let in_call = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .is_some_and(|call| call.target.server_id == server_id);
+        if in_call && self.known.soundboard.server.contains_key(&server_id) {
+            self.fetch_server_sounds(cx);
+        }
+    }
+
     fn fetch_server_sounds(&mut self, cx: &mut Context<Self>) {
         let Some(server_id) = self
             .known
