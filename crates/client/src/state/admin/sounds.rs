@@ -10,6 +10,7 @@ use gpui::{AppContext as _, Context};
 use junto_client_core::api::ApiError;
 use junto_client_core::flow::FlowError;
 use junto_client_core::live::Notice;
+use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::Event;
 use junto_client_core::protocol::ids::{ServerId, SoundId};
 use junto_client_core::protocol::soundboard::{self, ChangeServerSound, ServerSound, SoundLabel};
@@ -18,6 +19,11 @@ use super::{AdminOpen, AdminPage, AskKind};
 use crate::state::AppState;
 use crate::state::board::{Import, import_file};
 use crate::text;
+
+/// The reason of a refusal of the server, as the page states it.
+fn told(error: &ApiError) -> String {
+    text::flow_error(&FlowError::from(error))
+}
 
 /// The sounds of the server whose page is open, as the page read them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,7 +209,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) where
         T: 'static,
-        F: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+        F: std::future::Future<Output = Result<T, String>> + Send + 'static,
     {
         let Some(server_id) = self.admin.sounds.shown else {
             return;
@@ -221,9 +227,9 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let answer = work.await;
             let _ = this.update(cx, |this, cx| {
-                let refused = match &answer {
+                let refused = match answer {
                     Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(text::flow_error(&FlowError::from(error))),
+                    Ok(Err(refusal)) => Some(refusal),
                     Err(_) => Some(text::flow_error(&FlowError::Unavailable)),
                 };
                 let ok = refused.is_none();
@@ -262,7 +268,11 @@ impl AppState {
         let bytes = file.bytes.to_vec();
         self.sound_ask(
             AskKind::AddSound,
-            move |api| async move { api.add_server_sound(bytes, &name, emoji.as_deref()).await },
+            move |api| async move {
+                api.add_server_sound(bytes, &name, emoji.as_deref())
+                    .await
+                    .map_err(|error| told(&error))
+            },
             |this, cx| {
                 this.admin.sounds.import = None;
                 cx.notify();
@@ -274,7 +284,10 @@ impl AppState {
 
     /// Changes the name or the emoji of a sound of the server. The request names the name
     /// and the emoji that the page shows (`replaces`): the server refuses it when another
-    /// person changed the sound meanwhile, and the page then reads the list again.
+    /// person changed the sound meanwhile, and the page then reads the list again. A name
+    /// that another sound of the list has is refused here. The server answers `conflict`
+    /// both for a name that another sound has and for a sound that changed meanwhile, with
+    /// one code: the page reads the list of the server to tell which.
     pub fn change_server_sound(
         &mut self,
         sound: &ServerSound,
@@ -288,6 +301,13 @@ impl AppState {
         let request = match change {
             SoundChange::Name(name) => {
                 let name = soundboard::name(&name).map_err(text::soundboard::name_refusal)?;
+                if let Sounds::Read(sounds) = &self.admin.sounds.sounds
+                    && sounds.iter().any(|other| {
+                        other.id != sound.id && soundboard::same_name(&other.name, &name)
+                    })
+                {
+                    return Err(text::soundboard::admin::NAME_TAKEN);
+                }
                 ChangeServerSound {
                     name: Some(name),
                     emoji: None,
@@ -303,7 +323,26 @@ impl AppState {
         let sound_id = sound.id;
         self.sound_ask(
             AskKind::ChangeSound(sound_id),
-            move |api| async move { api.change_server_sound(sound_id, &request).await },
+            move |api| async move {
+                match api.change_server_sound(sound_id, &request).await {
+                    Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                        let taken = match &request.name {
+                            Some(name) => api.server_sounds().await.is_ok_and(|sounds| {
+                                sounds.iter().any(|other| {
+                                    other.id != sound_id && soundboard::same_name(&other.name, name)
+                                })
+                            }),
+                            None => false,
+                        };
+                        Err(if taken {
+                            text::soundboard::admin::NAME_TAKEN.to_owned()
+                        } else {
+                            text::soundboard::admin::OUTDATED.to_owned()
+                        })
+                    }
+                    answer => answer.map_err(|error| told(&error)),
+                }
+            },
             |_, _| {},
             cx,
         );
@@ -313,7 +352,11 @@ impl AppState {
     pub fn remove_server_sound(&mut self, sound_id: SoundId, cx: &mut Context<Self>) {
         self.sound_ask(
             AskKind::RemoveSound(sound_id),
-            move |api| async move { api.remove_server_sound(sound_id).await },
+            move |api| async move {
+                api.remove_server_sound(sound_id)
+                    .await
+                    .map_err(|error| told(&error))
+            },
             |_, _| {},
             cx,
         );

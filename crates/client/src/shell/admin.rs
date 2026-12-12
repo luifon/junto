@@ -688,6 +688,11 @@ impl Shell {
         self.admin.name.read(cx).value().trim().to_owned()
     }
 
+    /// Why the form refused its text before a request, as it states it.
+    pub fn admin_invalid(&self) -> Option<&'static str> {
+        self.admin.invalid
+    }
+
     pub(crate) fn admin_value(&self, cx: &App) -> String {
         self.admin.value.read(cx).value().trim().to_owned()
     }

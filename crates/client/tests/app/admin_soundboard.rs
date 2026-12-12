@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use gpui::TestAppContext;
 use junto_client::state::admin::sounds::Sounds;
 use junto_client::state::admin::view::{Scope, ServerPage};
-use junto_client::state::admin::AdminPage;
+use junto_client::state::admin::{AdminPage, AskKind};
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::AccountId;
 use junto_client_core::protocol::soundboard::{ChangeServerSound, ServerSound, encode};
@@ -428,4 +428,91 @@ fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAp
     });
     assert!(window.shows(of("sign", &gong)));
     assert!(!window.shows(of("sign", &horn)));
+}
+
+fn bounds_of(window: &mut Window, name: &'static str) -> gpui::Bounds<gpui::Pixels> {
+    window.settle();
+    window
+        .cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("{name} is not drawn"))
+}
+
+/// The refusal that the row of `sound` states.
+fn row_refusal(window: &mut Window, sound: &ServerSound) -> Option<String> {
+    let id = sound.id;
+    window
+        .admin()
+        .and_then(|view| view.refused(AskKind::ChangeSound(id)).map(str::to_owned))
+}
+
+/// Step 7b picture finding 3: the server refuses a change with `conflict` for a name that
+/// another sound has and for a sound that another person changed meanwhile. The row states
+/// which of the two it is, and no control moves.
+#[gpui::test]
+fn a_conflicting_change_states_whether_the_name_is_taken_or_the_sound_changed(
+    cx: &mut TestAppContext,
+) {
+    const TAKEN: &str = "This server has a sound with this name already.";
+    let (world, _server, admin, _directory, mut window) =
+        member_window(cx, Some(ServerPermission::ManageSoundboard));
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sound is listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 1)
+    });
+
+    // Another person adds "Bell"; the page, which gets no event, does not list it.
+    world
+        .run(admin.handle.api().add_server_sound(tone(400), "Bell", None))
+        .unwrap();
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Bell");
+    let send = bounds_of(&mut window, "admin-form-send");
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal of the taken name", |window| {
+        window.shows("admin-sound-refused")
+    });
+    assert_eq!(row_refusal(&mut window, &gong).as_deref(), Some(TAKEN));
+    assert_eq!(bounds_of(&mut window, "admin-form-send"), send);
+    window.until("the page read the list again", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 2)
+    });
+    // A name in the list that the page shows is refused at once, with the same reason.
+    type_name(&mut window, "Bell");
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal of the listed name", |window| {
+        window.shows("admin-form-invalid")
+    });
+    assert_eq!(
+        window.in_shell(|shell, _, _| shell.admin_invalid()),
+        Some(TAKEN)
+    );
+    click_in_page(&mut window, "admin-form-cancel");
+
+    // Another person renames "Gong"; the change of the page names the old name.
+    world
+        .run(admin.handle.api().change_server_sound(
+            gong.id,
+            &ChangeServerSound {
+                name: Some("Temple".to_owned()),
+                emoji: None,
+                replaces: None,
+            },
+        ))
+        .unwrap();
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Chime");
+    let send = bounds_of(&mut window, "admin-form-send");
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal of the outdated change", |window| {
+        window.shows("admin-sound-refused")
+    });
+    assert_eq!(
+        row_refusal(&mut window, &gong).as_deref(),
+        Some("Someone changed this sound meanwhile. The page now shows it as it is; try again.")
+    );
+    assert_eq!(bounds_of(&mut window, "admin-form-send"), send);
 }
