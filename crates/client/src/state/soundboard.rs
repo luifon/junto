@@ -85,10 +85,29 @@ pub struct SoundboardKnown {
 #[derive(Default)]
 pub(super) struct SoundboardWork {
     asks: u64,
+    /// The plays of this device that the state of its call listed since the last request.
+    listed: HashSet<SoundPlayId>,
     end: Option<Task<()>>,
     tick: Option<Task<()>>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
+}
+
+/// What an accepted play becomes: `None` when the state of the call listed it and ended it
+/// before the answer arrived, so that no progress starts; otherwise whether the state lists
+/// it now.
+fn answered_play(
+    play_id: SoundPlayId,
+    listed_now: Option<SoundPlayId>,
+    listed: &HashSet<SoundPlayId>,
+) -> Option<bool> {
+    if listed_now == Some(play_id) {
+        Some(true)
+    } else if listed.contains(&play_id) {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -277,24 +296,32 @@ impl super::AppState {
 
     /// Puts away the play of this device when the state of its call tells that it ended,
     /// when the device left the call, or when its time and a margin have passed.
+    /// The play that the state of the call of this device lists for the person.
+    fn own_listed_play(&self) -> Option<SoundPlayId> {
+        let call = self.known.media.calls.call.as_ref()?;
+        let model = self
+            .client
+            .server(call.target.server_id)?
+            .live()
+            .view()
+            .model?;
+        model
+            .call_at(&call.target.place)
+            .and_then(|state| state.participant(model.account.id))
+            .and_then(|own| own.sound.as_ref())
+            .map(|sound| sound.play_id)
+    }
+
     fn end_own_play(&mut self) {
+        if let Some(listed) = self.own_listed_play() {
+            self.soundboard.listed.insert(listed);
+        }
         let Some(play) = self.known.soundboard.play.clone() else {
             return;
         };
         let ended = match self.known.media.calls.call.as_ref() {
             Some(call) if call.identity == play.identity => {
-                let listed = self
-                    .client
-                    .server(call.target.server_id)
-                    .and_then(|server| server.live().view().model)
-                    .and_then(|model| {
-                        model
-                            .call_at(&call.target.place)
-                            .and_then(|state| state.participant(model.account.id))
-                            .and_then(|own| own.sound.as_ref())
-                            .map(|sound| sound.play_id)
-                    });
-                let listed_now = listed == Some(play.play_id);
+                let listed_now = self.own_listed_play() == Some(play.play_id);
                 if listed_now
                     && !play.seen
                     && let Some(held) = self.known.soundboard.play.as_mut()
@@ -460,6 +487,7 @@ impl super::AppState {
             return;
         };
         self.soundboard.asks += 1;
+        self.soundboard.listed.clear();
         let number = self.soundboard.asks;
         self.known.soundboard.refused = None;
         let playing = self.calls.play_sound(sound);
@@ -488,13 +516,19 @@ impl super::AppState {
         }
         match answer {
             Ok(play_id) => {
+                let Some(seen) =
+                    answered_play(play_id, self.own_listed_play(), &self.soundboard.listed)
+                else {
+                    cx.notify();
+                    return;
+                };
                 self.known.soundboard.play = Some(OwnPlay {
                     key,
                     play_id,
                     identity,
                     started: Instant::now(),
                     duration,
-                    seen: false,
+                    seen,
                 });
                 let end = cx.background_executor().timer(duration + END_GRACE);
                 self.soundboard.end = Some(cx.spawn(async move |this, cx| {
@@ -561,6 +595,19 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_whose_play_the_call_state_listed_and_ended_already_starts_no_progress() {
+        let play: SoundPlayId = SoundPlayId::generate();
+        let other: SoundPlayId = SoundPlayId::generate();
+        let mut listed = HashSet::new();
+        assert_eq!(answered_play(play, None, &listed), Some(false));
+        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
+        listed.insert(play);
+        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
+        assert_eq!(answered_play(play, None, &listed), None);
+        assert_eq!(answered_play(play, Some(other), &listed), None);
+    }
 
     #[test]
     fn the_progress_of_a_play_runs_from_zero_to_one() {

@@ -116,6 +116,10 @@ impl RenderOnce for SoundButton {
             .id(id)
             .role(Role::Button)
             .aria_label(self.label.clone())
+            .when(disabled, |play| play.aria_disabled(true))
+            .when_some(self.tooltip.clone().filter(|_| disabled), |play, reason| {
+                play.aria_description(reason)
+            })
             .debug_selector(move || name.to_string())
             .relative()
             .flex()
@@ -194,5 +198,68 @@ impl RenderOnce for SoundButton {
             .h(u(HEIGHT))
             .child(play)
             .children(stop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, Render, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    const REASON: &str = "This sound could not be downloaded.";
+
+    struct Host;
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                SoundButton::new("sound", "progress", "Gong", None, "Play Gong")
+                    .tooltip(Some(REASON.into()))
+                    .disabled(true)
+                    .on_play(|_, _, _| {}),
+            )
+        }
+    }
+
+    /// The node of the accessibility tree whose label is `label`.
+    fn node(cx: &mut VisualTestContext, label: &str) -> serde_json::Value {
+        let handle = cx.update(|window, _| window.window_handle());
+        assert!(cx.cx.test_window(handle).simulate_a11y_activation());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap_or_default();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        tree["nodes"]
+            .as_object()
+            .and_then(|nodes| {
+                nodes
+                    .values()
+                    .find(|node| node["aria"]["label"].as_str() == Some(label))
+                    .cloned()
+            })
+            .unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn a_disabled_sound_button_tells_its_state_and_its_reason(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            crate::theme::install(crate::theme::Theme::stone(), cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Host);
+        let button = node(cx, "Play Gong");
+        assert_eq!(
+            button["aria"]["disabled"],
+            serde_json::json!(true),
+            "{button}"
+        );
+        assert_eq!(
+            button["aria"]["description"],
+            serde_json::json!(REASON),
+            "{button}"
+        );
     }
 }
