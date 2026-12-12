@@ -34,11 +34,11 @@ use tokio::time::Instant;
 use crate::audio::capture::{CaptureChain, CaptureLink, Frame, FrameQueue};
 use crate::audio::host::usable;
 use crate::audio::level::{self, LevelCell, Speaking};
-use crate::audio::playout::{MAX_GAIN, Mixer, PlayoutChain, SourceHandle};
+use crate::audio::playout::{MAX_GAIN, Mixer, PlayoutChain};
 use crate::audio::processing::Processor;
 use crate::audio::{
-    AudioError, AudioHost, DeviceId, DeviceInfo, OpenStream, PLAYOUT_CHANNELS, Processing,
-    SAMPLE_RATE,
+    AudioError, AudioHost, DeviceId, DeviceInfo, FRAME_SAMPLES, OpenStream, PLAYOUT_CHANNELS,
+    Processing, SAMPLE_RATE,
 };
 use crate::permission::{MicrophoneAccess, MicrophonePermission};
 use crate::share::picture::VideoPicture;
@@ -48,7 +48,6 @@ mod camera;
 mod order;
 mod permissions;
 mod sent;
-mod sound_play;
 use camera::{OwnCamera, RemoteCamera};
 mod share;
 pub(crate) mod statistics;
@@ -58,8 +57,6 @@ pub use share::{
     watched,
 };
 use share::{MAX_SLOTS, OwnShare, Pictures, RemotePicture, RemoteSound, ShareTrack, View};
-pub(crate) use sound_play::OwnPlay;
-pub use sound_play::{EndedPlay, PlayEnd};
 #[cfg(feature = "test-support")]
 pub use statistics::{CameraCheck, CameraPublication, HeldEngine, RemoteCameraCheck};
 
@@ -210,25 +207,6 @@ pub struct EngineState {
     /// The share whose picture and sound the person gets now.
     pub share_sounds: HashMap<ShareId, junto_client_core::voice::ShareSound>,
     pub watched: Option<ShareId>,
-    /// The sound of a soundboard that this device sends now, by its number (ADR 0709).
-    pub sound_play: Option<u64>,
-    /// How the newest sound of this device that ended ended. The end of an older sound that
-    /// comes later does not take its place.
-    pub ended_play: Option<EndedPlay>,
-}
-
-impl EngineState {
-    pub(crate) fn play_ended(&mut self, ended: EndedPlay) {
-        if self.sound_play == Some(ended.play) {
-            self.sound_play = None;
-        }
-        if self
-            .ended_play
-            .is_none_or(|newest| newest.play <= ended.play)
-        {
-            self.ended_play = Some(ended);
-        }
-    }
 }
 
 /// The level of one person: the share of a meter from 0 to 1, and whether the person
@@ -286,9 +264,8 @@ enum Command {
     /// The number is the count of camera stops when the start was asked for.
     StartCamera(Option<String>, u64),
     StopCamera,
-    /// The numbers are the count of closes of the microphone when the controls were sent, and
-    /// the number of fences of the sound of a soundboard when they were read.
-    Controls(Controls, u64, u64),
+    /// The number is the count of closes of the microphone when the controls were sent.
+    Controls(Controls, u64),
     /// The number is the count of closes of the microphone when the key state was sent.
     Talking(bool, u64),
     Volume(AccountId, f32),
@@ -311,8 +288,6 @@ enum Command {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
-    StartSoundPlay(u64, Arc<[i16]>),
-    StopSoundPlay(u64),
     /// Makes the call library connect anew and publish its tracks again, as it does by
     /// itself after some interruptions.
     #[cfg(feature = "test-support")]
@@ -380,9 +355,6 @@ enum Internal {
     /// number of the wait.
     CameraIdle(u64),
     SharePictureSize(TrackSid, (u32, u32)),
-    /// A sound ended outside the engine task: the pump handed its last sample, or a fence
-    /// ended it.
-    PlayEnded(u64, PlayEnd),
 }
 
 /// What an engine was asked for, as a test of the calls reads it.
@@ -395,9 +367,6 @@ pub(crate) enum Asked {
     Camera,
     Microphone,
     Share,
-    /// A sound of a soundboard, by its number.
-    SoundStart(u64),
-    SoundStop(u64),
 }
 
 /// True when the microphone that opened took the place of the microphone of the call
@@ -438,12 +407,6 @@ impl Stops {
 pub struct Engine {
     link: Arc<CaptureLink>,
     stops: Arc<Stops>,
-    own_play: Arc<OwnPlay>,
-    next_play: AtomicU64,
-    /// The mix of the playout, and the sound of a soundboard that the person listens to in
-    /// it (ADR 0709).
-    mixer: Arc<Mixer>,
-    listened: Mutex<Option<SourceHandle>>,
     #[cfg(test)]
     asked: Arc<Mutex<Vec<Asked>>>,
     #[cfg(test)]
@@ -480,12 +443,6 @@ impl Engine {
             .clone()
     }
 
-    /// The record of [`Engine::asked`], which a test reads after the engine moved.
-    #[cfg(test)]
-    pub(crate) fn asked_record(&self) -> Arc<Mutex<Vec<Asked>>> {
-        self.asked.clone()
-    }
-
     pub fn start_camera(&self, device: Option<String>) {
         #[cfg(test)]
         self.asked_for(Asked::Camera);
@@ -500,11 +457,6 @@ impl Engine {
     /// The gate of the microphone of this engine. Who closes it stops the frames at once.
     pub(crate) fn gate(&self) -> Arc<CaptureLink> {
         self.link.clone()
-    }
-
-    /// The sound of a soundboard of this engine. Who fences it ends the sound at once.
-    pub(crate) fn own_play(&self) -> Arc<OwnPlay> {
-        self.own_play.clone()
     }
     pub fn camera_pictures(&self) -> watch::Receiver<HashMap<Person, Arc<VideoPicture>>> {
         self.camera_pictures.clone()
@@ -539,8 +491,6 @@ impl Engine {
             shares: Vec::new(),
             share_sounds: HashMap::new(),
             watched: None,
-            sound_play: None,
-            ended_play: None,
         });
         let pictures = Pictures {
             receiving: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -556,18 +506,9 @@ impl Engine {
         let source: Arc<Mutex<Option<NativeAudioSource>>> = Arc::default();
         let link = Arc::new(CaptureLink::default());
         let stops = Arc::new(Stops::default());
-        let mixer = Mixer::shared();
-        let own_play = Arc::new(OwnPlay::new(mixer.clone(), {
-            let internal = internal.clone();
-            move |ended: EndedPlay| {
-                let _ = internal.send(Internal::PlayEnded(ended.play, ended.end));
-            }
-        }));
         let pump = runtime.spawn(pump(
             FrameQueue::new(link.clone(), frames_taken),
             source.clone(),
-            own_play.clone(),
-            internal.clone(),
         ));
         let camera_pictures = watch::Sender::new(HashMap::new());
         let camera_seen = camera_pictures.subscribe();
@@ -591,8 +532,7 @@ impl Engine {
             levels,
             internal,
             processor: processor.clone(),
-            mixer: mixer.clone(),
-            own_play: own_play.clone(),
+            mixer: Mixer::shared(),
             link: link.clone(),
             stops: stops.clone(),
             input_held: false,
@@ -651,10 +591,6 @@ impl Engine {
         Self {
             link,
             stops,
-            own_play,
-            next_play: AtomicU64::new(1),
-            mixer,
-            listened: Mutex::new(None),
             #[cfg(test)]
             asked: Arc::default(),
             #[cfg(test)]
@@ -759,60 +695,6 @@ impl Engine {
         let _ = self.commands.send(Command::ViewSize(width, height));
     }
 
-    /// Sends a sound of a soundboard in the frames of the microphone, in place of the sound
-    /// that runs: mono samples at 48 kHz, as `junto_protocol::soundboard::validate` checks
-    /// them. Returns its number. [`EngineState::sound_play`] holds the number while it runs,
-    /// and [`EngineState::ended_play`] tells its end. A sound runs only while the person is
-    /// not muted and the microphone track is published; it never passes the processing or
-    /// the voice gate (ADR 0709).
-    pub fn start_sound_play(&self, samples: Arc<[i16]>) -> u64 {
-        let play = self.next_play.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        self.asked_for(Asked::SoundStart(play));
-        let _ = self.commands.send(Command::StartSoundPlay(play, samples));
-        play
-    }
-
-    /// Plays mono samples at 48 kHz once as a source of the playout mix, in place of the
-    /// samples that were listened to before: the person hears them with the call, the echo
-    /// canceller has them as its reference, and nothing of them is sent (ADR 0709).
-    pub fn listen(&self, samples: &[i16]) {
-        let clip = self.mixer.add_clip(samples);
-        let before = self
-            .listened
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(clip);
-        drop(before);
-    }
-
-    /// Ends the sound `play` when it runs.
-    pub fn stop_sound_play(&self, play: u64) {
-        #[cfg(test)]
-        self.asked_for(Asked::SoundStop(play));
-        let _ = self.commands.send(Command::StopSoundPlay(play));
-    }
-
-    /// Keeps a copy of each frame that is handed to the audio source of the microphone
-    /// track from now on, for a test.
-    #[cfg(feature = "test-support")]
-    pub fn record_sent_frames(&self) {
-        self.own_play.record();
-    }
-
-    /// The frames kept since [`Engine::record_sent_frames`] or the last call of this.
-    #[cfg(feature = "test-support")]
-    pub fn sent_frames(&self) -> Vec<Vec<i16>> {
-        self.own_play.recorded()
-    }
-
-    /// The number of fences of the sound of a soundboard, for a test: a play that was asked
-    /// with a smaller number never starts ([`Engine::set_controls_counted`]).
-    #[cfg(feature = "test-support")]
-    pub fn sound_fences(&self) -> u64 {
-        self.own_play.fences()
-    }
-
     /// Makes the call library connect anew and publish its tracks again, for a test.
     #[cfg(feature = "test-support")]
     pub fn simulate_full_reconnect(&self) {
@@ -844,29 +726,17 @@ impl Engine {
         self.asked_for(Asked::Controls(controls));
         let closes = controls.muted || controls.microphone_blocked;
         let stops = self.link.count_for(closes, read);
-        if controls.muted {
-            self.own_play.fence(PlayEnd::Muted);
-        } else if controls.microphone_blocked {
-            self.own_play.fence(PlayEnd::Withdrawn);
-        }
-        let fences = self.own_play.fences();
-        let _ = self
-            .commands
-            .send(Command::Controls(controls, stops, fences));
+        let _ = self.commands.send(Command::Controls(controls, stops));
     }
 
     /// As [`Engine::set_controls_at`], for the controls of a call whose closes of the
     /// microphone the calls made on the gate already, also those of a block: the controls
     /// carry `stops`, the count with which the calls opened the microphone, and the gate
-    /// opens only while no close came after it (ADR 0794). They also carry `fences`, the
-    /// number of fences of the sound of a soundboard ([`OwnPlay::fence`]) that the calls read
-    /// with them.
-    pub(crate) fn set_controls_counted(&self, controls: Controls, stops: u64, fences: u64) {
+    /// opens only while no close came after it (ADR 0794).
+    pub fn set_controls_counted(&self, controls: Controls, stops: u64) {
         #[cfg(test)]
         self.asked_for(Asked::Controls(controls));
-        let _ = self
-            .commands
-            .send(Command::Controls(controls, stops, fences));
+        let _ = self.commands.send(Command::Controls(controls, stops));
     }
 
     /// The count of closes of the microphone from outside the engine task.
@@ -924,7 +794,6 @@ impl Engine {
     /// Leaves the room and closes the devices. Nothing of this device is sent from now on.
     pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
         self.link.stop_now();
-        self.own_play.fence(PlayEnd::CaptureEnded);
         self.stops.camera.fetch_add(1, Ordering::Relaxed);
         self.stops.stop_shares(None);
         let (done, closed) = oneshot::channel();
@@ -935,28 +804,9 @@ impl Engine {
     }
 }
 
-/// What takes the frames of the pump: the audio source of the published track.
-trait FrameSink: Clone + Send + Sync + 'static {
-    fn take(&self, frame: &AudioFrame<'_>) -> impl Future<Output = Result<(), String>> + Send;
-}
-
-impl FrameSink for NativeAudioSource {
-    async fn take(&self, frame: &AudioFrame<'_>) -> Result<(), String> {
-        self.capture_frame(frame)
-            .await
-            .map_err(|error| error.message)
-    }
-}
-
-/// Gives the frames of the microphone to the audio source of the published track. The
-/// sound of a soundboard is added here, after the gate, while it may be sent (ADR 0709).
-async fn pump<S: FrameSink>(
-    mut frames: FrameQueue,
-    source: Arc<Mutex<Option<S>>>,
-    own_play: Arc<OwnPlay>,
-    internal: mpsc::UnboundedSender<Internal>,
-) {
-    while let Some(mut samples) = frames.next().await {
+/// Gives the frames of the microphone to the audio source of the published track.
+async fn pump(mut frames: FrameQueue, source: Arc<Mutex<Option<NativeAudioSource>>>) {
+    while let Some(samples) = frames.next().await {
         let current = source
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -964,24 +814,17 @@ async fn pump<S: FrameSink>(
         let Some(current) = current else {
             continue;
         };
-        let mixed = own_play.mix_into(&mut samples);
-        let (taken, ended) = own_play.hand_over(mixed, samples, &current).await;
-        let taken = match taken {
-            Ok(()) => {
-                frames.taken();
-                true
-            }
-            Err(error) => {
-                tracing::debug!(%error, "a frame of the microphone was not taken");
-                false
-            }
+        let frame = AudioFrame {
+            data: samples.into(),
+            sample_rate: SAMPLE_RATE,
+            num_channels: 1,
+            samples_per_channel: FRAME_SAMPLES as u32,
         };
-        if let Some(ended) = ended {
-            let end = match ended.end {
-                PlayEnd::PlayedOut if !taken => PlayEnd::Failed,
-                end => end,
-            };
-            let _ = internal.send(Internal::PlayEnded(ended.play, end));
+        match current.capture_frame(&frame).await {
+            Ok(()) => frames.taken(),
+            Err(error) => {
+                tracing::debug!(error = %error.message, "a frame of the microphone was not taken");
+            }
         }
     }
 }
@@ -1030,7 +873,6 @@ struct Actor {
     internal: mpsc::UnboundedSender<Internal>,
     processor: Arc<Processor>,
     mixer: Arc<Mixer>,
-    own_play: Arc<OwnPlay>,
     link: Arc<CaptureLink>,
     stops: Arc<Stops>,
     /// The microphone runs on another device than the call used before, and nothing is
@@ -1293,7 +1135,7 @@ impl Actor {
         match command {
             Command::StartCamera(device, stops) => self.start_camera(device, stops),
             Command::StopCamera => self.end_camera(None),
-            Command::Controls(controls, stops, fences) => {
+            Command::Controls(controls, stops) => {
                 let before = std::mem::replace(&mut self.controls, controls);
                 if controls.muted && self.input_held {
                     // The person's own setting is closed: it holds the microphone now. The
@@ -1305,7 +1147,6 @@ impl Actor {
                     self.sync_microphone();
                     self.sync_share_sound();
                 }
-                self.own_play.take_fences(fences);
                 self.sync_gate();
                 self.link.take_stops(stops);
                 self.sync_sound();
@@ -1371,12 +1212,6 @@ impl Actor {
             }
             Command::ViewSize(width, height) => self.set_view_size(width, height),
             Command::CameraViews(views) => self.set_camera_views(views),
-            Command::StartSoundPlay(play, samples) => self.start_sound_play(play, samples),
-            Command::StopSoundPlay(play) => {
-                if let Some(play) = self.own_play.clear(Some(play)) {
-                    self.play_ended(play, PlayEnd::Stopped);
-                }
-            }
             #[cfg(feature = "test-support")]
             Command::SimulateConnectionLoss => self.lost(Lost::Failed, events).await,
             #[cfg(feature = "test-support")]
@@ -1516,7 +1351,6 @@ impl Actor {
                 }
             }
             Internal::SharePictureSize(sid, size) => self.picture_size(&sid, size),
-            Internal::PlayEnded(play, end) => self.play_ended(play, end),
             Internal::CameraIdle(wait) => {
                 if self.camera_wait == (wait, true) {
                     self.camera_wait.1 = false;
@@ -1679,7 +1513,6 @@ impl Actor {
                     self.publication = Publication::Publishing;
                     self.microphone_returns = Some(sid);
                     self.change(|state| state.published = false);
-                    self.sync_sound_play();
                     let (generation, internal) = (self.publish_generation, self.internal.clone());
                     self.runtime.spawn(async move {
                         tokio::time::sleep(PUBLISH_LIMIT).await;
@@ -1958,7 +1791,6 @@ impl Actor {
             self.link.closed();
             self.change(|state| state.input_device = None);
         }
-        self.sync_sound_play();
     }
 
     fn open_playout(&mut self) {
@@ -2032,71 +1864,6 @@ impl Actor {
                 publication.unmute();
             }
         }
-        self.sync_sound_play();
-    }
-
-    /// Why a sound of a soundboard may not be sent now, or nothing when it may: the person is
-    /// not muted and the microphone track is published. The voice gate, push-to-talk and the
-    /// hold of a replaced input device do not take part (ADR 0709).
-    fn play_held(&self) -> Option<PlayEnd> {
-        if self.controls.muted {
-            Some(PlayEnd::Muted)
-        } else if !self.microphone_wanted() {
-            Some(PlayEnd::Withdrawn)
-        } else if self.capture.is_none() {
-            Some(PlayEnd::CaptureEnded)
-        } else if !matches!(self.publication, Publication::Published(_)) {
-            Some(PlayEnd::Withdrawn)
-        } else {
-            None
-        }
-    }
-
-    /// Sets the send state of a sound, and ends the running sound when it may not be sent.
-    fn sync_sound_play(&self) {
-        let held = self.play_held();
-        let was = self.own_play.set_sendable(held.is_none());
-        // The end of the capture or of the published track fences the sound, as a mute and a
-        // block do before they reach the engine task: a play asked before it never starts
-        // when the microphone or the track returns.
-        let ended = matches!(held, Some(PlayEnd::CaptureEnded))
-            || (matches!(held, Some(PlayEnd::Withdrawn)) && self.microphone_wanted());
-        if was
-            && ended
-            && let Some(end) = held
-        {
-            self.own_play.fence_own(end);
-        }
-        if let Some(end) = held
-            && let Some(play) = self.own_play.clear(None)
-        {
-            self.play_ended(play, end);
-        }
-    }
-
-    fn start_sound_play(&self, play: u64, samples: Arc<[i16]>) {
-        if let Some(end) = self.play_held() {
-            self.play_ended(play, end);
-            return;
-        }
-        if samples.is_empty() {
-            self.play_ended(play, PlayEnd::PlayedOut);
-            return;
-        }
-        match self.own_play.start(play, samples) {
-            Err(end) => {
-                self.play_ended(play, end);
-                return;
-            }
-            Ok(Some(replaced)) => self.play_ended(replaced, PlayEnd::Replaced),
-            Ok(None) => {}
-        }
-        self.change(|state| state.sound_play = Some(play));
-    }
-
-    fn play_ended(&self, play: u64, end: PlayEnd) {
-        tracing::info!(play, ?end, "a sound of the soundboard ended");
-        self.change(|state| state.play_ended(EndedPlay { play, end }));
     }
 
     /// Publishes or withdraws the microphone track by what holds now: it is published
@@ -2110,7 +1877,6 @@ impl Actor {
             }
             _ => {}
         }
-        self.sync_sound_play();
     }
 
     fn publish(&mut self) {
@@ -2191,7 +1957,6 @@ impl Actor {
             self.withdraw(publication);
         }
         self.change(|state| state.published = false);
-        self.sync_sound_play();
     }
 
     fn withdraw(&self, publication: LocalTrackPublication) {

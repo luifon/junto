@@ -11,7 +11,7 @@ use junto_protocol::account::RecoveryNotice;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::{Cursor, EndReason, Event, Level};
 use junto_protocol::ids::{
-    AccountId, AttachmentId, ChannelId, MessageId, RecordingId, StreamEpoch, WorkspaceId,
+    AccountId, AttachmentId, ChannelId, MessageId, RecordingId, WorkspaceId,
 };
 use junto_protocol::message::Document;
 use time::OffsetDateTime;
@@ -91,12 +91,10 @@ pub struct LiveView {
 pub enum Notice {
     /// Transient activity, or a reset after losing its connection. It changes no model cursor.
     Typing(Option<junto_protocol::typing::Typing>),
-    /// An event was applied to the state. `epoch` is the history of the event stream that the
-    /// event belongs to, so a reader never takes it from a state that it read at another time.
+    /// An event was applied to the state.
     Event {
         id: u64,
         at: OffsetDateTime,
-        epoch: StreamEpoch,
         event: Arc<Event>,
     },
     /// The state was replaced by a snapshot. Changes between the state before and this

@@ -8,9 +8,9 @@
 
 use super::{AudioHost, DeviceId, Format};
 use junto_client_core::voice::SoundKind;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,8 +225,6 @@ const TAIL: f64 = 0.150;
 /// How long the player waits for the end of a sound beyond its length, for a device that
 /// takes no samples.
 const WAIT: Duration = Duration::from_secs(2);
-/// How long the player waits for the output of a sound to close.
-const CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// The most sounds that the player plays of the requests that arrived while it played.
 const MOST_WAITING: usize = 4;
 
@@ -274,67 +272,14 @@ pub fn render(sound: Sound, sample_rate: u32) -> Vec<f32> {
     samples
 }
 
-/// What the player plays once: a sound of an event, or given samples.
-#[derive(Clone)]
-enum Clip {
-    Event(Sound),
-    /// One channel at 48 kHz, as `junto_protocol::soundboard::validate` checks them: a sound
-    /// of a soundboard that the person listens to (ADR 0709).
-    Samples(Arc<[i16]>),
-}
-
-/// The rate of [`Clip::Samples`].
-const SAMPLES_RATE: u32 = 48_000;
-
-impl Clip {
-    fn length(&self) -> Duration {
-        match self {
-            Clip::Event(sound) => sound.length(),
-            Clip::Samples(samples) => {
-                Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLES_RATE))
-            }
-        }
-    }
-
-    /// The sample at a time from the start, or `None` after the end. Given samples are read
-    /// between their two neighbours, so that a device of another rate plays them at their
-    /// speed.
-    fn at(&self, at: f64) -> Option<f32> {
-        match self {
-            Clip::Event(sound) => sample_at(sound.parts(), at),
-            Clip::Samples(samples) => {
-                let position = at * f64::from(SAMPLES_RATE);
-                let index = position.floor() as usize;
-                let first = f32::from(*samples.get(index)?);
-                let second = samples.get(index + 1).copied().map_or(first, f32::from);
-                let part = (position - position.floor()) as f32;
-                Some((first + (second - first) * part) / f32::from(i16::MAX))
-            }
-        }
-    }
-}
-
-/// A clip, its device, and the generation of the player when it was asked for.
-type Request = (Clip, Option<DeviceId>, u64);
+/// A sound, its device, and the generation of the player when it was asked for.
+type Request = (Sound, Option<DeviceId>, u64);
 
 pub struct SoundPlayer {
     thread: Option<Sender<Request>>,
     /// Raised by [`SoundPlayer::cancel`]: a request of an earlier generation is not played,
     /// and a sound that plays goes silent.
     generation: Arc<AtomicU64>,
-    open: Arc<Mutex<Open>>,
-}
-
-/// Whether the thread of the player holds an output stream open, and who waits until it is
-/// closed. A stream opens only under this lock, for a request of the current generation.
-#[derive(Default)]
-struct Open {
-    held: bool,
-    waiting: Vec<tokio::sync::oneshot::Sender<()>>,
-}
-
-fn lock(open: &Mutex<Open>) -> std::sync::MutexGuard<'_, Open> {
-    open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SoundPlayer {
@@ -342,11 +287,9 @@ impl SoundPlayer {
         let (requests, received) = channel();
         let generation = Arc::new(AtomicU64::new(0));
         let current = generation.clone();
-        let open = Arc::new(Mutex::new(Open::default()));
-        let held = open.clone();
         let thread = std::thread::Builder::new()
             .name("junto-sounds".to_owned())
-            .spawn(move || play_requests(host.as_ref(), &received, &current, &held));
+            .spawn(move || play_requests(host.as_ref(), &received, &current));
         let thread = match thread {
             Ok(_) => Some(requests),
             Err(error) => {
@@ -354,11 +297,7 @@ impl SoundPlayer {
                 None
             }
         };
-        Self {
-            thread,
-            generation,
-            open,
-        }
+        Self { thread, generation }
     }
 
     /// Plays a sound once on a device, or on the default device of the system. It returns
@@ -366,18 +305,7 @@ impl SoundPlayer {
     pub fn play(&self, sound: Sound, device: Option<&DeviceId>) {
         if let Some(thread) = &self.thread {
             let generation = self.generation.load(Ordering::Acquire);
-            let _ = thread.send((Clip::Event(sound), device.cloned(), generation));
-        }
-    }
-
-    /// Plays mono samples at 48 kHz once on a device, or on the default device of the
-    /// system, after the sounds that were asked for before them. It returns at once. A sound
-    /// of a soundboard that the person listens to outside a call plays so: nothing of it is
-    /// sent (ADR 0709).
-    pub fn play_samples(&self, samples: Arc<[i16]>, device: Option<&DeviceId>) {
-        if let Some(thread) = &self.thread {
-            let generation = self.generation.load(Ordering::Acquire);
-            let _ = thread.send((Clip::Samples(samples), device.cloned(), generation));
+            let _ = thread.send((sound, device.cloned(), generation));
         }
     }
 
@@ -386,53 +314,20 @@ impl SoundPlayer {
     pub fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
-
-    /// As [`SoundPlayer::cancel`], and tells when the output stream of a cancelled sound is
-    /// closed, after its last callback: at once when none is open. A call that starts opens
-    /// its microphone after that, so nothing of a sound outside the call is heard in it.
-    pub fn cancel_stopped(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (stopped, told) = tokio::sync::oneshot::channel();
-        let mut open = lock(&self.open);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        if open.held {
-            open.waiting.push(stopped);
-        } else {
-            let _ = stopped.send(());
-        }
-        told
-    }
 }
 
 /// The thread of the player. It ends when the player is dropped.
-fn play_requests(
-    host: &dyn AudioHost,
-    requests: &Receiver<Request>,
-    current: &Arc<AtomicU64>,
-    open: &Mutex<Open>,
-) {
+fn play_requests(host: &dyn AudioHost, requests: &Receiver<Request>, current: &Arc<AtomicU64>) {
     while let Ok(first) = requests.recv() {
         let mut waiting = vec![first];
         while let Ok(next) = requests.try_recv() {
-            let repeated = match &next.0 {
-                Clip::Event(sound) => waiting
-                    .iter()
-                    .any(|(held, _, _)| matches!(held, Clip::Event(other) if other == sound)),
-                Clip::Samples(_) => false,
-            };
-            if !repeated {
+            if !waiting.iter().any(|(sound, _, _)| *sound == next.0) {
                 waiting.push(next);
             }
         }
-        for (clip, device, generation) in waiting.into_iter().take(MOST_WAITING) {
+        for (sound, device, generation) in waiting.into_iter().take(MOST_WAITING) {
             if generation == current.load(Ordering::Acquire) {
-                play_once(
-                    host,
-                    clip,
-                    device.as_ref(),
-                    current.clone(),
-                    generation,
-                    open,
-                );
+                play_once(host, sound, device.as_ref(), current.clone(), generation);
             }
         }
     }
@@ -440,55 +335,34 @@ fn play_requests(
 
 fn play_once(
     host: &dyn AudioHost,
-    clip: Clip,
+    sound: Sound,
     device: Option<&DeviceId>,
     current: Arc<AtomicU64>,
     generation: u64,
-    open: &Mutex<Open>,
 ) {
-    {
-        let mut held = lock(open);
-        if generation != current.load(Ordering::Acquire) {
-            return;
-        }
-        held.held = true;
-    }
     let (finished, ended) = sync_channel(1);
-    let length = clip.length();
     match host.open_output(
         device,
-        Box::new(fill(clip, finished, current, generation)),
+        Box::new(fill(sound, finished, current, generation)),
         Box::new(|error| tracing::debug!(%error, "a call sound stopped")),
     ) {
         Ok(stream) => {
-            let _ = ended.recv_timeout(length + WAIT);
-            // Who waits for the stop is told after the native stream has closed, so its
-            // callback no longer runs.
-            if !stream.close_within(CLOSE_WAIT) {
-                tracing::warn!("the output of a sound did not close in time");
-            }
+            let _ = ended.recv_timeout(sound.length() + WAIT);
+            drop(stream);
         }
         Err(error) => tracing::debug!(%error, "a call sound could not start"),
-    }
-    let waiting = {
-        let mut held = lock(open);
-        held.held = false;
-        std::mem::take(&mut held.waiting)
-    };
-    for stopped in waiting {
-        let _ = stopped.send(());
     }
 }
 
 /// The samples of the device: the sound, then silence. It tells when the sound and the
 /// tail after it have been given to the device.
 fn fill(
-    clip: Clip,
+    sound: Sound,
     finished: SyncSender<()>,
     current: Arc<AtomicU64>,
     generation: u64,
 ) -> impl FnMut(&mut [f32], Format) + Send + 'static {
-    let end = clip.length().as_secs_f64() + TAIL;
+    let end = sound.length().as_secs_f64() + TAIL;
     let mut elapsed = 0.0_f64;
     let mut told = false;
     move |samples, format| {
@@ -499,7 +373,7 @@ fn fill(
         }
         let step = 1.0 / f64::from(format.sample_rate.max(1));
         for frame in samples.chunks_mut(usize::from(format.channels.max(1))) {
-            frame.fill(clip.at(elapsed).unwrap_or(0.0));
+            frame.fill(sample_at(sound.parts(), elapsed).unwrap_or(0.0));
             elapsed += step;
         }
         if !told && elapsed >= end {
@@ -619,48 +493,6 @@ mod tests {
             }
             _ => Duration::ZERO,
         }
-    }
-
-    /// Review R6: the output of a preview takes long to close when it is cancelled for a call.
-    /// The player tells the stop only after the output has closed, so its callback no longer
-    /// runs, and nothing of the preview is played after that.
-    #[test]
-    fn a_cancel_for_a_call_tells_the_stop_after_the_output_closed() {
-        let host = SyntheticHost::with_tone(440.0);
-        let (release, released) = host.stall_next_stop(false);
-        let player = SoundPlayer::new(Arc::new(host.clone()));
-        let preview: Arc<[i16]> = (0..48_000 * 5)
-            .map(|index| {
-                let time = index as f32 / 48_000.0;
-                (16_000.0 * (std::f32::consts::TAU * 1_000.0 * time).sin()) as i16
-            })
-            .collect();
-        player.play_samples(preview.clone(), None);
-        player.play_samples(preview, None);
-        let started = Instant::now();
-        while peak(&host.played(Duration::from_millis(50)).0) < 0.2 {
-            assert!(started.elapsed() < PATIENCE, "the preview was not played");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut stopped = player.cancel_stopped();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(
-            stopped.try_recv().is_err(),
-            "the stop was told while the output of the preview was still open"
-        );
-        let _ = release.send(());
-        let _ = released.recv_timeout(PATIENCE);
-        let started = Instant::now();
-        while stopped.try_recv().is_err() {
-            assert!(started.elapsed() < PATIENCE, "the stop was not told");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        host.clear_played();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            peak(&host.played_since_clear().0) < 0.01,
-            "the preview was played after its stop was told"
-        );
     }
 
     #[test]
@@ -816,43 +648,6 @@ mod tests {
             highest > LEVEL * 0.9 && highest <= LEVEL,
             "the peak is {highest}"
         );
-        assert_eq!(host.opened_outputs(), vec![None]);
-    }
-
-    #[test]
-    fn given_samples_reach_the_output_once_at_their_level_and_length() {
-        let host = SyntheticHost::with_tone(700.0);
-        let (closed, close) = channel();
-        let player = SoundPlayer::new(Arc::new(TestOutput {
-            host: host.clone(),
-            release: None,
-            closed,
-        }));
-        let samples: Arc<[i16]> = (0..24_000)
-            .map(|index| {
-                let phase = index as f32 * std::f32::consts::TAU * 1_000.0 / 48_000.0;
-                (phase.sin() * 8_000.0) as i16
-            })
-            .collect();
-        player.play_samples(samples, None);
-        close
-            .recv_timeout(PATIENCE)
-            .expect("the output closed after the samples");
-        let (played, rate) = host.played_since_clear();
-        let length = heard_length(&played, rate);
-        assert!(
-            (Duration::from_millis(490)..=Duration::from_millis(510)).contains(&length),
-            "the samples lasted {length:?}"
-        );
-        let highest = peak(&played);
-        let expected = 8_000.0 / f32::from(i16::MAX);
-        assert!(
-            (highest - expected).abs() < expected * 0.05,
-            "the peak is {highest}"
-        );
-        let heard = tones(&played, rate);
-        assert_eq!(heard.len(), 1, "{heard:?}");
-        assert!((heard[0].pitch() - 1_000.0).abs() < 20.0, "{heard:?}");
         assert_eq!(host.opened_outputs(), vec![None]);
     }
 

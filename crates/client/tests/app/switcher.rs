@@ -216,7 +216,6 @@ fn closed_queries_failures_logout_and_two_windows_keep_separate_searches(cx: &mu
             &junto_client_core::live::Notice::Event {
                 id: 0,
                 at: time::OffsetDateTime::now_utc(),
-                epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
                 event: std::sync::Arc::new(
                     junto_client_core::protocol::events::Event::PermissionsChanged {
                         workspace_id: None,
