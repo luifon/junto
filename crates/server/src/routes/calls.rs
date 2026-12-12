@@ -661,7 +661,7 @@ pub async fn play_sound(
         transact!(app, |connection| {
             let access = Access::open(connection, &bearer, now).await?;
             access.require(Request::Server(ServerPermission::UseSoundboard))?;
-            let (call, member) = own(connection, &access).await?;
+            let (call, _) = own(connection, &access).await?;
             if call.id != body.call_id {
                 return Err(ApiError::new(
                     ErrorCode::NotInCall,
@@ -677,11 +677,6 @@ pub async fn play_sound(
                     ErrorCode::Forbidden,
                     "a sound needs a microphone that may be sent: it is blocked, or the channel \
                      does not allow the person to speak",
-                ));
-            }
-            if member.self_muted {
-                return Err(ApiError::conflict(
-                    "a sound is not played while the microphone is muted",
                 ));
             }
             let (sound, duration_ms) = requested_sound(connection, &body, play_id).await?;

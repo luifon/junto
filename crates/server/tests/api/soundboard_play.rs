@@ -277,7 +277,7 @@ async fn a_play_request_is_refused_for_the_first_reason_that_holds() {
         .empty(StatusCode::NO_CONTENT);
     play(server, ann, json!({ "kind": "user" }))
         .await
-        .error(ErrorCode::Conflict);
+        .error(ErrorCode::InvalidRequest);
     report_state(server, ann, false).await;
 
     server
@@ -507,9 +507,83 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
     assert_eq!(shown(server.snapshot(ben).await), None);
     report_state(server, ann, true).await;
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
-    play(server, ann, user(5_000))
+    let muted = played(server, ann, user(5_000)).await;
+    assert_eq!(stored_play(server, ann.account_id).await, Some(muted));
+}
+
+/// A person who reported the microphone muted, and one whose device sends no microphone
+/// (it reports muted and publishes no microphone track), may play: the check reads what the
+/// person may send (`publishing_of`), not the own report or a device. A block, meeting mode
+/// without the floor and a channel without `speak` still refuse the play of a muted person.
+#[tokio::test]
+async fn a_muted_person_and_a_person_without_a_microphone_may_play() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server
+        .grant_server(owner, ben, &[ServerPermission::UseSoundboard])
+        .await;
+    server.enter_call(ann, voice).await;
+    let ben_seat = server.enter_call(ben, voice).await;
+
+    report_state(server, ann, true).await;
+    let muted = played(server, ann, user(500)).await;
+    assert_eq!(stored_play(server, ann.account_id).await, Some(muted));
+
+    report_state(server, ben, true).await;
+    assert!(server.fake().publish(
+        &ben_seat.room,
+        &ben_seat.identity,
+        TrackKind::Video,
+        TrackSource::Camera
+    ));
+    server.check().await;
+    let listed = server.fake().participants(&ben_seat.room);
+    let ben_listed = listed
+        .iter()
+        .find(|participant| participant.identity == ben_seat.identity)
+        .unwrap();
+    assert!(!ben_listed.publishes(TrackSource::Microphone));
+    let without = played(server, ben, user(500)).await;
+    assert_eq!(stored_play(server, ben.account_id).await, Some(without));
+
+    let block = format!(
+        "/api/v1/channels/{voice}/call/participants/{}/microphone-block",
+        ann.account_id
+    );
+    server
+        .put_empty(owner, &block)
         .await
-        .error(ErrorCode::Conflict);
+        .empty(StatusCode::NO_CONTENT);
+    play(server, ann, user(500))
+        .await
+        .error(ErrorCode::Forbidden);
+    server
+        .delete(owner, &block)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+
+    share(server, ben, &ben_seat).await;
+    let meeting = format!("/api/v1/channels/{voice}/call/meeting");
+    server
+        .put_empty(ben, &meeting)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    play(server, ann, user(500))
+        .await
+        .error(ErrorCode::Forbidden);
+    server
+        .delete(ben, &meeting)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    server.check().await;
+    played(server, ann, user(500)).await;
+
+    deny_speak(server, scene, ann).await;
+    play(server, ann, user(500))
+        .await
+        .error(ErrorCode::Forbidden);
 }
 
 /// A play that names the call of the device before a move is refused, and nothing is
