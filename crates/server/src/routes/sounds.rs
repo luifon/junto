@@ -246,7 +246,7 @@ pub async fn add_sound(
     crate::error::mark_possible_change();
     let written = root.clone();
     let stored = tokio::task::spawn_blocking(move || {
-        files::create_directory(&written, &place(id))?;
+        files::create_synced_directory(&written, &place(id))?;
         files::write_new(&written, &place(id).with(SOUND_FILE), &body)
     })
     .await
