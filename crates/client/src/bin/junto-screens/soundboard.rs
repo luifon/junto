@@ -26,8 +26,6 @@ use junto_client::state::admin::sounds::Sounds;
 use junto_client::state::admin::{AdminPage, Ask, AskKind, AskState};
 use junto_client::state::board::{BoardPlace, BoardSettings, Import, ImportedFile};
 use junto_client::text::soundboard as txt;
-use junto_client_core::api::{ApiError, Rejection};
-use junto_client_core::flow::FlowError;
 
 use super::{
     MediaSnapshot, Screen, Studio, acme_with_luca, admin, harbor, id, in_call, person,
@@ -457,23 +455,30 @@ fn draw_admin(studio: &mut Studio) -> Result<(), String> {
             nothing,
         ),
     )?;
-    studio.draw(
-        Screen::new("admin-soundboard-conflict", managers()),
-        admin_page(server_list(), None, None, |shell, _, cx| {
-            let error = ApiError::Rejected(Rejection {
-                code: ErrorCode::Conflict,
-                status: ErrorCode::Conflict.http_status(),
-                retry_after: None,
-                message: String::new(),
-                left: None,
-            });
-            let ask = Ask {
-                what: AskKind::ChangeSound(id(951)),
-                state: AskState::Refused(junto_client::text::flow_error(&FlowError::from(&error))),
-            };
-            admin::tell(shell, Some(ask), None, cx);
-        }),
-    )?;
+    for (name, typed, reason) in [
+        (
+            "admin-soundboard-conflict-taken",
+            "Rain",
+            txt::admin::NAME_TAKEN,
+        ),
+        (
+            "admin-soundboard-conflict-changed",
+            "Trumpet",
+            txt::admin::OUTDATED,
+        ),
+    ] {
+        studio.draw(
+            Screen::new(name, managers()),
+            admin_page(server_list(), None, None, move |shell, window, cx| {
+                shell.set_admin_mode(Some(Mode::RenameSound(id(951))), typed, window, cx);
+                let ask = Ask {
+                    what: AskKind::ChangeSound(id(951)),
+                    state: AskState::Refused(reason.to_owned()),
+                };
+                admin::tell(shell, Some(ask), None, cx);
+            }),
+        )?;
+    }
     studio.draw(
         Screen::new("admin-soundboard-emoji", managers()),
         admin_page(server_list(), None, None, |shell, window, cx| {
