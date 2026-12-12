@@ -338,11 +338,11 @@ fn every_action_of_the_section_is_taken_from_the_keyboard(cx: &mut TestAppContex
     window.tab_to("soundboard-add-file");
     choose(&mut window, write(files.path(), "bell.wav", &wav(300)));
     window.press("secondary-a");
-    window.holding(|this| this.cx.simulate_input("Bell"));
+    window.simulate(|cx| cx.simulate_input("Bell"));
     window.tab_to("soundboard-new-emoji");
     window.press("enter");
     assert!(window.shows("soundboard-emoji-form"));
-    window.holding(|this| this.cx.simulate_input("bell"));
+    window.simulate(|cx| cx.simulate_input("bell"));
     window.tab_to("soundboard-emoji-cancel");
     window.press("shift-tab enter");
     assert!(!window.shows("soundboard-emoji-form"));
@@ -355,7 +355,7 @@ fn every_action_of_the_section_is_taken_from_the_keyboard(cx: &mut TestAppContex
     window.tab_to(of("rename", &bell));
     window.press("enter");
     window.press("secondary-a");
-    window.holding(|this| this.cx.simulate_input("Chime"));
+    window.simulate(|cx| cx.simulate_input("Chime"));
     window.press("enter");
     window.until("renamed", |window| sound_named_opt(window, "Chime"));
     window.until("the form closes", |window| window.shows(of("emoji", &bell)));
