@@ -1,7 +1,7 @@
 //! The section "Soundboard" of the settings (ADR 0709): it works without a server and
 //! without a call, adds a WAV and an MP3 file, states each refusal under the control that
-//! caused it, changes a name and an emoji in the row of the sound, removes a sound, plays a
-//! sound to the person alone, and takes every action from the keyboard.
+//! caused it, changes a name and an emoji in the row of the sound, removes a sound, answers
+//! Listen that playing a sound is not available, and takes every action from the keyboard.
 
 use std::path::{Path, PathBuf};
 
@@ -313,19 +313,25 @@ fn escape_puts_away_the_emoji_form_of_a_row_and_keeps_the_settings(cx: &mut Test
     assert_eq!(sound_named(&mut window, "Applause").emoji, None);
 }
 
+/// Listen answers in the row of the sound that playing a sound is not available, and plays
+/// nothing.
 #[gpui::test]
-fn listen_plays_the_sound_on_the_output_of_the_window_without_a_server(cx: &mut TestAppContext) {
+fn listen_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext) {
     let (_directory, mut window) = named(cx, "Luca");
     let board = UserSoundboard::new(data_dir(&mut window));
     board.add(&wav(2_000), "Tone", None).unwrap();
     open_section(&mut window);
     let tone = sound_named(&mut window, "Tone");
     window.until("listed", |window| window.shows(of("listen", &tone)));
-    assert!(heard(&window.sound, PITCH) < ABSENT_DBFS);
     window.click(of("listen", &tone));
-    window.until("the tone is heard", |window| {
-        heard(&window.sound, PITCH) > -30.0
+    window.until("the answer is stated", |window| {
+        refusal(window).as_deref() == Some(junto_client::state::soundboard::NOT_AVAILABLE)
     });
+    window.until("the row draws the answer", |window| {
+        window.shows("soundboard-row-refused")
+    });
+    window.pass(std::time::Duration::from_millis(500));
+    assert!(heard(&window.sound, PITCH) < ABSENT_DBFS);
     assert!(window.view().servers.is_empty());
 }
 

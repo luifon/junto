@@ -1,6 +1,6 @@
 //! The soundboard of the person in the section "Soundboard" of the settings (ADR 0709): the
-//! import of a file, the changes of the store of the data directory, and Listen. Nothing of it
-//! is sent to a server, and it needs no server and no call.
+//! import of a file, the changes of the store of the data directory, and Listen, which is not
+//! available yet. Nothing of it is sent to a server, and it needs no server and no call.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -268,30 +268,14 @@ impl super::AppState {
         cx.notify();
     }
 
-    /// Plays a sound of the person on this device only: in the playout of the call of this
-    /// device during a call, through an output of its own otherwise. No server is asked.
+    /// Listen to a sound of the person: playing a sound is not available until its second
+    /// audio track is written (ADR 0524), so the row of the sound states it.
     pub fn listen_to_user_sound(&mut self, id: SoundId, cx: &mut Context<Self>) {
-        let store = self.board();
-        let reading = cx.background_spawn(async move { store.samples(id) });
-        cx.spawn(async move |this, cx| {
-            let samples = reading.await;
-            let _ = this.update(cx, |this, cx| match samples {
-                Ok(samples) => this.listen(samples.into()),
-                Err(error) => {
-                    this.known.soundboard.board.refused = Some((
-                        BoardPlace::Sound(id),
-                        text::soundboard::store_refusal(&error).into(),
-                    ));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Plays mono samples at 48 kHz on this device, as [`Self::listen_to_user_sound`] does.
-    pub(crate) fn listen(&self, samples: Arc<[i16]>) {
-        self.calls.listen(samples, self.chosen_output().as_ref());
+        self.known.soundboard.board.refused = Some((
+            BoardPlace::Sound(id),
+            super::soundboard::NOT_AVAILABLE.to_owned(),
+        ));
+        cx.notify();
     }
 }
 

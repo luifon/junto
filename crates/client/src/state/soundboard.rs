@@ -4,17 +4,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Task};
+use gpui::Context;
 use junto_client_core::flow::FlowError;
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::ServerSound;
 use junto_client_core::sound_cache::{CacheError, SoundCache};
-use junto_client_core::soundboard::{UserSound, UserSoundboard};
-use junto_media::calls::{ActiveCall, Phase, PlayError, SoundToPlay};
-use junto_media::engine::MicrophoneState;
+use junto_client_core::soundboard::UserSound;
+use junto_media::calls::{ActiveCall, Phase};
 
 use super::admin::view::holds_server;
 use crate::text;
@@ -22,8 +20,10 @@ use crate::text;
 /// How long after the end of its sound a play is shown when the state of the call does not
 /// tell its end, such as while the event stream is interrupted.
 const END_GRACE: Duration = Duration::from_secs(3);
-/// How often the progress of the play is drawn.
-const TICK: Duration = Duration::from_millis(100);
+
+/// The answer to a play and to Listen until the second audio track of a sound is written
+/// (ADR 0524).
+pub const NOT_AVAILABLE: &str = "Playing a sound is not available in this version.";
 
 /// One sound of one of the two parts of the soundboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,53 +91,16 @@ struct Refresh {
     work: tokio::task::AbortHandle,
 }
 
-/// The work of the soundboard: the number of the last request, the timers of the play, the
-/// fetch of the server sounds, and the call that the last refusal belongs to.
+/// The work of the soundboard: the fetch of the server sounds, and the call that the last
+/// refusal belongs to.
 #[derive(Default)]
 pub(super) struct SoundboardWork {
-    asks: u64,
-    /// The plays of this device that the state of its call listed since the last request.
-    listed: HashSet<SoundPlayId>,
-    end: Option<Task<()>>,
-    tick: Option<Task<()>>,
     refreshes: u64,
     refresh: Option<Refresh>,
     /// The identity of the call of this device when the state was last reconciled.
     call: Option<String>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
-}
-
-/// What an accepted play becomes: `None` when the state of the call listed it and ended it
-/// before the answer arrived, so that no progress starts; otherwise whether the state lists
-/// it now.
-fn answered_play(
-    play_id: SoundPlayId,
-    listed_now: Option<SoundPlayId>,
-    listed: &HashSet<SoundPlayId>,
-) -> Option<bool> {
-    if listed_now == Some(play_id) {
-        Some(true)
-    } else if listed.contains(&play_id) {
-        None
-    } else {
-        Some(false)
-    }
-}
-
-/// Why the server refused a play: a removed sound, a microphone that may not be sent and a
-/// muted microphone have their own reasons (ADR 0524).
-fn refusal(error: &FlowError) -> String {
-    let code = match error {
-        FlowError::Refused { code, .. } => Some(*code),
-        _ => None,
-    };
-    match code {
-        Some(ErrorCode::NotFound) => text::soundboard::REMOVED.to_owned(),
-        Some(ErrorCode::Forbidden) => text::soundboard::BLOCKED.to_owned(),
-        Some(ErrorCode::Conflict) => text::soundboard::MUTED.to_owned(),
-        _ => text::flow_error(error),
-    }
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -151,8 +114,8 @@ impl gpui::EventEmitter<SoundboardTick> for super::AppState {}
 pub enum Unusable {
     /// The server has no soundboard. This is a state of the place, the same for every person.
     Unsupported,
-    /// The media server has not connected the call yet, the server has not admitted this
-    /// device yet, or the microphone is not open yet.
+    /// The media server has not connected the call yet, or the server has not admitted this
+    /// device yet.
     Joining,
     /// The media connection of the call is interrupted, and the client restores it.
     Reconnecting,
@@ -217,7 +180,6 @@ pub struct SoundboardView {
 /// the person does not hold "use soundboard" there: the control is then absent (ADR 0790).
 pub(super) fn derive(
     known: &SoundboardKnown,
-    muted: bool,
     active: &ActiveCall,
     model: Option<&ServerModel>,
 ) -> Option<SoundboardView> {
@@ -242,17 +204,8 @@ pub(super) fn derive(
         Some(Unusable::Reconnecting)
     } else if active.microphone_block.is_some() || listed_block || active.withheld.microphone {
         Some(Unusable::Blocked)
-    } else if muted {
-        Some(Unusable::Muted)
     } else {
-        match active.microphone {
-            MicrophoneState::Running => None,
-            MicrophoneState::Asking => Some(Unusable::Asking),
-            MicrophoneState::NoPermission | MicrophoneState::Failed(_) => {
-                Some(Unusable::NoMicrophone)
-            }
-            MicrophoneState::Closed => Some(Unusable::Joining),
-        }
+        None
     };
     let user = match &known.user {
         None => SoundList::Reading,
@@ -390,9 +343,6 @@ impl super::AppState {
     }
 
     fn end_own_play(&mut self) {
-        if let Some(listed) = self.own_listed_play() {
-            self.soundboard.listed.insert(listed);
-        }
         let Some(play) = self.known.soundboard.play.clone() else {
             return;
         };
@@ -411,8 +361,6 @@ impl super::AppState {
         };
         if ended {
             self.known.soundboard.play = None;
-            self.soundboard.end = None;
-            self.soundboard.tick = None;
         }
     }
 
@@ -575,140 +523,27 @@ impl super::AppState {
         }
     }
 
-    /// Plays a sound in the call of this device. The server is asked first, and the audio
-    /// starts only after its acceptance (`Calls::play_sound`); a new play replaces the one
-    /// that runs. A refusal is stated in the panel.
-    pub fn play_board_sound(&mut self, key: SoundKey, cx: &mut Context<Self>) {
-        let Some(call) = self
+    /// A press on a sound in the call of this device: playing a sound is not available until
+    /// its second audio track is written (ADR 0524), so the panel states it and nothing is
+    /// sent or played.
+    pub fn play_board_sound(&mut self, _key: SoundKey, cx: &mut Context<Self>) {
+        let connected = self
             .known
             .media
             .calls
             .call
             .as_ref()
-            .filter(|call| call.phase == Phase::Connected)
-        else {
-            return;
-        };
-        let identity = call.identity.clone();
-        let server_id = call.target.server_id;
-        let data_dir = self.client.data_dir().clone();
-        let found = match key {
-            SoundKey::User(id) => match &self.known.soundboard.user {
-                Some(Ok(sounds)) => sounds.iter().find(|sound| sound.id == id).map(|sound| {
-                    (
-                        sound.duration_ms,
-                        SoundToPlay::User {
-                            board: UserSoundboard::new(data_dir),
-                            sound: sound.clone(),
-                        },
-                    )
-                }),
-                _ => None,
-            },
-            SoundKey::Server(id) => match self.known.soundboard.server.get(&server_id) {
-                Some(ServerSounds::Read { sounds, .. }) => {
-                    sounds.iter().find(|sound| sound.id == id).map(|sound| {
-                        (
-                            sound.duration_ms,
-                            SoundToPlay::Server {
-                                cache: SoundCache::new(data_dir),
-                                sound: sound.clone(),
-                            },
-                        )
-                    })
-                }
-                _ => None,
-            },
-        };
-        let Some((duration_ms, sound)) = found else {
-            return;
-        };
-        self.soundboard.asks += 1;
-        self.soundboard.listed.clear();
-        let number = self.soundboard.asks;
-        self.known.soundboard.refused = None;
-        let playing = self.calls.play_sound(sound);
-        let duration = Duration::from_millis(u64::from(duration_ms));
-        cx.spawn(async move |this, cx| {
-            let answer = playing.await;
-            let _ = this.update(cx, |this, cx| {
-                this.sound_answered(number, identity, key, duration, answer, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn sound_answered(
-        &mut self,
-        number: u64,
-        identity: String,
-        key: SoundKey,
-        duration: Duration,
-        answer: Result<SoundPlayId, PlayError>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.soundboard.asks != number || self.call_identity().as_deref() != Some(&identity) {
+            .is_some_and(|call| call.phase == Phase::Connected);
+        if !connected {
             return;
         }
-        match answer {
-            Ok(play_id) => {
-                let Some(seen) =
-                    answered_play(play_id, self.own_listed_play(), &self.soundboard.listed)
-                else {
-                    cx.notify();
-                    return;
-                };
-                self.known.soundboard.play = Some(OwnPlay {
-                    key,
-                    play_id,
-                    identity,
-                    started: Instant::now(),
-                    duration,
-                    seen,
-                });
-                let end = cx.background_executor().timer(duration + END_GRACE);
-                self.soundboard.end = Some(cx.spawn(async move |this, cx| {
-                    end.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.end_own_play();
-                        cx.notify();
-                    });
-                }));
-                self.soundboard.tick = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(TICK).await;
-                        let running = this.update(cx, |this, cx| {
-                            cx.emit(SoundboardTick);
-                            this.known.soundboard.play.is_some()
-                        });
-                        if !matches!(running, Ok(true)) {
-                            break;
-                        }
-                    }
-                }));
-            }
-            Err(PlayError::Refused(error)) => {
-                self.known.soundboard.refused = Some(refusal(&FlowError::from(&error)));
-            }
-            Err(PlayError::Unreadable) => {
-                self.known.soundboard.refused = Some(text::soundboard::UNREADABLE.to_owned());
-            }
-            Err(PlayError::StateNotTold(_)) => {
-                self.known.soundboard.refused = Some(text::soundboard::STATE_NOT_TOLD.to_owned());
-            }
-            Err(PlayError::NotInCall | PlayError::Cancelled | PlayError::Ended) => {}
-        }
+        self.known.soundboard.refused = Some(NOT_AVAILABLE.to_owned());
         cx.notify();
     }
 
     /// Stops the sound that this device plays.
     pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
-        self.soundboard.asks += 1;
-        self.soundboard.end = None;
-        self.soundboard.tick = None;
         self.known.soundboard.play = None;
-        self.calls.stop_sound();
         cx.notify();
     }
 
@@ -735,19 +570,6 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_answer_whose_play_the_call_state_listed_and_ended_already_starts_no_progress() {
-        let play: SoundPlayId = SoundPlayId::generate();
-        let other: SoundPlayId = SoundPlayId::generate();
-        let mut listed = HashSet::new();
-        assert_eq!(answered_play(play, None, &listed), Some(false));
-        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
-        listed.insert(play);
-        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
-        assert_eq!(answered_play(play, None, &listed), None);
-        assert_eq!(answered_play(play, Some(other), &listed), None);
-    }
 
     #[test]
     fn the_progress_of_a_play_runs_from_zero_to_one() {

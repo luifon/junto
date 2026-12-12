@@ -75,6 +75,10 @@ Members of a call play short sounds to the others. The sounds of a server are sh
 
 Added with the play request.
 
+- Removed: the mix of a played sound into the frames of the microphone in the media engine, the ordered lane of play requests in the session of a call, the history of the event stream in the notice of each event that the lane followed, Listen through the playout of the call or through an output of its own, and the reasons "muted" and "no open microphone" that disabled the soundboard. Reason: replaced by a second audio track, written in the next slice.
+- Until then a press on a sound in the panel of a call and Listen in the settings answer "Playing a sound is not available in this version." (`state::soundboard::NOT_AVAILABLE` of the client) at the place of the press, and nothing is sent to the server or played. A muted person and a person whose microphone is not open see the soundboard usable; a call that is joining or reconnecting, or whose microphone is blocked, disables it with its reason, and a person without "use soundboard" has no Soundboard button (ADR 0790).
+- `junto_media::audio::sound_samples` keeps the read of the file of a sound again before a play, with its checks; nothing in a call uses it yet.
+
 The protocol already has its types: `PlaySound` and `SoundPlayed`, and the optional `sound` of `CallParticipant` (a play identifier, the kind `user` or `server`, the identifier of a server sound, and the emoji). A client of 0.4.0 or earlier ignores the field; the server of this release sends none.
 
 ## Consequences

@@ -4531,12 +4531,7 @@ fn call_strip(servers: &[ServerSnapshot], known: &Known, shown: Shown) -> Option
             }),
         may_speak: may_speak(active, call, model, known),
         withheld: active.withheld,
-        soundboard: super::soundboard::derive(
-            &known.soundboard,
-            known.media.calls.muted,
-            active,
-            model,
-        ),
+        soundboard: super::soundboard::derive(&known.soundboard, active, model),
     })
 }
 

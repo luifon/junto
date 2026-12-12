@@ -423,8 +423,9 @@ fn without_use_soundboard_there_is_no_soundboard_button_and_no_server_sound_is_r
     scene.leave();
 }
 
-/// Test 4b to 4e: a muted, a blocked and an unusable microphone and a server without a
-/// soundboard each disable the button with its reason, and the open panel states it.
+/// Test 4b to 4e: a microphone that the system refuses and a muted one leave the soundboard
+/// usable; a blocked microphone and a server without a soundboard each disable the button
+/// with its reason, and the open panel states it.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
@@ -442,41 +443,45 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     let window = &mut scene.window;
     let reason = |window: &mut Window| control(window, "own-soundboard").unwrap();
 
-    // No microphone: the system refuses it.
+    // No microphone: the system refuses it. A sound needs no microphone.
     window.until("the microphone has no permission", |window| {
         window
             .state
             .read_with(&window.cx, |state, _| state.calls().view().call)
             .is_some_and(|call| call.microphone == MicrophoneState::NoPermission)
     });
-    let (label, disabled) = reason(window);
-    assert!(disabled, "{label}");
-    assert_eq!(label, words::button_label(Some(Unusable::NoMicrophone)));
+    window.until("the soundboard can be used", |window| !reason(window).1);
+    assert_eq!(reason(window).0, words::button_label(None));
     window.permission.set(MicrophoneAccess::Allowed);
     window.click("warning-retry-microphone");
-    window.until("the soundboard can be used", |window| !reason(window).1);
+    window.until("the microphone runs", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().call)
+            .is_some_and(|call| call.microphone == MicrophoneState::Running)
+    });
 
-    // Own microphone muted with the key of the mute, with the panel open: the panel states
-    // the reason too. A click on the microphone button would put the panel away.
+    // Own microphone muted with the key of the mute, with the panel open: the soundboard
+    // stays usable and the panel states no reason.
     open_panel(window);
     window
         .state
         .update(&mut window.cx, |state, _| state.toggle_mute());
-    window.until("the soundboard states the muted microphone", |window| {
-        window.shows("soundboard-reason")
+    window.until("the window knows the mute", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().muted)
     });
     let (label, disabled) = reason(window);
-    assert!(disabled, "{label}");
-    assert_eq!(label, words::button_label(Some(Unusable::Muted)));
-    assert!(draws(
-        window,
-        "Your microphone is muted. Open it to play a sound."
-    ));
+    assert!(!disabled, "{label}");
+    assert!(!window.shows("soundboard-reason"));
     window
         .state
         .update(&mut window.cx, |state, _| state.toggle_mute());
-    window.until("the soundboard can be used", |window| {
-        !reason(window).1 && !window.shows("soundboard-reason")
+    window.until("the window knows the unmute", |window| {
+        !window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().muted)
     });
 
     // Microphone blocked by a moderator.
@@ -901,4 +906,3 @@ fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut Te
     scene.window.click("return-call");
     scene.leave();
 }
-
