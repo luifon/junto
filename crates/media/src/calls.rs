@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
-use self::soundboard::{Acceptance, Answered, PlayReply, Plays};
+use self::soundboard::{Acceptance, Answered, OwnSound, PlayReply, Plays};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -3330,7 +3330,8 @@ impl Session {
                 }
             }
             Notice::Reloaded { cursor } => {
-                self.sound_epoch(cursor.epoch);
+                let replaced = self.plays.reloaded(cursor.epoch);
+                self.stop_replaced_play(replaced);
                 self.invalidate_afk();
                 if self.grants.cursor.epoch != cursor.epoch {
                     self.grants.restarted(*cursor);
@@ -3382,10 +3383,10 @@ impl Session {
     /// notices of the events between the answer of the server and the state were given to
     /// nobody.
     fn subscribed(&mut self, held: Option<&ServerModel>) {
-        // The plays take the statements of the history of the state; a notice of an older
-        // history that waits in the inbox states nothing.
+        // The stream holds the state of this history, which can be older than the one of the
+        // join answer; a notice of a history other than the one of the plays states nothing.
         if let Some(model) = held {
-            self.sound_epoch(model.cursor.epoch);
+            self.plays.streamed(model.cursor.epoch);
         }
         if let Some(model) = held
             && model.cursor.epoch == self.grants.cursor.epoch
@@ -4318,7 +4319,12 @@ impl Session {
     /// The history of the event stream is `epoch` from now on: a play that was accepted in
     /// another one stops, and the server is told.
     fn sound_epoch(&mut self, epoch: StreamEpoch) {
-        if let Some(own) = self.plays.epoch(epoch) {
+        let replaced = self.plays.epoch(epoch);
+        self.stop_replaced_play(replaced);
+    }
+
+    fn stop_replaced_play(&mut self, replaced: Option<OwnSound>) {
+        if let Some(own) = replaced {
             self.engine.stop_sound_play(own.engine_play);
             self.tell_sound_stopped(own.play_id);
         }

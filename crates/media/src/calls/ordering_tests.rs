@@ -3872,6 +3872,40 @@ async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
     f.session.engine.close().await;
 }
 
+/// Review R1: the join answer is read in history B while the event stream still holds the
+/// older A, and the stream then reloads into B. The stream showed that A was replaced, not B:
+/// a play of B starts.
+#[tokio::test]
+async fn a_stream_that_catches_up_with_the_history_of_the_join_keeps_its_plays() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let from = f.session.engine.asked().len();
+    let joined = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 10,
+    };
+    // As the start of a session takes the history of its join answer.
+    let _ = f.session.plays.epoch(joined.epoch);
+    f.session.subscribed(Some(&f.model));
+    f.model.cursor = joined;
+    f.session.note(&Notice::Reloaded { cursor: joined });
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
+    let (accepted, play_id, mut replied) = answer(&f, number, 20);
+    f.session.play_answered(accepted);
+    assert!(
+        matches!(sounds_asked(&f, from).last(), Some(Asked::SoundStart(_))),
+        "a play of the history of the join was dropped: {:?}",
+        sounds_asked(&f, from)
+    );
+    assert!(
+        f.session.told_stops.is_empty(),
+        "{:?}",
+        f.session.told_stops
+    );
+    assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == play_id));
+    f.session.engine.close().await;
+}
+
 /// The answer of a renewal states the participant without a play: a running play from
 /// before stops, and the late answer of an older request starts nothing.
 #[tokio::test]

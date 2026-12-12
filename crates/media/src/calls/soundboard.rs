@@ -205,7 +205,10 @@ pub(crate) struct Plays {
     running: Option<OwnSound>,
     /// The history whose statements are taken.
     epoch: Option<StreamEpoch>,
-    /// The histories that it replaced, the newest last.
+    /// The history that the event stream showed last. It can be older than `epoch`, which a
+    /// read of the session can tell before the stream does.
+    stream: Option<StreamEpoch>,
+    /// The histories that were shown replaced, the newest last.
     replaced: VecDeque<StreamEpoch>,
     stated: Stated,
 }
@@ -289,8 +292,9 @@ impl Plays {
         self.running.take_if(|own| own.engine_play == engine_play)
     }
 
-    /// The history of the event stream is `epoch` from now on. The statements of another one
-    /// are dropped, and the running play is returned, for the caller to stop, when it was
+    /// A read that the session made now, its join answer or a state that it asked for, is of
+    /// the history `epoch`: it is the history from now on. The statements of another one are
+    /// dropped, and the running play is returned, for the caller to stop, when it was
     /// accepted in another history.
     pub fn epoch(&mut self, epoch: StreamEpoch) -> Option<OwnSound> {
         if self.replaced.contains(&epoch) {
@@ -298,22 +302,47 @@ impl Plays {
         }
         match self.epoch.replace(epoch) {
             Some(was) if was == epoch => return None,
-            Some(was) => {
-                if self.replaced.len() == EPOCHS_KEPT {
-                    self.replaced.pop_front();
-                }
-                self.replaced.push_back(was);
-            }
+            Some(was) => self.retire(was),
             None => {}
         }
         self.stated = Stated::default();
         self.running.take_if(|own| own.epoch != Some(epoch))
     }
 
+    fn retire(&mut self, epoch: StreamEpoch) {
+        if self.replaced.contains(&epoch) {
+            return;
+        }
+        if self.replaced.len() == EPOCHS_KEPT {
+            self.replaced.pop_front();
+        }
+        self.replaced.push_back(epoch);
+    }
+
+    /// The event stream holds a state of `epoch`. That replaces no history: the stream can
+    /// still be in a history older than one that a read of the session told.
+    pub fn streamed(&mut self, epoch: StreamEpoch) {
+        self.stream = Some(epoch);
+        self.epoch.get_or_insert(epoch);
+    }
+
+    /// The event stream reloaded into `epoch`: the history that it held before was replaced.
+    /// The history of the plays follows when it was the one of the stream. Returns the
+    /// running play, for the caller to stop, as [`Plays::epoch`] does.
+    pub fn reloaded(&mut self, epoch: StreamEpoch) -> Option<OwnSound> {
+        let was = self.stream.replace(epoch);
+        let follows = self.epoch.is_none() || self.epoch == was;
+        if let Some(was) = was.filter(|was| *was != epoch) {
+            self.retire(was);
+        }
+        if follows { self.epoch(epoch) } else { None }
+    }
+
     /// Takes a statement of the participant of this device at `at`. A statement of another
     /// history than the current one is dropped. Returns the running play when the server
     /// ended it.
     pub fn stated(&mut self, stated: Option<SoundPlayId>, at: Cursor) -> Option<OwnSound> {
+        self.stream.get_or_insert(at.epoch);
         if *self.epoch.get_or_insert(at.epoch) != at.epoch {
             return None;
         }
