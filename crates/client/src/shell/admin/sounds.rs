@@ -148,6 +148,12 @@ impl Shell {
                 self.reopen_new_sound(window, cx);
             }
             (Some(Mode::AddSoundEmoji), EmojiChoice::Cancel) => self.reopen_new_sound(window, cx),
+            (Some(Mode::SoundEmoji(_)), EmojiChoice::Take(_) | EmojiChoice::None)
+                if self
+                    .state
+                    .read(cx)
+                    .admin_view()
+                    .is_some_and(|view| sending(&view)) => {}
             (Some(Mode::SoundEmoji(sound_id)), EmojiChoice::Take(sign)) => {
                 self.state
                     .update(cx, |state, cx| state.remember_emoji(sign, cx));
@@ -317,7 +323,7 @@ impl Shell {
             }
             (Some(Mode::AddSoundEmoji), Some(_)) => {
                 let has_emoji = self.board.admin_emoji.is_some();
-                self.render_emoji_form(has_emoji, admin_choice(), theme, cx)
+                self.render_emoji_form(has_emoji, admin_choice(), false, theme, cx)
             }
             _ => {
                 let button = Button::new("admin-sound-add")
@@ -480,6 +486,7 @@ impl Shell {
             row = row.child(div().mt(u(6.0)).child(self.render_emoji_form(
                 has_emoji,
                 admin_choice(),
+                sending(view),
                 theme,
                 cx,
             )));

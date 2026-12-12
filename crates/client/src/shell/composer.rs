@@ -1795,7 +1795,7 @@ impl Shell {
     ) -> AnyElement {
         let take: TakeEmoji =
             std::rc::Rc::new(|this: &mut Self, sign, window, cx| this.take_emoji(sign, window, cx));
-        let choices = self.emoji_choices(take, cx);
+        let choices = self.emoji_choices(take, false, cx);
         Dialog::new(text::EMOJI, self.layer_focus())
             .selector("emoji-picker")
             .on_close(Self::handler(cx, |this, window, cx| {
@@ -1807,10 +1807,12 @@ impl Shell {
 
     /// The content of the emoji picker: the search, the tabs of the groups, the name of the
     /// open group and the grid. The picker of a reaction or a composer and the form of the
-    /// emoji of a sound draw it (ADR 0709); a press on an emoji runs `take`.
+    /// emoji of a sound draw it (ADR 0709); a press on an emoji runs `take`. While `held`, the
+    /// emoji are shown and take no press.
     pub(crate) fn emoji_choices(
         &mut self,
         take: TakeEmoji,
+        held: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = theme(cx);
@@ -1884,7 +1886,8 @@ impl Shell {
                     .rounded(u(radius))
                     .text_size(u(21.0))
                     .line_height(u(26.0))
-                    .cursor_pointer()
+                    .when(held, |cell| cell.aria_disabled(true).opacity(0.5))
+                    .when(!held, |cell| cell.cursor_pointer())
                     .focusable()
                     .tab_stop(true)
                     .hover(move |style| style.bg(Hsla::from(colors.plaster)))
@@ -1892,9 +1895,11 @@ impl Shell {
                         style.shadow(focus_ring_inside(colors.terracotta_deep, ring_width))
                     })
                     .tooltip(tooltip(emoji.name()))
-                    .on_click({
+                    .when(!held, |cell| {
                         let take = take.clone();
-                        cx.listener(move |this, _, window, cx| take(this, sign, window, cx))
+                        cell.on_click(
+                            cx.listener(move |this, _, window, cx| take(this, sign, window, cx)),
+                        )
                     })
                     .child(sign)
             })
@@ -1918,7 +1923,8 @@ impl Shell {
                     .rounded(u(radius))
                     .text_size(u(21.0))
                     .line_height(u(26.0))
-                    .cursor_pointer()
+                    .when(held, |cell| cell.aria_disabled(true).opacity(0.5))
+                    .when(!held, |cell| cell.cursor_pointer())
                     .focusable()
                     .tab_stop(true)
                     .hover(move |style| style.bg(Hsla::from(colors.plaster)))
@@ -1926,9 +1932,11 @@ impl Shell {
                         style.shadow(focus_ring_inside(colors.terracotta_deep, ring_width))
                     })
                     .tooltip(tooltip(emoji.name()))
-                    .on_click({
+                    .when(!held, |cell| {
                         let take = take.clone();
-                        cx.listener(move |this, _, window, cx| take(this, sign, window, cx))
+                        cell.on_click(
+                            cx.listener(move |this, _, window, cx| take(this, sign, window, cx)),
+                        )
                     })
                     .child(sign)
                     .into_any_element()

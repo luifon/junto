@@ -291,10 +291,12 @@ impl Shell {
 
     /// The emoji choices of a form in the row of a sound, with "No emoji" when the sound
     /// has one, and Cancel. Escape puts away the form, not the layer (ADR 0761).
+    /// `held`: a change of the sound is on its way, so no emoji is taken until it is answered.
     pub(super) fn render_emoji_form(
         &mut self,
         has_emoji: bool,
         choose: ChooseEmoji,
+        held: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -304,13 +306,14 @@ impl Shell {
                 choose(this, EmojiChoice::Take(sign), window, cx);
             })
         };
-        let choices = self.emoji_choices(take, cx);
+        let choices = self.emoji_choices(take, held, cx);
         let mut buttons = div().flex().justify_end().gap(u(8.0)).mt(u(8.0));
         if has_emoji {
             let choose = choose.clone();
             buttons = buttons.child(
                 small_button("board-no-emoji", txt::NO_EMOJI)
                     .selector("soundboard-no-emoji")
+                    .disabled(held)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         choose(this, EmojiChoice::None, window, cx);
                     })),
@@ -608,6 +611,7 @@ impl Shell {
             form = form.child(div().mt(u(8.0)).child(self.render_emoji_form(
                 emoji.is_some(),
                 board_choice(),
+                false,
                 theme,
                 cx,
             )));
@@ -801,6 +805,7 @@ impl Shell {
             row = row.child(div().mt(u(6.0)).child(self.render_emoji_form(
                 has_emoji,
                 board_choice(),
+                false,
                 theme,
                 cx,
             )));

@@ -664,6 +664,69 @@ fn manage_only(cx: &mut TestAppContext) -> Scene {
     proxied_window(cx, &[ServerPermission::ManageSoundboard])
 }
 
+/// The changes of a sound that the window sent.
+fn patches(proxy: &crate::support::FaultProxy, sound: &ServerSound) -> usize {
+    let path = format!("/api/v1/server/sounds/{}", sound.id);
+    proxy
+        .seen(&path)
+        .iter()
+        .filter(|seen| seen.method == "PATCH")
+        .count()
+}
+
+/// Review W5: while the change of an emoji is on its way, the emoji choices of the sound take
+/// no press: a second emoji and "No emoji" send nothing, and the first change is kept.
+#[gpui::test]
+fn the_emoji_choices_take_no_press_while_a_change_of_the_sound_is_on_its_way(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        world,
+        admin,
+        mut window,
+        proxy,
+        _server,
+        _directory,
+    } = manage_only(cx);
+    let gong = world
+        .run(
+            admin
+                .handle
+                .api()
+                .add_server_sound(tone(400), "Gong", Some("🔔")),
+        )
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sound is listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 1)
+    });
+    proxy.hold_answer_ending("PATCH", &format!("/sounds/{}", gong.id));
+    click_in_page(&mut window, of("emoji", &gong));
+    window.until("the emoji choices", |window| {
+        window.shows("soundboard-emoji-form")
+    });
+    window.type_into("find-emoji", "drum");
+    click_in_page(&mut window, "emoji:🥁");
+    window.until("the change is on its way", |_| patches(&proxy, &gong) == 1);
+    assert!(window.shows("soundboard-emoji-form"));
+    click_in_page(&mut window, "emoji:🥁");
+    click_in_page(&mut window, "soundboard-no-emoji");
+    window.settle();
+    assert_eq!(
+        patches(&proxy, &gong),
+        1,
+        "a choice was sent while the change before it was on its way"
+    );
+    proxy.release_answers();
+    window.until("the emoji on the server", |_| {
+        listed(&world, &admin)[0].emoji.as_deref() == Some("🥁")
+    });
+    window.until("the row is back", |window| {
+        !window.shows("soundboard-emoji-form")
+    });
+    assert_eq!(patches(&proxy, &gong), 1);
+}
+
 /// Review W4 (a) and (c): the server checks `replaces` before the names, so a refused change
 /// of a sound that changed meanwhile is stated as such even when the wanted name is now on
 /// another sound. The one read of the list that tells which is the list the page shows.
