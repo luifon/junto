@@ -88,8 +88,9 @@ pub enum PlayError {
     /// The server accepted the play and the file could not be read: the play was stopped.
     #[error("the file of the sound could not be read")]
     Unreadable,
-    /// A newer play or a stop came before the request was sent: it was not sent.
-    #[error("a newer play or a stop came first")]
+    /// A newer play, a stop, a mute or a block came before the request was sent: it was not
+    /// sent.
+    #[error("a newer play, a stop or a close of the microphone came first")]
     Cancelled,
     #[error("the call ended")]
     Ended,
@@ -171,11 +172,13 @@ impl Stated {
     }
 }
 
-/// The request that the session asked for last and has not started.
+/// The request that the session asked for last and has not started, with the number of
+/// fences of the sound when the person asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pending {
     number: u64,
     stopped: bool,
+    fences: u64,
 }
 
 /// What the session does with an accepted play.
@@ -204,22 +207,25 @@ pub(crate) struct Plays {
 }
 
 impl Plays {
-    /// A new request: its number. An older request that waits does not start any more.
-    pub fn ask(&mut self) -> u64 {
+    /// A new request, asked when the sound had `fences` fences: its number. An older request
+    /// that waits does not start any more.
+    pub fn ask(&mut self, fences: u64) -> u64 {
         self.asked += 1;
         self.pending = Some(Pending {
             number: self.asked,
             stopped: false,
+            fences,
         });
         self.asked
     }
 
-    /// Whether the request `number` is still to be sent: it is the newest, and no stop came
-    /// after it. One that is not sent does not start.
-    pub fn sends(&mut self, number: u64) -> bool {
-        let sends = self
-            .pending
-            .is_some_and(|pending| pending.number == number && !pending.stopped);
+    /// Whether the request `number` is still to be sent while the sound has `fences` fences:
+    /// it is the newest, and no stop and no fence (a mute, a block) came after it. One that
+    /// is not sent does not start.
+    pub fn sends(&mut self, number: u64, fences: u64) -> bool {
+        let sends = self.pending.is_some_and(|pending| {
+            pending.number == number && !pending.stopped && pending.fences == fences
+        });
         if !sends && self.pending.is_some_and(|pending| pending.number == number) {
             self.pending = None;
         }
@@ -231,21 +237,22 @@ impl Plays {
         self.pending.take_if(|pending| pending.number == number);
     }
 
-    /// The server accepted the request `number`. It starts when it is the newest request, no
-    /// stop came after it, its answer is not of a replaced history, and the server has not
-    /// ended it.
+    /// The server accepted the request `number`, and the sound has `fences` fences. It starts
+    /// when it is the newest request, no stop and no fence came after it, its answer is not
+    /// of a replaced history, and the server has not ended it.
     pub fn accepted(
         &mut self,
         number: u64,
         play_id: SoundPlayId,
         cursor: Option<Cursor>,
+        fences: u64,
     ) -> Acceptance {
         let Some(pending) = self.pending.filter(|pending| pending.number == number) else {
             return Acceptance::Drop { stop: true };
         };
         self.pending = None;
         let replaced = cursor.is_some_and(|cursor| self.replaced.contains(&cursor.epoch));
-        if pending.stopped || replaced {
+        if pending.stopped || pending.fences != fences || replaced {
             Acceptance::Drop { stop: true }
         } else if self.stated.ended(play_id, cursor) {
             Acceptance::Drop { stop: false }
@@ -380,17 +387,17 @@ mod tests {
         let epoch = StreamEpoch::generate();
         let change = |change: u64| at(epoch, (change << 16) | 0xffff);
         let mut plays = Plays::default();
-        let number = plays.ask();
+        let number = plays.ask(0);
         assert_eq!(plays.stated(None, change(41)), None);
         assert_eq!(plays.stated(None, change(43)), None);
         assert_eq!(
-            plays.accepted(number, SoundPlayId::generate(), Some(change(42))),
+            plays.accepted(number, SoundPlayId::generate(), Some(change(42)), 0),
             Acceptance::Drop { stop: false },
             "a play that the held state ended started"
         );
-        let number = plays.ask();
+        let number = plays.ask(0);
         assert_eq!(
-            plays.accepted(number, SoundPlayId::generate(), Some(change(43))),
+            plays.accepted(number, SoundPlayId::generate(), Some(change(43)), 0),
             Acceptance::Start
         );
     }
@@ -402,9 +409,9 @@ mod tests {
         let epoch = StreamEpoch::generate();
         let mut plays = Plays::default();
         assert_eq!(plays.stated(None, at(epoch, 900)), None);
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
-        assert_eq!(plays.accepted(number, id, None), Acceptance::Start);
+        assert_eq!(plays.accepted(number, id, None, 0), Acceptance::Start);
         plays.started(id, None, 4);
         assert_eq!(plays.stated(None, at(epoch, 950)), None);
         assert_eq!(plays.stated(Some(id), at(epoch, 960)), None);
@@ -426,20 +433,20 @@ mod tests {
         let mut plays = Plays::default();
         assert_eq!(plays.epoch(old), None);
         assert_eq!(plays.stated(None, at(old, 900)), None);
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(number, id, Some(at(new, 10))),
+            plays.accepted(number, id, Some(at(new, 10)), 0),
             Acceptance::Start,
             "an answer of a new history was compared with a statement of the old one"
         );
         plays.started(id, Some(at(new, 10)), 1);
         assert_eq!(plays.epoch(new), None);
 
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(number, id, Some(at(new, 20))),
+            plays.accepted(number, id, Some(at(new, 20)), 0),
             Acceptance::Start
         );
         plays.started(id, Some(at(new, 20)), 2);
@@ -449,17 +456,17 @@ mod tests {
             Some(2),
             "a play of the replaced history goes on"
         );
-        let waiting = plays.ask();
+        let waiting = plays.ask(0);
         assert_eq!(plays.stated(Some(id), at(new, 30)), None);
         assert_eq!(
-            plays.accepted(waiting, SoundPlayId::generate(), Some(at(new, 40))),
+            plays.accepted(waiting, SoundPlayId::generate(), Some(at(new, 40)), 0),
             Acceptance::Drop { stop: true },
             "an answer of a replaced history started"
         );
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(number, id, Some(at(newest, 5))),
+            plays.accepted(number, id, Some(at(newest, 5)), 0),
             Acceptance::Start
         );
         plays.started(id, Some(at(newest, 5)), 3);
@@ -478,19 +485,19 @@ mod tests {
     fn only_the_newest_request_starts_and_a_late_answer_replaces_nothing() {
         let epoch = StreamEpoch::generate();
         let mut plays = Plays::default();
-        let (a, b, c) = (plays.ask(), plays.ask(), plays.ask());
+        let (a, b, c) = (plays.ask(0), plays.ask(0), plays.ask(0));
         let ids = [
             SoundPlayId::generate(),
             SoundPlayId::generate(),
             SoundPlayId::generate(),
         ];
         assert_eq!(
-            plays.accepted(c, ids[2], Some(at(epoch, 300))),
+            plays.accepted(c, ids[2], Some(at(epoch, 300)), 0),
             Acceptance::Start
         );
         plays.started(ids[2], Some(at(epoch, 300)), 7);
         assert_eq!(
-            plays.accepted(a, ids[0], Some(at(epoch, 100))),
+            plays.accepted(a, ids[0], Some(at(epoch, 100)), 0),
             Acceptance::Drop { stop: true },
             "the late answer of an older request started"
         );
@@ -499,12 +506,12 @@ mod tests {
             assert_eq!(plays.stated(Some(*id), at(epoch, position)), None);
         }
         assert_eq!(
-            plays.accepted(b, ids[1], Some(at(epoch, 200))),
+            plays.accepted(b, ids[1], Some(at(epoch, 200)), 0),
             Acceptance::Drop { stop: true }
         );
         assert_eq!(plays.running().map(|own| own.engine_play), Some(7));
 
-        let d = plays.ask();
+        let d = plays.ask(0);
         let newer = SoundPlayId::generate();
         assert_eq!(
             plays
@@ -514,7 +521,7 @@ mod tests {
         );
         let late = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(d, late, Some(at(epoch, 450))),
+            plays.accepted(d, late, Some(at(epoch, 450)), 0),
             Acceptance::Drop { stop: false },
             "an answer after the statement of a newer play started"
         );
@@ -527,34 +534,34 @@ mod tests {
     fn a_stop_while_a_play_waits_for_its_answer_cancels_it() {
         let epoch = StreamEpoch::generate();
         let mut plays = Plays::default();
-        let first = plays.ask();
-        assert!(plays.sends(first));
+        let first = plays.ask(0);
+        assert!(plays.sends(first, 0));
         assert_eq!(plays.stop(), None);
         assert_eq!(
-            plays.accepted(first, SoundPlayId::generate(), Some(at(epoch, 10))),
+            plays.accepted(first, SoundPlayId::generate(), Some(at(epoch, 10)), 0),
             Acceptance::Drop { stop: true }
         );
 
-        let running = plays.ask();
+        let running = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(running, id, Some(at(epoch, 20))),
+            plays.accepted(running, id, Some(at(epoch, 20)), 0),
             Acceptance::Start
         );
         plays.started(id, Some(at(epoch, 20)), 3);
-        let waiting = plays.ask();
+        let waiting = plays.ask(0);
         assert_eq!(plays.stop().map(|own| own.engine_play), Some(3));
         assert_eq!(
-            plays.accepted(waiting, SoundPlayId::generate(), Some(at(epoch, 30))),
+            plays.accepted(waiting, SoundPlayId::generate(), Some(at(epoch, 30)), 0),
             Acceptance::Drop { stop: true }
         );
         assert_eq!(plays.running(), None);
 
-        let replaced = plays.ask();
-        let newest = plays.ask();
-        assert!(!plays.sends(replaced));
+        let replaced = plays.ask(0);
+        let newest = plays.ask(0);
+        assert!(!plays.sends(replaced, 0));
         plays.stop();
-        assert!(!plays.sends(newest));
+        assert!(!plays.sends(newest, 0));
     }
 
     /// A reload that shows no play stops the running one, and one during a request that waits
@@ -563,10 +570,10 @@ mod tests {
     fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
         let epoch = StreamEpoch::generate();
         let mut plays = Plays::default();
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(
-            plays.accepted(number, id, Some(at(epoch, 50))),
+            plays.accepted(number, id, Some(at(epoch, 50)), 0),
             Acceptance::Start
         );
         plays.started(id, Some(at(epoch, 50)), 1);
@@ -576,12 +583,37 @@ mod tests {
             Some(1)
         );
 
-        let number = plays.ask();
+        let number = plays.ask(0);
         let id = SoundPlayId::generate();
         assert_eq!(plays.stated(None, at(epoch, 90)), None);
         assert_eq!(
-            plays.accepted(number, id, Some(at(epoch, 80))),
+            plays.accepted(number, id, Some(at(epoch, 80)), 0),
             Acceptance::Drop { stop: false }
+        );
+    }
+
+    /// A fence of the sound (a mute, a block) after a request keeps it from being sent, and
+    /// from starting when it was sent; a request asked after the fence starts.
+    #[test]
+    fn a_fence_after_a_request_keeps_it_from_being_sent_or_started() {
+        let epoch = StreamEpoch::generate();
+        let mut plays = Plays::default();
+        let waiting = plays.ask(3);
+        assert!(
+            !plays.sends(waiting, 4),
+            "a play from before a mute was sent"
+        );
+        let sent = plays.ask(4);
+        assert!(plays.sends(sent, 4));
+        assert_eq!(
+            plays.accepted(sent, SoundPlayId::generate(), Some(at(epoch, 10)), 5),
+            Acceptance::Drop { stop: true },
+            "a play from before a mute started"
+        );
+        let after = plays.ask(5);
+        assert_eq!(
+            plays.accepted(after, SoundPlayId::generate(), Some(at(epoch, 20)), 5),
+            Acceptance::Start
         );
     }
 

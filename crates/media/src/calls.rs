@@ -375,7 +375,8 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
-    PlaySound(SoundToPlay, PlayReply),
+    /// A play, with the number of fences of the sound when the person asked for it.
+    PlaySound(SoundToPlay, PlayReply, u64),
     StopSound,
     Listen(Arc<[i16]>),
     #[cfg(feature = "test-support")]
@@ -1257,10 +1258,13 @@ impl Calls {
     /// of the play. A new play replaces the one that runs.
     pub fn play_sound(&self, sound: SoundToPlay) -> Pending<Result<SoundPlayId, PlayError>> {
         let (reply, answer) = oneshot::channel();
+        // The fences are read under the lock in which a mute fences the sound, so a mute after
+        // this request counts as after it.
         let sent = self.inner.shared().active.as_ref().is_some_and(|active| {
+            let fences = active.sound.fences();
             active
                 .commands
-                .send(SessionCommand::PlaySound(sound, reply))
+                .send(SessionCommand::PlaySound(sound, reply, fences))
                 .is_ok()
         });
         Box::pin(async move {
@@ -3551,7 +3555,9 @@ impl Session {
             SessionCommand::ForgetShareEnd(generation) => self.engine.forget_share_end(generation),
             SessionCommand::Watch(choice) => self.engine.watch(choice),
             SessionCommand::StopWatching => self.engine.stop_watching(),
-            SessionCommand::PlaySound(sound, reply) => self.play_sound(sound, reply),
+            SessionCommand::PlaySound(sound, reply, fences) => {
+                self.play_sound(sound, reply, fences);
+            }
             SessionCommand::Listen(samples) => self.engine.listen(&samples),
             SessionCommand::StopSound => {
                 if let Some(own) = self.plays.stop() {
@@ -4082,9 +4088,10 @@ impl Session {
 
     /// Puts a play request into the lane. The state of the person that the server holds is
     /// reported before it when it differs from the one of now, whatever the spacing of the
-    /// reports: an unmute reaches the server before the play that follows it.
-    fn play_sound(&mut self, sound: SoundToPlay, reply: PlayReply) {
-        let number = self.plays.ask();
+    /// reports: an unmute reaches the server before the play that follows it. `fences`: the
+    /// fences of the sound when the person asked; a play does not start after a later one.
+    fn play_sound(&mut self, sound: SoundToPlay, reply: PlayReply, fences: u64) {
+        let number = self.plays.ask(fences);
         let request = sound.request(self.grants.call_id);
         if let Some(wanted) = self.reported_state()
             && self.state_report.differs(&wanted)
@@ -4114,7 +4121,7 @@ impl Session {
                     sound,
                     reply,
                 } => {
-                    if !self.plays.sends(number) {
+                    if !self.plays.sends(number, self.engine.own_play().fences()) {
                         let _ = reply.send(Err(PlayError::Cancelled));
                         continue;
                     }
@@ -4245,7 +4252,8 @@ impl Session {
             let _ = reply.send(Err(PlayError::Unreadable));
             return;
         };
-        match self.plays.accepted(number, play_id, played.cursor) {
+        let fences = self.engine.own_play().fences();
+        match self.plays.accepted(number, play_id, played.cursor, fences) {
             Acceptance::Start => {
                 let engine_play = self.engine.start_sound_play(samples);
                 self.plays.started(play_id, played.cursor, engine_play);

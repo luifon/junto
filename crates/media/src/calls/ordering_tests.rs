@@ -3748,7 +3748,7 @@ fn started(f: &Fixture, from: usize) -> u64 {
 async fn a_stop_before_the_answer_of_a_play_starts_nothing_and_stops_it_at_the_server() {
     let mut f = fixture();
     let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     f.session.command(SessionCommand::StopSound);
     let (accepted, first, mut replied) = answer(&f, number, 50);
     f.session.play_answered(accepted);
@@ -3756,11 +3756,11 @@ async fn a_stop_before_the_answer_of_a_play_starts_nothing_and_stops_it_at_the_s
     assert_eq!(f.session.told_stops, [first]);
     assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == first));
 
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, running, _replied) = answer(&f, number, 60);
     f.session.play_answered(accepted);
     let engine_play = started(&f, from);
-    let waiting = f.session.plays.ask();
+    let waiting = f.session.plays.ask(f.session.engine.own_play().fences());
     f.session.command(SessionCommand::StopSound);
     let (accepted, pending, _replied) = answer(&f, waiting, 70);
     f.session.play_answered(accepted);
@@ -3783,7 +3783,7 @@ async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
     let mut f = fixture();
     f.session.rejoining = false;
     let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, _, _replied) = answer(&f, number, 50);
     f.session.play_answered(accepted);
     let engine_play = started(&f, from);
@@ -3804,7 +3804,7 @@ async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
         "a play that the reloaded state does not show was sent on"
     );
 
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     reloaded(&mut f, 80);
     let (accepted, _, _replied) = answer(&f, number, 70);
     f.session.play_answered(accepted);
@@ -3824,7 +3824,7 @@ async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
     let mut f = fixture();
     f.session.rejoining = false;
     let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, old_play, _replied) = answer(&f, number, 50);
     f.session.play_answered(accepted);
     let engine_play = started(&f, from);
@@ -3845,7 +3845,7 @@ async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
     );
     assert_eq!(f.session.told_stops, [old_play]);
 
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, _, _replied) = answer(&f, number, 20);
     f.session.play_answered(accepted);
     let newer = started(&f, from);
@@ -3871,11 +3871,11 @@ async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
 async fn the_answer_of_a_renewal_states_the_play_of_the_participant() {
     let mut f = fixture();
     let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, _, _replied) = answer(&f, number, 50);
     f.session.play_answered(accepted);
     let engine_play = started(&f, from);
-    let late = f.session.plays.ask();
+    let late = f.session.plays.ask(f.session.engine.own_play().fences());
     f.answer.cursor = Some(Cursor {
         epoch: f.model.cursor.epoch,
         position: 70,
@@ -3902,11 +3902,11 @@ async fn a_late_end_of_an_older_play_does_not_hide_the_end_of_the_running_one() 
 
     let mut f = fixture();
     let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, _, _replied) = answer(&f, number, 50);
     f.session.play_answered(accepted);
     let older = started(&f, from);
-    let number = f.session.plays.ask();
+    let number = f.session.plays.ask(f.session.engine.own_play().fences());
     let (accepted, running, _replied) = answer(&f, number, 60);
     f.session.play_answered(accepted);
     let newer = started(&f, from);
@@ -3939,8 +3939,9 @@ struct Laned {
 
 /// `reports`: the state of the person is reported as by a connected engine. The engine has
 /// no media connection: it ends each play that it starts at once, and the session tells the
-/// server to stop it.
-fn laned(reports: bool) -> Laned {
+/// server to stop it. Returns after the first review of the loop, whose withheld microphone
+/// fences the sound.
+async fn laned(reports: bool) -> Laned {
     let mut f = fixture();
     f.session.rejoining = false;
     f.session.reports_for_test = reports;
@@ -3952,15 +3953,28 @@ fn laned(reports: bool) -> Laned {
     });
     f.session.hold = Some(hold.clone());
     let asked = f.session.engine.asked_record();
-    Laned {
+    let laned = Laned {
         looping: looping(f),
         handed,
         asked,
         hold,
-    }
+    };
+    drop(laned.park().await);
+    laned
 }
 
 impl Laned {
+    /// The fences of the sound of the session now.
+    fn fences(&self) -> u64 {
+        self.looping
+            .calls
+            .inner
+            .shared()
+            .active
+            .as_ref()
+            .map_or(0, |active| active.sound.fences())
+    }
+
     async fn next(&mut self) -> Handed {
         match tokio::time::timeout(Duration::from_secs(20), self.handed.recv()).await {
             Ok(Some(handed)) => handed,
@@ -3985,6 +3999,7 @@ impl Laned {
             .send(SessionCommand::PlaySound(
                 SoundToPlay::Samples(samples),
                 reply,
+                self.fences(),
             ))
             .unwrap();
         replied
@@ -4045,7 +4060,7 @@ async fn replied_with(replied: Replied) -> Result<SoundPlayId, PlayError> {
 #[tokio::test]
 async fn a_stop_that_waits_with_the_answer_of_its_play_is_taken_first() {
     for _ in 0..6 {
-        let mut l = laned(false);
+        let mut l = laned(false).await;
         let replied = l.play();
         let handed = l.next().await;
         let guard = l.park().await;
@@ -4065,7 +4080,7 @@ async fn a_stop_that_waits_with_the_answer_of_its_play_is_taken_first() {
 #[tokio::test]
 async fn a_newer_play_that_waits_with_the_answer_of_the_older_one_is_taken_first() {
     for _ in 0..6 {
-        let mut l = laned(false);
+        let mut l = laned(false).await;
         let older = l.play();
         let handed = l.next().await;
         let guard = l.park().await;
@@ -4088,7 +4103,7 @@ async fn a_newer_play_that_waits_with_the_answer_of_the_older_one_is_taken_first
 /// before its turn is not sent.
 #[tokio::test]
 async fn a_newer_play_is_sent_after_the_answer_of_the_older_one() {
-    let mut l = laned(false);
+    let mut l = laned(false).await;
     let first = l.play();
     let handed = l.next().await;
     let second = l.play();
@@ -4129,7 +4144,7 @@ async fn a_newer_play_is_sent_after_the_answer_of_the_older_one() {
 /// report of the mute follows the play.
 #[tokio::test]
 async fn a_play_after_a_mute_and_an_unmute_goes_after_the_report_of_the_unmute() {
-    let mut l = laned(true);
+    let mut l = laned(true).await;
     let first = l.next().await;
     assert_eq!(first.sent, Sent::State(false, false));
     let _ = first.answer.send(Ok(Told::Done));
@@ -4158,7 +4173,7 @@ async fn a_play_after_a_mute_and_an_unmute_goes_after_the_report_of_the_unmute()
 /// spacing of the reports.
 #[tokio::test]
 async fn a_play_right_after_an_unmute_goes_after_its_report() {
-    let mut l = laned(true);
+    let mut l = laned(true).await;
     let first = l.next().await;
     let _ = first.answer.send(Ok(Told::Done));
     l.looping.calls.set_muted(true);
@@ -4180,4 +4195,44 @@ async fn a_play_right_after_an_unmute_goes_after_its_report() {
     let play_id = accept(l.next().await).await;
     assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
     l.looping.end().await;
+}
+
+impl Laned {
+    /// The requests that the lane sends within `wait`, each answered as done.
+    async fn drain(&mut self, wait: Duration) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        while let Ok(Some(handed)) = tokio::time::timeout(wait, self.handed.recv()).await {
+            sent.push(handed.sent);
+            let _ = handed.answer.send(Ok(Told::Done));
+        }
+        sent
+    }
+}
+
+/// Play A waits for its answer while the person mutes and unmutes, and its answer arrives
+/// after the session took the unmute: A does not start, and the server is told to stop it.
+#[tokio::test]
+async fn a_play_requested_before_a_mute_does_not_start_after_a_quick_unmute() {
+    for _ in 0..4 {
+        let mut l = laned(true).await;
+        let first = l.next().await;
+        assert_eq!(first.sent, Sent::State(false, false));
+        let _ = first.answer.send(Ok(Told::Done));
+        let _ = first.queued.await;
+        let replied = l.play();
+        let handed = l.next().await;
+        let guard = l.park().await;
+        let play_id = accept(handed).await;
+        l.looping.calls.set_muted(true);
+        l.looping.calls.set_muted(false);
+        drop(guard);
+        let _ = replied_with(replied).await;
+        let sent = l.drain(Duration::from_millis(1_500)).await;
+        assert_eq!(l.starts(), 0, "a play from before the mute started");
+        assert!(
+            sent.contains(&Sent::Stop(play_id)),
+            "the server was not told to stop the play: {sent:?}"
+        );
+        l.looping.end().await;
+    }
 }
