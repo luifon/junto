@@ -392,6 +392,7 @@ mod tests {
         let event = |event: Event| Notice::Event {
             id: 1,
             at: time::OffsetDateTime::UNIX_EPOCH,
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             event: std::sync::Arc::new(event),
         };
         assert!(concerns_sounds(Some(&event(Event::ServerSoundRemoved {

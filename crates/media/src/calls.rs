@@ -2049,7 +2049,6 @@ fn start(
         timing,
         plays,
         lane: Lane::default(),
-        notice_epoch: None,
         #[cfg(test)]
         told_stops: Vec::new(),
         #[cfg(test)]
@@ -2988,10 +2987,6 @@ struct Session {
     /// The play and stop requests and the reports of the state of the person, sent one at a
     /// time in the order of the person's actions.
     lane: Lane,
-    /// The history of the event stream in which the next event notice was read: the one of
-    /// the last notice of a reload, or of the state when the notices were first read. `None`
-    /// after missed notices, until the next reload.
-    notice_epoch: Option<StreamEpoch>,
     /// The plays whose stop the session told the server, for the tests.
     #[cfg(test)]
     told_stops: Vec<SoundPlayId>,
@@ -3295,7 +3290,9 @@ impl Session {
     fn note(&mut self, notice: &Notice) {
         match notice {
             Notice::Typing(_) => return,
-            Notice::Event { id, event, .. } => {
+            Notice::Event {
+                id, epoch, event, ..
+            } => {
                 if let Some(hand_raised) = self.grants.note(*id, event, self.place.identity()) {
                     self.close_for_grant(*id, hand_raised);
                 }
@@ -3323,20 +3320,16 @@ impl Session {
                     && participant.identity == self.place.identity()
                 {
                     self.watch_report.stated(participant.watching);
-                    if let Some(epoch) = self.notice_epoch {
-                        let at = Cursor {
-                            epoch,
-                            position: *id,
-                        };
-                        self.sound_stated(
-                            participant.sound.as_ref().map(|sound| sound.play_id),
-                            at,
-                        );
-                    }
+                    // The notice names the history of its event; a statement of another
+                    // history than the current one states nothing.
+                    let at = Cursor {
+                        epoch: *epoch,
+                        position: *id,
+                    };
+                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id), at);
                 }
             }
             Notice::Reloaded { cursor } => {
-                self.notice_epoch = Some(cursor.epoch);
                 self.sound_epoch(cursor.epoch);
                 self.invalidate_afk();
                 if self.grants.cursor.epoch != cursor.epoch {
@@ -3389,7 +3382,11 @@ impl Session {
     /// notices of the events between the answer of the server and the state were given to
     /// nobody.
     fn subscribed(&mut self, held: Option<&ServerModel>) {
-        self.notice_epoch = held.map(|model| model.cursor.epoch);
+        // The plays take the statements of the history of the state; a notice of an older
+        // history that waits in the inbox states nothing.
+        if let Some(model) = held {
+            self.sound_epoch(model.cursor.epoch);
+        }
         if let Some(model) = held
             && model.cursor.epoch == self.grants.cursor.epoch
             && model.cursor.position > self.grants.cursor.position
@@ -3402,9 +3399,6 @@ impl Session {
     /// it; a grant and the reason of an end are in no state, so the session decides without
     /// them in the direction that opens nothing (ADR 0785).
     fn missed(&mut self) {
-        // A reload can be among the missed notices: the history of the next events is not
-        // known until the next reload.
-        self.notice_epoch = None;
         self.invalidate_afk();
         self.grants.missed();
         self.end_kept_block();

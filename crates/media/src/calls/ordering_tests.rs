@@ -247,7 +247,6 @@ fn fixture() -> Fixture {
         timing,
         plays: super::soundboard::Plays::default(),
         lane: Lane::default(),
-        notice_epoch: Some(model.cursor.epoch),
         told_stops: Vec::new(),
         errands: None,
         hold: None,
@@ -541,6 +540,7 @@ async fn a_meeting_grant_notice_still_requires_unmute_after_a_newer_model_ended_
         f.session.note(&Notice::Event {
             id,
             at: OffsetDateTime::UNIX_EPOCH,
+            epoch: f.model.cursor.epoch,
             event: Arc::new(event),
         });
     }
@@ -2050,11 +2050,13 @@ async fn the_loop_of_a_session_takes_missed_notices_as_events_that_were_not_told
     // gives the state of 44 and more notices than a reader may leave unread.
     let inner = looping.calls.inner.clone();
     let held = inner.shared();
+    let after_epoch = after.cursor.epoch;
     looping.live.show_for_test(StreamStatus::Live, Some(after));
     for id in 0..1_200 {
         looping.live.tell_for_test(Notice::Event {
             id: 1_000 + id,
             at: OffsetDateTime::UNIX_EPOCH,
+            epoch: after_epoch,
             event: Arc::new(Event::CallLockChanged {
                 call_id,
                 place,
@@ -2220,6 +2222,7 @@ fn tell(f: &mut Fixture, events: Vec<(u64, Event)>) {
         f.session.note(&Notice::Event {
             id,
             at: OffsetDateTime::UNIX_EPOCH,
+            epoch: f.model.cursor.epoch,
             event: Arc::new(event),
         });
     }
@@ -3103,6 +3106,7 @@ async fn a_dropped_afk_disable_notice_refreshes_the_same_seat_without_accepting_
     let mut notices = live.notices();
     live.tell_for_test(Notice::Event {
         id: 41,
+        epoch: f.model.cursor.epoch,
         event: Arc::new(Event::WorkspaceAfkChanged {
             workspace_id: f.model.workspaces[0].workspace.id,
         }),
@@ -3938,6 +3942,9 @@ struct Laned {
     /// The data directory of the client, and the server of the call.
     root: std::path::PathBuf,
     server_id: ServerId,
+    /// The history of the state of the loop, and the participant of this device in it.
+    epoch: StreamEpoch,
+    own: Event,
     handed: mpsc::UnboundedReceiver<Handed>,
     asked: Arc<Mutex<Vec<Asked>>>,
     hold: Arc<Hold>,
@@ -3961,9 +3968,17 @@ async fn laned(reports: bool) -> Laned {
     let asked = f.session.engine.asked_record();
     let root = f._directory.path().join("client");
     let server_id = f.session.target.server_id;
+    let epoch = f.model.cursor.epoch;
+    let own = Event::CallParticipantUpdated {
+        call_id: f.session.grants.call_id,
+        place: f.session.target.place,
+        participant: f.call().participants[0].clone(),
+    };
     let laned = Laned {
         root,
         server_id,
+        epoch,
+        own,
         looping: looping(f),
         handed,
         asked,
@@ -4501,5 +4516,40 @@ async fn a_damaged_cached_sound_that_waits_for_the_data_lock_does_not_hold_the_l
             .contains(&Sent::Stop(play_id))
     );
     assert_eq!(l.starts(), 0);
+    l.looping.end().await;
+}
+
+/// After the loop read a state of one history, an event of an older history states the
+/// participant of this device without a play at a far position: the notice carries its own
+/// history, so it is not taken as a statement of the current one, and a play accepted at an
+/// earlier position of the current history starts.
+#[tokio::test]
+async fn an_event_of_an_older_history_states_nothing_of_the_play_of_the_current_one() {
+    let mut l = laned(false).await;
+    l.looping.live.tell_for_test(Notice::Event {
+        id: 1_000_000,
+        at: OffsetDateTime::UNIX_EPOCH,
+        epoch: StreamEpoch::generate(),
+        event: Arc::new(l.own.clone()),
+    });
+    let replied = l.play();
+    let handed = l.next().await;
+    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
+    let play_id = SoundPlayId::generate();
+    let played = junto_client_core::protocol::soundboard::SoundPlayed {
+        play_id,
+        cursor: Some(Cursor {
+            epoch: l.epoch,
+            position: 50,
+        }),
+    };
+    let _ = handed.answer.send(Ok(Told::Played(played)));
+    let _ = handed.queued.await;
+    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
+    assert_eq!(
+        l.starts(),
+        1,
+        "an event of an older history was taken as a statement of the current one"
+    );
     l.looping.end().await;
 }

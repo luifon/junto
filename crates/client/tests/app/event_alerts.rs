@@ -30,6 +30,7 @@ impl Window {
         let notice = Notice::Event {
             id: 1,
             at: time::OffsetDateTime::now_utc(),
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             event: Arc::new(event),
         };
         self.state.update(&mut self.cx, |state, cx| {
