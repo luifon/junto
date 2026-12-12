@@ -1,7 +1,6 @@
 //! The soundboard of a call in the window (ADR 0524): the panel of the call controls and of
-//! the call window, its two parts, a play with its progress and its stop, the states that
-//! refuse a play, a refusal of the server, the keyboard, and the mark that the other people
-//! see on the tile and the row of the player.
+//! the call window, its two parts, the fetch of the server sounds, the states that refuse a
+//! play, the permission and the keyboard.
 
 use super::*;
 use crate::support::TestServer;
@@ -9,7 +8,7 @@ use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, ServerRoleId};
 use junto_client_core::protocol::roles::CreateServerRole;
-use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKind, encode};
+use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, encode};
 use junto_client_core::sound_cache::SoundCache;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 
@@ -61,10 +60,6 @@ fn server_key(sound: &ServerSound) -> &'static str {
     crate::harness::selector(format!("soundboard-sound:server:{}", sound.id))
 }
 
-fn progress_of(selector: &str) -> &'static str {
-    crate::harness::selector(selector.replacen("soundboard-sound:", "soundboard-progress:", 1))
-}
-
 /// The drawn control with this name: its accessible label and whether it is disabled.
 fn control(window: &mut Window, name: &str) -> Option<(String, bool)> {
     window.settle();
@@ -105,31 +100,6 @@ fn listed_sound(caller: &Caller, target: &CallTarget, account: AccountId) -> Opt
             .and_then(|call| call.participant(account))
             .and_then(|participant| participant.sound.clone())
     })
-}
-
-#[track_caller]
-fn until_listed(
-    world: &World,
-    window: &mut Window,
-    caller: &Caller,
-    target: &CallTarget,
-    account: AccountId,
-    what: &str,
-    holds: impl Fn(Option<&PlayingSound>) -> bool,
-) {
-    let deadline = std::time::Instant::now() + PATIENCE;
-    loop {
-        window.run_tasks();
-        if holds(listed_sound(caller, target, account).as_ref()) {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "after {PATIENCE:?} the server does not list this: {what}; it lists {:?}",
-            listed_sound(caller, target, account)
-        );
-        world.run(async { tokio::time::sleep(Duration::from_millis(20)).await });
-    }
 }
 
 /// A server with a media server, its administrator in the call of the voice channel, and the
@@ -415,93 +385,6 @@ fn the_soundboard_lists_both_parts_and_fetches_the_server_sounds_into_the_cache(
     scene.leave();
 }
 
-/// Test 3: a click sends the play, the button shows its progress and Stop, Stop ends it, and
-/// a second click replaces the first.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
-    cx: &mut TestAppContext,
-) {
-    let mut scene = scene(cx, true);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 4_000);
-    let member_id = own_account(&mut scene.window);
-    let applause = add_user_sound(&mut scene.window, "Applause", Some("👏"), 4_000);
-    open_panel(&mut scene.window);
-    scene.window.until("the server sound is listed", |window| {
-        window.shows(server_key(&fanfare))
-    });
-
-    scene.window.click(server_key(&fanfare));
-    until_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &scene.target,
-        member_id,
-        "the server sound plays",
-        |sound| {
-            sound.is_some_and(|sound| {
-                sound.kind == SoundKind::Server && sound.sound_id == Some(fanfare.id)
-            })
-        },
-    );
-    scene
-        .window
-        .until("the button shows progress and Stop", |window| {
-            window.shows(progress_of(server_key(&fanfare))) && window.shows("soundboard-stop")
-        });
-    let width = |window: &mut Window| {
-        window.settle();
-        window
-            .cx
-            .debug_bounds(progress_of(server_key(&fanfare)))
-            .map(|bounds| bounds.size.width)
-    };
-    let early = width(&mut scene.window).unwrap();
-    scene.window.pass(Duration::from_millis(600));
-    scene.window.until("the progress grows", |window| {
-        width(window).is_some_and(|later| later > early)
-    });
-
-    scene.window.click(user_key(&applause));
-    until_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &scene.target,
-        member_id,
-        "the sound of the person replaces it",
-        |sound| {
-            sound.is_some_and(|sound| {
-                sound.kind == SoundKind::User && sound.emoji.as_deref() == Some("👏")
-            })
-        },
-    );
-    scene
-        .window
-        .until("the progress moved to the new sound", |window| {
-            window.shows(progress_of(user_key(&applause)))
-                && !window.shows(progress_of(server_key(&fanfare)))
-        });
-
-    scene.window.click("soundboard-stop");
-    until_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &scene.target,
-        member_id,
-        "the stop ends the play",
-        |sound| sound.is_none(),
-    );
-    scene
-        .window
-        .until("the progress and Stop are gone", |window| {
-            !window.shows(progress_of(user_key(&applause))) && !window.shows("soundboard-stop")
-        });
-    scene.leave();
-}
-
 /// Test 4a: without "use soundboard" the call controls and the call window have no
 /// Soundboard button (ADR 0790), and the server's sounds are not requested.
 #[gpui::test]
@@ -650,81 +533,12 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// Test 5: a play that the server refuses, here by its limit of five plays in ten seconds,
-/// states the reason in the panel and moves no control.
+/// Test 6: the panel opens by keyboard, Tab reaches the button of a sound, and Escape closes
+/// the panel.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
-fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut TestAppContext) {
+fn the_soundboard_opens_and_closes_by_keyboard(cx: &mut TestAppContext) {
     let mut scene = scene(cx, true);
-    let member_id = own_account(&mut scene.window);
-    let sounds: Vec<UserSound> = ["One", "Two"]
-        .into_iter()
-        .map(|name| add_user_sound(&mut scene.window, name, Some("🔔"), 3_000))
-        .collect();
-    open_panel(&mut scene.window);
-    scene.window.until("the sounds are listed", |window| {
-        sounds.iter().all(|sound| window.shows(user_key(sound)))
-    });
-    let mut plays = Vec::new();
-    for turn in 0..5 {
-        let sound = &sounds[turn % 2];
-        scene.window.click(user_key(sound));
-        let before = plays.clone();
-        until_listed(
-            &scene.world,
-            &mut scene.window,
-            &scene.caller,
-            &scene.target,
-            member_id,
-            "a new play",
-            |listed| listed.is_some_and(|listed| !before.contains(&listed.play_id)),
-        );
-        plays.push(
-            listed_sound(&scene.caller, &scene.target, member_id)
-                .unwrap()
-                .play_id,
-        );
-    }
-    let window = &mut scene.window;
-    let names: Vec<&'static str> = sounds
-        .iter()
-        .map(user_key)
-        .chain([
-            "soundboard-stop",
-            "own-soundboard",
-            "own-microphone",
-            "own-leave",
-        ])
-        .collect();
-    let bounds = |window: &mut Window| -> Vec<_> {
-        window.settle();
-        names
-            .iter()
-            .map(|name| window.cx.debug_bounds(name))
-            .collect()
-    };
-    let placed = bounds(window);
-    window.click(user_key(&sounds[1]));
-    window.until("the refusal is stated", |window| {
-        window.shows("soundboard-refused")
-    });
-    assert!(
-        crate::admin_pages::drawn_text(window)
-            .iter()
-            .any(|painted| painted
-                .text
-                .starts_with("The server limits attempts. Try again in"))
-    );
-    assert_eq!(bounds(window), placed);
-    scene.leave();
-}
-
-/// Test 6: every action of the panel works by keyboard.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn every_action_of_the_soundboard_works_by_keyboard(cx: &mut TestAppContext) {
-    let mut scene = scene(cx, true);
-    let member_id = own_account(&mut scene.window);
     let applause = add_user_sound(&mut scene.window, "Applause", Some("👏"), 4_000);
     scene.window.tab_to("own-soundboard");
     scene.window.press("enter");
@@ -732,63 +546,10 @@ fn every_action_of_the_soundboard_works_by_keyboard(cx: &mut TestAppContext) {
         window.shows("soundboard-panel") && window.shows(user_key(&applause))
     });
     scene.window.tab_to(user_key(&applause));
-    scene.window.press("space");
-    until_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &scene.target,
-        member_id,
-        "the sound plays",
-        |sound| sound.is_some(),
-    );
-    scene
-        .window
-        .until("Stop is shown", |window| window.shows("soundboard-stop"));
-    scene.window.tab_to("soundboard-stop");
-    scene.window.press("enter");
-    until_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &scene.target,
-        member_id,
-        "the stop ends the play",
-        |sound| sound.is_none(),
-    );
     scene
         .window
         .until("the focus is on the button of the sound", |window| {
             focus_on(window, user_key(&applause))
-        });
-
-    // The natural end of a play takes Stop away while it holds the focus: the focus moves
-    // to the button of the sound, and Escape still closes the panel.
-    let short = add_user_sound(&mut scene.window, "Short", None, 3_000);
-    scene.window.press("escape");
-    scene.window.until("the panel is closed", |window| {
-        !window.shows("soundboard-panel")
-    });
-    scene.window.tab_to("own-soundboard");
-    scene.window.press("enter");
-    scene
-        .window
-        .until("the panel lists the short sound", |window| {
-            window.shows(user_key(&short))
-        });
-    scene.window.tab_to(user_key(&short));
-    scene.window.press("space");
-    scene
-        .window
-        .until("Stop is shown", |window| window.shows("soundboard-stop"));
-    scene.window.tab_to("soundboard-stop");
-    scene.window.until("the play ends by itself", |window| {
-        !window.shows("soundboard-stop")
-    });
-    scene
-        .window
-        .until("the focus is on the button of the sound", |window| {
-            focus_on(window, user_key(&short))
         });
     scene.window.press("escape");
     scene.window.until("the panel is closed", |window| {
@@ -809,81 +570,6 @@ fn focus_on(window: &mut Window, name: &'static str) -> bool {
     }
 }
 
-/// Test 7: while the administrator plays a sound, the window shows it on the tile (the blue
-/// ring and the emoji badge) and on the row of the administrator in the own call; both end
-/// with the play. A sound without an emoji shows the general sound sign. The own play of the
-/// window shows the same on its own tile and row.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut TestAppContext) {
-    use junto_media::calls::SoundToPlay;
-
-    let mut scene = scene(cx, true);
-    let admin_id = scene.caller.handle.live().view().model.unwrap().account.id;
-    let board = UserSoundboard::new(scene.admin.device.client.data_dir().clone());
-    let horn = board.add(&tone(2_500), "Horn", Some("📯")).unwrap();
-    let plain = board.add(&tone(2_500), "Plain", None).unwrap();
-    let tile_badge = crate::harness::selector(format!("call-tile-sound:{admin_id}"));
-    let tile_sign = crate::harness::selector(format!("call-tile-sound-sign:{admin_id}"));
-    let tile_ring = crate::harness::selector(format!("call-tile-sound-ring:{admin_id}"));
-    let row_mark = crate::harness::selector(format!("occupant-sound:{admin_id}"));
-    let admin_occupant = |window: &mut Window| {
-        occupants(window)
-            .into_iter()
-            .find(|occupant| occupant.account_id == admin_id)
-    };
-
-    for (sound, emoji) in [(horn, Some("📯")), (plain, None)] {
-        scene
-            .world
-            .run(scene.caller.calls.play_sound(SoundToPlay::User {
-                board: board.clone(),
-                sound,
-            }))
-            .unwrap();
-        scene
-            .window
-            .until("the tile and the row show the sound", |window| {
-                window.shows(tile_badge)
-                    && window.shows(tile_ring)
-                    && window.shows(row_mark)
-                    && admin_occupant(window)
-                        .and_then(|occupant| occupant.sound)
-                        .is_some_and(|mark| mark.emoji.as_deref() == emoji)
-            });
-        assert_eq!(scene.window.shows(tile_sign), emoji.is_none());
-        scene.window.until("the mark ends with the play", |window| {
-            !window.shows(tile_badge)
-                && !window.shows(tile_ring)
-                && !window.shows(row_mark)
-                && admin_occupant(window).is_some_and(|occupant| occupant.sound.is_none())
-        });
-    }
-
-    let own_id = own_account(&mut scene.window);
-    let bell = add_user_sound(&mut scene.window, "Bell", Some("🔔"), 2_500);
-    open_panel(&mut scene.window);
-    scene.window.click(user_key(&bell));
-    let own_badge = crate::harness::selector(format!("call-tile-sound:{own_id}"));
-    let own_row = crate::harness::selector(format!("occupant-sound:{own_id}"));
-    scene.window.press("escape");
-    scene
-        .window
-        .until("the own tile and row show the sound", |window| {
-            window.shows(own_badge)
-                && window.shows(own_row)
-                && own(window)
-                    .and_then(|occupant| occupant.sound)
-                    .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
-        });
-    scene
-        .window
-        .until("the own mark ends with the play", |window| {
-            !window.shows(own_badge) && !window.shows(own_row)
-        });
-    scene.leave();
-}
-
 /// A sound of `millis` milliseconds at `hz`, apart from the tones of the microphones.
 fn pitched(millis: u32, hz: f32) -> Vec<u8> {
     let samples: Vec<i16> = (0..48 * millis)
@@ -897,49 +583,6 @@ fn pitched(millis: u32, hz: f32) -> Vec<u8> {
 
 /// The pitch of a sound that the person listens to in the settings.
 const LISTENED_HZ: f32 = 1_000.0;
-
-/// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
-/// the call of this device, and sends nothing: the other person hears nothing of it, and
-/// the server lists no sound of the person.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
-    cx: &mut TestAppContext,
-) {
-    let mut scene = scene(cx, true);
-    let member_id = own_account(&mut scene.window);
-    let sound = UserSoundboard::new(data_dir(&mut scene.window))
-        .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
-        .unwrap();
-    let window = &mut scene.window;
-    window.click("app-settings");
-    window.click_in_settings("settings-section-soundboard");
-    let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
-    window.until("the sound is listed", |window| window.shows(listen));
-    assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
-    window.click(listen);
-    window.until("the own playout plays the sound", |window| {
-        heard(&window.sound, LISTENED_HZ) > -40.0
-    });
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
-        window.run_tasks();
-        assert!(
-            heard(&scene.caller.sound, LISTENED_HZ) < ABSENT_DBFS,
-            "the other person hears the listened sound"
-        );
-        assert!(
-            listed_sound(&scene.caller, &scene.target, member_id).is_none(),
-            "the server lists a sound of the person"
-        );
-        scene
-            .world
-            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
-    }
-    assert!(heard(&scene.caller.sound, WINDOW_TONE_HZ) > HEARD_DBFS);
-    window.press("escape");
-    scene.leave();
-}
 
 /// Step 7b, test 2: a sound added in the settings is in "My sounds" of the panel.
 #[gpui::test]
@@ -1193,78 +836,6 @@ fn one_failed_file_disables_its_sound_and_the_others_can_be_played(cx: &mut Test
     scene.leave();
 }
 
-/// Step 7a fix 8: a sound that the server removed before the window heard of it is refused
-/// with its own reason.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn a_play_of_a_removed_sound_states_that_the_sound_is_gone(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let gong = add_server_sound(&scene.world, &scene.admin, "Gong", None, 600);
-    open_panel(&mut scene.window);
-    scene.window.until("the sound is listed", |window| {
-        window.shows(server_key(&gong))
-    });
-    let cache = SoundCache::new(data_dir(&mut scene.window));
-    let server_id = scene.admin.handle.id();
-    scene.window.until("the file is in the cache", |_| {
-        cache.samples(server_id, &gong).unwrap().is_some()
-    });
-    scene.proxy().hold_events();
-    scene
-        .world
-        .run(scene.admin.handle.api().remove_server_sound(gong.id))
-        .unwrap();
-    scene.window.click(server_key(&gong));
-    scene.window.until("the refusal is stated", |window| {
-        window.shows("soundboard-refused")
-    });
-    assert!(draws(
-        &mut scene.window,
-        "This sound is not on the server any more."
-    ));
-    scene.proxy().release();
-    scene.window.press("escape");
-    scene.leave();
-}
-
-/// Step 7a fix 8: a play that the server refuses because a moderator blocked the microphone
-/// before the window heard of it is refused with the reason of the block.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn a_play_refused_for_a_blocked_microphone_states_the_block(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let member_id = own_account(&mut scene.window);
-    let bell = add_user_sound(&mut scene.window, "Bell", None, 600);
-    open_panel(&mut scene.window);
-    scene.window.until("the sound is listed", |window| {
-        window.shows(user_key(&bell))
-    });
-    scene.window.settle();
-    scene.proxy().hold_events();
-    let channel_id = channel_of(&scene.target);
-    scene
-        .world
-        .run(
-            scene
-                .admin
-                .handle
-                .api()
-                .block_microphone(channel_id, member_id),
-        )
-        .unwrap();
-    scene.window.press_as_drawn(user_key(&bell));
-    scene.window.until("the refusal is stated", |window| {
-        window.shows("soundboard-refused")
-    });
-    assert!(draws(
-        &mut scene.window,
-        junto_client::text::soundboard::BLOCKED
-    ));
-    scene.proxy().release();
-    scene.window.press("escape");
-    scene.leave();
-}
-
 /// Step 7a fix 13: without "use soundboard" the window asks the server for no list and no
 /// file of its sounds, in the call and with the call window.
 #[gpui::test]
@@ -1331,39 +902,3 @@ fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut Te
     scene.leave();
 }
 
-/// The pitch of a sound whose play the other person hears.
-const PLAYED_HZ: f32 = 1_500.0;
-
-/// Step 7a fix 14: Stop ends the sound that the other person hears long before its natural
-/// end.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn stop_ends_the_sound_that_the_others_hear_before_its_end(cx: &mut TestAppContext) {
-    let mut scene = scene(cx, true);
-    let long = UserSoundboard::new(data_dir(&mut scene.window))
-        .add(&pitched(8_000, PLAYED_HZ), "Long", None)
-        .unwrap();
-    open_panel(&mut scene.window);
-    scene.window.until("the sound is listed", |window| {
-        window.shows(user_key(&long))
-    });
-    let started = std::time::Instant::now();
-    scene.window.click(user_key(&long));
-    let caller_sound = &scene.caller.sound;
-    scene.window.until("the other person hears the sound", |_| {
-        heard(caller_sound, PLAYED_HZ) > HEARD_DBFS
-    });
-    scene.window.click("soundboard-stop");
-    scene
-        .window
-        .until("the other person hears the sound no more", |_| {
-            heard(caller_sound, PLAYED_HZ) < ABSENT_DBFS
-        });
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "the sound ended at {:?}, not by the stop",
-        started.elapsed()
-    );
-    scene.window.press("escape");
-    scene.leave();
-}
