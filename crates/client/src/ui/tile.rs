@@ -294,6 +294,12 @@ impl RenderOnce for PersonTile {
             .bg(Hsla::from(colors.basalt_2))
             .map(|tile| {
                 if self.sound.is_some() {
+                    // A test reads that the edge of the tile is the one of a sound.
+                    #[cfg(feature = "test-support")]
+                    let tile = tile.children(self.sound.as_ref().map(|sound| {
+                        let ring = format!("call-tile-sound-ring:{}", sound.name);
+                        div().debug_selector(move || ring).absolute().size_0()
+                    }));
                     tile.border_2().border_color(Hsla::from(colors.soundboard))
                 } else if self.speaking {
                     tile.border_2()

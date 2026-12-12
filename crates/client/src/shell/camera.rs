@@ -310,6 +310,9 @@ impl super::Shell {
             "record-language" => super::Layer::RecordLanguage,
             _ => return,
         };
+        if matches!(layer, super::Layer::Soundboard) {
+            self.soundboard.seat = self.drawn_view(cx).controls.seat;
+        }
         self.open_layer(layer, window, cx);
     }
 

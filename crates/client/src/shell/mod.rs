@@ -747,6 +747,8 @@ pub struct Shell {
     pub(crate) admin: admin::AdminUi,
     /// The fields and the open form of the section "Soundboard" of the settings.
     pub(crate) board: board::BoardUi,
+    /// The panel of the soundboard of the call.
+    pub(crate) soundboard: soundboard::SoundboardUi,
     /// The fields and the open form of the account layer.
     pub(crate) account: account::AccountUi,
     /// The fields of the link on all servers.
@@ -1331,6 +1333,7 @@ impl Shell {
             quiet_zone_open: false,
             admin,
             board,
+            soundboard: Default::default(),
             account,
             linking,
             book,
@@ -2771,11 +2774,14 @@ impl Shell {
             Layer::RoomSettings => !matches!(view.call_room, Some(CallRoom::Channel(_))),
             // The menus of the row of own controls belong to the call of this device.
             Layer::ViewMenu | Layer::OwnControlsMore | Layer::ShareSound => view.call.is_none(),
-            // The panel goes with the button: without "use soundboard" there is none.
-            Layer::Soundboard => view
-                .call
-                .as_ref()
-                .is_none_or(|strip| strip.soundboard.is_none()),
+            // The panel goes with the button: without "use soundboard" there is none. It
+            // belongs to the call of this device that it was opened in.
+            Layer::Soundboard => {
+                view.call
+                    .as_ref()
+                    .is_none_or(|strip| strip.soundboard.is_none())
+                    || view.controls.seat != self.soundboard.seat
+            }
             // The menu lists the shares of this device, and every share has ended.
             Layer::ShareMenu => view
                 .call

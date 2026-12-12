@@ -4,9 +4,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    relative,
+    App, ClickEvent, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, relative,
 };
 
 use super::{Button, ButtonKind, OwnPress, StyleExt, focus_ring, icon, tooltip};
@@ -17,6 +17,8 @@ type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// The height of the button of a sound, which Stop beside it keeps.
 const HEIGHT: f32 = 30.0;
+/// The name of Stop beside the button of the sound that plays.
+const STOP: &str = "soundboard-stop";
 
 #[derive(IntoElement)]
 pub struct SoundButton {
@@ -100,6 +102,23 @@ impl RenderOnce for SoundButton {
         let colors = theme.colors;
         let id = ElementId::Name(self.name.clone());
         let focus = super::reveal::handle(&id, window, cx);
+        // When Stop goes away while it holds the focus, by a press or by the end of the
+        // sound, the focus moves to the button of the sound, inside the panel. Stop lies in an
+        // area of this button whose handle tells whether the focus is in it.
+        let (stop_area, stop_held) = window.with_global_id(
+            ElementId::Name(format!("{}-stop-area", self.name).into()),
+            |global_id, window| {
+                window.with_element_state(global_id, |held: Option<(FocusHandle, bool)>, window| {
+                    let (area, held) = held.unwrap_or_else(|| (cx.focus_handle(), false));
+                    let now = self.progress.is_some() && area.contains_focused(window, cx);
+                    ((area.clone(), held), (area, now))
+                })
+            },
+        );
+        if stop_held && self.progress.is_none() && !self.disabled {
+            let focus = focus.clone();
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        }
         let ring = focus_ring(colors.terracotta_deep, theme.metrics.focus_ring);
         let disabled = self.disabled || self.on_play.is_none();
         #[cfg(feature = "test-support")]
@@ -183,12 +202,14 @@ impl RenderOnce for SoundButton {
             .on_stop
             .filter(|_| self.progress.is_some())
             .map(|handler| {
-                Button::new("soundboard-stop")
-                    .icon(Icon::Stop)
-                    .label(self.stop_label)
-                    .kind(ButtonKind::Default)
-                    .selector("soundboard-stop")
-                    .on_click(move |event, window, cx| handler(event, window, cx))
+                div().flex_none().track_focus(&stop_area).child(
+                    Button::new(STOP)
+                        .icon(Icon::Stop)
+                        .label(self.stop_label)
+                        .kind(ButtonKind::Default)
+                        .selector(STOP)
+                        .on_click(move |event, window, cx| handler(event, window, cx)),
+                )
             });
         div()
             .flex()

@@ -534,7 +534,7 @@ async fn a_fetch_whose_sound_is_gone_after_a_newer_turn_reports_that_it_stopped(
 /// A newer turn starts while a download of an older list is held, and the download then
 /// fails with a server error or a cut connection: the older fetch reports that it stopped,
 /// not the error, and asks the server nothing more. A fetch whose list may still change the
-/// files returns the error.
+/// files fails that sound and fetches the others.
 #[tokio::test]
 async fn an_unavailable_download_after_a_newer_turn_reports_that_it_stopped() {
     for failure in [Failure::Status(503), Failure::Transport] {
@@ -561,11 +561,11 @@ async fn an_unavailable_download_after_a_newer_turn_reports_that_it_stopped() {
         assert!(cached(&data_dir).is_empty());
 
         server.state().failing.push(failure);
-        match cache.refresh(&api, server_id).await {
-            Err(CacheError::Api(error)) => assert!(error.is_unavailable(), "{error:?}"),
-            other => panic!("{failure:?}: {other:?}"),
-        }
-        assert_eq!(server.state().requests.len(), 4, "{failure:?}");
+        let (_, fetched) = cache.refresh(&api, server_id).await.unwrap();
+        assert!(!fetched.stopped, "{failure:?}");
+        assert_eq!(fetched.failed.len(), 1, "{failure:?}");
+        assert_eq!(fetched.downloaded.len(), 1, "{failure:?}");
+        assert_eq!(server.state().requests.len(), 5, "{failure:?}");
     }
 }
 
@@ -696,4 +696,70 @@ fn a_name_is_made_only_of_the_server_identifier_and_a_sha256() {
     assert_eq!(parts(&named), Some((server_id, sha.as_str())));
     assert_eq!(parts("notes.txt"), None);
     assert_eq!(parts(&format!("{server_id}.{sha}.wav.tmp")), None);
+}
+
+/// Step 7a fix 7: a file whose download answers a server fault, or whose connection is cut,
+/// is failed, and the fetch goes on with the files after it; the list is returned.
+#[tokio::test]
+async fn a_failed_download_fails_its_sound_and_the_fetch_goes_on() {
+    for failure in [
+        Failure::Status(500),
+        Failure::Status(503),
+        Failure::Transport,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (data_dir, cache) = open(&directory);
+        let server = SoundServer::default();
+        let server_id = booked(&data_dir, "one.example.test");
+        let drum = server.add("Drum", encode(&[100; 480]));
+        let bell = server.add("Bell", encode(&[7; 480]));
+        let api = server.api(server_id);
+        server.state().failing.push(failure);
+        let (list, fetched) = cache.refresh(&api, server_id).await.unwrap();
+        assert_eq!(list.len(), 2, "{failure:?}");
+        assert_eq!(fetched.failed, vec![drum.id], "{failure:?}");
+        assert_eq!(fetched.downloaded, vec![bell.id], "{failure:?}");
+        assert!(!fetched.stopped, "{failure:?}");
+        assert!(cache.samples(server_id, &bell).unwrap().is_some());
+        assert!(cache.samples(server_id, &drum).unwrap().is_none());
+    }
+}
+
+/// A refresh whose caller no longer allows its requests, such as after the permission of the
+/// person ended, asks for no further file and reports that it stopped.
+#[tokio::test]
+async fn a_refresh_that_is_no_longer_allowed_asks_for_no_further_file() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let directory = tempfile::tempdir().unwrap();
+    let (data_dir, cache) = open(&directory);
+    let server = SoundServer::default();
+    let server_id = booked(&data_dir, "one.example.test");
+    for (name, sample) in [("Drum", 100), ("Bell", 7), ("Gong", 40)] {
+        server.add(name, encode(&[sample; 480]));
+    }
+    let api = server.api(server_id);
+    let permits = server.hold_answer("/file");
+    let allowed = Arc::new(AtomicBool::new(true));
+    let refresh = {
+        let (cache, api, allowed) = (cache.clone(), api.clone(), allowed.clone());
+        tokio::spawn(async move {
+            let still = move || allowed.load(Ordering::SeqCst);
+            cache.refresh_while(&api, server_id, &still).await
+        })
+    };
+    requested(&server, 2).await;
+    allowed.store(false, Ordering::SeqCst);
+    permits.add_permits(1);
+    let (list, fetched) = refresh.await.unwrap().unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(fetched.stopped);
+    assert_eq!(server.state().requests.len(), 2);
+
+    let refused = cache
+        .refresh_while(&api, server_id, &|| false)
+        .await
+        .unwrap();
+    assert!(refused.1.stopped);
+    assert_eq!(server.state().requests.len(), 2);
 }

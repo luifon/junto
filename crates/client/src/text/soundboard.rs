@@ -18,6 +18,11 @@ pub const MUTED: &str = "Your microphone is muted. Open it to play a sound.";
 pub const BLOCKED: &str = "Your microphone is blocked in this call, so no sound can be played.";
 pub const NO_MICROPHONE: &str =
     "No microphone can be used, and a sound is sent with the microphone.";
+pub const JOINING: &str =
+    "You are still joining the call. A sound can be played once you have joined.";
+pub const ASKING: &str =
+    "Junto is asking for your microphone. A sound can be played once it is open.";
+pub const REMOVED: &str = "This sound is not on the server any more.";
 pub const NOT_DOWNLOADED: &str =
     "The file of this sound could not be downloaded. Open the soundboard again to try again.";
 pub const UNREADABLE: &str = "The file of this sound could not be read, so it was not played.";
@@ -29,8 +34,11 @@ pub const PLAYS_A_SOUND: &str = "Playing a sound";
 pub const fn reason(unusable: Unusable) -> &'static str {
     match unusable {
         Unusable::Unsupported => UNSUPPORTED,
+        Unusable::Joining => JOINING,
+        Unusable::Reconnecting => crate::text::MICROPHONE_PAUSED,
         Unusable::Muted => MUTED,
         Unusable::Blocked => BLOCKED,
+        Unusable::Asking => ASKING,
         Unusable::NoMicrophone => NO_MICROPHONE,
     }
 }

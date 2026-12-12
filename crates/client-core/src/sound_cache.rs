@@ -30,8 +30,9 @@ pub struct Fetched {
     pub downloaded: Vec<SoundId>,
     /// The sounds whose files could not be fetched, or did not pass the checks twice.
     pub failed: Vec<SoundId>,
-    /// The fetch ended early: a newer list of the server started, or the server left the
-    /// book. It wrote and deleted nothing after that.
+    /// The fetch ended early: a newer list of the server started, the server left the book,
+    /// or the caller no longer allowed its requests. It wrote, deleted and asked for nothing
+    /// after that.
     pub stopped: bool,
 }
 
@@ -229,17 +230,29 @@ impl SoundCache {
     /// Fetches the files of a list that the cache does not hold, that fail their checks or
     /// that cannot be read, after it deleted the files of the server that the list no longer
     /// names. A file is written only after its SHA-256 and its form passed; one that fails, or
-    /// an answer that is not a valid file, is fetched once more. A file that cannot be written
-    /// is failed, and the fetch goes on. Each write and the deletion happen only while the list
-    /// may change the files of its server, which is checked again after each download attempt
-    /// and before the fetch returns: when a newer list of the server started or the server left
-    /// the book, the fetch ends with `stopped`, also after a download that failed. A server that
-    /// does not answer ends a fetch whose list may still change the files with its error.
+    /// an answer that is not a valid file, is fetched once more. A file that cannot be written,
+    /// or whose download fails, also by a server that does not answer, is failed, and the fetch
+    /// goes on with the others. Each write and the deletion happen only while the list may
+    /// change the files of its server, which is checked again after each download attempt and
+    /// before the fetch returns: when a newer list of the server started or the server left the
+    /// book, the fetch ends with `stopped`, also after a download that failed.
     pub async fn fetch(
         &self,
         api: &ServerApi,
         turn: ListTurn,
         list: &[ServerSound],
+    ) -> Result<Fetched, CacheError> {
+        self.fetch_while(api, turn, list, &|| true).await
+    }
+
+    /// As [`SoundCache::fetch`], asking for each file only while `allowed` holds: when it no
+    /// longer holds, the fetch ends with `stopped` and asks for nothing more.
+    async fn fetch_while(
+        &self,
+        api: &ServerApi,
+        turn: ListTurn,
+        list: &[ServerSound],
+        allowed: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Fetched, CacheError> {
         let mut fetched = Fetched::default();
         if !self.keep_only(turn, list)? {
@@ -259,6 +272,10 @@ impl SoundCache {
             }
             let mut stored = false;
             for _ in 0..2 {
+                if !allowed() {
+                    fetched.stopped = true;
+                    return Ok(fetched);
+                }
                 let answer = api.server_sound_file(sound.id).await;
                 let _lock = self.data_dir.lock()?;
                 if !self.may_change(turn)? {
@@ -267,7 +284,7 @@ impl SoundCache {
                 }
                 let bytes = match answer {
                     Ok(bytes) => bytes,
-                    Err(error) if error.is_unavailable() => return Err(error.into()),
+                    Err(error) if error.is_unavailable() => break,
                     Err(ApiError::InvalidResponse { .. }) => continue,
                     Err(_) => break,
                 };
@@ -287,15 +304,35 @@ impl SoundCache {
     }
 
     /// Reads the list of a server and fetches what the cache does not hold. Returns the
-    /// list. A server that does not answer ends the fetch with its error.
+    /// list. A list that the server does not give ends the refresh with its error, before a
+    /// file changes.
     pub async fn refresh(
         &self,
         api: &ServerApi,
         server_id: ServerId,
     ) -> Result<(Vec<ServerSound>, Fetched), CacheError> {
+        self.refresh_while(api, server_id, &|| true).await
+    }
+
+    /// As [`SoundCache::refresh`], making each request only while `allowed` holds, such as
+    /// while the person holds the permission that the requests need: when it no longer holds,
+    /// the refresh ends with `stopped` and asks for nothing more.
+    pub async fn refresh_while(
+        &self,
+        api: &ServerApi,
+        server_id: ServerId,
+        allowed: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(Vec<ServerSound>, Fetched), CacheError> {
         let turn = self.list_turn(server_id)?;
+        if !allowed() {
+            let stopped = Fetched {
+                stopped: true,
+                ..Fetched::default()
+            };
+            return Ok((Vec::new(), stopped));
+        }
         let list = api.server_sounds().await?;
-        let fetched = self.fetch(api, turn, &list).await?;
+        let fetched = self.fetch_while(api, turn, &list, allowed).await?;
         Ok((list, fetched))
     }
 }

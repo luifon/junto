@@ -31,7 +31,7 @@ mod picture;
 mod placed;
 mod presence;
 mod profile;
-mod reveal;
+pub(crate) mod reveal;
 pub(crate) use reveal::report as report_focus;
 mod rows;
 mod scroll;

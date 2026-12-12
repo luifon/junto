@@ -2,12 +2,15 @@
 //! own controls, in the main window and in the call window, and its panel with the sounds
 //! of the person and of the server.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, canvas, div,
+    prelude::FluentBuilder, px,
 };
+use gpui_base::FocusTrapElement as _;
 
 use super::{Layer, Shell};
 use crate::assets::Icon;
@@ -16,6 +19,47 @@ use crate::state::view::CallStrip;
 use crate::text::soundboard as words;
 use crate::theme::{Theme, u};
 use crate::ui::{Button, ButtonKind, Offer, SoundButton, StyleExt, float_shadow};
+
+/// The space of the panel above its button, in pixels of the design: the panel stands this far
+/// above the bottom of the button.
+const ABOVE_BUTTON: f32 = 40.0;
+/// The space between the panel and the edge of the window, in pixels.
+const WINDOW_MARGIN: f32 = 8.0;
+/// The parts of the panel around its list, in pixels of the design: the title, the paddings,
+/// the gaps and the border.
+const PANEL_FRAME: f32 = 52.0;
+/// The room that the panel keeps for the line of a refusal and the line of a reason, two lines
+/// of text each, so that neither moves the list when it appears (ADR 0730).
+const LINES_ROOM: f32 = 80.0;
+/// The tallest list of sounds, in pixels of the design.
+const LIST_HEIGHT: f32 = 360.0;
+/// The lowest list of sounds, in pixels of the design, which a very low window still shows.
+const LEAST_LIST: f32 = 64.0;
+
+/// What the panel of the soundboard keeps between drawings: the call of this device that it
+/// was opened for, the scroll of its list with the control that it showed last, and where its
+/// button lies in the window.
+#[derive(Default)]
+pub(crate) struct SoundboardUi {
+    /// The panel belongs to the call and the seat of this device that it was opened in.
+    pub(crate) seat: Option<junto_media::calls::Seat>,
+    scroll: ScrollHandle,
+    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
+    /// The highest panel and its highest list for the room above the button in the window,
+    /// from the last drawing of the button.
+    heights: Rc<Cell<Option<(Pixels, Pixels)>>>,
+}
+
+/// The highest panel and its highest list above a button with these bounds, in pixels, after
+/// the room of the lines of a refusal and of a reason.
+fn heights(button: Bounds<Pixels>, rem: Pixels) -> (Pixels, Pixels) {
+    let design = |value: f32| u(value).to_pixels(rem);
+    let room = (button.bottom() - design(ABOVE_BUTTON) - px(WINDOW_MARGIN)).max(px(0.0));
+    let list = (room - design(PANEL_FRAME) - design(LINES_ROOM))
+        .max(design(LEAST_LIST))
+        .min(design(LIST_HEIGHT));
+    (room, list)
+}
 
 /// How the Soundboard button is offered: absent without "use soundboard" on a server that has
 /// a soundboard, and disabled with its reason while the state refuses a play (ADR 0790).
@@ -54,14 +98,28 @@ impl Shell {
                 if std::mem::take(&mut this.own_menu_closed_by_press) {
                     return;
                 }
+                this.soundboard.seat = this.drawn_seat();
                 this.state.update(cx, |state, cx| state.open_soundboard(cx));
                 this.open_layer(Layer::Soundboard, window, cx);
             }));
         let panel = open.then(|| self.render_soundboard_panel(&board, theme, cx));
+        let placed = self.soundboard.heights.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let now = Some(heights(bounds, window.rem_size()));
+                if placed.replace(now) != now {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
         Some(
             div()
                 .relative()
                 .flex_none()
+                .child(measure)
                 .child(button)
                 .children(panel)
                 .into_any_element(),
@@ -75,6 +133,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = theme.colors;
+        let (room, list_height) = match self.soundboard.heights.get() {
+            Some((room, list)) => (Some(room), gpui::DefiniteLength::from(list)),
+            None => (None, u(LIST_HEIGHT).into()),
+        };
+        let scroll = self.soundboard.scroll.clone();
+        let revealed = self.soundboard.revealed.clone();
         let close = cx.listener(|this, _: &(), window, cx| {
             this.own_menu_closed_by_press = !window.last_input_was_keyboard();
             this.close_layer(window, cx);
@@ -130,7 +194,7 @@ impl Shell {
         div()
             .absolute()
             .left_0()
-            .bottom(u(40.0))
+            .bottom(u(ABOVE_BUTTON))
             .child(gpui::deferred(
                 gpui::anchored()
                     .anchor(gpui::Anchor::BottomLeft)
@@ -155,6 +219,8 @@ impl Shell {
                             .border_color(Hsla::from(colors.rule))
                             .bg(Hsla::from(colors.travertine_hi))
                             .shadow(float_shadow(colors.shadow, 6.0, 16.0))
+                            .when_some(room, |panel, room| panel.max_h(room))
+                            .overflow_hidden()
                             .ink(colors.ink)
                             .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                                 if event.keystroke.key == "escape" {
@@ -174,17 +240,25 @@ impl Shell {
                             .child(
                                 div()
                                     .id("soundboard-lists")
+                                    .debug_selector(|| "soundboard-lists".to_owned())
                                     .flex()
                                     .flex_col()
+                                    .flex_none()
                                     .gap(u(6.0))
-                                    .max_h(u(360.0))
+                                    .max_h(list_height)
                                     .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    // Tab to a sound outside the view scrolls it into view.
+                                    .child(crate::ui::reveal::start())
                                     .child(heading(words::MY_SOUNDS))
                                     .child(user)
                                     .when_some(server, |lists, server| {
                                         lists.child(heading(words::SERVER_SOUNDS)).child(server)
-                                    }),
-                            ),
+                                    })
+                                    .child(crate::ui::reveal::end(&scroll, revealed)),
+                            )
+                            // The focus stays inside the open panel, as in a menu.
+                            .focus_trap("soundboard-trap", self.layer_focus()),
                     ),
             ))
             .into_any_element()
@@ -249,13 +323,14 @@ impl Shell {
                 .tooltip(reason.map(SharedString::from))
                 .disabled(reason.is_some())
                 .progress(running.map(|running| running.progress()))
-                .on_play(cx.listener(move |this, _, _, cx| {
+                // A press acts only in the call that the button was drawn for.
+                .on_play(self.call_listener(cx, move |this, _, _, cx| {
                     this.state
                         .update(cx, |state, cx| state.play_board_sound(key, cx));
                 }))
                 .on_stop(
                     words::STOP,
-                    cx.listener(|this, _, _, cx| {
+                    self.call_listener(cx, |this, _, _, cx| {
                         this.state
                             .update(cx, |state, cx| state.stop_board_sound(cx));
                     }),
@@ -289,8 +364,11 @@ mod tests {
         assert!(free.shown() && !free.disabled());
         for unusable in [
             Unusable::Unsupported,
+            Unusable::Joining,
+            Unusable::Reconnecting,
             Unusable::Muted,
             Unusable::Blocked,
+            Unusable::Asking,
             Unusable::NoMicrophone,
         ] {
             let offer = offered(Some(board(Some(unusable))));
