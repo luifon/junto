@@ -420,7 +420,11 @@ impl Shell {
                                 let key = key.clone();
                                 move || format!("admin-sound-emoji-shown:{key}")
                             })
-                            .children(sound.emoji.clone()),
+                            .child(crate::ui::sound_sign(
+                                sound.emoji.clone(),
+                                format!("admin-sound-sign:{key}"),
+                                theme,
+                            )),
                     )
                     .child(
                         div()

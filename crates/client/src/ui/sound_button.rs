@@ -15,6 +15,28 @@ use crate::theme::{theme, u};
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// The place of the emoji of a sound in a row of the settings or of the administration: its
+/// emoji, or the general sign of a sound that the button of the panel shows. `name` names the
+/// sign for a test.
+pub(crate) fn sound_sign(
+    emoji: Option<String>,
+    name: String,
+    theme: &crate::theme::Theme,
+) -> gpui::AnyElement {
+    match emoji {
+        Some(emoji) => div().child(emoji).into_any_element(),
+        None => div()
+            .debug_selector(move || name)
+            .flex()
+            .items_center()
+            .child(icon(Icon::Speaker, SIGN, theme.colors.ink_2))
+            .into_any_element(),
+    }
+}
+
+/// The size of the general sign of a sound.
+const SIGN: f32 = 14.0;
+
 /// The height of the button of a sound, which Stop beside it keeps.
 const HEIGHT: f32 = 30.0;
 /// The name of Stop beside the button of the sound that plays.
@@ -189,7 +211,7 @@ impl RenderOnce for SoundButton {
                             .shown(&emoji)
                             .styled(Hsla::from(colors.ink)),
                     ),
-                    None => place.child(icon(Icon::Speaker, 14.0, colors.ink_2)),
+                    None => place.child(icon(Icon::Speaker, SIGN, colors.ink_2)),
                 }
             }))
             .child(

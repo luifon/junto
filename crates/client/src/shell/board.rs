@@ -749,7 +749,11 @@ impl Shell {
                                 let key = key.clone();
                                 move || format!("soundboard-row-emoji:{key}")
                             })
-                            .children(sound.emoji.clone()),
+                            .child(crate::ui::sound_sign(
+                                sound.emoji.clone(),
+                                format!("soundboard-row-sign:{key}"),
+                                theme,
+                            )),
                     )
                     .child(
                         div()

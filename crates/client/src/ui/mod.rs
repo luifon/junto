@@ -104,6 +104,7 @@ pub use rows::{
 pub use scroll::{ScrollArea, scroll_bar};
 pub use segmented::Segmented;
 pub use sound_button::SoundButton;
+pub(crate) use sound_button::sound_sign;
 pub use text_targets::TextTargets;
 pub use tile::{PersonTile, TileMark, TileSound};
 pub use tooltip::{focused_tooltip, tooltip};

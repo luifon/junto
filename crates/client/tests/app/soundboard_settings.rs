@@ -402,3 +402,19 @@ fn refusal(window: &mut Window) -> Option<String> {
             .map(|(_, reason)| reason.clone())
     })
 }
+
+/// Step 7b picture finding 2: a sound without an emoji shows the general sign of a sound in
+/// its row, as the panel of a call does; a sound with an emoji shows its emoji.
+#[gpui::test]
+fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    let board = UserSoundboard::new(data_dir(&mut window));
+    let plain = board.add(&wav(400), "Plain", None).unwrap();
+    let bell = board.add(&wav(400), "Bell", Some("🔔")).unwrap();
+    open_section(&mut window);
+    window.until("the sounds are listed", |window| {
+        window.shows(of("row-emoji", &plain)) && window.shows(of("row-emoji", &bell))
+    });
+    assert!(window.shows(of("row-sign", &plain)));
+    assert!(!window.shows(of("row-sign", &bell)));
+}

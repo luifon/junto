@@ -6,9 +6,9 @@
 use std::path::PathBuf;
 
 use gpui::TestAppContext;
-use junto_client::state::admin::AdminPage;
 use junto_client::state::admin::sounds::Sounds;
 use junto_client::state::admin::view::{Scope, ServerPage};
+use junto_client::state::admin::AdminPage;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::AccountId;
 use junto_client_core::protocol::soundboard::{ChangeServerSound, ServerSound, encode};
@@ -403,4 +403,29 @@ fn every_action_of_the_page_is_taken_from_the_keyboard(cx: &mut TestAppContext) 
     window.tab_to("admin-sound-remove-confirm");
     window.press("enter");
     window.until("removed", |_| listed(&world, &admin).is_empty());
+}
+
+/// Step 7b picture finding 2: a sound without an emoji shows the general sign of a sound in
+/// its row, as the panel of a call does.
+#[gpui::test]
+fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAppContext) {
+    let (world, _server, admin, _directory, mut window) =
+        member_window(cx, Some(ServerPermission::ManageSoundboard));
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    let horn = world
+        .run(
+            admin
+                .handle
+                .api()
+                .add_server_sound(tone(400), "Horn", Some("📯")),
+        )
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sounds are listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 2)
+    });
+    assert!(window.shows(of("sign", &gong)));
+    assert!(!window.shows(of("sign", &horn)));
 }
