@@ -3730,7 +3730,7 @@ fn answer(f: &Fixture, number: u64, position: u64) -> (Answered, SoundPlayId, Re
             }),
         }),
         samples: Some(Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES])),
-        reply,
+        reply: Some(reply),
     };
     (answered, play_id, replied)
 }
@@ -4539,8 +4539,9 @@ async fn a_play_behind_a_failed_report_of_an_unmute_is_not_sent_and_says_why() {
 
 /// A cached server sound whose file is damaged is played while another program holds the lock
 /// of the data directory, which the read waits for to delete the file. The person mutes after
-/// the server accepted the play: the report of the mute goes out at once. When the lock is
-/// given back, the play fails as unreadable and the server is told to stop it.
+/// the server accepted the play: the report of the mute goes out at once. A stop while the lock
+/// is still held tells the server to stop the play at once and ends the reply; the file that
+/// is read later starts nothing and stops nothing again.
 #[tokio::test]
 async fn a_damaged_cached_sound_that_waits_for_the_data_lock_does_not_hold_the_lane() {
     use junto_client_core::protocol::ids::SoundId;
@@ -4615,20 +4616,38 @@ async fn a_damaged_cached_sound_that_waits_for_the_data_lock_does_not_hold_the_l
     if let Some(reported) = reported {
         let _ = reported.answer.send(Ok(Told::Done));
     }
+    // Review R2: a stop while the read still waits for the lock tells the server at once and
+    // ends the reply, without the file.
+    l.looping.commands.send(SessionCommand::StopSound).unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(1), l.handed.recv())
+        .await
+        .ok()
+        .flatten();
+    let stopped_sent = stopped.as_ref().map(|handed| handed.sent.clone());
+    if let Some(stopped) = stopped {
+        let _ = stopped.answer.send(Ok(Told::Done));
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(1), replied).await;
     held.unlock().unwrap();
     assert_eq!(
         reported_sent,
         Some(Sent::State(true, false)),
         "the report of the mute waited for the file of the sound"
     );
-    assert!(matches!(
-        replied_with(replied).await,
-        Err(PlayError::Unreadable)
-    ));
+    assert_eq!(
+        stopped_sent,
+        Some(Sent::Stop(play_id)),
+        "the stop of the accepted play waited for the file of the sound"
+    );
     assert!(
-        l.drain(Duration::from_millis(1_000))
+        matches!(ended, Ok(Ok(Err(PlayError::Cancelled)))),
+        "the reply waited for the file of the sound: {ended:?}"
+    );
+    assert!(
+        !l.drain(Duration::from_millis(1_000))
             .await
-            .contains(&Sent::Stop(play_id))
+            .contains(&Sent::Stop(play_id)),
+        "the play was stopped twice"
     );
     assert_eq!(l.starts(), 0);
     l.looping.end().await;

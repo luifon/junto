@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
-use self::soundboard::{Acceptance, Answered, OwnSound, PlayReply, Plays};
+use self::soundboard::{Acceptance, Answered, OwnSound, PlayReply, Plays, Reading};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -2680,7 +2680,7 @@ enum Done {
     /// A report of the state of the person ended: its error when the server did not take it.
     State(Option<Box<ApiError>>),
     /// The server accepted a play request of the lane, whose samples are read now.
-    Accepted,
+    Accepted(Box<Reading>),
     /// The answer to a play request of the lane: a refusal, or an accepted play with its
     /// samples after they were read.
     Played(Box<Answered>),
@@ -2697,7 +2697,7 @@ impl Done {
     /// The end of a request of the lane: the lane can send its next one.
     fn frees_the_lane(&self) -> bool {
         match self {
-            Self::State(_) | Self::Accepted | Self::Stopped => true,
+            Self::State(_) | Self::Accepted(_) | Self::Stopped => true,
             Self::Played(answered) => answered.answer.is_err(),
             _ => false,
         }
@@ -3057,6 +3057,8 @@ pub(crate) struct Handed {
 struct Lane {
     waiting: std::collections::VecDeque<Errand>,
     busy: bool,
+    /// The accepted plays whose files are read now.
+    reading: Vec<Reading>,
     /// What each request asked, in the order in which it was sent, for the tests.
     #[cfg(test)]
     sent: Vec<Sent>,
@@ -3223,6 +3225,20 @@ impl Session {
                 () = tokio::time::sleep_until(wake) => self.review = true,
             }
         };
+        // An accepted play whose file is still read is stopped at the server now, without the
+        // file, and its reply ends.
+        while let Ok(result) = finished.try_recv() {
+            if let Done::Accepted(reading) = result {
+                self.lane.reading.push(*reading);
+            }
+        }
+        for reading in std::mem::take(&mut self.lane.reading) {
+            let api = self.server.api();
+            self.inner.runtime.spawn(async move {
+                let _ = api.stop_sound(reading.play_id).await;
+            });
+            let _ = reading.reply.send(Err(PlayError::Ended));
+        }
         // An answer to a request for a new token that arrives from now on is taken by
         // nobody, and who asked gives the place up.
         drop(finished);
@@ -3611,6 +3627,10 @@ impl Session {
                 if let Some(own) = self.plays.stop() {
                     self.engine.stop_sound_play(own.engine_play);
                     self.tell_sound_stopped(own.play_id);
+                }
+                for reading in std::mem::take(&mut self.lane.reading) {
+                    self.tell_sound_stopped(reading.play_id);
+                    let _ = reading.reply.send(Err(PlayError::Cancelled));
                 }
             }
             SessionCommand::ShareVolume(gain) => self.engine.set_share_volume(gain),
@@ -4216,21 +4236,47 @@ impl Session {
                         };
                         // The lane is free once the server answered: the file of an
                         // accepted play is read after that, so no file work holds the lane.
-                        let samples = match answer {
-                            Ok(_) if done.send(Done::Accepted).is_ok() => {
-                                tokio::task::spawn_blocking(move || sound.samples(server_id))
-                                    .await
-                                    .ok()
-                                    .flatten()
+                        // The session takes the reply with the acceptance, so a stop does not
+                        // wait for the file.
+                        match answer {
+                            Ok(played) => {
+                                let reading = Reading {
+                                    number,
+                                    play_id: played.play_id,
+                                    reply,
+                                };
+                                match done.send(Done::Accepted(Box::new(reading))) {
+                                    Ok(()) => {
+                                        let samples = tokio::task::spawn_blocking(move || {
+                                            sound.samples(server_id)
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        Done::Played(Box::new(Answered {
+                                            number,
+                                            answer: Ok(played),
+                                            samples,
+                                            reply: None,
+                                        }))
+                                    }
+                                    Err(refused) => {
+                                        // The call ended before the session took the answer.
+                                        let _ = api.stop_sound(played.play_id).await;
+                                        if let Done::Accepted(reading) = refused.0 {
+                                            let _ = reading.reply.send(Err(PlayError::Ended));
+                                        }
+                                        return;
+                                    }
+                                }
                             }
-                            Ok(_) | Err(_) => None,
-                        };
-                        Done::Played(Box::new(Answered {
-                            number,
-                            answer,
-                            samples,
-                            reply,
-                        }))
+                            Err(error) => Done::Played(Box::new(Answered {
+                                number,
+                                answer: Err(error),
+                                samples: None,
+                                reply: Some(reply),
+                            })),
+                        }
                     }
                     None if matches!(sent, Sent::State(..)) => {
                         Done::State(answer.err().map(Box::new))
@@ -4249,7 +4295,9 @@ impl Session {
                     if let Ok(played) = &answered.answer {
                         let _ = api.stop_sound(played.play_id).await;
                     }
-                    let _ = answered.reply.send(Err(PlayError::Ended));
+                    if let Some(reply) = answered.reply {
+                        let _ = reply.send(Err(PlayError::Ended));
+                    }
                 }
                 #[cfg(test)]
                 if let Some(queued) = queued {
@@ -4291,6 +4339,25 @@ impl Session {
             samples,
             reply,
         } = answered;
+        // The reply of an accepted play is held by the session while its file is read; a stop
+        // or the end of the call took it, and told the server.
+        let reply = match reply {
+            Some(reply) => reply,
+            None => {
+                let held = self
+                    .lane
+                    .reading
+                    .iter()
+                    .position(|reading| reading.number == number);
+                match held {
+                    Some(index) => self.lane.reading.remove(index).reply,
+                    None => {
+                        self.plays.unanswered(number);
+                        return;
+                    }
+                }
+            }
+        };
         let played = match answer {
             Ok(played) => played,
             Err(error) => {
@@ -4428,7 +4495,10 @@ impl Session {
                     self.fail_plays_behind(*error);
                 }
             }
-            Done::Accepted => self.lane.busy = false,
+            Done::Accepted(reading) => {
+                self.lane.busy = false;
+                self.lane.reading.push(*reading);
+            }
             Done::Played(answered) => {
                 if answered.answer.is_err() {
                     self.lane.busy = false;

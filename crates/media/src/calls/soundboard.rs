@@ -110,6 +110,15 @@ pub(crate) struct Answered {
     pub answer: Result<SoundPlayed, ApiError>,
     /// `None` after a refusal, or when the file could not be read.
     pub samples: Option<Arc<[i16]>>,
+    /// The reply, when the session did not take it with the acceptance.
+    pub reply: Option<PlayReply>,
+}
+
+/// A play that the server accepted and whose file is read now. The session holds its reply,
+/// so a stop or the end of the call tells the server and ends the reply without the file.
+pub(crate) struct Reading {
+    pub number: u64,
+    pub play_id: SoundPlayId,
     pub reply: PlayReply,
 }
 
