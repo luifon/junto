@@ -5,10 +5,13 @@
 //! what is sent, when it is sent. A close of the microphone for a mute or a block, and the
 //! close of the engine, end the sound at once, before the engine task takes them.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::audio::FRAME_SAMPLES;
+use livekit::webrtc::audio_frame::AudioFrame;
+
 use crate::audio::playout::{Mixer, SourceHandle};
+use crate::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 
 /// Why a sound of this device ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,9 @@ type StepHook = Box<dyn Fn(&OwnPlay, Step) + Send + Sync>;
 pub(crate) enum Step {
     Start,
     Mixed,
+    /// The frame and the end of its sound are decided, and the audio source has not taken
+    /// the frame.
+    Handing,
 }
 
 /// The part of a frame that the pump took from a sound: the frame before the sound was
@@ -114,7 +120,7 @@ impl OwnPlay {
     }
 
     #[cfg(test)]
-    fn step(&self, step: Step) {
+    pub(super) fn step(&self, step: Step) {
         let held = self.step.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(act) = held.as_ref() {
             act(self, step);
@@ -249,33 +255,63 @@ impl OwnPlay {
         })
     }
 
-    /// The frame that the pump hands to the audio source after [`OwnPlay::mix_into`], and the
-    /// end of a sound that the frame ends. A fence after the mix takes the sound out of the
-    /// frame: the frame goes without it, and a sound whose last sample it held ends by the
-    /// fence.
-    pub(crate) fn handoff(
+    /// Hands the frame of the pump to the audio source after [`OwnPlay::mix_into`]: the result
+    /// of the source, and the end of a sound that the frame ends. A fence after the mix takes
+    /// the sound out of the frame: the frame goes without it, and a sound whose last sample it
+    /// held ends by the fence. The choice of the frame and the start of the take of the source,
+    /// in which the source of the call takes the frame (it buffers none), are one step under
+    /// the lock of the sound: a fence that has returned keeps the sound out of the frame, and a
+    /// fence that comes during the step waits for it, so the frame was taken before it.
+    pub(super) async fn hand_over<S: super::FrameSink>(
         &self,
         mixed: Option<Mixed>,
         frame: Vec<i16>,
-    ) -> (Vec<i16>, Option<EndedPlay>) {
+        sink: &S,
+    ) -> (Result<(), String>, Option<EndedPlay>) {
         #[cfg(test)]
         self.step(Step::Mixed);
-        let Some(mixed) = mixed else {
-            return (frame, None);
-        };
-        let mut state = self.lock();
-        if state.fences == mixed.fences {
-            let ended = mixed.last.map(|play| EndedPlay {
-                play,
-                end: PlayEnd::PlayedOut,
-            });
-            return (frame, ended);
-        }
-        if mixed.last.is_some() && state.playing.is_none() {
-            state.heard = None;
-        }
-        let end = state.fence_end.unwrap_or(PlayEnd::Withdrawn);
-        (mixed.dry, mixed.last.map(|play| EndedPlay { play, end }))
+        let wet = frame_of(frame);
+        let mixed = mixed.map(|Mixed { dry, fences, last }| (frame_of(dry), fences, last));
+        let (wet, mixed) = (&wet, &mixed);
+        let mut ended = None;
+        let mut taking: Option<Taking<'_>> = None;
+        let (ended_ref, taking_ref) = (&mut ended, &mut taking);
+        let taken = std::future::poll_fn(move |cx| {
+            if let Some(take) = taking_ref.as_mut() {
+                return std::pin::Pin::as_mut(take).poll(cx);
+            }
+            let mut state = self.lock();
+            let chosen = match mixed {
+                None => wet,
+                Some((_, fences, last)) if state.fences == *fences => {
+                    *ended_ref = last.map(|play| EndedPlay {
+                        play,
+                        end: PlayEnd::PlayedOut,
+                    });
+                    wet
+                }
+                Some((dry, _, last)) => {
+                    if last.is_some() && state.playing.is_none() {
+                        state.heard = None;
+                    }
+                    let end = state.fence_end.unwrap_or(PlayEnd::Withdrawn);
+                    *ended_ref = last.map(|play| EndedPlay { play, end });
+                    dry
+                }
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(recorded) = &mut state.recorded {
+                recorded.push(chosen.data.to_vec());
+            }
+            #[cfg(test)]
+            self.step(Step::Handing);
+            let take = taking_ref.insert(Box::pin(sink.take(chosen)));
+            let polled = std::pin::Pin::as_mut(take).poll(cx);
+            drop(state);
+            polled
+        })
+        .await;
+        (taken, ended)
     }
 
     /// Keeps a copy of each frame that the pump hands to the audio source from now on.
@@ -293,12 +329,18 @@ impl OwnPlay {
             .map(std::mem::take)
             .unwrap_or_default()
     }
+}
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn handed(&self, frame: &[i16]) {
-        if let Some(recorded) = &mut self.lock().recorded {
-            recorded.push(frame.to_vec());
-        }
+/// The take of a frame by the audio source.
+type Taking<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// A frame of 10 ms of the microphone for the audio source.
+fn frame_of(samples: Vec<i16>) -> AudioFrame<'static> {
+    AudioFrame {
+        data: samples.into(),
+        sample_rate: SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES as u32,
     }
 }
 

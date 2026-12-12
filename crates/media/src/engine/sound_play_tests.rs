@@ -664,3 +664,99 @@ async fn a_played_out_sound_is_heard_to_its_end_when_later_sounds_are_cut() {
         .unwrap();
     assert_eq!(bench.mixer.queues(), [(false, 0)]);
 }
+
+/// An audio source that keeps each frame that it takes, and whether the fence of the test had
+/// returned when it took it.
+#[derive(Clone, Default)]
+struct FencedSink {
+    fenced: Arc<std::sync::atomic::AtomicBool>,
+    taken: Arc<Mutex<Vec<TakenFrame>>>,
+}
+
+/// A frame that the audio source took, and whether the fence had returned then.
+type TakenFrame = (Vec<i16>, bool);
+
+impl FrameSink for FencedSink {
+    async fn take(&self, frame: &AudioFrame<'_>) -> Result<(), String> {
+        let fenced = self.fenced.load(std::sync::atomic::Ordering::SeqCst);
+        self.taken
+            .lock()
+            .unwrap()
+            .push((frame.data.to_vec(), fenced));
+        Ok(())
+    }
+}
+
+/// A mute on another thread after the frame of a sound and its end were decided, before the
+/// audio source took the frame: once the fence has returned, no frame with the sound is
+/// taken, and a sound whose last frame was not taken with it ends by the mute, never as
+/// played out.
+#[tokio::test]
+async fn a_mute_after_the_handoff_and_before_the_source_takes_the_frame_keeps_the_sound_out() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for frames in [1, 3] {
+        let link = Arc::new(CaptureLink::default());
+        let (queue, taken) = mpsc::channel(1000);
+        let mut chain = CaptureChain::new(
+            link.clone(),
+            Arc::new(Processor::new(Processing::OFF)),
+            queue,
+        );
+        let (sender, mut internal) = mpsc::unbounded_channel();
+        let play = Arc::new(OwnPlay::new(Mixer::shared(), told(&sender)));
+        play.set_sendable(true);
+        let sink = FencedSink::default();
+        let fenced = sink.fenced.clone();
+        let fencing = play.clone();
+        let once = AtomicBool::new(false);
+        play.at_step(move |_, step| {
+            if step != Step::Handing || once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (play, fenced) = (fencing.clone(), fenced.clone());
+            let (returned, waited) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                play.fence(PlayEnd::Muted);
+                fenced.store(true, Ordering::SeqCst);
+                let _ = returned.send(());
+            });
+            let _ = waited.recv_timeout(Duration::from_millis(200));
+        });
+        let pump = tokio::spawn(pump(
+            FrameQueue::new(link, taken),
+            Arc::new(Mutex::new(Some(sink.clone()))),
+            play.clone(),
+            sender,
+        ));
+        play.start(1, sound(1_000.0, 8_000.0, FRAME_SAMPLES * frames))
+            .unwrap();
+        for frame in vec![0.0f32; FRAME_SAMPLES * (frames + 1)].chunks(FRAME_SAMPLES) {
+            chain.deliver(frame, MONO);
+        }
+        let end = told_end(&mut internal).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while sink.taken.lock().unwrap().len() < frames + 1 {
+            assert!(tokio::time::Instant::now() < deadline, "the pump stalled");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let taken = sink.taken.lock().unwrap().clone();
+        assert!(
+            taken
+                .iter()
+                .all(|(frame, fenced)| !(*fenced && frame.iter().any(|sample| *sample != 0))),
+            "a frame with the sound of {frames} frames was taken after the fence returned"
+        );
+        let last_sent = taken
+            .get(frames - 1)
+            .is_some_and(|(frame, fenced)| !fenced && frame.iter().any(|sample| *sample != 0));
+        if !last_sent {
+            assert_eq!(
+                end,
+                (1, PlayEnd::Muted),
+                "a fenced sound of {frames} frames"
+            );
+        }
+        pump.abort();
+    }
+}

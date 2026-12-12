@@ -37,8 +37,8 @@ use crate::audio::level::{self, LevelCell, Speaking};
 use crate::audio::playout::{MAX_GAIN, Mixer, PlayoutChain, SourceHandle};
 use crate::audio::processing::Processor;
 use crate::audio::{
-    AudioError, AudioHost, DeviceId, DeviceInfo, FRAME_SAMPLES, OpenStream, PLAYOUT_CHANNELS,
-    Processing, SAMPLE_RATE,
+    AudioError, AudioHost, DeviceId, DeviceInfo, OpenStream, PLAYOUT_CHANNELS, Processing,
+    SAMPLE_RATE,
 };
 use crate::permission::{MicrophoneAccess, MicrophonePermission};
 use crate::share::picture::VideoPicture;
@@ -958,16 +958,8 @@ async fn pump<S: FrameSink>(
             continue;
         };
         let mixed = own_play.mix_into(&mut samples);
-        let (samples, ended) = own_play.handoff(mixed, samples);
-        #[cfg(any(test, feature = "test-support"))]
-        own_play.handed(&samples);
-        let frame = AudioFrame {
-            data: samples.into(),
-            sample_rate: SAMPLE_RATE,
-            num_channels: 1,
-            samples_per_channel: FRAME_SAMPLES as u32,
-        };
-        let taken = match current.take(&frame).await {
+        let (taken, ended) = own_play.hand_over(mixed, samples, &current).await;
+        let taken = match taken {
             Ok(()) => {
                 frames.taken();
                 true
