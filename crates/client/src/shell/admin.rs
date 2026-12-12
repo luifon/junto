@@ -650,6 +650,7 @@ impl Shell {
             .update(cx, |field, cx| field.set_value("", window, cx));
         self.state
             .update(cx, |state, cx| state.dismiss_admin_ask(cx));
+        self.see_admin_sound(mode, cx);
         match mode {
             Some(
                 Mode::CreateWorkspace

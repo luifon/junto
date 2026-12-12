@@ -42,8 +42,60 @@ pub struct SoundList {
     /// The import of a chosen file for a new sound, and why the last one was refused.
     pub(crate) import: Option<Import>,
     pub(crate) import_refused: Option<String>,
+    /// The sound whose form of a new name or whose emoji choices are open, with the name and
+    /// the emoji that the page showed when they opened: a change of it replaces them.
+    seen: Option<(SoundId, SoundLabel)>,
     reads: u64,
     imports: u64,
+}
+
+/// The answer to a request of the page, with the list of the sounds when the request read
+/// it to tell which conflict the server meant.
+struct Answered {
+    refused: Option<String>,
+    list: Option<Result<Vec<ServerSound>, ()>>,
+    /// The name and the emoji that the person now sees of a sound that changed meanwhile.
+    seen: Option<(SoundId, SoundLabel)>,
+}
+
+impl Answered {
+    fn of<T>(answer: Result<T, ApiError>) -> Self {
+        Self {
+            refused: answer.err().map(|error| told(&error)),
+            list: None,
+            seen: None,
+        }
+    }
+}
+
+fn label(sound: &ServerSound) -> SoundLabel {
+    SoundLabel {
+        name: sound.name.clone(),
+        emoji: sound.emoji.clone(),
+    }
+}
+
+/// Why the server answered `conflict` to a change of a sound, from the list read after the
+/// answer. The server compares `replaces` before it checks the names, so a sound that no
+/// longer has the name and emoji of `replaces` changed meanwhile, whatever the names are.
+fn conflict_reason(
+    sound_id: SoundId,
+    replaces: &SoundLabel,
+    name: Option<&str>,
+    list: &[ServerSound],
+) -> &'static str {
+    let unchanged = list
+        .iter()
+        .any(|sound| sound.id == sound_id && label(sound) == *replaces);
+    let taken = name.is_some_and(|name| {
+        list.iter()
+            .any(|other| other.id != sound_id && soundboard::same_name(&other.name, name))
+    });
+    if unchanged && taken {
+        text::soundboard::admin::NAME_TAKEN
+    } else {
+        text::soundboard::admin::OUTDATED
+    }
 }
 
 /// A change of a sound of the server, from the name and the emoji that the page shows.
@@ -200,16 +252,16 @@ impl AppState {
 
     /// Sends one request of the page. The page shows it as sending, states a refusal of the
     /// server with its reason, and reads the list again after every answer: a person without
-    /// "use soundboard" receives no event of the change.
-    fn sound_ask<T, F>(
+    /// "use soundboard" receives no event of the change. A request that read the list itself
+    /// gives the page that list, or, when that read failed, no list and no second read.
+    fn sound_ask<F>(
         &mut self,
         what: AskKind,
         request: impl FnOnce(junto_client_core::api::ServerApi) -> F,
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) where
-        T: 'static,
-        F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        F: std::future::Future<Output = Answered> + Send + 'static,
     {
         let Some(server_id) = self.admin.sounds.shown else {
             return;
@@ -218,32 +270,55 @@ impl AppState {
             return;
         };
         let stamp = self.admin.begin(what);
-        let asked = request(server.api());
-        let work = self
-            .client
-            .runtime()
-            .handle()
-            .spawn(async move { asked.await.map(|_| ()) });
+        let work = self.client.runtime().handle().spawn(request(server.api()));
         cx.spawn(async move |this, cx| {
-            let answer = work.await;
+            let answer = work.await.unwrap_or_else(|_| Answered {
+                refused: Some(text::flow_error(&FlowError::Unavailable)),
+                list: None,
+                seen: None,
+            });
             let _ = this.update(cx, |this, cx| {
-                let refused = match answer {
-                    Ok(Ok(())) => None,
-                    Ok(Err(refusal)) => Some(refusal),
-                    Err(_) => Some(text::flow_error(&FlowError::Unavailable)),
-                };
-                let ok = refused.is_none();
-                if this.admin.settle(stamp, refused) && ok {
+                let ok = answer.refused.is_none();
+                if this.admin.settle(stamp, answer.refused) && ok {
                     done(this, cx);
                 }
                 if this.admin.sounds.shown == Some(server_id) {
-                    this.read_server_sounds(cx);
+                    let list = &mut this.admin.sounds;
+                    if let Some((sound_id, label)) = answer.seen
+                        && list
+                            .seen
+                            .as_ref()
+                            .is_some_and(|(seen, _)| *seen == sound_id)
+                    {
+                        list.seen = Some((sound_id, label));
+                    }
+                    match answer.list {
+                        None => this.read_server_sounds(cx),
+                        Some(Ok(sounds)) => {
+                            this.admin.sounds.reads += 1;
+                            this.admin.sounds.sounds = Sounds::Read(sounds);
+                        }
+                        Some(Err(())) => {}
+                    }
                 }
                 this.changed(cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// The form of a new name or the emoji choices of this sound open, or none (`None`):
+    /// a change of the sound replaces the name and the emoji that the page shows now.
+    pub fn see_server_sound(&mut self, sound_id: Option<SoundId>) {
+        let list = &mut self.admin.sounds;
+        list.seen = sound_id.and_then(|sound_id| match &list.sounds {
+            Sounds::Read(sounds) => sounds
+                .iter()
+                .find(|sound| sound.id == sound_id)
+                .map(|sound| (sound_id, label(sound))),
+            Sounds::Reading | Sounds::Failed(_) => None,
+        });
     }
 
     /// Adds the imported file as a sound of the server, with a name and an emoji.
@@ -257,21 +332,15 @@ impl AppState {
         let Some(Import::Ready(file)) = &self.admin.sounds.import else {
             return Ok(());
         };
+        let bytes = file.bytes.to_vec();
         let name = soundboard::name(name).map_err(text::soundboard::name_refusal)?;
-        if let Sounds::Read(sounds) = &self.admin.sounds.sounds
-            && sounds
-                .iter()
-                .any(|sound| soundboard::same_name(&sound.name, &name))
-        {
+        if self.listed_name(&name, None, cx) {
             return Err(text::soundboard::admin::NAME_TAKEN);
         }
-        let bytes = file.bytes.to_vec();
         self.sound_ask(
             AskKind::AddSound,
             move |api| async move {
-                api.add_server_sound(bytes, &name, emoji.as_deref())
-                    .await
-                    .map_err(|error| told(&error))
+                Answered::of(api.add_server_sound(bytes, &name, emoji.as_deref()).await)
             },
             |this, cx| {
                 this.admin.sounds.import = None;
@@ -282,81 +351,108 @@ impl AppState {
         Ok(())
     }
 
+    /// Whether a sound of the list that the page shows, other than `except`, has this name.
+    /// A person without "use soundboard" gets no event, so the list can be older than the
+    /// server's: the page then reads it again, and the next try is checked against that.
+    fn listed_name(&mut self, name: &str, except: Option<SoundId>, cx: &mut Context<Self>) -> bool {
+        let taken = match &self.admin.sounds.sounds {
+            Sounds::Read(sounds) => sounds
+                .iter()
+                .any(|other| Some(other.id) != except && soundboard::same_name(&other.name, name)),
+            Sounds::Reading | Sounds::Failed(_) => false,
+        };
+        if taken {
+            self.read_server_sounds(cx);
+        }
+        taken
+    }
+
     /// Changes the name or the emoji of a sound of the server. The request names the name
-    /// and the emoji that the page shows (`replaces`): the server refuses it when another
-    /// person changed the sound meanwhile, and the page then reads the list again. A name
+    /// and the emoji that the page showed when the form or the emoji choices opened
+    /// (`replaces`): the server refuses it when another person changed the sound since. A name
     /// that another sound of the list has is refused here. The server answers `conflict`
-    /// both for a name that another sound has and for a sound that changed meanwhile, with
-    /// one code: the page reads the list of the server to tell which.
+    /// both for a sound that changed meanwhile and for a name that another sound has, with
+    /// one code: the page reads the list once to tell which, and shows that list. False when
+    /// no form of the sound is open, and nothing is sent.
     pub fn change_server_sound(
         &mut self,
-        sound: &ServerSound,
+        sound_id: SoundId,
         change: SoundChange,
         cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
-        let replaces = Some(SoundLabel {
-            name: sound.name.clone(),
-            emoji: sound.emoji.clone(),
-        });
+    ) -> Result<bool, &'static str> {
+        let Some(replaces) = self
+            .admin
+            .sounds
+            .seen
+            .as_ref()
+            .filter(|(seen, _)| *seen == sound_id)
+            .map(|(_, label)| label.clone())
+        else {
+            return Ok(false);
+        };
         let request = match change {
             SoundChange::Name(name) => {
                 let name = soundboard::name(&name).map_err(text::soundboard::name_refusal)?;
-                if let Sounds::Read(sounds) = &self.admin.sounds.sounds
-                    && sounds.iter().any(|other| {
-                        other.id != sound.id && soundboard::same_name(&other.name, &name)
-                    })
-                {
+                if self.listed_name(&name, Some(sound_id), cx) {
                     return Err(text::soundboard::admin::NAME_TAKEN);
                 }
                 ChangeServerSound {
                     name: Some(name),
                     emoji: None,
-                    replaces,
+                    replaces: Some(replaces.clone()),
                 }
             }
             SoundChange::Emoji(emoji) => ChangeServerSound {
                 name: None,
                 emoji: Some(emoji),
-                replaces,
+                replaces: Some(replaces.clone()),
             },
         };
-        let sound_id = sound.id;
         self.sound_ask(
             AskKind::ChangeSound(sound_id),
             move |api| async move {
                 match api.change_server_sound(sound_id, &request).await {
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => {
-                        let taken = match &request.name {
-                            Some(name) => api.server_sounds().await.is_ok_and(|sounds| {
-                                sounds.iter().any(|other| {
-                                    other.id != sound_id && soundboard::same_name(&other.name, name)
-                                })
-                            }),
-                            None => false,
-                        };
-                        Err(if taken {
-                            text::soundboard::admin::NAME_TAKEN.to_owned()
-                        } else {
-                            text::soundboard::admin::OUTDATED.to_owned()
-                        })
+                        match api.server_sounds().await {
+                            Ok(sounds) => {
+                                let reason = conflict_reason(
+                                    sound_id,
+                                    &replaces,
+                                    request.name.as_deref(),
+                                    &sounds,
+                                );
+                                let seen = sounds
+                                    .iter()
+                                    .find(|sound| sound.id == sound_id)
+                                    .map(|sound| (sound_id, label(sound)));
+                                Answered {
+                                    refused: Some(reason.to_owned()),
+                                    list: Some(Ok(sounds)),
+                                    seen,
+                                }
+                            }
+                            Err(_) => Answered {
+                                refused: Some(
+                                    text::soundboard::admin::CONFLICT_NOT_READ.to_owned(),
+                                ),
+                                list: Some(Err(())),
+                                seen: None,
+                            },
+                        }
                     }
-                    answer => answer.map_err(|error| told(&error)),
+                    answer => Answered::of(answer),
                 }
             },
             |_, _| {},
             cx,
         );
-        Ok(())
+        Ok(true)
     }
 
     pub fn remove_server_sound(&mut self, sound_id: SoundId, cx: &mut Context<Self>) {
         self.sound_ask(
             AskKind::RemoveSound(sound_id),
-            move |api| async move {
-                api.remove_server_sound(sound_id)
-                    .await
-                    .map_err(|error| told(&error))
-            },
+            move |api| async move { Answered::of(api.remove_server_sound(sound_id).await) },
             |_, _| {},
             cx,
         );
@@ -399,5 +495,43 @@ mod tests {
             sound_id: SoundId::generate(),
         }))));
         assert!(!concerns_sounds(Some(&Notice::PresenceChanged)));
+    }
+
+    fn sound(name: &str) -> ServerSound {
+        ServerSound {
+            id: SoundId::generate(),
+            name: name.to_owned(),
+            emoji: None,
+            duration_ms: 400,
+            size: 100,
+            sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn a_conflict_is_a_change_made_meanwhile_before_it_is_a_taken_name() {
+        let gong = sound("Gong");
+        let seen = label(&gong);
+        let renamed = ServerSound {
+            name: "Temple".to_owned(),
+            ..gong.clone()
+        };
+        let chime = sound("Chime");
+        assert_eq!(
+            conflict_reason(gong.id, &seen, Some("chime"), &[renamed, chime.clone()]),
+            text::soundboard::admin::OUTDATED
+        );
+        assert_eq!(
+            conflict_reason(gong.id, &seen, Some("chime"), &[gong.clone(), chime]),
+            text::soundboard::admin::NAME_TAKEN
+        );
+        assert_eq!(
+            conflict_reason(gong.id, &seen, Some("Chime"), &[gong.clone()]),
+            text::soundboard::admin::OUTDATED
+        );
+        assert_eq!(
+            conflict_reason(gong.id, &seen, None, &[]),
+            text::soundboard::admin::OUTDATED
+        );
     }
 }

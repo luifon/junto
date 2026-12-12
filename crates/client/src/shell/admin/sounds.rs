@@ -18,7 +18,7 @@ use super::{
 use crate::shell::Shell;
 use crate::shell::board::{ChooseEmoji, EmojiChoice};
 use crate::state::admin::sounds::{SoundChange, Sounds};
-use crate::state::admin::view::{AdminView, Scope, ServerPage, SoundsPage};
+use crate::state::admin::view::{AdminView, SoundsPage};
 use crate::state::admin::{AdminPage, AskKind, AskState};
 use crate::state::board::Import;
 use crate::text;
@@ -79,19 +79,15 @@ impl Shell {
             .update(cx, |state, cx| state.import_server_sound(file, cx));
     }
 
-    fn shown_sound(&self, sound_id: SoundId, cx: &gpui::App) -> Option<ServerSound> {
-        let view = self.state.read(cx).admin_view()?;
-        let Scope::Server {
-            page: ServerPage::Soundboard(page),
-            ..
-        } = &view.scope
-        else {
-            return None;
+    /// The form of a new name or the emoji choices of a sound open with `mode`: a change of
+    /// the sound replaces the name and the emoji that the row shows now.
+    pub(super) fn see_admin_sound(&mut self, mode: Option<Mode>, cx: &mut Context<Self>) {
+        let seen = match mode {
+            Some(Mode::RenameSound(id) | Mode::SoundEmoji(id)) => Some(id),
+            _ => None,
         };
-        listed(page)
-            .iter()
-            .find(|sound| sound.id == sound_id)
-            .cloned()
+        self.state
+            .update(cx, |state, _| state.see_server_sound(seen));
     }
 
     fn send_sound_change(
@@ -100,14 +96,12 @@ impl Shell {
         change: SoundChange,
         cx: &mut Context<Self>,
     ) {
-        let Some(sound) = self.shown_sound(sound_id, cx) else {
-            return;
-        };
         let sent = self.state.update(cx, |state, cx| {
-            state.change_server_sound(&sound, change, cx)
+            state.change_server_sound(sound_id, change, cx)
         });
         match sent {
-            Ok(()) => self.admin_sent(AskKind::ChangeSound(sound_id)),
+            Ok(true) => self.admin_sent(AskKind::ChangeSound(sound_id)),
+            Ok(false) => {}
             Err(reason) => self.admin.invalid = Some(reason),
         }
         cx.notify();

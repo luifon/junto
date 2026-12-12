@@ -11,6 +11,7 @@ use junto_client::state::admin::view::{Scope, ServerPage};
 use junto_client::state::admin::{AdminPage, AskKind};
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::AccountId;
+use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::{ChangeServerSound, ServerSound, encode};
 
 use crate::admin_pages::{click_in_page, grant_server, open_page, sel};
@@ -78,17 +79,88 @@ fn member_window(
         let account = own_account(&mut window);
         grant_server(&world, &admin.handle, account, permission);
         window.until("the member holds the permission", |window| {
-            window.state.read_with(&window.cx, |state, _| {
-                state
-                    .server(admin.handle.id())
-                    .and_then(|server| server.live().view().model)
-                    .is_some_and(|model| model.account.server_permissions.contains(&permission))
-            })
+            holds(window, &admin, permission)
         });
     }
     window.open_administration();
     (world, server, admin, directory, window)
 }
+
+fn holds(window: &mut Window, admin: &Admin, permission: ServerPermission) -> bool {
+    window.state.read_with(&window.cx, |state, _| {
+        state
+            .server(admin.handle.id())
+            .and_then(|server| server.live().view().model)
+            .is_some_and(|model| model.account.server_permissions.contains(&permission))
+    })
+}
+
+/// A member window whose member holds all of `permissions` by one role, reaching the server
+/// through a proxy, with the page "Soundboard" open.
+struct Scene {
+    world: World,
+    _server: crate::support::TestServer,
+    admin: Admin,
+    _directory: tempfile::TempDir,
+    window: Window,
+    proxy: crate::support::FaultProxy,
+}
+
+fn proxied_window(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> Scene {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let proxy = world.run(crate::support::FaultProxy::start(&server));
+    let (directory, mut window) = member(cx, &world, &proxy.address(), &admin, "Luca");
+    let account = own_account(&mut window);
+    let role = world
+        .run(admin.handle.api().create_server_role(&CreateServerRole {
+            color: None,
+            hoist: false,
+            name: "Sound keepers".to_owned(),
+            permissions: permissions.to_vec(),
+        }))
+        .unwrap();
+    world
+        .run(admin.handle.api().assign_server_role(account, role.id))
+        .unwrap();
+    for permission in permissions {
+        window.until("the member holds the permission", |window| {
+            holds(window, &admin, *permission)
+        });
+    }
+    window.open_administration();
+    open_sounds(&mut window);
+    Scene {
+        world,
+        _server: server,
+        admin,
+        _directory: directory,
+        window,
+        proxy,
+    }
+}
+
+/// The requests of the window for the list of server sounds.
+fn list_requests(proxy: &crate::support::FaultProxy) -> usize {
+    proxy.seen("/api/v1/server/sounds").len()
+}
+
+fn rename(world: &World, admin: &Admin, sound: &ServerSound, name: &str) {
+    world
+        .run(admin.handle.api().change_server_sound(
+            sound.id,
+            &ChangeServerSound {
+                name: Some(name.to_owned()),
+                emoji: None,
+                replaces: None,
+            },
+        ))
+        .unwrap();
+}
+
+const OUTDATED: &str =
+    "Someone changed this sound meanwhile. The page now shows it as it is; try again.";
 
 fn open_sounds(window: &mut Window) {
     open_page(window, "admin-nav-soundboard", |window| {
@@ -515,4 +587,203 @@ fn a_conflicting_change_states_whether_the_name_is_taken_or_the_sound_changed(
         Some("Someone changed this sound meanwhile. The page now shows it as it is; try again.")
     );
     assert_eq!(bounds_of(&mut window, "admin-form-send"), send);
+}
+
+/// Review W3: a holder of "use soundboard" receives the change of another person while the
+/// form of a new name or the emoji choices are open. The request names the name and emoji
+/// that the person saw when they opened, so the change is refused as made meanwhile and does
+/// not overwrite the other person's; sent again, it names what the page now shows.
+#[gpui::test]
+fn a_change_names_the_sound_as_it_was_when_its_form_opened(cx: &mut TestAppContext) {
+    let Scene {
+        world,
+        admin,
+        mut window,
+        _server,
+        _directory,
+        proxy: _proxy,
+    } = proxied_window(
+        cx,
+        &[
+            ServerPermission::UseSoundboard,
+            ServerPermission::ManageSoundboard,
+        ],
+    );
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    window.until("the event lists the sound", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 1)
+    });
+
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Chime");
+    rename(&world, &admin, &gong, "Bell");
+    window.until("the event shows the new name", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds[0].name == "Bell")
+    });
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal of the change made meanwhile", |window| {
+        row_refusal(window, &gong).is_some()
+    });
+    assert_eq!(row_refusal(&mut window, &gong).as_deref(), Some(OUTDATED));
+    assert_eq!(listed(&world, &admin)[0].name, "Bell");
+    click_in_page(&mut window, "admin-form-send");
+    window.until("sent again, the change names the name shown now", |_| {
+        listed(&world, &admin)[0].name == "Chime"
+    });
+    window.until("the row is back", |window| window.shows(of("emoji", &gong)));
+
+    click_in_page(&mut window, of("emoji", &gong));
+    window.until("the emoji choices", |window| {
+        window.shows("soundboard-emoji-form")
+    });
+    world
+        .run(admin.handle.api().change_server_sound(
+            gong.id,
+            &ChangeServerSound {
+                name: None,
+                emoji: Some(Some("🔔".to_owned())),
+                replaces: None,
+            },
+        ))
+        .unwrap();
+    window.until("the event shows the new emoji", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds[0].emoji.as_deref() == Some("🔔"))
+    });
+    window.type_into("find-emoji", "drum");
+    click_in_page(&mut window, "emoji:🥁");
+    window.until("the refusal of the emoji chosen meanwhile", |window| {
+        row_refusal(window, &gong).is_some()
+    });
+    assert_eq!(row_refusal(&mut window, &gong).as_deref(), Some(OUTDATED));
+    assert_eq!(listed(&world, &admin)[0].emoji.as_deref(), Some("🔔"));
+}
+
+fn manage_only(cx: &mut TestAppContext) -> Scene {
+    proxied_window(cx, &[ServerPermission::ManageSoundboard])
+}
+
+/// Review W4 (a) and (c): the server checks `replaces` before the names, so a refused change
+/// of a sound that changed meanwhile is stated as such even when the wanted name is now on
+/// another sound. The one read of the list that tells which is the list the page shows.
+#[gpui::test]
+fn a_change_made_meanwhile_is_stated_before_a_taken_name_from_one_read(cx: &mut TestAppContext) {
+    let Scene {
+        world,
+        admin,
+        mut window,
+        proxy,
+        _server,
+        _directory,
+    } = manage_only(cx);
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sound is listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 1)
+    });
+    rename(&world, &admin, &gong, "Temple");
+    world
+        .run(
+            admin
+                .handle
+                .api()
+                .add_server_sound(tone(400), "Chime", None),
+        )
+        .unwrap();
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Chime");
+    let reads = list_requests(&proxy);
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal", |window| row_refusal(window, &gong).is_some());
+    assert_eq!(row_refusal(&mut window, &gong).as_deref(), Some(OUTDATED));
+    window.until("the page shows the list it read", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 2)
+    });
+    window.settle();
+    assert_eq!(list_requests(&proxy), reads + 1, "one read of the list");
+}
+
+/// Review W4 (b): when the read that tells which conflict it is fails, the page states that,
+/// claims no new list, and reads no second time.
+#[gpui::test]
+fn a_conflict_whose_list_is_not_read_says_so(cx: &mut TestAppContext) {
+    let Scene {
+        world,
+        admin,
+        mut window,
+        proxy,
+        _server,
+        _directory,
+    } = manage_only(cx);
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sound is listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 1)
+    });
+    rename(&world, &admin, &gong, "Temple");
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Chime");
+    let reads = list_requests(&proxy);
+    proxy.fail("/api/v1/server/sounds", [crate::support::Fault::Refused]);
+    click_in_page(&mut window, "admin-form-send");
+    window.until("the refusal", |window| row_refusal(window, &gong).is_some());
+    assert_eq!(
+        row_refusal(&mut window, &gong).as_deref(),
+        Some(
+            "The server refused this change: another sound has this name, or someone changed \
+             this sound meanwhile. The sounds could not be read again to tell which."
+        )
+    );
+    window.settle();
+    assert_eq!(list_requests(&proxy), reads + 1, "no second read");
+    assert_eq!(page_sounds(&mut window).unwrap()[0].name, "Gong");
+}
+
+/// Review W4 (d): a person who holds only "manage soundboard" gets no event, so a name that
+/// the page lists can be free on the server. The local refusal of a taken name reads the
+/// list, and the next try is checked against what it read.
+#[gpui::test]
+fn a_locally_taken_name_reads_the_list_before_it_is_refused_again(cx: &mut TestAppContext) {
+    let Scene {
+        world,
+        admin,
+        mut window,
+        proxy,
+        _server,
+        _directory,
+    } = manage_only(cx);
+    let gong = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Gong", None))
+        .unwrap();
+    let bell = world
+        .run(admin.handle.api().add_server_sound(tone(400), "Bell", None))
+        .unwrap();
+    reopen(&mut window);
+    window.until("the sounds are listed", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.len() == 2)
+    });
+    rename(&world, &admin, &bell, "Horn");
+    click_in_page(&mut window, of("rename", &gong));
+    type_name(&mut window, "Bell");
+    let reads = list_requests(&proxy);
+    click_in_page(&mut window, "admin-form-send");
+    assert_eq!(
+        window.in_shell(|shell, _, _| shell.admin_invalid()),
+        Some("This server has a sound with this name already.")
+    );
+    window.until("the page read the list", |window| {
+        page_sounds(window).is_some_and(|sounds| sounds.iter().any(|sound| sound.name == "Horn"))
+    });
+    assert_eq!(list_requests(&proxy), reads + 1);
+    click_in_page(&mut window, "admin-form-send");
+    window.until("renamed on the server", |_| {
+        listed(&world, &admin)
+            .iter()
+            .any(|sound| sound.id == gong.id && sound.name == "Bell")
+    });
 }

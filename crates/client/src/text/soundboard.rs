@@ -156,6 +156,9 @@ pub mod admin {
     pub const NAME_TAKEN: &str = "This server has a sound with this name already.";
     pub const OUTDATED: &str =
         "Someone changed this sound meanwhile. The page now shows it as it is; try again.";
+    pub const CONFLICT_NOT_READ: &str = "The server refused this change: another sound has this \
+         name, or someone changed this sound meanwhile. The sounds could not be read again to \
+         tell which.";
     pub const SOUND_ADDED: &str = "The sound is added.";
     pub const NAME_SAVED: &str = "The new name is saved.";
     pub const EMOJI_SAVED: &str = "The emoji is saved.";
