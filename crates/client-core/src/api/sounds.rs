@@ -39,7 +39,9 @@ impl ServerApi {
     /// checks its SHA-256 and its form.
     pub async fn server_sound_file(&self, sound_id: SoundId) -> Result<Vec<u8>, ApiError> {
         let path = format!("{}/file", sound_of(sound_id));
-        let response = self.call(Method::Get, path, Vec::new(), None).await?;
+        let response = self
+            .call(Method::GetSoundFile, path, Vec::new(), None)
+            .await?;
         if response.body.len() > LARGEST_FILE_BYTES {
             return Err(ApiError::InvalidResponse {
                 status: response.status,
@@ -208,7 +210,7 @@ pub(crate) mod fake {
                         .collect();
                     json(&list)
                 }
-                (Method::Get, [id, "file"]) => {
+                (Method::GetSoundFile, [id, "file"]) => {
                     state.downloads.push(path.clone());
                     if !state.failing.is_empty() {
                         return match state.failing.remove(0) {
@@ -400,5 +402,84 @@ mod tests {
         assert!(server.state().sounds.is_empty());
         assert_eq!(server.state().requests[2].0, Method::Delete);
         assert!(api.remove_server_sound(added.id).await.is_err());
+    }
+
+    /// A server on 127.0.0.1 that answers one request with `body` and returns the value of
+    /// the `Accept` header that the request carried.
+    fn accepted_on_the_wire(
+        body: &'static [u8],
+        ask: impl AsyncFnOnce(super::ServerApi),
+    ) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut accepted = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("accept")
+                {
+                    accepted.push(value.trim().to_owned());
+                }
+            }
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            accepted
+        });
+        let api = crate::api::ApiClient::new(
+            std::sync::Arc::new(crate::api::ReqwestTransport::new().unwrap()),
+            crate::address::ServerAddress::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            ServerId::generate(),
+            crate::version::SupportedVersions::THIS_BUILD
+                .negotiate(&[1])
+                .unwrap(),
+            crate::api::RetryPolicy::default(),
+        )
+        .with_token(crate::secret::SecretToken::new("jst_test".to_owned()));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ask(api));
+        let accepted = recorder.join().unwrap();
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        accepted[0].clone()
+    }
+
+    #[test]
+    fn the_download_of_the_file_of_a_sound_asks_for_a_sound_or_an_error_on_the_wire() {
+        let accepted = accepted_on_the_wire(b"RIFF", async |api| {
+            assert_eq!(
+                api.server_sound_file(SoundId::generate()).await.unwrap(),
+                b"RIFF"
+            );
+        });
+        assert_eq!(accepted, "audio/wav, application/json");
+    }
+
+    #[test]
+    fn a_list_of_the_sounds_asks_for_what_every_request_asks_for_on_the_wire() {
+        let accepted = accepted_on_the_wire(b"[]", async |api| {
+            assert!(api.server_sounds().await.unwrap().is_empty());
+        });
+        assert_eq!(
+            accepted,
+            "application/json, image/png, image/jpeg, image/webp"
+        );
     }
 }
