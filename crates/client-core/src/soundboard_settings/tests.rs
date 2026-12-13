@@ -235,3 +235,27 @@ fn a_new_mute_is_refused_when_the_file_holds_the_most_and_a_held_one_is_kept() {
     assert!(freed.sounds_muted(server(SERVER), higher));
     assert!(!freed.sounds_muted(server(SERVER), numbered(1)));
 }
+
+#[test]
+fn a_whole_number_of_any_size_reads_as_the_nearest_bound_and_a_fraction_as_full() {
+    let (_directory, data_dir, store) = store();
+    for (stored, read) in [
+        ("-9223372036854775809", 0),
+        ("-100000000000000000000000000000", 0),
+        ("-1", 0),
+        ("18446744073709551616", 100),
+        ("100000000000000000000000000000", 100),
+        ("101", 100),
+        ("-0.5", 100),
+        ("12.5", 100),
+        ("1e3", 100),
+        ("-1e3", 0),
+    ] {
+        fs::write(
+            data_dir.root().join(SOUNDBOARD_SETTINGS_FILE),
+            format!(r#"{{ "format_version": 1, "volume_percent": {stored}, "muted": {{}} }}"#),
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap().volume_percent, read, "{stored}");
+    }
+}

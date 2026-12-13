@@ -115,16 +115,33 @@ fn default_volume() -> u8 {
     SOUNDBOARD_VOLUME_DEFAULT_PERCENT
 }
 
-/// A whole number is held between none and full; any other value reads as the default.
+/// A whole number is held between none and full, whatever its size; any other value reads as
+/// the default.
 fn stored_volume<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(match (value.as_i64(), value.as_u64()) {
-        (Some(percent), _) => bounded_volume(percent),
-        (None, Some(_)) => SOUNDBOARD_VOLUME_MAX_PERCENT,
-        (None, None) => SOUNDBOARD_VOLUME_DEFAULT_PERCENT,
+    Ok(value
+        .as_number()
+        .and_then(whole_volume)
+        .unwrap_or(SOUNDBOARD_VOLUME_DEFAULT_PERCENT))
+}
+
+/// The volume of a whole number, held between none and full. JSON reads a whole number
+/// beyond the 64-bit range as a floating-point number.
+fn whole_volume(number: &serde_json::Number) -> Option<u8> {
+    if let Some(percent) = number.as_i64() {
+        return Some(bounded_volume(percent));
+    }
+    if number.is_u64() {
+        return Some(SOUNDBOARD_VOLUME_MAX_PERCENT);
+    }
+    let value = number.as_f64()?;
+    (value.fract() == 0.0).then_some(if value < 0.0 {
+        0
+    } else {
+        SOUNDBOARD_VOLUME_MAX_PERCENT
     })
 }
 
