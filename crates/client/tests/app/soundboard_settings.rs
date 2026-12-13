@@ -6,12 +6,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{Bounds, Pixels, TestAppContext};
+use junto_client::shell::Pane;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use junto_client_core::soundboard_settings::SoundboardSettingsStore;
 
-use crate::harness::{ABSENT_DBFS, Window, heard, named, open, selector};
+use crate::harness::{ABSENT_DBFS, Window, World, heard, member, named, open, selector};
 
 /// The pitch of the sounds that the tests make.
 const PITCH: f32 = 1_000.0;
@@ -609,4 +610,63 @@ fn tab_brings_the_soundboard_volume_into_view(cx: &mut TestAppContext) {
         |window| inside(window),
         |(_, _, shown)| *shown,
     );
+}
+
+/// The draft of a window that is not written yet.
+const UNSAVED_DRAFT: &str = "a draft of the other window";
+
+/// True when the file of drafts holds the draft of the other window.
+fn holds_unsaved_draft(drafts: &junto_client_core::drafts::DraftStore) -> bool {
+    drafts
+        .load::<serde_json::Value>()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|saved| saved["texts"].as_array().cloned().unwrap_or_default())
+        .any(|draft| draft["text"] == UNSAVED_DRAFT)
+}
+
+/// At quit a Soundboard volume that is not written yet is written after the drafts of every
+/// window.
+#[gpui::test]
+fn at_quit_the_soundboard_volume_is_written_after_the_drafts_of_every_window(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let mut other = window.another_shell(cx);
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    let drafts = junto_client_core::drafts::DraftStore::new(data_dir(&mut window));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (looked, kept) = (drafts.clone(), seen.clone());
+    window.state.update(&mut window.cx, |state, _| {
+        state.before_soundboard_volume_write(move || {
+            let holds = holds_unsaved_draft(&looked);
+            kept.lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .push(holds);
+        });
+    });
+    let pressed = press_volume_at(&mut window, 0.3);
+    let moved = shown_volume(&mut window);
+    assert_ne!(moved, 100);
+    other.in_shell(|shell, window, cx| shell.type_message(Pane::Main, UNSAVED_DRAFT, window, cx));
+    assert!(
+        !holds_unsaved_draft(&drafts),
+        "the draft is not written yet"
+    );
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|held| held.into_inner()),
+        vec![true],
+        "the one write of the volume comes after the draft"
+    );
+    assert_eq!(stored_volume(&mut window), moved);
+    window.release_at(pressed, gpui::MouseButton::Left);
 }
