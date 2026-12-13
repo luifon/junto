@@ -387,50 +387,7 @@ async fn stored_ids(server: &TestServer) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_sound_whose_commit_has_no_answer_keeps_its_file() {
-    let board = Board::open().await;
-    let (server, owner) = (&board.server, &board.owner);
-    server.gate().lose_answer_of_next(1);
-    board
-        .add(owner, "Bell", None, tone(480))
-        .await
-        .error(ErrorCode::Unavailable);
-    // The row was committed; its file stays, and the sound plays.
-    let ids = stored_ids(server).await;
-    assert_eq!(ids.len(), 1);
-    assert_eq!(directories(&board), ids);
-    let sounds: Vec<ServerSound> = server
-        .get(owner, "/api/v1/server/sounds")
-        .await
-        .ok(StatusCode::OK);
-    assert_eq!(sounds.len(), 1);
-    let downloaded = board.download(owner, &sounds[0]).await;
-    assert_eq!(downloaded.status, StatusCode::OK);
-    assert_eq!(downloaded.bytes(), tone(480).as_slice());
-}
-
-#[tokio::test]
-async fn a_sound_whose_commit_applied_and_ended_with_a_database_error_is_added() {
-    let board = Board::open().await;
-    let (server, owner) = (&board.server, &board.owner);
-    server.gate().err_after_next_commit(1);
-    let added = board.add(owner, "Bell", None, tone(480)).await;
-    let sound: ServerSound = added.ok(StatusCode::CREATED);
-    // The cursor of its event was not read, so the answer states none (ADR 0214).
-    assert_eq!(added.header("junto-event-cursor"), None);
-    let ids = stored_ids(server).await;
-    assert_eq!(ids.len(), 1);
-    assert_eq!(directories(&board), ids);
-    let downloaded = board.download(owner, &sound).await;
-    assert_eq!(downloaded.status, StatusCode::OK);
-    assert_eq!(downloaded.bytes(), tone(480).as_slice());
-    let ordinary = board.add(owner, "Drum", None, tone(480)).await;
-    ordinary.ok::<ServerSound>(StatusCode::CREATED);
-    assert!(ordinary.header("junto-event-cursor").is_some());
-}
-
-#[tokio::test]
-async fn a_sound_whose_time_limit_ends_after_its_commit_is_unconfirmed() {
+async fn a_sound_whose_time_limit_ends_before_its_commit_keeps_its_file_and_is_unavailable() {
     use crate::support::drive_until;
 
     let board = Board::open_with(|config| {
@@ -438,14 +395,14 @@ async fn a_sound_whose_time_limit_ends_after_its_commit_is_unconfirmed() {
     })
     .await;
     let (server, owner) = (&board.server, &board.owner);
-    server.gate().hold_after_next_commit();
+    // The first transaction reads the access; the second would write the row.
+    server.gate().arm(1);
     let mut adding = Box::pin(board.add(owner, "Bell", None, tone(480)));
     drive_until(&mut adding, server.gate().arrived()).await;
     adding.await.error(ErrorCode::Unavailable);
     server.gate().release();
-    let ids = stored_ids(server).await;
-    assert_eq!(ids.len(), 1);
-    assert_eq!(directories(&board), ids);
+    assert!(stored_ids(server).await.is_empty());
+    assert_eq!(directories(&board).len(), 1);
 }
 
 #[tokio::test]
@@ -513,21 +470,9 @@ async fn a_name_that_only_the_index_of_names_refuses_is_a_conflict() {
 }
 
 #[tokio::test]
-async fn a_sound_that_gets_no_database_connection_leaves_no_directory() {
+async fn a_sound_refused_inside_its_transaction_leaves_no_directory() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);
-    // The first transaction reads the access; the second would write the row. A third
-    // acquisition, a read of whether the row exists, would be refused as well.
-    server.gate().refuse_connections(1, 2);
-    board
-        .add(owner, "Bell", None, tone(480))
-        .await
-        .error(ErrorCode::Busy);
-    assert_eq!(server.gate().refusals_left(), 1);
-    server.gate().refuse_connections(0, 0);
-    assert!(stored_ids(server).await.is_empty());
-    assert!(directories(&board).is_empty(), "{:?}", directories(&board));
-    // A refused name leaves none either.
     board.added(owner, "Drum", 480).await;
     board
         .add(owner, "drum", None, tone(480))
@@ -554,7 +499,7 @@ async fn the_body_of_an_added_sound_is_bounded_by_the_largest_sound() {
         "{}",
         refused.text()
     );
-    // A body above the bound of every request gets the same answer.
+    // A body above the bound of every request gets the answer of that bound.
     let refused = board
         .add(owner, "Huge", None, vec![0; 3 * 1024 * 1024])
         .await;
@@ -562,7 +507,7 @@ async fn the_body_of_an_added_sound_is_bounded_by_the_largest_sound() {
     assert!(
         refused.text().contains(&format!(
             "the request body is larger than {} bytes",
-            soundboard::LARGEST_FILE_BYTES
+            2 * 1024 * 1024
         )),
         "{}",
         refused.text()

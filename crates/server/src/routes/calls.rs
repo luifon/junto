@@ -691,21 +691,7 @@ pub async fn play_sound(
         })
     }
     .await;
-    // Once the change of the play is committed the answer is its success: a commit that
-    // applied and ended with an error answers the play without its position.
-    let (call_id, account_id, ends_at) = match started {
-        Ok(started) => started,
-        Err(error) if error.is_answered_commit() => {
-            match plays::committed_play(&app, play_id).await {
-                Ok(Some(stored)) => {
-                    crate::receipts::committed_unread();
-                    stored
-                }
-                _ => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    };
+    let (call_id, account_id, ends_at) = started?;
     tokio::spawn(end_play_after(
         app.downgrade(),
         ends_at,
@@ -713,11 +699,9 @@ pub async fn play_sound(
         account_id,
         play_id,
     ));
-    // The position of the change of the play, from the receipt of its own commit: a later
-    // change of another request is not in it.
     Ok(Json(SoundPlayed {
         play_id,
-        cursor: crate::receipts::cursor(),
+        cursor: None,
     }))
 }
 

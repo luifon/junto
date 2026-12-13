@@ -191,6 +191,33 @@ pub async fn download_sound(
     Ok((headers, bytes).into_response())
 }
 
+/// The routes of `/api/v1/server/sounds`. The body of an added sound is bounded by the
+/// largest sound, by a layer of this route only (ADR 0524).
+pub fn listed_and_added() -> utoipa_axum::router::UtoipaMethodRouter<AppState> {
+    let (schemas, paths, routes) = utoipa_axum::routes!(list_sounds, add_sound);
+    (
+        schemas,
+        paths,
+        routes.route_layer(axum::middleware::from_fn(bounded_body)),
+    )
+}
+
+/// Refuses a body larger than the largest sound, with the answer of the body middleware to a
+/// body that is too large (ADR 0013). That middleware has read the whole body already.
+async fn bounded_body(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (parts, body) = request.into_parts();
+    match axum::body::to_bytes(body, LARGEST_FILE_BYTES).await {
+        Ok(bytes) => {
+            next.run(axum::extract::Request::from_parts(parts, bytes.into()))
+                .await
+        }
+        Err(_) => ApiError::invalid(format!(
+            "the request body is larger than {LARGEST_FILE_BYTES} bytes"
+        ))
+        .into_response(),
+    }
+}
+
 /// Adds a sound. The body is the file in the canonical form: RIFF WAVE, PCM, 48,000 Hz, one
 /// channel, 16 bits, 1 to 480,000 samples, and no other chunk; anything else is refused. The
 /// caller holds `manage_soundboard`.
@@ -256,54 +283,34 @@ pub async fn add_sound(
         discard(root, id).await;
         return Err(error);
     }
+    let mut reached_commit = false;
     let added = async {
         transact!(app, |connection| {
+            reached_commit = false;
             let access = Access::open(connection, &bearer, now).await?;
             access.require(Request::Server(ServerPermission::ManageSoundboard))?;
-            add(connection, &access, now, &held).await
+            add(connection, &access, now, &held).await?;
+            reached_commit = true;
+            Ok(())
         })
     }
     .await;
-    match added {
-        Ok(()) => {}
-        Err(error) if error.is_unconfirmed() => {
+    if let Err(error) = added {
+        if !reached_commit || matches!(row_exists(&app, id).await, Ok(false)) {
+            discard(root, id).await;
+        } else {
             tracing::warn!(
                 sound = %id,
-                "the file of a sound stays: the commit of its row has no answer"
+                "the file of a sound stays: its row may have committed although its commit ended with an error"
             );
-            return Err(error);
         }
-        Err(error) if error.is_answered_commit() => match row_exists(&app, id).await {
-            Ok(false) => {
-                discard(root, id).await;
-                return Err(error);
-            }
-            Ok(true) => {
-                crate::receipts::committed_unread();
-                tracing::warn!(
-                    sound = %id,
-                    "the row of a sound committed although its commit ended with an error"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    sound = %id,
-                    "the file of a sound stays: whether its row committed could not be read"
-                );
-                return Err(error);
-            }
-        },
-        Err(error) => {
-            discard(root, id).await;
-            return Err(error);
-        }
+        return Err(error);
     }
     Ok((StatusCode::CREATED, Json(held)))
 }
 
-/// Whether the row of a sound exists, read in a new transaction. A commit that ended with a
-/// database answer has ended on its backend, so this read settles whether it applied; after
-/// a commit without an answer the read would not settle it (ADR 0524).
+/// Whether the row of a sound exists, read in a new transaction after its commit ended with
+/// an error (ADR 0524).
 async fn row_exists(app: &AppState, id: SoundId) -> ApiResult<bool> {
     read!(app, |connection| {
         Ok(sqlx::query_scalar::<_, bool>(

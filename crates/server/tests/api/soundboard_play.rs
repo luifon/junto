@@ -752,31 +752,47 @@ async fn the_answer_of_a_play_names_no_position() {
     assert_eq!(announced(&events, ann.account_id), []);
 }
 
-/// A play whose commit applied and then ended with a database error is answered as a play,
-/// without a position, and is stored.
+/// A play whose commit ends with an error is an error answer and leaves the stored play as
+/// it was; the next play replaces the one play row of the member.
 #[tokio::test]
-async fn a_play_whose_commit_ended_with_an_error_after_it_applied_is_answered_as_played() {
+async fn a_play_whose_commit_ends_with_an_error_is_an_error_and_a_retry_replaces_the_row() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
     let voice = scene.voice.id;
     server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
+    let first = played(server, ann, user(5_000)).await;
 
-    server.gate().err_after_next_commit(1);
-    let reply = play(server, ann, user(5_000)).await;
-    let answer: SoundPlayed = reply.ok(StatusCode::OK);
-    assert_eq!(answer.cursor, None);
-    assert_eq!(reply.header("junto-event-cursor"), None);
-    assert_eq!(
-        stored_play(server, ann.account_id).await,
-        Some(answer.play_id)
-    );
-    let ordinary: SoundPlayed = play(server, ann, user(5_000)).await.ok(StatusCode::OK);
-    assert_eq!(
-        stored_play(server, ann.account_id).await,
-        Some(ordinary.play_id)
-    );
+    for statement in [
+        "create function refuse_play_commit() returns trigger language plpgsql as $$
+         begin
+             raise exception 'refused at commit';
+         end $$",
+        "create constraint trigger refuse_play_commit after insert or update on call_sound_plays
+         deferrable initially deferred for each row execute function refuse_play_commit()",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+    play(server, ann, user(5_000))
+        .await
+        .error(ErrorCode::Internal);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(first));
+
+    sqlx::query("drop trigger refuse_play_commit on call_sound_plays")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let retried = played(server, ann, user(5_000)).await;
+    assert_ne!(retried, first);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(retried));
+    let rows: i64 =
+        sqlx::query_scalar("select count(*) from call_sound_plays where account_id = $1")
+            .bind(ann.account_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
 }
 
 /// A member whom the media server does not list for a moment, within the grace of an

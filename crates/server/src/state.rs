@@ -188,9 +188,6 @@ impl AppState {
         &self,
         attempt: &Attempt,
     ) -> Result<sqlx::pool::PoolConnection<Postgres>, sqlx::Error> {
-        if self.database.commit_gate().refuses_connection() {
-            return Err(sqlx::Error::PoolTimedOut);
-        }
         self.database.acquire_for_transaction(attempt).await
     }
 
@@ -212,12 +209,13 @@ impl AppState {
         Unattended(self)
     }
 
-    /// The database for the transactions of a background task that no request waits for,
-    /// on the connections of the requests. The commit gate of the tests does not hold them.
+    /// The state without keeping it, for work that waits.
     pub fn downgrade(&self) -> WeakState {
         WeakState(Arc::downgrade(&self.0))
     }
 
+    /// The database for the transactions of a background task that no request waits for,
+    /// on the connections of the requests. The commit gate of the tests does not hold them.
     pub fn background(&self) -> Background<'_> {
         Background(self)
     }

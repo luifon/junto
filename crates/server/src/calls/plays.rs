@@ -52,22 +52,6 @@ pub async fn start(
     Ok(())
 }
 
-/// The call, the account and the stored end of the play `play_id`, when it is stored: for a
-/// request whose commit ended with an error after it applied.
-pub async fn committed_play(
-    app: &crate::state::AppState,
-    play_id: SoundPlayId,
-) -> ApiResult<Option<(CallId, AccountId, OffsetDateTime)>> {
-    crate::read!(app, |connection| {
-        Ok(sqlx::query_as(
-            "select call_id, account_id, ends_at from call_sound_plays where play_id = $1",
-        )
-        .bind(play_id)
-        .fetch_optional(&mut *connection)
-        .await?)
-    })
-}
-
 /// Ends the play of `account_id` in a call, or only the play `play_id`. Returns whether one
 /// ended.
 pub async fn end(
