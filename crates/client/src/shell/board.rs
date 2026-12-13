@@ -404,7 +404,6 @@ impl Shell {
                 .child(help(txt::SETTINGS_HELP, theme))
                 .into_any_element(),
         ];
-        parts.push(self.render_soundboard_volume(theme, window, cx));
         let busy = board.busy.is_some();
         let reading = matches!(board.import, Some(Import::Reading));
         parts.push(
@@ -502,6 +501,7 @@ impl Shell {
                 }
             }
         }
+        parts.push(self.render_soundboard_volume(theme, window, cx));
         parts
     }
 
@@ -526,7 +526,7 @@ impl Shell {
             });
             super::call::VolumeControl {
                 state,
-                focus: cx.focus_handle(),
+                focus: cx.focus_handle().tab_stop(true),
                 _changes: changes,
             }
         });
@@ -559,7 +559,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(u(4.0))
-            .mt(u(10.0))
+            .mt(u(16.0))
             .debug_selector(|| "soundboard-volume".to_owned())
             .child(
                 div()
