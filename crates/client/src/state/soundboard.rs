@@ -6,10 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::Context;
 use junto_client_core::flow::FlowError;
-use junto_client_core::live::{LiveView, StreamStatus};
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::events::Cursor;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::ServerSound;
 use junto_client_core::sound_cache::{CacheError, SoundCache};
@@ -103,12 +101,6 @@ pub(super) struct SoundboardWork {
     call: Option<String>,
     /// The server of the call on which the panel was opened in this call.
     opened: Option<ServerId>,
-    /// The servers whose state waits for the snapshot that a notice asked for: until it
-    /// arrives the state holds the permissions of before, so nothing is asked of them.
-    waiting: HashSet<ServerId>,
-    /// The server and the position of its state at which its list was last asked for: the
-    /// notices of one state read it once.
-    listed: Option<(ServerId, Cursor)>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
 }
@@ -270,12 +262,6 @@ pub(super) fn derive(
     })
 }
 
-/// The state of the server is being replaced: the client loads a snapshot, and until it
-/// arrives the state can hold permissions that the server changed.
-fn awaits_snapshot(view: &LiveView) -> bool {
-    view.model.is_some() && view.status == StreamStatus::Connecting
-}
-
 impl super::AppState {
     /// Follows a change of the state: the servers that state a soundboard, and the end of
     /// the play of this device.
@@ -306,9 +292,7 @@ impl super::AppState {
         if self.soundboard.call != identity {
             self.soundboard.call.clone_from(&identity);
             self.soundboard.opened = None;
-            self.soundboard.listed = None;
             self.known.soundboard.refused = None;
-            self.known.soundboard.server.clear();
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
@@ -408,31 +392,8 @@ impl super::AppState {
     }
 
     /// The sounds of a server, or the permission to use them, may have changed: the panel of
-    /// a call on it, which was opened or read them once, reads them again (ADR 0709). While
-    /// the state waits for a snapshot, such as after a notice of changed permissions, nothing
-    /// is asked: the snapshot with the new permissions reads the list once.
+    /// a call on it, which was opened or read them once, reads them again (ADR 0709).
     pub(super) fn server_sounds_changed(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
-        let Some(view) = self
-            .client
-            .server(server_id)
-            .map(|server| server.live().view())
-        else {
-            return;
-        };
-        if view.status != StreamStatus::Live {
-            self.soundboard.waiting.insert(server_id);
-            if self
-                .soundboard
-                .refresh
-                .as_ref()
-                .is_some_and(|refresh| refresh.server_id == server_id)
-            {
-                self.stop_server_refresh();
-                cx.notify();
-            }
-            return;
-        }
-        self.soundboard.waiting.remove(&server_id);
         let in_call = self
             .known
             .media
@@ -442,10 +403,7 @@ impl super::AppState {
             .is_some_and(|call| call.target.server_id == server_id);
         let shown = self.known.soundboard.server.contains_key(&server_id)
             || self.soundboard.opened == Some(server_id);
-        let read = view
-            .model
-            .is_some_and(|model| self.soundboard.listed == Some((server_id, model.cursor)));
-        if in_call && shown && !read {
+        if in_call && shown {
             self.fetch_server_sounds(cx);
         }
     }
@@ -467,29 +425,23 @@ impl super::AppState {
         let Some(server) = self.client.server(server_id) else {
             return;
         };
-        let view = server.live().view();
-        if view.status == StreamStatus::Live {
-            self.soundboard.waiting.remove(&server_id);
-        } else if self.soundboard.waiting.contains(&server_id) || awaits_snapshot(&view) {
+        let holds = server
+            .live()
+            .view()
+            .model
+            .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard));
+        if !holds {
             return;
         }
-        let Some(model) = view
-            .model
-            .filter(|model| holds_server(model, ServerPermission::UseSoundboard))
-        else {
-            return;
-        };
         let cache = SoundCache::new(self.client.data_dir().clone());
         let api = server.api();
         // Each request of the fetch is made only while the state of the server that this
         // device holds lets the person use the soundboard.
         let live = server.live();
         let allowed = move || {
-            let view = live.view();
-            !awaits_snapshot(&view)
-                && view
-                    .model
-                    .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
+            live.view()
+                .model
+                .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
         };
         let work = self
             .client
@@ -497,7 +449,6 @@ impl super::AppState {
             .handle()
             .spawn(async move { cache.refresh_while(&api, server_id, &allowed).await });
         self.stop_server_refresh();
-        self.soundboard.listed = Some((server_id, model.cursor));
         self.soundboard.refreshes += 1;
         let number = self.soundboard.refreshes;
         self.soundboard.refresh = Some(Refresh {
