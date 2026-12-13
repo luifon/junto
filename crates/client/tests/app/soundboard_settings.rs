@@ -4,9 +4,11 @@
 //! sound to the person alone, and takes every action from the keyboard.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{Bounds, Pixels, TestAppContext};
-use junto_client::shell::Pane;
+use junto_client::state::AppState;
+use junto_client::state::admin::{AdminOpen, AdminPage};
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
@@ -506,51 +508,6 @@ fn drag_volume_to(window: &mut Window, share: f32) -> u8 {
     shown_volume(window)
 }
 
-/// A volume moved with the pointer is kept while the button of the pointer is still held:
-/// at quit, and when the settings close during the drag.
-#[gpui::test]
-fn a_volume_moved_without_a_release_is_kept_at_quit_and_when_the_settings_close(
-    cx: &mut TestAppContext,
-) {
-    let (_directory, mut window) = named(cx, "Luca");
-    // The window is in front, as it is while a person drags in it: gpui tells a change of the
-    // keyboard focus only in the active window.
-    window.cx.update(|window, _| window.activate_window());
-    open_section(&mut window);
-    window.until("the volume is drawn", |window| {
-        window.shows("soundboard-volume-slider")
-    });
-    let pressed = press_volume_at(&mut window, 0.2);
-    let first = shown_volume(&mut window);
-    let moved = drag_volume_to(&mut window, 0.4);
-    assert!(
-        (10..=60).contains(&moved) && moved != first,
-        "{first} {moved}"
-    );
-    assert_eq!(stored_volume(&mut window), 100, "a move writes nothing");
-    window
-        .cx
-        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
-    assert_eq!(stored_volume(&mut window), moved);
-    window.release_at(pressed, gpui::MouseButton::Left);
-
-    press_volume_at(&mut window, 0.6);
-    let first_again = shown_volume(&mut window);
-    let moved_again = drag_volume_to(&mut window, 0.8);
-    assert!(
-        (50..=90).contains(&moved_again) && moved_again != first_again,
-        "{first_again} {moved_again}"
-    );
-    assert_eq!(stored_volume(&mut window), moved, "a move writes nothing");
-    window.press("escape");
-    assert!(!window.shows("settings-dialog"));
-    window.until_read("the volume of the file", stored_volume, |stored| {
-        *stored == moved_again
-    });
-    window.release_at(pressed, gpui::MouseButton::Left);
-    assert_eq!(shown_volume(&mut window), moved_again);
-}
-
 /// Moves the slider one step as its accessibility actions Increment and Decrement do: the
 /// value changes without an event of the slider (`gpui_base::slider`). The test platform has
 /// no way to send the action of a screen reader itself.
@@ -638,65 +595,6 @@ fn tab_brings_the_soundboard_volume_into_view(cx: &mut TestAppContext) {
     );
 }
 
-/// The draft of a window that is not written yet.
-const UNSAVED_DRAFT: &str = "a draft of the other window";
-
-/// True when the file of drafts holds the draft of the other window.
-fn holds_unsaved_draft(drafts: &junto_client_core::drafts::DraftStore) -> bool {
-    drafts
-        .load::<serde_json::Value>()
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|saved| saved["texts"].as_array().cloned().unwrap_or_default())
-        .any(|draft| draft["text"] == UNSAVED_DRAFT)
-}
-
-/// At quit a Soundboard volume that is not written yet is written after the drafts of every
-/// window.
-#[gpui::test]
-fn at_quit_the_soundboard_volume_is_written_after_the_drafts_of_every_window(
-    cx: &mut TestAppContext,
-) {
-    let world = World::new();
-    let server = world.server("Acme Studio");
-    let admin = world.owner(&server);
-    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
-    let mut other = window.another_shell(cx);
-    open_section(&mut window);
-    window.until("the volume is drawn", |window| {
-        window.shows("soundboard-volume-slider")
-    });
-    let drafts = junto_client_core::drafts::DraftStore::new(data_dir(&mut window));
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (looked, kept) = (drafts.clone(), seen.clone());
-    window.state.update(&mut window.cx, |state, _| {
-        state.before_soundboard_volume_write(move || {
-            let holds = holds_unsaved_draft(&looked);
-            kept.lock()
-                .unwrap_or_else(|held| held.into_inner())
-                .push(holds);
-        });
-    });
-    let pressed = press_volume_at(&mut window, 0.3);
-    let moved = shown_volume(&mut window);
-    assert_ne!(moved, 100);
-    other.in_shell(|shell, window, cx| shell.type_message(Pane::Main, UNSAVED_DRAFT, window, cx));
-    assert!(
-        !holds_unsaved_draft(&drafts),
-        "the draft is not written yet"
-    );
-    window
-        .cx
-        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
-    assert_eq!(
-        *seen.lock().unwrap_or_else(|held| held.into_inner()),
-        vec![true],
-        "the one write of the volume comes after the draft"
-    );
-    assert_eq!(stored_volume(&mut window), moved);
-    window.release_at(pressed, gpui::MouseButton::Left);
-}
-
 /// A settings file that cannot be read stays as it is at quit when the person did not change
 /// the volume: the window shows the defaults and writes nothing.
 #[gpui::test]
@@ -760,39 +658,269 @@ fn touch_volume(window: &mut Window, from: f32, to: f32) {
     }
 }
 
-/// A volume changed by a touch drag, which does not focus the slider, is written when the
-/// settings close by Escape and when another section opens.
+/// The volumes that the writes of the Soundboard volume took, in their order.
+fn record_writes(window: &mut Window) -> Arc<Mutex<Vec<u8>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    window.state.update(&mut window.cx, |state, _| {
+        state.before_soundboard_volume_write(move |percent| {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(percent);
+        });
+    });
+    seen
+}
+
+fn writes(seen: &Mutex<Vec<u8>>) -> Vec<u8> {
+    seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Holds the writes of the ordered background queue that are queued after this call, until
+/// the returned value is dropped.
+fn hold_writes(window: &mut Window) -> impl Sized + use<> {
+    window.cx.update(|_, cx| AppState::hold_writes(cx))
+}
+
+/// Opens the section and waits for its Soundboard volume.
+fn open_volume(window: &mut Window) {
+    open_section(window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+}
+
+/// A drag of many moves while the first write of the volume waits on the queue: at most one
+/// more write is queued, and the file ends at the last volume of the drag, before its release.
 #[gpui::test]
-fn a_volume_changed_without_the_focus_is_written_when_the_section_goes_away(
+fn a_drag_while_a_write_waits_queues_at_most_one_more_and_ends_at_its_last_volume(
     cx: &mut TestAppContext,
 ) {
     let (_directory, mut window) = named(cx, "Luca");
     window.cx.update(|window, _| window.activate_window());
-    for leave in ["escape", "another section"] {
-        open_section(&mut window);
-        window.until("the volume is drawn", |window| {
-            window.shows("soundboard-volume-slider")
-        });
+    open_volume(&mut window);
+    let seen = record_writes(&mut window);
+    let hold = hold_writes(&mut window);
+    let pressed = press_volume_at(&mut window, 0.2);
+    let mut shown = Vec::new();
+    for step in 0..14 {
+        shown.push(drag_volume_to(&mut window, 0.25 + 0.05 * step as f32));
+    }
+    let last = shown_volume(&mut window);
+    assert!(last > 60 && last < 100, "{shown:?}");
+    assert_eq!(stored_volume(&mut window), 100, "the write is held");
+    drop(hold);
+    window.run_tasks();
+    let taken = writes(&seen);
+    assert!(
+        (1..=2).contains(&taken.len()),
+        "the writes of a drag of {shown:?}: {taken:?}"
+    );
+    assert_eq!(taken.last(), Some(&last));
+    assert_eq!(stored_volume(&mut window), last);
+    window.release_at(pressed, gpui::MouseButton::Left);
+    window.run_tasks();
+    assert_eq!(stored_volume(&mut window), shown_volume(&mut window));
+}
+
+/// Stored 100, a change to 30 whose write waits on the queue, and a change back to 100: the
+/// file holds 100.
+#[gpui::test]
+fn a_volume_changed_back_to_the_stored_one_while_a_write_waits_is_written(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    open_volume(&mut window);
+    assert_eq!(stored_volume(&mut window), 100);
+    window.tab_to("soundboard-volume-slider");
+    let hold = hold_writes(&mut window);
+    window.press(&["left"; 70].join(" "));
+    assert_eq!(shown_volume(&mut window), 30);
+    window.press(&["right"; 70].join(" "));
+    assert_eq!(shown_volume(&mut window), 100);
+    drop(hold);
+    window.run_tasks();
+    assert_eq!(stored_volume(&mut window), 100);
+}
+
+/// Closes every layer that a case of the test left open.
+fn close_layers(window: &mut Window) {
+    for _ in 0..3 {
+        if window.shows("settings-dialog")
+            || window.shows("quick-switcher")
+            || window.shows("admin")
+        {
+            window.press("escape");
+        }
+    }
+    assert!(!window.shows("settings-dialog"));
+}
+
+/// A volume changed by a touch drag, which does not focus the slider, is written however the
+/// settings go away while its write waits on the queue: Escape, the administration that
+/// takes the place of the settings, the Quick Switcher and another section.
+#[gpui::test]
+fn a_volume_changed_without_the_focus_is_written_however_the_section_goes_away(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    let server_id = window.view().selected.as_ref().unwrap().id;
+    let mut results = Vec::new();
+    for leave in [
+        "escape",
+        "administration",
+        "quick switcher",
+        "another section",
+    ] {
+        open_volume(&mut window);
         let before = stored_volume(&mut window);
         let (from, to) = if before > 50 { (0.9, 0.2) } else { (0.2, 0.9) };
+        let hold = hold_writes(&mut window);
         touch_volume(&mut window, from, to);
         let moved = shown_volume(&mut window);
         assert!(moved.abs_diff(before) > 30, "{leave}: {before} to {moved}");
         let focused =
             window.in_shell(|shell, window, cx| shell.soundboard_volume_slider_focused(window, cx));
         assert!(!focused, "{leave}: the slider is not focused");
-        assert_eq!(stored_volume(&mut window), before, "{leave}: no write yet");
-        if leave == "escape" {
-            window.press("escape");
-            assert!(!window.shows("settings-dialog"));
-        } else {
-            window.click_in_settings("settings-section-appearance");
+        match leave {
+            "escape" => window.press("escape"),
+            "administration" => window.in_shell(|shell, window, cx| {
+                shell.open_admin(
+                    AdminOpen::Server {
+                        server_id,
+                        page: AdminPage::JoinRequests,
+                    },
+                    window,
+                    cx,
+                )
+            }),
+            "quick switcher" => {
+                window.press("secondary-k");
+                assert!(window.shows("quick-switcher"), "{leave}");
+            }
+            _ => window.click_in_settings("settings-section-appearance"),
         }
-        window.until_read("the volume of the file", stored_volume, |stored| {
-            *stored == moved
-        });
-        if leave != "escape" {
-            window.press("escape");
+        if leave != "another section" {
+            assert!(!window.shows("settings-dialog"), "{leave}");
         }
+        assert_eq!(
+            stored_volume(&mut window),
+            before,
+            "{leave}: the write is held"
+        );
+        drop(hold);
+        window.run_tasks();
+        results.push((leave, moved, stored_volume(&mut window)));
+        close_layers(&mut window);
     }
+    for (leave, moved, stored) in &results {
+        assert_eq!(stored, moved, "{leave}: {results:?}");
+    }
+}
+
+/// A changed volume whose write waits on the queue is in its file after a quit at once, and
+/// after the main window closes with "Keep running after close" off.
+#[gpui::test]
+fn a_changed_volume_is_written_at_a_quit_at_once_and_when_the_last_window_closes(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    let data = data_dir(&mut window);
+    let stored = || {
+        SoundboardSettingsStore::new(data.clone())
+            .load()
+            .unwrap()
+            .volume_percent
+    };
+    open_volume(&mut window);
+    let hold = hold_writes(&mut window);
+    touch_volume(&mut window, 0.9, 0.3);
+    let moved = shown_volume(&mut window);
+    assert!(moved < 60, "{moved}");
+    assert_eq!(stored(), 100);
+    drop(hold);
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(stored(), moved, "after a quit at once");
+
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_keep_running_after_close(false, cx)
+    });
+    window.run_tasks();
+    let hold = hold_writes(&mut window);
+    touch_volume(&mut window, 0.3, 0.8);
+    let again = shown_volume(&mut window);
+    assert!(again > 60, "{again}");
+    let state = window.state.downgrade();
+    window.simulate(|cx| cx.simulate_keystrokes("secondary-w"));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    drop(window);
+    // The entities of a removed window are released when the application has handled the
+    // removal, as `Window::close` waits for it.
+    for _ in 0..3 {
+        cx.update(|_| {});
+    }
+    cx.run_until_parked();
+    assert!(state.upgrade().is_none(), "the state ends with its window");
+    assert_eq!(stored(), moved, "the write is held");
+    drop(hold);
+    cx.update(junto_client::app::save_drafts_at_quit);
+    assert_eq!(stored(), again, "after the last window closed");
+}
+
+/// A single click on the track and a single key press each write the volume once.
+#[gpui::test]
+fn a_single_click_and_a_single_key_each_write_the_volume_once(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    open_volume(&mut window);
+    let seen = record_writes(&mut window);
+    let pressed = press_volume_at(&mut window, 0.5);
+    window.release_at(pressed, gpui::MouseButton::Left);
+    window.run_tasks();
+    let clicked = shown_volume(&mut window);
+    assert_ne!(clicked, 100);
+    assert_eq!(writes(&seen), vec![clicked]);
+    assert_eq!(stored_volume(&mut window), clicked);
+    window.tab_to("soundboard-volume-slider");
+    window.press("left");
+    window.run_tasks();
+    assert_eq!(writes(&seen), vec![clicked, clicked - 1]);
+    assert_eq!(stored_volume(&mut window), clicked - 1);
+}
+
+/// After a settings file that could not be read, a change away from 100 and back to 100
+/// writes 100.
+#[gpui::test]
+fn after_a_settings_file_that_cannot_be_read_a_change_back_to_full_is_written(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    let data = data_dir(&mut window);
+    window.close();
+    let file = data
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    std::fs::write(&file, b"not the settings").unwrap();
+
+    let mut window = open(cx, directory.path());
+    assert_eq!(shown_volume(&mut window), 100);
+    open_volume(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    let hold = hold_writes(&mut window);
+    window.press("left right");
+    assert_eq!(shown_volume(&mut window), 100);
+    drop(hold);
+    window.run_tasks();
+    assert_eq!(
+        SoundboardSettingsStore::new(data)
+            .load()
+            .unwrap()
+            .volume_percent,
+        100
+    );
 }

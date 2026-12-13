@@ -15,7 +15,6 @@ pub(crate) fn flush(cx: &mut App) {
     for shell in shells {
         let _ = shell.update(cx, |shell, cx| shell.save_composers(cx));
     }
-    crate::state::AppState::store_soundboard_volume_at_quit(cx);
 }
 impl Shell {
     pub(super) fn save_composers(&mut self, cx: &mut App) {

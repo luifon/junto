@@ -2014,9 +2014,6 @@ impl Shell {
         }
         self.close_hover_menu(cx);
         self.release_share_previews(cx);
-        if matches!(self.layer, Layer::Settings) {
-            self.store_soundboard_volume(cx);
-        }
         if matches!(self.layer, Layer::Settings | Layer::Prejoin(_)) {
             self.state
                 .update(cx, |state, cx| state.set_device_checks(false, cx));
@@ -2090,9 +2087,6 @@ impl Shell {
             self.state.update(cx, |state, cx| state.close_link_all(cx));
         }
         self.release_share_previews(cx);
-        if matches!(self.layer, Layer::Settings) {
-            self.store_soundboard_volume(cx);
-        }
         if matches!(self.layer, Layer::Settings | Layer::Prejoin(_)) {
             self.state
                 .update(cx, |state, cx| state.set_device_checks(false, cx));

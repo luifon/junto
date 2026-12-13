@@ -559,12 +559,9 @@ impl Shell {
             let focus = cx.focus_handle().tab_stop(true);
             let follow = vec![
                 cx.subscribe(&state, |this, _, event: &SliderEvent, cx| {
-                    let (value, release) = match event {
-                        SliderEvent::Change(value) => (value.end(), false),
-                        SliderEvent::Release(value) => (value.end(), true),
-                    };
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
                     this.state.update(cx, |state, cx| {
-                        state.set_soundboard_volume(shown_percent(value), release, cx);
+                        state.set_soundboard_volume(shown_percent(value.end()), true, cx);
                     });
                 }),
                 // The accessibility actions Increment and Decrement set the value without an
@@ -578,12 +575,6 @@ impl Shell {
                         });
                     }
                 }),
-                // A drag whose release does not come, because the settings close, another
-                // section opens or the window closes, is written with what it showed.
-                cx.on_blur(&focus, window, |this, _, cx| {
-                    this.store_soundboard_volume(cx)
-                }),
-                cx.on_release(|this, cx| this.store_soundboard_volume(cx)),
             ];
             VolumeSlider {
                 state,
@@ -598,12 +589,6 @@ impl Shell {
             });
         }
         (control.state.clone(), control.focus.clone())
-    }
-
-    /// Writes a change of the Soundboard volume that is not written yet.
-    pub(super) fn store_soundboard_volume(&self, cx: &mut gpui::App) {
-        self.state
-            .update(cx, |state, cx| state.store_soundboard_volume(cx));
     }
 
     /// The Soundboard volume: how loud the sounds of other people play, from none to the

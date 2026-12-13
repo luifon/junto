@@ -318,7 +318,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.settings_section != section {
-            self.store_soundboard_volume(cx);
             if section != SettingsSection::Keybinds {
                 self.stop_keybind_recording(cx);
             }

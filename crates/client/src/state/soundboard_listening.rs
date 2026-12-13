@@ -2,28 +2,39 @@
 //! volume of the section "Soundboard" of the settings, and the people whose sounds are muted.
 //! They are kept in their own file of the data directory.
 
-use gpui::{App, Context, WeakEntity};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[cfg(feature = "test-support")]
+use gpui::App;
+use gpui::Context;
 use junto_client_core::Client;
 use junto_client_core::flow::FlowError;
 use junto_client_core::soundboard_settings::{SoundboardSettings, SoundboardSettingsStore};
 
 use crate::text;
 
-/// What runs on the queue just before a write of the Soundboard volume, for a test.
+/// What runs on the queue just before a write of the Soundboard volume, with the volume that
+/// it writes, for a test.
 #[cfg(feature = "test-support")]
-type BeforeWrite = std::sync::Arc<dyn Fn() + Send + Sync>;
+type BeforeWrite = Arc<dyn Fn(u8) + Send + Sync>;
+
+/// The volume that the next write of the Soundboard volume takes, shared with that write.
+#[derive(Default)]
+struct VolumeSlot {
+    percent: u8,
+    /// A write of the volume waits on the ordered background queue and has not started.
+    waiting: bool,
+}
+
+fn slot(volume: &Mutex<VolumeSlot>) -> MutexGuard<'_, VolumeSlot> {
+    volume.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The stored settings as the window uses them, and why they are not in their file.
 #[derive(Default)]
 pub(super) struct Listening {
     settings: SoundboardSettings,
-    /// The volume of the file as far as the window knows: read at the start, or written by
-    /// the latest write that succeeded. None while the file could not be read.
-    stored: Option<u8>,
-    /// The person changed the volume in this window. Until then nothing is written, so that
-    /// a file that could not be read stays as it is.
-    changed: bool,
-    writes: VolumeWrites,
+    volume: Arc<Mutex<VolumeSlot>>,
     failed: Option<String>,
     #[cfg(feature = "test-support")]
     before_write: Option<BeforeWrite>,
@@ -34,28 +45,10 @@ pub(super) struct Listening {
     queued: usize,
 }
 
-/// The writes of the volume, numbered in the order of the queue.
-#[derive(Default)]
-struct VolumeWrites {
-    asked: u64,
-    /// The latest write whose result has not come, with its volume.
-    waiting: Option<(u64, u8)>,
-    /// The write that gave `stored`, and the latest whose result the window took.
-    stored_by: u64,
-    answered: u64,
-}
-
-/// The states whose Soundboard volume the person changed, for the write at quit.
-#[derive(Default)]
-struct Changed(Vec<WeakEntity<super::AppState>>);
-
-impl gpui::Global for Changed {}
-
 impl Listening {
     pub(super) fn load(client: &Client) -> Self {
         match SoundboardSettingsStore::new(client.data_dir().clone()).load() {
             Ok(settings) => Self {
-                stored: Some(settings.volume_percent),
                 settings,
                 ..Self::default()
             },
@@ -66,37 +59,6 @@ impl Listening {
                     ..Self::default()
                 }
             }
-        }
-    }
-
-    /// The volume to write: a change of the person that the file does not hold, and that no
-    /// write on the queue holds unless `again`.
-    fn to_write(&self, again: bool) -> Option<u8> {
-        let percent = self.settings.volume_percent;
-        let waiting = self
-            .writes
-            .waiting
-            .is_some_and(|(_, queued)| queued == percent);
-        (self.changed && self.stored != Some(percent) && (again || !waiting)).then_some(percent)
-    }
-
-    /// The result of the write `number`: a success of an older write than the one that the
-    /// file holds, or a failure, changes nothing that a newer write told.
-    fn written(&mut self, number: u64, percent: u8, result: Result<(), String>) {
-        if self
-            .writes
-            .waiting
-            .is_some_and(|(waiting, _)| waiting == number)
-        {
-            self.writes.waiting = None;
-        }
-        if result.is_ok() && number > self.writes.stored_by {
-            self.stored = Some(percent);
-            self.writes.stored_by = number;
-        }
-        if number > self.writes.answered {
-            self.writes.answered = number;
-            self.failed = result.err();
         }
     }
 }
@@ -121,67 +83,72 @@ impl super::AppState {
         self.soundboard_listening.failed.as_deref()
     }
 
-    /// The Soundboard volume: the window shows it at once, and the file is written when
-    /// `store` is set, at the release of the slider.
+    /// The Soundboard volume: the window shows it at once, and a change is written when
+    /// `store` is set, as for every change of the person. The screens tool shows a volume
+    /// without a write.
     pub fn set_soundboard_volume(&mut self, percent: i64, store: bool, cx: &mut Context<Self>) {
-        let listening = &mut self.soundboard_listening;
-        let before = listening.settings.volume_percent;
-        listening.settings.set_volume(percent);
-        if listening.settings.volume_percent != before && !listening.changed {
-            listening.changed = true;
-            let own = cx.entity().downgrade();
-            let changed = &mut cx.default_global::<Changed>().0;
-            changed.retain(|state| state.upgrade().is_some());
-            changed.push(own);
-        }
+        let settings = &mut self.soundboard_listening.settings;
+        let before = settings.volume_percent;
+        settings.set_volume(percent);
+        let changed = settings.volume_percent != before;
         cx.notify();
-        if store {
-            self.store_soundboard_volume(cx);
+        if changed && store {
+            self.write_soundboard_volume(cx);
         }
     }
 
-    /// Writes at quit, after the drafts of every window (`shell::draft_storage::flush`), the
-    /// Soundboard volume that the person changed, unless a write of it has succeeded: also
-    /// when a write of it waits on the queue, whose result is not known yet.
-    pub(crate) fn store_soundboard_volume_at_quit(cx: &mut App) {
-        let changed = cx.default_global::<Changed>().0.clone();
-        for state in changed {
-            let _ = state.update(cx, |state, cx| state.write_soundboard_volume(true, cx));
-        }
-    }
-
-    /// Runs `before` on the queue just before each write of the Soundboard volume.
+    /// Runs `before` on the queue just before each write of the Soundboard volume, with the
+    /// volume that the write takes.
     #[cfg(feature = "test-support")]
-    pub fn before_soundboard_volume_write(&mut self, before: impl Fn() + Send + Sync + 'static) {
-        self.soundboard_listening.before_write = Some(std::sync::Arc::new(before));
+    pub fn before_soundboard_volume_write(&mut self, before: impl Fn(u8) + Send + Sync + 'static) {
+        self.soundboard_listening.before_write = Some(Arc::new(before));
     }
 
-    /// Writes the Soundboard volume that the person changed on the ordered background queue,
-    /// unless the file holds it or a write of it waits on the queue: at the release of the
-    /// slider, and when the slider goes away during a drag.
-    pub fn store_soundboard_volume(&mut self, cx: &mut Context<Self>) {
-        self.write_soundboard_volume(false, cx);
+    /// Holds the writes that are queued on the ordered background queue after this call
+    /// until the returned sender is dropped, for a test.
+    #[cfg(feature = "test-support")]
+    pub fn hold_writes(cx: &mut App) -> futures_channel::oneshot::Sender<()> {
+        let before = cx.default_global::<super::Writes>().last.take();
+        let (release, released) = futures_channel::oneshot::channel::<()>();
+        let hold = cx.background_executor().spawn(async move {
+            if let Some(before) = before {
+                before.await;
+            }
+            let _ = released.await;
+        });
+        cx.default_global::<super::Writes>().last = Some(hold);
+        release
     }
 
-    fn write_soundboard_volume(&mut self, again: bool, cx: &mut Context<Self>) {
-        let Some(percent) = self.soundboard_listening.to_write(again) else {
-            return;
-        };
-        let writes = &mut self.soundboard_listening.writes;
-        writes.asked += 1;
-        let number = writes.asked;
-        writes.waiting = Some((number, percent));
-        let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
+    /// Writes the volume on the ordered background queue: one write waits there at most, and
+    /// it takes the latest volume when it runs, with the muted accounts as stored.
+    fn write_soundboard_volume(&mut self, cx: &mut Context<Self>) {
+        let listening = &mut self.soundboard_listening;
+        {
+            let mut next = slot(&listening.volume);
+            next.percent = listening.settings.volume_percent;
+            if std::mem::replace(&mut next.waiting, true) {
+                return;
+            }
+        }
+        let taken = listening.volume.clone();
+        let newer = listening.volume.clone();
         #[cfg(feature = "test-support")]
-        let before = self.soundboard_listening.before_write.clone();
+        let before = listening.before_write.clone();
         #[cfg(test)]
-        let fails = self.soundboard_listening.take_failure();
+        let fails = listening.take_failure();
+        let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
         Self::queue_write(
             cx,
             move || {
+                let percent = {
+                    let mut next = slot(&taken);
+                    next.waiting = false;
+                    next.percent
+                };
                 #[cfg(feature = "test-support")]
                 if let Some(before) = before {
-                    before();
+                    before(percent);
                 }
                 #[cfg(test)]
                 if fails {
@@ -190,10 +157,15 @@ impl super::AppState {
                 store.update(|stored| stored.set_volume(i64::from(percent)))
             },
             move |this, written, cx| {
-                let result = written
-                    .map(|_| ())
-                    .map_err(|error| text::flow_error(&FlowError::Storage(error.to_string())));
-                this.soundboard_listening.written(number, percent, result);
+                let failed = &mut this.soundboard_listening.failed;
+                match written {
+                    Ok(_) => *failed = None,
+                    // A newer write that waits tells its own result.
+                    Err(_) if slot(&newer).waiting => {}
+                    Err(error) => {
+                        *failed = Some(text::flow_error(&FlowError::Storage(error.to_string())));
+                    }
+                }
                 cx.notify();
             },
         );
@@ -202,6 +174,8 @@ impl super::AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
     use gpui::{AppContext as _, Entity, TestAppContext};
     use junto_client_core::soundboard_settings::SoundboardSettingsStore;
     use junto_client_core::storage::StorageError;
@@ -252,53 +226,152 @@ mod tests {
         state.read_with(cx, |state, _| state.soundboard_listening.queued)
     }
 
-    /// A release at 35 % whose write fails, and a quit before the failure is known: the quit
-    /// writes 35.
-    #[gpui::test]
-    fn a_write_that_fails_is_written_again_at_quit(cx: &mut TestAppContext) {
-        let (_directory, state, store) = open(cx);
-        state.update(cx, |state, cx| {
-            state.soundboard_listening.fail_writes = 1;
-            state.set_soundboard_volume(35, true, cx);
-        });
-        assert_eq!(queued(&state, cx), 1);
-        cx.update(crate::app::save_drafts_at_quit);
-        assert_eq!(store.load().unwrap().volume_percent, 35);
+    fn error(state: &Entity<AppState>, cx: &mut TestAppContext) -> Option<String> {
+        state.read_with(cx, |state, _| {
+            state.soundboard_listening_error().map(str::to_owned)
+        })
     }
 
-    /// A release writes once: the store when the slider goes away writes nothing more,
-    /// before and after the result of the write.
-    #[gpui::test]
-    fn a_release_writes_the_volume_once(cx: &mut TestAppContext) {
-        let (_directory, state, store) = open(cx);
+    fn set(state: &Entity<AppState>, percent: i64, cx: &mut TestAppContext) {
         state.update(cx, |state, cx| {
-            state.set_soundboard_volume(50, true, cx);
-            state.store_soundboard_volume(cx);
+            state.set_soundboard_volume(percent, true, cx)
         });
+    }
+
+    /// Runs the queue and the results of its writes.
+    fn finish(cx: &mut TestAppContext) {
         cx.update(crate::state::finish_writes);
         cx.run_until_parked();
-        state.update(cx, |state, cx| state.store_soundboard_volume(cx));
-        cx.update(crate::app::save_drafts_at_quit);
+    }
+
+    /// The volumes that the writes of the volume took, in their order.
+    fn record(state: &Entity<AppState>, cx: &mut TestAppContext) -> Arc<Mutex<Vec<u8>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        state.update(cx, |state, _| {
+            state.before_soundboard_volume_write(move |percent| {
+                kept.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(percent);
+            });
+        });
+        seen
+    }
+
+    fn taken(seen: &Mutex<Vec<u8>>) -> Vec<u8> {
+        seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Runs the tasks one at a time until `count` writes of the volume have run. The result
+    /// of the last of them has not reached the window then.
+    fn step_until_written(seen: &Mutex<Vec<u8>>, count: usize, cx: &mut TestAppContext) {
+        for _ in 0..100_000 {
+            if taken(seen).len() >= count || !cx.executor().tick() {
+                break;
+            }
+        }
+        assert_eq!(taken(seen).len(), count, "{:?}", taken(seen));
+    }
+
+    /// A change queues one write, and a call that does not change the volume queues none.
+    #[gpui::test]
+    fn a_change_queues_one_write_and_a_call_without_a_change_none(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        set(&state, 100, cx);
+        assert_eq!(queued(&state, cx), 0);
+        set(&state, 50, cx);
+        assert_eq!(queued(&state, cx), 1);
+        set(&state, 50, cx);
+        finish(cx);
+        set(&state, 50, cx);
+        finish(cx);
         assert_eq!(queued(&state, cx), 1);
         assert_eq!(store.load().unwrap().volume_percent, 50);
     }
 
-    /// A write of 30 that fails, then a write of 40 that succeeds: the quit writes nothing
-    /// more.
+    /// The changes made while a write of the volume waits on the queue are written by that
+    /// one write, with the latest volume.
     #[gpui::test]
-    fn an_older_failure_does_not_write_a_stored_volume_again(cx: &mut TestAppContext) {
+    fn changes_while_a_write_waits_are_written_by_that_write(cx: &mut TestAppContext) {
         let (_directory, state, store) = open(cx);
-        state.update(cx, |state, cx| {
-            state.soundboard_listening.fail_writes = 1;
-            state.set_soundboard_volume(30, true, cx);
-            state.set_soundboard_volume(40, true, cx);
-        });
-        cx.update(crate::state::finish_writes);
+        let seen = record(&state, cx);
+        let hold = cx.update(AppState::hold_writes);
+        for percent in [30, 40, 50] {
+            set(&state, percent, cx);
+        }
         cx.run_until_parked();
-        assert_eq!(store.load().unwrap().volume_percent, 40);
+        assert_eq!(queued(&state, cx), 1);
+        assert_eq!(store.load().unwrap().volume_percent, 100);
+        drop(hold);
+        finish(cx);
+        assert_eq!(taken(&seen), vec![50]);
+        assert_eq!(store.load().unwrap().volume_percent, 50);
+    }
+
+    /// Stored 100, a write of 30 has run and its result has not come, and the volume returns
+    /// to 100: 100 is written after 30.
+    #[gpui::test]
+    fn a_change_back_while_the_first_write_runs_is_written(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        let seen = record(&state, cx);
+        set(&state, 30, cx);
+        step_until_written(&seen, 1, cx);
+        set(&state, 100, cx);
+        finish(cx);
+        assert_eq!(taken(&seen), vec![30, 100]);
         assert_eq!(queued(&state, cx), 2);
-        cx.update(crate::app::save_drafts_at_quit);
-        assert_eq!(queued(&state, cx), 2, "no third write");
+        assert_eq!(store.load().unwrap().volume_percent, 100);
+    }
+
+    /// A write that fails and a later write that succeeds leave no error.
+    #[gpui::test]
+    fn a_failed_write_and_then_a_successful_one_leave_no_error(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        set(&state, 30, cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        set(&state, 40, cx);
+        finish(cx);
+        assert_eq!(error(&state, cx), None);
         assert_eq!(store.load().unwrap().volume_percent, 40);
+    }
+
+    /// A write that fails while a newer write of the volume waits on the queue shows no
+    /// error: the newer write tells its own result.
+    #[gpui::test]
+    fn a_failure_while_a_newer_write_waits_shows_no_error(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        let seen = record(&state, cx);
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        set(&state, 30, cx);
+        step_until_written(&seen, 1, cx);
+        let hold = cx.update(AppState::hold_writes);
+        set(&state, 40, cx);
+        cx.run_until_parked();
+        assert_eq!(error(&state, cx), None, "the failure of 30 while 40 waits");
+        drop(hold);
+        finish(cx);
+        assert_eq!(error(&state, cx), None);
+        assert_eq!(taken(&seen), vec![30, 40]);
+        assert_eq!(store.load().unwrap().volume_percent, 40);
+    }
+
+    /// The failure of the last write shows the error, and the volume is not written again by
+    /// itself, also not at quit.
+    #[gpui::test]
+    fn a_failed_last_write_shows_the_error_and_is_not_written_again_by_itself(
+        cx: &mut TestAppContext,
+    ) {
+        let (_directory, state, store) = open(cx);
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        set(&state, 30, cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        cx.update(crate::app::save_drafts_at_quit);
+        cx.run_until_parked();
+        assert_eq!(queued(&state, cx), 1);
+        assert!(error(&state, cx).is_some());
+        assert_eq!(store.load().unwrap().volume_percent, 100);
     }
 }
