@@ -79,6 +79,7 @@ mod setup_tool;
 mod soundboard;
 mod soundboard_grant;
 mod soundboard_play;
+mod soundboard_read;
 mod statement_statistics;
 mod stream;
 mod stream_access;
