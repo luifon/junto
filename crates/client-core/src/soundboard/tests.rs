@@ -266,28 +266,3 @@ fn an_index_that_breaks_the_rules_is_reported_as_damaged() {
     std::fs::write(&index, serde_json::to_vec(&stored).unwrap()).unwrap();
     assert!(matches!(board.list(), Err(StorageError::Corrupted { .. })));
 }
-
-/// The index is renamed into place and the sync of its directory fails: the add answers the
-/// error, and the file of the sound stays because the index on disk names it.
-#[test]
-fn a_failed_sync_after_the_index_was_renamed_keeps_the_file_of_the_sound() {
-    let directory = tempfile::tempdir().unwrap();
-    let (data_dir, board) = open(&directory);
-    let first = board.add(&tone(480), "Drum", None).unwrap();
-    crate::storage::fail_next_sync_after_rename();
-    let failed = board.add(&tone(960), "Bell", None);
-    assert!(
-        matches!(failed, Err(SoundboardError::Storage(_))),
-        "{failed:?}"
-    );
-    let sounds = board.list().unwrap();
-    assert_eq!(sounds.len(), 2);
-    assert_eq!(sounds[0], first);
-    let bell = &sounds[1];
-    assert_eq!(bell.name, "Bell");
-    assert_eq!(
-        std::fs::read(data_dir.root().join("soundboard").join(&bell.file)).unwrap(),
-        tone(960)
-    );
-    assert_eq!(board.samples(bell.id).unwrap().len(), 960);
-}

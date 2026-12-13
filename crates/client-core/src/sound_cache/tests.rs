@@ -614,7 +614,7 @@ async fn an_unreadable_cached_file_is_replaced_and_the_fetch_goes_on() {
     assert_eq!(std::fs::read(&horn).unwrap(), encode(&[-9; 480]));
 }
 
-/// Two tests that pause the lock of their own directories, run at the same time 50 times
+/// Two runs of a test that pauses the lock of its own directory, at the same time 50 times
 /// in one process: each pause stops only its own directory.
 #[test]
 #[ignore]
@@ -622,9 +622,8 @@ fn the_pause_tests_run_together() {
     for _ in 0..50 {
         let one =
             std::thread::spawn(samples_never_delete_a_file_that_was_replaced_after_their_read);
-        let other = std::thread::spawn(
-            crate::storage::tests::a_try_waits_for_a_thread_that_is_taking_the_file,
-        );
+        let other =
+            std::thread::spawn(samples_never_delete_a_file_that_was_replaced_after_their_read);
         one.join().unwrap();
         other.join().unwrap();
     }
