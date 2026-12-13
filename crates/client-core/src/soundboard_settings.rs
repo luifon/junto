@@ -129,7 +129,8 @@ where
 }
 
 /// The volume of a whole number, held between none and full. JSON reads a whole number
-/// beyond the 64-bit range as a floating-point number.
+/// beyond the 64-bit range, and one written with a fraction or an exponent, as a
+/// floating-point number.
 fn whole_volume(number: &serde_json::Number) -> Option<u8> {
     if let Some(percent) = number.as_i64() {
         return Some(bounded_volume(percent));
@@ -138,11 +139,7 @@ fn whole_volume(number: &serde_json::Number) -> Option<u8> {
         return Some(SOUNDBOARD_VOLUME_MAX_PERCENT);
     }
     let value = number.as_f64()?;
-    (value.fract() == 0.0).then_some(if value < 0.0 {
-        0
-    } else {
-        SOUNDBOARD_VOLUME_MAX_PERCENT
-    })
+    (value.fract() == 0.0).then(|| bounded_volume(value as i64))
 }
 
 /// A value that this client does not know reads as the default, so that it does not make the

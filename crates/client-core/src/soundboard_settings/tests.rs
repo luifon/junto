@@ -259,3 +259,25 @@ fn a_whole_number_of_any_size_reads_as_the_nearest_bound_and_a_fraction_as_full(
         assert_eq!(store.load().unwrap().volume_percent, read, "{stored}");
     }
 }
+
+#[test]
+fn a_whole_number_written_as_a_float_reads_as_that_number_and_a_fraction_as_full() {
+    let (_directory, data_dir, store) = store();
+    for (stored, read) in [
+        ("35.0", 35),
+        ("3.5e1", 35),
+        ("-0.0", 0),
+        ("100.0", 100),
+        ("250.0", 100),
+        ("-3.0", 0),
+        ("35.5", 100),
+        ("-0.5", 100),
+    ] {
+        fs::write(
+            data_dir.root().join(SOUNDBOARD_SETTINGS_FILE),
+            format!(r#"{{ "format_version": 1, "volume_percent": {stored}, "muted": {{}} }}"#),
+        )
+        .unwrap();
+        assert_eq!(store.load().unwrap().volume_percent, read, "{stored}");
+    }
+}
