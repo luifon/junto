@@ -973,15 +973,92 @@ pub async fn publishing_of(
     let publishing = if blocked || by_meeting {
         Publishing::pictures_only()
     } else {
-        let mut open = Publishing::open();
-        let plays = crate::access::Access::of_account(connection, account_id).await?;
-        let soundboard = junto_authz::Request::Server(junto_authz::ServerPermission::UseSoundboard);
-        if plays.is_some_and(|access| access.allows(soundboard)) {
-            open.sources.insert(crate::media::TrackSource::Unknown);
-        }
-        open
+        Publishing::open()
     };
-    allowed_publishing(connection, call, account_id, publishing).await
+    let mut allowed = allowed_publishing(connection, call, account_id, publishing).await?;
+    if allowed
+        .sources
+        .contains(&crate::media::TrackSource::Microphone)
+        && plays_sounds(connection, account_id).await?
+    {
+        allowed.sources.insert(crate::media::TrackSource::Unknown);
+    }
+    Ok(allowed)
+}
+
+/// Whether an account that may send the microphone also gets the track of the soundboard:
+/// it holds `use_soundboard`. The standing of the account is read in one statement inside a
+/// savepoint. A read that fails gives false and a warning, and the transaction goes on; a
+/// conflict is returned, so that the transaction is run again (ADR 0524).
+async fn plays_sounds(connection: &mut PgConnection, account_id: AccountId) -> ApiResult<bool> {
+    use crate::database::TransactionError;
+    match soundboard_standing(connection, account_id).await {
+        Ok(holds) => Ok(holds),
+        Err(error) if error.is_conflict() => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                account = %account_id,
+                code = ?error.code(),
+                "use_soundboard could not be read; the person gets no track of the soundboard"
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Whether the account is the owner, the permission bits of its server roles, and its person
+/// rule of the server.
+type Standing = (bool, Vec<i64>, Option<i64>, Option<i64>);
+
+async fn soundboard_standing(
+    connection: &mut PgConnection,
+    account_id: AccountId,
+) -> ApiResult<bool> {
+    let mut savepoint = sqlx::Connection::begin(&mut *connection).await?;
+    let read: Result<Option<Standing>, sqlx::Error> = sqlx::query_as(
+        "select coalesce(s.owner_account_id = a.id, false),
+                    array(select r.permissions from account_server_roles x
+                          join server_roles r on r.id = x.role_id
+                          where x.account_id = a.id),
+                    o.allow, o.deny
+             from accounts a
+             cross join server_state s
+             left join server_person_overrides o on o.account_id = a.id
+             where a.id = $1 and a.status = 'active'",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *savepoint)
+    .await;
+    let standing = match read {
+        Ok(standing) => {
+            savepoint.commit().await?;
+            standing
+        }
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    let Some((owner, roles, allow, deny)) = standing else {
+        return Ok(false);
+    };
+    let actor = junto_authz::Actor {
+        position: if owner {
+            junto_authz::Position::Owner
+        } else {
+            junto_authz::Position::Member
+        },
+        server_roles: roles
+            .into_iter()
+            .map(crate::db::server_permissions)
+            .collect::<ApiResult<_>>()?,
+        server_override: match (allow, deny) {
+            (Some(allow), Some(deny)) => crate::access::permissions::server_rule(allow, deny)?,
+            _ => Default::default(),
+        },
+    };
+    let soundboard = junto_authz::Request::Server(junto_authz::ServerPermission::UseSoundboard);
+    Ok(junto_authz::authorize(&actor, &soundboard).is_allowed())
 }
 
 /// Whether the account holds the channel permissions for every one of `sources` in the
@@ -1028,7 +1105,7 @@ async fn allowed_publishing(
             TrackSource::Camera => holds(W::Video),
             TrackSource::ScreenShare => holds(W::ShareScreen),
             TrackSource::ScreenShareAudio => holds(W::Speak) && holds(W::ShareScreen),
-            TrackSource::Unknown => holds(W::Speak),
+            TrackSource::Unknown => false,
         });
     }
     Ok(publishing)

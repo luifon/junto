@@ -287,3 +287,94 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
     );
     assert_eq!(publishing(server, direct.join.call.id, ben).await, granted);
 }
+
+/// Makes the permission read of the grant fail on one connection: a temporary view that
+/// refuses every read hides the table of the person rules of the server. No hook of the
+/// server makes that one read fail.
+async fn refuse_permission_reads(connection: &mut sqlx::PgConnection) {
+    for statement in [
+        "create function pg_temp.refused_account() returns uuid language plpgsql as $$
+         begin
+             raise exception 'refused read';
+         end $$",
+        "create temporary view server_person_overrides as
+         select account_id, allow, deny from public.server_person_overrides
+         union all
+         select pg_temp.refused_account(), 0::bigint, 0::bigint",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+}
+
+/// The answer of `publishing_of` inside a transaction in which every read of the person
+/// rules of the server fails. The transaction goes on after the answer.
+async fn publishing_after_a_failed_read(
+    server: &TestServer,
+    call_id: CallId,
+    member: &Member,
+) -> BTreeSet<TrackSource> {
+    let mut connection = server.db.acquire().await.unwrap();
+    // A statement that the connection prepared before would still read the table.
+    sqlx::Connection::clear_cached_statements(&mut *connection)
+        .await
+        .unwrap();
+    let mut transaction = sqlx::Connection::begin(&mut *connection).await.unwrap();
+    refuse_permission_reads(&mut transaction).await;
+    let call = store::call(&mut transaction, By::Id(call_id), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let sources = store::publishing_of(&mut transaction, &call, member.account_id)
+        .await
+        .unwrap()
+        .sources;
+    let alive: i32 = sqlx::query_scalar("select 1")
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(alive, 1);
+    transaction.rollback().await.unwrap();
+    sources
+}
+
+/// A permission read that fails leaves the open list without `unknown`, for a holder and for
+/// a person without the permission, and does not end the transaction.
+#[tokio::test]
+async fn a_failed_permission_read_gives_the_open_list_without_unknown() {
+    let scene = scene().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let direct = server.enter_direct(ann, ben).await;
+    let call_id = direct.join.call.id;
+    let mut granted = open();
+    granted.insert(Unknown);
+    assert_eq!(publishing(server, call_id, ann).await, granted);
+    assert_eq!(
+        publishing_after_a_failed_read(server, call_id, ann).await,
+        open()
+    );
+    assert_eq!(
+        publishing_after_a_failed_read(server, call_id, ben).await,
+        open()
+    );
+    assert_eq!(publishing(server, call_id, ann).await, granted);
+}
+
+/// The permission read runs only for the open list: in the room for people who are away a
+/// read that would fail is not made.
+#[tokio::test]
+async fn the_permission_read_is_not_made_in_the_room_for_people_who_are_away() {
+    let scene = scene().await;
+    let (server, ann) = (&scene.server, &scene.ann);
+    let afk = afk_channel(&scene).await;
+    let join = server.join_call(ann, afk).await;
+    let call_id = join.call.id;
+    server.connect(join);
+    server.check().await;
+    assert_eq!(
+        publishing_after_a_failed_read(server, call_id, ann).await,
+        set(&[])
+    );
+}
