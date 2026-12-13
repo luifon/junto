@@ -378,3 +378,58 @@ async fn the_permission_read_is_not_made_in_the_room_for_people_who_are_away() {
         set(&[])
     );
 }
+
+/// The updates of what `identity` may publish that the server ordered to the media server.
+fn updates_of(server: &TestServer, identity: &str) -> Vec<BTreeSet<TrackSource>> {
+    server
+        .fake()
+        .updated()
+        .into_iter()
+        .filter(|(_, updated, _)| updated == identity)
+        .map(|(_, _, publishing)| publishing.sources)
+        .collect()
+}
+
+/// What the media server lets `seat` publish now.
+fn granted_by_media(server: &TestServer, seat: &Seat) -> Option<BTreeSet<TrackSource>> {
+    server
+        .fake()
+        .participants(&seat.room)
+        .into_iter()
+        .filter(|participant| participant.identity == seat.identity)
+        .find_map(|participant| participant.publishing)
+        .map(|publishing| publishing.sources)
+}
+
+/// A holder in a running room loses `use_soundboard`: the room check orders the media server
+/// an update without `unknown`.
+#[tokio::test]
+async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
+    let scene = Scene::start().await;
+    let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
+    let role = server
+        .grant_server(owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    let seat = server.enter_call(ann, scene.voice.id).await;
+    server.check().await;
+    assert!(granted_by_media(server, &seat).is_some_and(|sources| sources.contains(&Unknown)));
+    let before = updates_of(server, &seat.identity).len();
+
+    server
+        .delete(
+            owner,
+            &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+        )
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    server.check().await;
+    let after = updates_of(server, &seat.identity);
+    assert_eq!(after.len(), before + 1, "{after:?}");
+    assert_eq!(after[before], open());
+    assert!(
+        server
+            .fake()
+            .identities(&seat.room)
+            .contains(&seat.identity)
+    );
+}
