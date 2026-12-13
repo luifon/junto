@@ -112,10 +112,6 @@ fn request(server: &TestServer, token: Option<&str>) -> tungstenite::handshake::
             .parse()
             .unwrap(),
     );
-    request.headers_mut().insert(
-        "Junto-Event-Revision",
-        junto_protocol::events::EVENT_REVISION.into(),
-    );
     if let Some(token) = token {
         request
             .headers_mut()
