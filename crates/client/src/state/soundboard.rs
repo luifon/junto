@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui::Context;
+use gpui::{AsyncApp, Context, WeakEntity};
 use junto_client_core::flow::FlowError;
+use junto_client_core::live::{Notice, StreamStatus};
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::events::Event;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::ServerSound;
 use junto_client_core::sound_cache::{CacheError, SoundCache};
@@ -101,8 +103,168 @@ pub(super) struct SoundboardWork {
     call: Option<String>,
     /// The server of the call on which the panel was opened in this call.
     opened: Option<ServerId>,
+    /// The servers whose list waits for the state after a notice of changed permissions.
+    reads: ListReads,
+    /// The window and its context, for a read of the list that a change of the state
+    /// starts, which comes without a context.
+    app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
+}
+
+/// A step of the event stream of a server, as the read of its list of sounds tells them
+/// apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListNotice {
+    /// The permissions of the account on the server changed: until the state that the
+    /// client loads for it arrives, the state holds the permissions of before.
+    Permissions,
+    /// A snapshot replaced the state, or the reader missed steps.
+    Replaced,
+    /// A sound of the server was added, changed or removed.
+    Sounds,
+    Other,
+}
+
+impl ListNotice {
+    pub(super) fn of(notice: Option<&Notice>) -> Self {
+        match notice {
+            None | Some(Notice::Reloaded { .. }) => Self::Replaced,
+            Some(Notice::Event { event, .. }) => match event.as_ref() {
+                Event::PermissionsChanged { workspace_id: None } => Self::Permissions,
+                Event::ServerSoundAdded { .. }
+                | Event::ServerSoundChanged { .. }
+                | Event::ServerSoundRemoved { .. } => Self::Sounds,
+                _ => Self::Other,
+            },
+            Some(_) => Self::Other,
+        }
+    }
+}
+
+/// What the state of one server, as the window holds it at a step, tells the read of its
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListView {
+    /// The event stream of the server is live.
+    pub live: bool,
+    /// Whether the state lets the person use the soundboard; `None` without a state.
+    pub allowed: Option<bool>,
+    /// The panel is open on a call of the server.
+    pub open: bool,
+}
+
+/// What the window does after a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListStep {
+    Nothing,
+    /// Stop the fetch of the server sounds of this server.
+    Stop,
+    /// Read the list of the server once.
+    Read,
+}
+
+/// The servers whose list waits for the state after a notice of changed permissions:
+/// `pending` until the snapshot is installed, `installed` from then until the stream of
+/// the server is live, when the list is read once.
+#[derive(Debug, Default)]
+pub(super) struct ListReads {
+    pending: HashSet<ServerId>,
+    installed: HashSet<ServerId>,
+}
+
+impl ListReads {
+    pub(super) fn noticed(
+        &mut self,
+        server_id: ServerId,
+        notice: ListNotice,
+        view: ListView,
+    ) -> ListStep {
+        match notice {
+            ListNotice::Permissions => {
+                self.installed.remove(&server_id);
+                self.pending.insert(server_id);
+                ListStep::Stop
+            }
+            ListNotice::Replaced => {
+                if self.pending.remove(&server_id) || view.open {
+                    self.installed.insert(server_id);
+                }
+                self.check(server_id, view)
+            }
+            ListNotice::Sounds if !self.waits(server_id) && view.open => ListStep::Read,
+            ListNotice::Sounds | ListNotice::Other => ListStep::Nothing,
+        }
+    }
+
+    /// The servers whose list is read now, after a change of the state.
+    pub(super) fn reconciled(&mut self, view: impl Fn(ServerId) -> ListView) -> Vec<ServerId> {
+        if self.installed.is_empty() {
+            return Vec::new();
+        }
+        let installed: Vec<ServerId> = self.installed.iter().copied().collect();
+        installed
+            .into_iter()
+            .filter(|server_id| self.check(*server_id, view(*server_id)) == ListStep::Read)
+            .collect()
+    }
+
+    fn check(&mut self, server_id: ServerId, view: ListView) -> ListStep {
+        if !view.live || !self.installed.contains(&server_id) {
+            return ListStep::Nothing;
+        }
+        let Some(allowed) = view.allowed else {
+            return ListStep::Nothing;
+        };
+        self.installed.remove(&server_id);
+        if view.open && allowed {
+            ListStep::Read
+        } else {
+            ListStep::Nothing
+        }
+    }
+
+    /// Nothing is asked of the server until its list is read after the state.
+    pub(super) fn waits(&self, server_id: ServerId) -> bool {
+        self.pending.contains(&server_id) || self.installed.contains(&server_id)
+    }
+
+    fn installed(&self, server_id: ServerId) -> bool {
+        self.installed.contains(&server_id)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+        self.installed.clear();
+    }
+}
+
+/// The state of the server as the read of its list sees it now.
+fn list_view(
+    client: &junto_client_core::Client,
+    known: &super::view::Known,
+    opened: Option<ServerId>,
+    server_id: ServerId,
+) -> ListView {
+    let view = client.server(server_id).map(|server| server.live().view());
+    let live = view
+        .as_ref()
+        .is_some_and(|view| view.status == StreamStatus::Live);
+    let allowed = view
+        .and_then(|view| view.model)
+        .map(|model| holds_server(&model, ServerPermission::UseSoundboard));
+    let in_call = known
+        .media
+        .calls
+        .call
+        .as_ref()
+        .is_some_and(|call| call.target.server_id == server_id);
+    let shown = known.soundboard.server.contains_key(&server_id) || opened == Some(server_id);
+    ListView {
+        live,
+        allowed,
+        open: in_call && shown,
+    }
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -292,6 +454,7 @@ impl super::AppState {
         if self.soundboard.call != identity {
             self.soundboard.call.clone_from(&identity);
             self.soundboard.opened = None;
+            self.soundboard.reads.clear();
             self.known.soundboard.refused = None;
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
@@ -302,6 +465,16 @@ impl super::AppState {
             self.stop_server_refresh();
         }
         self.end_own_play();
+        let (client, known, opened) = (&self.client, &self.known, self.soundboard.opened);
+        let reads = self
+            .soundboard
+            .reads
+            .reconciled(|server_id| list_view(client, known, opened, server_id));
+        if !reads.is_empty()
+            && let Some((this, app)) = self.soundboard.app.clone()
+        {
+            self.fetch_server_sounds_in(this, &app);
+        }
     }
 
     /// Whether the state of the server, as this device holds it now, lets the person use its
@@ -392,23 +565,45 @@ impl super::AppState {
     }
 
     /// The sounds of a server, or the permission to use them, may have changed: the panel of
-    /// a call on it, which was opened or read them once, reads them again (ADR 0709).
-    pub(super) fn server_sounds_changed(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
-        let in_call = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .is_some_and(|call| call.target.server_id == server_id);
-        let shown = self.known.soundboard.server.contains_key(&server_id)
-            || self.soundboard.opened == Some(server_id);
-        if in_call && shown {
-            self.fetch_server_sounds(cx);
+    /// a call on it, which was opened or read them once, reads them again (ADR 0709). After
+    /// a notice of changed permissions nothing is asked until the snapshot with the new
+    /// permissions is installed and the stream is live; the list is then read once.
+    pub(super) fn server_sounds_changed(
+        &mut self,
+        server_id: ServerId,
+        notice: Option<&Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = list_view(&self.client, &self.known, self.soundboard.opened, server_id);
+        let step = self
+            .soundboard
+            .reads
+            .noticed(server_id, ListNotice::of(notice), view);
+        if self.soundboard.reads.installed(server_id) {
+            self.soundboard.app = Some((cx.weak_entity(), cx.to_async()));
+        }
+        match step {
+            ListStep::Stop => {
+                if self
+                    .soundboard
+                    .refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.server_id == server_id)
+                {
+                    self.stop_server_refresh();
+                    cx.notify();
+                }
+            }
+            ListStep::Read => self.fetch_server_sounds(cx),
+            ListStep::Nothing => {}
         }
     }
 
     fn fetch_server_sounds(&mut self, cx: &mut Context<Self>) {
+        self.fetch_server_sounds_in(cx.weak_entity(), &cx.to_async());
+    }
+
+    fn fetch_server_sounds_in(&mut self, this: WeakEntity<Self>, app: &AsyncApp) {
         let Some((server_id, identity)) = self
             .known
             .media
@@ -419,7 +614,9 @@ impl super::AppState {
         else {
             return;
         };
-        if !self.known.soundboard.supported.contains(&server_id) {
+        if !self.known.soundboard.supported.contains(&server_id)
+            || self.soundboard.reads.waits(server_id)
+        {
             return;
         }
         let Some(server) = self.client.server(server_id) else {
@@ -466,7 +663,7 @@ impl super::AppState {
                 .server
                 .insert(server_id, ServerSounds::Reading);
         }
-        cx.spawn(async move |this, cx| {
+        app.spawn(async move |cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this
@@ -704,6 +901,150 @@ mod tests {
             unusable(&server_read(&blocked), &blocked, Some(&allowed)),
             Some(Some(Unusable::Reconnecting))
         );
+    }
+
+    /// The steps of the read of the list of one server, as the window takes them, with the
+    /// number of reads that they started.
+    struct Steps {
+        reads: ListReads,
+        server_id: ServerId,
+        view: ListView,
+        started: usize,
+    }
+
+    impl Steps {
+        /// The panel is open on a call of the server, whose stream is live with a state that
+        /// lets the person use the soundboard.
+        fn open() -> Self {
+            Self {
+                reads: ListReads::default(),
+                server_id: ServerId::generate(),
+                view: ListView {
+                    live: true,
+                    allowed: Some(true),
+                    open: true,
+                },
+                started: 0,
+            }
+        }
+
+        fn notice(&mut self, notice: ListNotice) -> ListStep {
+            let step = self.reads.noticed(self.server_id, notice, self.view);
+            if step == ListStep::Read {
+                self.started += 1;
+            }
+            step
+        }
+
+        /// A change of the state of the window, after which it reconciles the soundboard.
+        fn changed(&mut self, live: bool, allowed: Option<bool>) {
+            self.view.live = live;
+            self.view.allowed = allowed;
+            let view = self.view;
+            self.started += self.reads.reconciled(|_| view).len();
+        }
+
+        /// The seat of the call changed, or the device left the call.
+        fn seat_changed(&mut self) {
+            self.reads.clear();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_installed_while_connecting_reads_the_list_once_the_stream_is_live() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(false, Some(false));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.started, 0);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_notice_while_the_stream_is_live_with_the_state_of_before_reads_nothing() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Nothing);
+        assert_eq!(steps.started, 0);
+        assert!(steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_snapshot_handled_while_the_stream_is_live_reads_the_list_once() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Read);
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn an_event_between_the_snapshot_and_the_live_stream_reads_the_list_once() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Nothing);
+        steps.changed(false, Some(true));
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_snapshot_at_the_position_of_the_last_read_reads_the_list_once() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Read);
+        steps.started = 0;
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Read);
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_seat_change_before_the_live_stream_reads_nothing() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.seat_changed();
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 0);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_state_that_refuses_the_soundboard_reads_nothing() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(true, Some(false));
+        steps.changed(true, Some(false));
+        assert_eq!(steps.started, 0);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_read_stopped_by_a_second_notice_is_read_once_after_its_snapshot() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.notice(ListNotice::Replaced);
+        assert_eq!(steps.started, 1);
+        steps.started = 0;
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
     }
 
     #[test]

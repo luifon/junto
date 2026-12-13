@@ -207,7 +207,7 @@ impl AppState {
         if self.admin.sounds.shown == Some(server_id) {
             self.read_server_sounds(cx);
         }
-        self.server_sounds_changed(server_id, cx);
+        self.server_sounds_changed(server_id, notice, cx);
     }
 
     /// Imports a chosen file for a new sound of the server of the page. The form of the new

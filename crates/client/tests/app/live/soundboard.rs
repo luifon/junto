@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::support::TestServer;
+use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, ServerRoleId};
@@ -995,6 +996,44 @@ fn snapshot_requests(proxy: &crate::support::FaultProxy) -> usize {
         .count()
 }
 
+/// The longest wait of the tests of the reads after a permission notice: below the time
+/// limit of an HTTP request of the client, so that a held request never ends by itself.
+const READ_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Waits until `holds`, as [`Window::until`] does, for at most [`READ_PATIENCE`].
+#[track_caller]
+fn within(window: &mut Window, what: &str, mut holds: impl FnMut(&mut Window) -> bool) {
+    let deadline = std::time::Instant::now() + READ_PATIENCE;
+    loop {
+        window.settle();
+        if holds(window) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "after {READ_PATIENCE:?} this did not hold: {what}"
+        );
+        window.pass(Duration::from_millis(20));
+    }
+}
+
+/// The window has handled what it was given, and a further fixed time has passed in which
+/// it could have asked for more.
+fn settled(window: &mut Window) {
+    window.settle();
+    window.pass(Duration::from_secs(1));
+    window.settle();
+}
+
+/// The status of the event stream of the server of the scene in the window.
+fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
+    window.state.read_with(&window.cx, |state, _| {
+        state
+            .server(admin.handle.id())
+            .map(|server| server.live().view().status)
+    })
+}
+
 /// Fix round 2 of S2a: "use soundboard" is taken while the first read of the list waits at
 /// the proxy, and given again with the panel still open. The grant reads the list exactly
 /// once.
@@ -1006,27 +1045,31 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
     scene.proxy().hold_request("GET", "/server/sounds");
     open_panel(&mut scene.window);
     let proxy = scene.proxy.as_ref().unwrap();
-    scene
-        .window
-        .until("the first list request waits at the proxy", |_| {
-            list_requests(proxy) == 1
-        });
+    within(
+        &mut scene.window,
+        "the first list request waits at the proxy",
+        |_| list_requests(proxy) == 1,
+    );
     scene.revoke(ServerPermission::UseSoundboard);
-    scene.window.until("the panel states the reason", |window| {
+    within(&mut scene.window, "the panel states the reason", |window| {
         window.shows("soundboard-panel") && window.shows("soundboard-reason")
     });
     scene.proxy().release_requests();
-    scene.window.pass(Duration::from_secs(1));
-    let lists = list_requests(scene.proxy());
+    settled(&mut scene.window);
+    assert_eq!(list_requests(scene.proxy()), 1);
 
-    scene.grant(ServerPermission::UseSoundboard);
-    scene
-        .window
-        .until("the open panel lists the sound", |window| {
-            window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason")
-        });
-    scene.window.pass(Duration::from_secs(1));
-    assert_eq!(list_requests(scene.proxy()), lists + 1);
+    scene.change_role(ServerPermission::UseSoundboard, true);
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(&mut scene.window, "the grant reads the list", |_| {
+        list_requests(proxy) >= 2
+    });
+    within(
+        &mut scene.window,
+        "the open panel lists the sound",
+        |window| window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason"),
+    );
+    settled(&mut scene.window);
+    assert_eq!(list_requests(scene.proxy()), 2);
     assert!(scene.window.shows("soundboard-panel"));
     scene.window.press("escape");
     scene.leave();
@@ -1034,7 +1077,8 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
 
 /// Fix round 2 of S2a: between the notice of changed permissions and the snapshot with the
 /// new permissions, which waits at the proxy, the window asks for no list and no file of
-/// the server sounds, after a revoke and after a grant.
+/// the server sounds, after a revoke and after a grant. After the snapshot a revoke asks
+/// for nothing and a grant reads the list once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut TestAppContext) {
@@ -1043,14 +1087,15 @@ fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut T
     open_panel(&mut scene.window);
     let cache = SoundCache::new(data_dir(&mut scene.window));
     let server_id = scene.admin.handle.id();
-    scene.window.until(
+    within(
+        &mut scene.window,
         "the sound is listed and its file is in the cache",
         |window| {
             window.shows(server_key(&fanfare))
                 && cache.samples(server_id, &fanfare).unwrap().is_some()
         },
     );
-    scene.window.pass(Duration::from_secs(1));
+    settled(&mut scene.window);
 
     for given in [false, true] {
         let snapshots = snapshot_requests(scene.proxy());
@@ -1058,12 +1103,12 @@ fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut T
         scene.proxy().hold_request("GET", "/snapshot");
         scene.change_role(ServerPermission::UseSoundboard, given);
         let proxy = scene.proxy.as_ref().unwrap();
-        scene
-            .window
-            .until("the snapshot after the notice waits at the proxy", |_| {
-                snapshot_requests(proxy) > snapshots
-            });
-        scene.window.pass(Duration::from_secs(2));
+        within(
+            &mut scene.window,
+            "the snapshot after the notice waits at the proxy",
+            |_| snapshot_requests(proxy) > snapshots,
+        );
+        settled(&mut scene.window);
         let proxy = scene.proxy.as_ref().unwrap();
         assert_eq!(
             (list_requests(proxy), file_requests(proxy)),
@@ -1080,23 +1125,109 @@ fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut T
         );
         scene.proxy().release_requests();
         let admin = &scene.admin;
-        scene
-            .window
-            .until("the snapshot brings the new permissions", |window| {
-                holds(window, admin, ServerPermission::UseSoundboard) == given
-            });
+        within(
+            &mut scene.window,
+            "the snapshot brings the new permissions",
+            |window| holds(window, admin, ServerPermission::UseSoundboard) == given,
+        );
         if given {
-            scene
-                .window
-                .until("the panel lists the sound again", |window| {
-                    window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason")
-                });
+            let proxy = scene.proxy.as_ref().unwrap();
+            within(&mut scene.window, "the grant reads the list", |_| {
+                list_requests(proxy) > lists
+            });
+            within(
+                &mut scene.window,
+                "the panel lists the sound again",
+                |window| window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason"),
+            );
         } else {
-            scene.window.until("the panel states the reason", |window| {
+            within(&mut scene.window, "the panel states the reason", |window| {
                 window.shows("soundboard-reason") && !window.shows(server_key(&fanfare))
             });
         }
+        settled(&mut scene.window);
+        assert_eq!(
+            list_requests(scene.proxy()),
+            lists + usize::from(given),
+            "the lists read after the snapshot, given: {given}"
+        );
     }
+    scene.window.press("escape");
+    scene.leave();
+}
+
+/// Review finding A of S2a: "use soundboard" is given while the panel is open, and the
+/// snapshot with the new permissions is installed while the event stream still connects,
+/// because its subscription waits at the proxy. The list is read exactly once, after the
+/// stream is live.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_grant_whose_snapshot_arrives_while_the_stream_connects_reads_the_list_once_it_is_live(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    open_panel(&mut scene.window);
+    within(
+        &mut scene.window,
+        "the open panel lists the sound",
+        |window| window.shows(server_key(&fanfare)),
+    );
+    scene.revoke(ServerPermission::UseSoundboard);
+    within(&mut scene.window, "the panel states the reason", |window| {
+        window.shows("soundboard-panel") && window.shows("soundboard-reason")
+    });
+    settled(&mut scene.window);
+    let lists = list_requests(scene.proxy());
+    assert_eq!(lists, 1);
+
+    let snapshots = snapshot_requests(scene.proxy());
+    scene.proxy().hold_request("GET", "/snapshot");
+    scene.change_role(ServerPermission::UseSoundboard, true);
+    let proxy = scene.proxy.as_ref().unwrap();
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        "the snapshot after the notice waits and the stream connects",
+        |window| {
+            snapshot_requests(proxy) > snapshots
+                && stream_status(window, admin) == Some(StreamStatus::Connecting)
+        },
+    );
+    scene.proxy().hold_events();
+    scene.proxy().release_requests();
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        "the snapshot is installed while the stream connects",
+        |window| {
+            holds(window, admin, ServerPermission::UseSoundboard)
+                && stream_status(window, admin) == Some(StreamStatus::Connecting)
+        },
+    );
+    settled(&mut scene.window);
+    assert_eq!(
+        stream_status(&mut scene.window, &scene.admin),
+        Some(StreamStatus::Connecting)
+    );
+    assert_eq!(list_requests(scene.proxy()), lists);
+
+    scene.proxy().release_events();
+    let admin = &scene.admin;
+    within(&mut scene.window, "the stream is live", |window| {
+        stream_status(window, admin) == Some(StreamStatus::Live)
+    });
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(&mut scene.window, "the list is read", |_| {
+        list_requests(proxy) > lists
+    });
+    within(
+        &mut scene.window,
+        "the open panel lists the sound",
+        |window| window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason"),
+    );
+    settled(&mut scene.window);
+    assert_eq!(list_requests(scene.proxy()), lists + 1);
     scene.window.press("escape");
     scene.leave();
 }
