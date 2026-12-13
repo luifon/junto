@@ -16,7 +16,7 @@ pub const SOUNDBOARD_SETTINGS_FORMAT_VERSION: u32 = 1;
 pub const SOUNDBOARD_VOLUME_DEFAULT_PERCENT: u8 = 100;
 /// The Soundboard volume never plays a sound louder than it was stored.
 pub const SOUNDBOARD_VOLUME_MAX_PERCENT: u8 = 100;
-/// The most muted accounts that the file holds, over every server.
+/// The most muted accounts that the file holds, over every server: a new one is refused then.
 pub const SOUND_MUTES_STORED: usize = 2048;
 
 const FILE: Versioned = Versioned {
@@ -26,6 +26,11 @@ const FILE: Versioned = Versioned {
     migrations: &[],
     limit: 256 * 1024,
 };
+
+/// A new muted account is refused while the file holds the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the sounds of at most {SOUND_MUTES_STORED} people can be muted")]
+pub struct MutesFull;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundboardSettings {
@@ -55,8 +60,19 @@ impl SoundboardSettings {
             .is_some_and(|accounts| accounts.contains(&account_id))
     }
 
-    pub fn set_sounds_muted(&mut self, server_id: ServerId, account_id: AccountId, muted: bool) {
+    pub fn set_sounds_muted(
+        &mut self,
+        server_id: ServerId,
+        account_id: AccountId,
+        muted: bool,
+    ) -> Result<(), MutesFull> {
         if muted {
+            if self.sounds_muted(server_id, account_id) {
+                return Ok(());
+            }
+            if self.muted.values().map(BTreeSet::len).sum::<usize>() >= SOUND_MUTES_STORED {
+                return Err(MutesFull);
+            }
             self.muted.entry(server_id).or_default().insert(account_id);
         } else if let Some(accounts) = self.muted.get_mut(&server_id) {
             accounts.remove(&account_id);
@@ -64,6 +80,7 @@ impl SoundboardSettings {
                 self.muted.remove(&server_id);
             }
         }
+        Ok(())
     }
 
     fn bounded(mut self) -> Self {

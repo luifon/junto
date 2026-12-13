@@ -47,7 +47,9 @@ fn a_change_is_kept_in_its_file_and_read_after_a_restart() {
     let written = store
         .update(|settings| {
             settings.set_volume(40);
-            settings.set_sounds_muted(server(SERVER), account(ACCOUNT), true);
+            settings
+                .set_sounds_muted(server(SERVER), account(ACCOUNT), true)
+                .unwrap();
         })
         .unwrap();
     assert_eq!(written.volume_percent, 40);
@@ -60,7 +62,11 @@ fn a_change_is_kept_in_its_file_and_read_after_a_restart() {
     assert!(!read.sounds_muted(server(SERVER), account(OTHER_ACCOUNT)));
 
     let unmuted = reopened
-        .update(|settings| settings.set_sounds_muted(server(SERVER), account(ACCOUNT), false))
+        .update(|settings| {
+            settings
+                .set_sounds_muted(server(SERVER), account(ACCOUNT), false)
+                .unwrap();
+        })
         .unwrap();
     assert!(unmuted.muted.is_empty(), "{unmuted:?}");
     assert_eq!(store.load().unwrap().volume_percent, 40);
@@ -159,11 +165,73 @@ fn the_file_holds_a_bounded_number_of_muted_accounts() {
         .update(|settings| {
             for index in 0..SOUND_MUTES_STORED + 5 {
                 let id = format!("0198f1c2-7d3a-7b1e-9c55-{index:012x}");
-                settings.set_sounds_muted(server(SERVER), account(&id), true);
+                let _ = settings.set_sounds_muted(server(SERVER), account(&id), true);
             }
         })
         .unwrap();
     let count: usize = written.muted.values().map(BTreeSet::len).sum();
     assert_eq!(count, SOUND_MUTES_STORED);
     assert_eq!(store.load().unwrap(), written);
+}
+
+fn numbered(index: usize) -> AccountId {
+    account(&format!("0198f1c2-7d3a-7b1e-9c55-{index:012x}"))
+}
+
+#[test]
+fn a_new_mute_is_refused_when_the_file_holds_the_most_and_a_held_one_is_kept() {
+    let (_directory, _data_dir, store) = store();
+    let full = store
+        .update(|settings| {
+            for index in 1..=SOUND_MUTES_STORED / 2 {
+                let held = settings.set_sounds_muted(server(SERVER), numbered(index), true);
+                assert!(held.is_ok(), "{index}");
+            }
+            for index in SOUND_MUTES_STORED / 2 + 1..=SOUND_MUTES_STORED {
+                let held = settings.set_sounds_muted(server(OTHER_SERVER), numbered(index), true);
+                assert!(held.is_ok(), "{index}");
+            }
+        })
+        .unwrap();
+    let lower = numbered(0);
+    let higher = numbered(SOUND_MUTES_STORED + 1);
+    let mut refusals = Vec::new();
+    let after = store
+        .update(|settings| {
+            for (server_id, account_id) in [
+                (server(SERVER), lower),
+                (server(SERVER), higher),
+                (server(OTHER_SERVER), lower),
+                (server(OTHER_SERVER), higher),
+            ] {
+                refusals.push(settings.set_sounds_muted(server_id, account_id, true));
+            }
+            assert_eq!(
+                settings.set_sounds_muted(server(SERVER), numbered(1), true),
+                Ok(())
+            );
+        })
+        .unwrap();
+    assert_eq!(refusals, vec![Err(MutesFull); 4]);
+    assert_eq!(after, full);
+    assert_eq!(store.load().unwrap(), full);
+    assert!(!after.sounds_muted(server(SERVER), lower));
+    assert!(!after.sounds_muted(server(SERVER), higher));
+    assert!(after.sounds_muted(server(SERVER), numbered(1)));
+    assert!(after.sounds_muted(server(OTHER_SERVER), numbered(SOUND_MUTES_STORED)));
+
+    let freed = store
+        .update(|settings| {
+            assert_eq!(
+                settings.set_sounds_muted(server(SERVER), numbered(1), false),
+                Ok(())
+            );
+            assert_eq!(
+                settings.set_sounds_muted(server(SERVER), higher, true),
+                Ok(())
+            );
+        })
+        .unwrap();
+    assert!(freed.sounds_muted(server(SERVER), higher));
+    assert!(!freed.sounds_muted(server(SERVER), numbered(1)));
 }
