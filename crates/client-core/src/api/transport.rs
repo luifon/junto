@@ -44,10 +44,13 @@ pub struct RequestBody {
 
 const JSON: &str = "application/json";
 const BYTES: &str = "application/octet-stream";
-/// What the client reads: JSON, the image of an avatar, and the file of a sound.
-const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp, audio/wav";
+/// What the client reads: JSON, and the image of an avatar.
+const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp";
 /// What the client reads of a download: the file, or the error of the API.
 const ACCEPTED_FILE: &str = "application/octet-stream, application/json";
+/// What the client reads of the download of the file of a sound: the file, or the error of
+/// the API (ADR 0524).
+const ACCEPTED_SOUND: &str = "audio/wav, application/json";
 
 impl RequestBody {
     pub fn json(bytes: SecretBytes) -> Self {
@@ -348,11 +351,23 @@ fn build(
     builder
 }
 
+/// A request with the types that the client reads of its answer: those of the file of a
+/// sound for its download, `/server/sounds/{id}/file`, and otherwise those of every request.
+fn build_sent(client: &reqwest::Client, request: HttpRequest) -> reqwest::RequestBuilder {
+    let mut segments = request.url.path_segments().into_iter().flatten().rev();
+    let sound_file = segments.next() == Some("file")
+        && segments.next().is_some_and(|id| !id.is_empty())
+        && segments.next() == Some("sounds")
+        && segments.next() == Some("server");
+    let accepted = if sound_file { ACCEPTED_SOUND } else { ACCEPTED };
+    build(client, request, accepted)
+}
+
 impl Transport for ReqwestTransport {
     fn send(&self, request: HttpRequest) -> TransportFuture {
         let client = self.client.clone();
         Box::pin(async move {
-            let builder = build(&client, request, ACCEPTED);
+            let builder = build_sent(&client, request);
             read(builder.send().await.map_err(failure)?).await
         })
     }
@@ -597,6 +612,50 @@ mod tests {
         }
         let again = json.clone();
         assert_eq!(again.as_slice().as_ptr(), json.as_slice().as_ptr());
+    }
+
+    /// The download of the file of a sound asks for the type of a sound and the error of the
+    /// API; no other request asks for a sound.
+    #[test]
+    fn only_the_download_of_a_sound_asks_for_the_file_of_a_sound() {
+        let accepted = |path: &str| {
+            let request = HttpRequest {
+                method: Method::Get,
+                url: Url::parse(&format!("https://chat.example.test/api/v1{path}")).unwrap(),
+                bearer: None,
+                body: None,
+                test_number: None,
+            };
+            let built = build_sent(&reqwest::Client::new(), request)
+                .build()
+                .unwrap();
+            built.headers()[reqwest::header::ACCEPT]
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let sound = junto_protocol::ids::SoundId::generate();
+        let file = accepted(&format!("/server/sounds/{sound}/file"));
+        assert!(
+            file.contains(junto_protocol::soundboard::MEDIA_TYPE),
+            "{file}"
+        );
+        assert!(file.contains(JSON), "{file}");
+        for path in [
+            "/join".to_owned(),
+            "/call/leave".to_owned(),
+            "/server/sounds".to_owned(),
+            format!("/server/sounds/{sound}"),
+            format!("/attachments/{sound}/file"),
+            "/account/avatar".to_owned(),
+        ] {
+            let other = accepted(&path);
+            assert!(
+                !other.contains(junto_protocol::soundboard::MEDIA_TYPE),
+                "{path}: {other}"
+            );
+            assert_eq!(other, ACCEPTED, "{path}");
+        }
     }
 
     #[test]
