@@ -282,10 +282,21 @@ fn a_play_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext)
     window.until("the panel lists the sound", |window| {
         window.shows(sound_key(&sound))
     });
+    let placed = |window: &mut Window| {
+        [
+            sound_key(&sound),
+            "own-soundboard",
+            "own-microphone",
+            "own-leave",
+        ]
+        .map(|name| bounds(window, name))
+    };
+    let before = placed(&mut window);
     window.click(sound_key(&sound));
     window.until("the panel states the answer", |window| {
         window.shows("soundboard-refused")
     });
+    assert_eq!(placed(&mut window), before);
     assert!(
         crate::admin_pages::drawn_text(&mut window)
             .iter()

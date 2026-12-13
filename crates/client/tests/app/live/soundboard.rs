@@ -567,6 +567,16 @@ fn the_soundboard_opens_and_closes_by_keyboard(cx: &mut TestAppContext) {
         .until("the focus is on the button of the sound", |window| {
             focus_on(window, user_key(&applause))
         });
+    scene.window.press("space");
+    scene
+        .window
+        .until("the panel states that playing is not available", |window| {
+            window.shows("soundboard-refused")
+        });
+    assert!(draws(
+        &mut scene.window,
+        junto_client::state::soundboard::NOT_AVAILABLE
+    ));
     scene.window.press("escape");
     scene.window.until("the panel is closed", |window| {
         !window.shows("soundboard-panel")

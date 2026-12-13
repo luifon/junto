@@ -279,9 +279,15 @@ mod tests {
         assert!(OpenStream::new(device("output", true), ()).close_within(limit));
         let (release, held) = std::sync::mpsc::channel();
         let stalled = OpenStream::new(device("output", true), Native(held));
+        let started = std::time::Instant::now();
         let closed = stalled.close_within(std::time::Duration::from_millis(200));
+        let waited = started.elapsed();
         let _ = release.send(());
         assert!(!closed);
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "the close waited {waited:?}, beyond its limit of 200 ms"
+        );
     }
 
     #[test]
