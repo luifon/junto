@@ -660,3 +660,109 @@ async fn overlapping_adds_and_changes_to_one_name_give_one_sound_and_a_conflict(
         ["Bell", "Cymbal", "Gong", "Horn"]
     );
 }
+
+/// An add of a sound through `server` with `token`, or without a session when it is `None`.
+async fn add_through(server: &TestServer, token: Option<&str>) -> Reply {
+    let mut request = reqwest::Client::new()
+        .post(format!("{}/api/v1/server/sounds?name=Bell", server.base))
+        .header("content-type", soundboard::MEDIA_TYPE)
+        .body(tone(480));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    TestServer::reply(request).await
+}
+
+/// After a COMMIT that PostgreSQL refuses with a serialization failure, the add runs again;
+/// an attempt that then cannot begin its transaction did not reach its commit, so the
+/// directory of the sound is deleted at once (ADR 0524).
+#[tokio::test]
+async fn a_retry_of_an_add_that_cannot_begin_deletes_the_directory_of_the_sound() {
+    use crate::postgres_proxy::{Cut, PostgresProxy, Stop};
+    use crate::support::drive_until;
+
+    let board = Board::open().await;
+    for statement in [
+        "create sequence refused_commits",
+        "create function refuse_commit() returns trigger language plpgsql as $$
+         begin
+             perform nextval('refused_commits');
+             raise exception 'refused at commit' using errcode = 'serialization_failure';
+         end $$",
+        "create constraint trigger refuse_commit after insert on server_sounds
+         deferrable initially deferred for each row execute function refuse_commit()",
+    ] {
+        sqlx::query(statement)
+            .execute(&board.server.db)
+            .await
+            .unwrap();
+    }
+    let proxy = PostgresProxy::start(board.server.database_options()).await;
+    let server = board.server.through(&proxy).await;
+    // The first transaction reads the access; the second writes the row.
+    server.gate().arm(1);
+    let mut adding = Box::pin(add_through(&server, Some(&board.owner.token)));
+    drive_until(&mut adding, server.gate().arrived()).await;
+    let struck = proxy.arm(Stop::at(
+        "begin isolation level serializable read write",
+        Cut::Before,
+    ));
+    server.gate().release();
+    let reply = adding.await;
+    struck.wait().await;
+    assert!(!reply.status.is_success(), "{}", reply.text());
+    let (last, called): (i64, bool) =
+        sqlx::query_as("select last_value, is_called from refused_commits")
+            .fetch_one(&board.server.db)
+            .await
+            .unwrap();
+    assert_eq!((last, called), (1, true));
+    assert!(stored_ids(&board.server).await.is_empty());
+    assert!(directories(&board).is_empty(), "{:?}", directories(&board));
+}
+
+/// The bound of the body of an added sound is not on the list: a list request with a larger
+/// body reaches the list, which refuses a request without a session.
+#[tokio::test]
+async fn the_list_of_sounds_has_no_bound_of_the_body() {
+    use tower::ServiceExt;
+
+    let board = Board::open().await;
+    let (_, _, routes) = junto_server::routes::sounds::listed_and_added();
+    let router = axum::Router::new()
+        .route("/api/v1/server/sounds", routes)
+        .with_state(board.server.state.clone());
+    let body = vec![0_u8; soundboard::LARGEST_FILE_BYTES + 1];
+    for (method, expected) in [
+        (axum::http::Method::GET, StatusCode::UNAUTHORIZED),
+        (axum::http::Method::POST, StatusCode::BAD_REQUEST),
+    ] {
+        let request = axum::http::Request::builder()
+            .method(method.clone())
+            .uri("/api/v1/server/sounds")
+            .body(axum::body::Body::from(body.clone()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{method}");
+    }
+}
+
+/// An add of a sound without a session, or with a token that names none, of the form of a
+/// session token or not, creates no directory.
+#[tokio::test]
+async fn an_add_without_a_session_creates_no_directory() {
+    let board = Board::open().await;
+    let owner = &board.owner.token;
+    let last = if owner.ends_with('A') { "B" } else { "A" };
+    let unknown_session = format!("{}{last}", &owner[..owner.len() - 1]);
+    for token in [
+        None,
+        Some("bogus-token-of-no-session"),
+        Some(unknown_session.as_str()),
+    ] {
+        let reply = add_through(&board.server, token).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+        assert!(directories(&board).is_empty(), "{:?}", directories(&board));
+    }
+    assert!(stored_ids(&board.server).await.is_empty());
+}

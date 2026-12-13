@@ -1,6 +1,7 @@
 //! The soundboard of the server (ADR 0524).
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -283,20 +284,23 @@ pub async fn add_sound(
         discard(root, id).await;
         return Err(error);
     }
-    let mut reached_commit = false;
+    let reached_commit = AtomicBool::new(false);
+    let attempts = Attempts {
+        app: &app,
+        reached_commit: &reached_commit,
+    };
     let added = async {
-        transact!(app, |connection| {
-            reached_commit = false;
+        transact!(attempts, |connection| {
             let access = Access::open(connection, &bearer, now).await?;
             access.require(Request::Server(ServerPermission::ManageSoundboard))?;
             add(connection, &access, now, &held).await?;
-            reached_commit = true;
+            reached_commit.store(true, Ordering::SeqCst);
             Ok(())
         })
     }
     .await;
     if let Err(error) = added {
-        if reached_commit {
+        if reached_commit.load(Ordering::SeqCst) {
             tracing::warn!(
                 sound = %id,
                 "the file of a sound stays: its row may have committed although its commit ended with an error"
@@ -307,6 +311,34 @@ pub async fn add_sound(
         return Err(error);
     }
     Ok((StatusCode::CREATED, Json(held)))
+}
+
+/// The database of the add of a sound. Each attempt starts without its commit reached, so an
+/// attempt that gets no connection or cannot begin, after one whose commit was refused,
+/// deletes the directory (ADR 0524).
+struct Attempts<'a> {
+    app: &'a AppState,
+    reached_commit: &'a AtomicBool,
+}
+
+impl Attempts<'_> {
+    async fn acquire_for_transaction(
+        &self,
+        attempt: &crate::database::Attempt,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, sqlx::Error> {
+        self.reached_commit.store(false, Ordering::SeqCst);
+        self.app.acquire_for_transaction(attempt).await
+    }
+
+    async fn finish<T>(
+        &self,
+        mode: crate::database::Mode,
+        transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+        outcome: ApiResult<T>,
+        attempt: &mut crate::database::Attempt,
+    ) -> crate::database::Step<ApiResult<T>> {
+        self.app.finish(mode, transaction, outcome, attempt).await
+    }
 }
 
 /// Deletes the directory of a sound that was not added.
