@@ -281,3 +281,25 @@ fn a_whole_number_written_as_a_float_reads_as_that_number_and_a_fraction_as_full
         assert_eq!(store.load().unwrap().volume_percent, read, "{stored}");
     }
 }
+
+#[test]
+fn a_file_with_more_muted_accounts_than_the_bound_is_read_with_the_bound() {
+    let (_directory, data_dir, store) = store();
+    let accounts: Vec<String> = (0..SOUND_MUTES_STORED + 3)
+        .map(|index| numbered(index).to_string())
+        .collect();
+    write_file(
+        &data_dir,
+        serde_json::json!({
+            "format_version": 1,
+            "volume_percent": 60,
+            "muted": { SERVER: accounts },
+        }),
+    );
+    let read = store.load().unwrap();
+    let count: usize = read.muted.values().map(BTreeSet::len).sum();
+    assert_eq!(count, SOUND_MUTES_STORED);
+    assert!(read.sounds_muted(server(SERVER), numbered(SOUND_MUTES_STORED - 1)));
+    assert!(!read.sounds_muted(server(SERVER), numbered(SOUND_MUTES_STORED)));
+    assert_eq!(read.volume_percent, 60);
+}

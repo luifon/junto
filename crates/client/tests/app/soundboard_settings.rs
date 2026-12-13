@@ -482,12 +482,28 @@ fn the_soundboard_volume_is_full_at_first_stays_between_none_and_full_and_after_
 /// Presses the track of the Soundboard volume at `share` of its length and keeps the button
 /// of the pointer pressed. Returns the point of the press.
 fn press_volume_at(window: &mut Window, share: f32) -> gpui::Point<Pixels> {
+    let point = volume_point(window, share);
+    window.press_down_at(point, gpui::MouseButton::Left);
+    point
+}
+
+/// The point of the track of the Soundboard volume at `share` of its length.
+fn volume_point(window: &mut Window, share: f32) -> gpui::Point<Pixels> {
     let slider = bounds(window, "soundboard-volume-slider");
     // The value is written right of the track, in 52 pixels after a gap of 8.
     let track = slider.size.width - gpui::px(60.0);
-    let point = gpui::point(slider.left() + track * share, slider.center().y);
-    window.press_down_at(point, gpui::MouseButton::Left);
-    point
+    gpui::point(slider.left() + track * share, slider.center().y)
+}
+
+/// Moves the pointer with its button held to `share` of the track of the Soundboard volume,
+/// and returns the volume that the window then shows. The first move starts the drag of
+/// gpui, the second moves it.
+fn drag_volume_to(window: &mut Window, share: f32) -> u8 {
+    let point = volume_point(window, share);
+    for x in [point.x - gpui::px(4.0), point.x] {
+        window.move_pointer_pressed(gpui::point(x, point.y), gpui::MouseButton::Left);
+    }
+    shown_volume(window)
 }
 
 /// A volume moved with the pointer is kept while the button of the pointer is still held:
@@ -504,18 +520,28 @@ fn a_volume_moved_without_a_release_is_kept_at_quit_and_when_the_settings_close(
     window.until("the volume is drawn", |window| {
         window.shows("soundboard-volume-slider")
     });
-    let pressed = press_volume_at(&mut window, 0.3);
-    let moved = shown_volume(&mut window);
-    assert!((10..=60).contains(&moved), "{moved}");
+    let pressed = press_volume_at(&mut window, 0.2);
+    let first = shown_volume(&mut window);
+    let moved = drag_volume_to(&mut window, 0.4);
+    assert!(
+        (10..=60).contains(&moved) && moved != first,
+        "{first} {moved}"
+    );
+    assert_eq!(stored_volume(&mut window), 100, "a move writes nothing");
     window
         .cx
         .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
     assert_eq!(stored_volume(&mut window), moved);
     window.release_at(pressed, gpui::MouseButton::Left);
 
-    press_volume_at(&mut window, 0.7);
-    let moved_again = shown_volume(&mut window);
-    assert!((50..=90).contains(&moved_again), "{moved_again}");
+    press_volume_at(&mut window, 0.6);
+    let first_again = shown_volume(&mut window);
+    let moved_again = drag_volume_to(&mut window, 0.8);
+    assert!(
+        (50..=90).contains(&moved_again) && moved_again != first_again,
+        "{first_again} {moved_again}"
+    );
+    assert_eq!(stored_volume(&mut window), moved, "a move writes nothing");
     window.press("escape");
     assert!(!window.shows("settings-dialog"));
     window.until_read("the volume of the file", stored_volume, |stored| {
