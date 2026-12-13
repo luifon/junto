@@ -477,3 +477,49 @@ fn the_soundboard_volume_is_full_at_first_stays_between_none_and_full_and_after_
     });
     assert_eq!(shown_volume(&mut window), 35);
 }
+
+/// Presses the track of the Soundboard volume at `share` of its length and keeps the button
+/// of the pointer pressed. Returns the point of the press.
+fn press_volume_at(window: &mut Window, share: f32) -> gpui::Point<Pixels> {
+    let slider = bounds(window, "soundboard-volume-slider");
+    // The value is written right of the track, in 52 pixels after a gap of 8.
+    let track = slider.size.width - gpui::px(60.0);
+    let point = gpui::point(slider.left() + track * share, slider.center().y);
+    window.press_down_at(point, gpui::MouseButton::Left);
+    point
+}
+
+/// A volume moved with the pointer is kept while the button of the pointer is still held:
+/// at quit, and when the settings close during the drag.
+#[gpui::test]
+fn a_volume_moved_without_a_release_is_kept_at_quit_and_when_the_settings_close(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    // The window is in front, as it is while a person drags in it: gpui tells a change of the
+    // keyboard focus only in the active window.
+    window.cx.update(|window, _| window.activate_window());
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    let pressed = press_volume_at(&mut window, 0.3);
+    let moved = shown_volume(&mut window);
+    assert!((10..=60).contains(&moved), "{moved}");
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(stored_volume(&mut window), moved);
+    window.release_at(pressed, gpui::MouseButton::Left);
+
+    press_volume_at(&mut window, 0.7);
+    let moved_again = shown_volume(&mut window);
+    assert!((50..=90).contains(&moved_again), "{moved_again}");
+    window.press("escape");
+    assert!(!window.shows("settings-dialog"));
+    window.until_read("the volume of the file", stored_volume, |stored| {
+        *stored == moved_again
+    });
+    window.release_at(pressed, gpui::MouseButton::Left);
+    assert_eq!(shown_volume(&mut window), moved_again);
+}

@@ -13,7 +13,10 @@ pub(super) fn register(shell: WeakEntity<Shell>, cx: &mut App) {
 pub(crate) fn flush(cx: &mut App) {
     let shells = cx.default_global::<Windows>().0.clone();
     for shell in shells {
-        let _ = shell.update(cx, |shell, cx| shell.save_composers(cx));
+        let _ = shell.update(cx, |shell, cx| {
+            shell.save_composers(cx);
+            shell.store_soundboard_volume(cx);
+        });
     }
 }
 impl Shell {

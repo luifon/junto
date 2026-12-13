@@ -69,7 +69,19 @@ pub(crate) struct BoardUi {
     pub(crate) admin_emoji: Option<String>,
     pub(crate) admin_filled: Option<usize>,
     /// The slider of the Soundboard volume, made at its first drawing.
-    volume: Option<super::call::VolumeControl>,
+    volume: Option<VolumeSlider>,
+}
+
+/// The slider of the Soundboard volume, and what follows its changes.
+struct VolumeSlider {
+    state: Entity<SliderState>,
+    focus: FocusHandle,
+    _follow: Vec<Subscription>,
+}
+
+/// The whole percent that the slider shows for `value`.
+fn shown_percent(value: f32) -> i64 {
+    value.round().clamp(VOLUME_RANGE.0, VOLUME_RANGE.1) as i64
 }
 
 impl BoardUi {
@@ -514,29 +526,43 @@ impl Shell {
     ) -> (Entity<SliderState>, FocusHandle) {
         let control = self.board.volume.get_or_insert_with(|| {
             let state = cx.new(|_| LevelSlider::state(VOLUME_RANGE, f32::from(percent)));
-            let changes = cx.subscribe(&state, |this, _, event: &SliderEvent, cx| {
-                let (value, release) = match event {
-                    SliderEvent::Change(value) => (value.end(), false),
-                    SliderEvent::Release(value) => (value.end(), true),
-                };
-                let percent = value.round().clamp(VOLUME_RANGE.0, VOLUME_RANGE.1) as i64;
-                this.state.update(cx, |state, cx| {
-                    state.set_soundboard_volume(percent, release, cx);
-                });
-            });
-            super::call::VolumeControl {
+            let focus = cx.focus_handle().tab_stop(true);
+            let follow = vec![
+                cx.subscribe(&state, |this, _, event: &SliderEvent, cx| {
+                    let (value, release) = match event {
+                        SliderEvent::Change(value) => (value.end(), false),
+                        SliderEvent::Release(value) => (value.end(), true),
+                    };
+                    this.state.update(cx, |state, cx| {
+                        state.set_soundboard_volume(shown_percent(value), release, cx);
+                    });
+                }),
+                // A drag whose release does not come, because the settings close, another
+                // section opens or the window closes, is written with what it showed.
+                cx.on_blur(&focus, window, |this, _, cx| {
+                    this.store_soundboard_volume(cx)
+                }),
+                cx.on_release(|this, cx| this.store_soundboard_volume(cx)),
+            ];
+            VolumeSlider {
                 state,
-                focus: cx.focus_handle().tab_stop(true),
-                _changes: changes,
+                focus,
+                _follow: follow,
             }
         });
-        let shown = control.state.read(cx).value().end().round() as i64;
+        let shown = shown_percent(control.state.read(cx).value().end());
         if shown != i64::from(percent) {
             control.state.update(cx, |state, cx| {
                 state.set_value(f32::from(percent), window, cx)
             });
         }
         (control.state.clone(), control.focus.clone())
+    }
+
+    /// Writes a change of the Soundboard volume that is not written yet.
+    pub(super) fn store_soundboard_volume(&self, cx: &mut gpui::App) {
+        self.state
+            .update(cx, |state, cx| state.store_soundboard_volume(cx));
     }
 
     /// The Soundboard volume: how loud the sounds of other people play, from none to the
