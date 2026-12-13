@@ -426,10 +426,9 @@ async fn the_permission_read_is_not_made_in_the_room_for_people_who_are_away() {
     let call_id = join.call.id;
     server.connect(join);
     server.check().await;
-    assert_eq!(
-        publishing_after_a_failed_read(server, call_id, ann).await,
-        set(&[])
-    );
+    let (sources, lines) = logged(publishing_after_a_failed_read(server, call_id, ann)).await;
+    assert_eq!(sources, set(&[]));
+    assert!(lines.is_empty(), "{lines:#?}");
 }
 
 /// The updates of what `identity` may publish that the server ordered to the media server.
