@@ -284,7 +284,7 @@ pub(crate) async fn forget_the_migrations_after_the_release(
         // 59: the rules of single members in a workspace, which it removed (ADR 0301).
         WORKSPACE_PERSON_RULES,
     ];
-    for statement in undo {
+    for statement in SOUNDBOARD_UNDO.into_iter().chain(undo) {
         sqlx::raw_sql(statement).execute(&server.db).await.unwrap();
     }
     sqlx::query("delete from _sqlx_migrations where version > $1")
