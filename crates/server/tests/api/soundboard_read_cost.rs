@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crate::calls_support::Scene;
+use crate::support::TestServer;
 
 fn setting(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -28,7 +29,14 @@ async fn the_duration_of_a_room_check() {
     let people_count = setting("JUNTO_TEST_COST_PEOPLE", 8);
     let warm_up = setting("JUNTO_TEST_COST_WARM_UP", 20);
     let measured = setting("JUNTO_TEST_COST_MEASURED", 300);
-    let scene = Scene::start().await;
+    let scene = Scene::on(
+        TestServer::start_for_calls_with(|config| {
+            config.limits.join_attempts.attempts = 1_000;
+            config.limits.redemptions.attempts = 1_000;
+        })
+        .await,
+    )
+    .await;
     let (server, owner) = (&scene.server, &scene.owner);
     let mut people = vec![scene.ann, scene.ben];
     for index in people.len()..people_count {
