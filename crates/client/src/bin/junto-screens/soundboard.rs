@@ -181,6 +181,23 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         },
         point_at("own-soundboard"),
     )?;
+    // The same in the call window.
+    let detached = |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {
+        board(filled(), false)(shell, window, cx);
+        shell.show_cameras_fixture(std::collections::HashMap::new(), false, true, cx);
+    };
+    studio.draw(
+        Screen::call("soundboard-detached-without-permission", connected()),
+        detached,
+    )?;
+    studio.draw_answered(
+        Screen::call("soundboard-detached-without-permission-reason", connected()),
+        move |shell, window, cx| {
+            junto_client::ui::record_controls();
+            detached(shell, window, cx);
+        },
+        point_at("own-soundboard"),
+    )?;
     let mut muted = connected();
     muted.calls.muted = true;
     studio.draw(
