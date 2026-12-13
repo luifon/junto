@@ -101,11 +101,18 @@ fn scene(cx: &mut TestAppContext) -> Scene {
 
 /// A scene whose person has `count` sounds.
 fn scene_with(cx: &mut TestAppContext, count: usize) -> Scene {
+    scene_of(cx, count, true)
+}
+
+/// A scene whose person has `count` sounds, and holds "use soundboard" when `playing`.
+fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
     let world = World::new();
     let server = world.server("Harbor");
     let admin = world.owner(&server);
     let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Reader");
-    players(&world, &admin, &mut window);
+    if playing {
+        players(&world, &admin, &mut window);
+    }
     crate::calls::voice_channel(&world, &admin, &mut window, "Daily");
     window.click_channel("Daily");
     let data_dir = window
@@ -366,4 +373,43 @@ fn tab_shows_each_sound_of_a_long_list_and_stays_inside_the_panel(cx: &mut TestA
         !window.shows("soundboard-panel")
     });
     assert!(last.size.height > gpui::px(0.0));
+}
+
+/// Without "use soundboard" the Soundboard button is greyed, in the main window and in the
+/// call window, with the reason in the words of the design, and it opens no panel (an
+/// exception to ADR 0790).
+#[gpui::test]
+fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene_of(cx, 1, false);
+    let reason = "You do not have the permission to use the soundboard on this server.";
+    assert_eq!(junto_client::text::soundboard::NOT_ALLOWED, reason);
+    show(&mut window, &call);
+    window.until("the button is greyed with its reason", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, disabled)| disabled && label.contains(reason))
+    });
+    window.press_as_drawn("own-soundboard");
+    window.pass(std::time::Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"));
+    window.click("detach-call");
+    window.until("the call has its own window", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.is_call_detached())
+    });
+    let mut detached = window.call_window();
+    detached.until("the button of the call window is greyed", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, disabled)| disabled && label.contains(reason))
+    });
+    assert!(!detached.shows("soundboard-panel"));
+    drop(detached);
+    window.click("return-call");
 }

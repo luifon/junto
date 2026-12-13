@@ -172,6 +172,13 @@ fn proxied_scene(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> S
     scene_of(cx, permissions, true, |_| {})
 }
 
+/// The Soundboard button is greyed with the reason of a person without "use soundboard".
+fn greyed(window: &mut Window) -> bool {
+    control(window, "own-soundboard").is_some_and(|(label, disabled)| {
+        disabled && label.contains(junto_client::text::soundboard::NOT_ALLOWED)
+    })
+}
+
 /// Whether the window holds this permission on the server of the scene.
 fn holds(window: &mut Window, admin: &Admin, permission: ServerPermission) -> bool {
     window
@@ -502,18 +509,19 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
     scene.leave();
 }
 
-/// Test 4a: without "use soundboard" the call controls and the call window have no
-/// Soundboard button (ADR 0790), and the server's sounds are not requested.
+/// Test 4a: without "use soundboard" the call controls and the call window have a greyed
+/// Soundboard button with its reason (an exception to ADR 0790), and the server's sounds are
+/// not requested.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
-fn without_use_soundboard_there_is_no_soundboard_button_and_no_server_sound_is_requested(
+fn without_use_soundboard_the_button_is_greyed_and_no_server_sound_is_requested(
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, false);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
     assert!(window.shows("own-microphone"));
-    assert!(!window.shows("own-soundboard"));
+    assert!(greyed(window));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -522,7 +530,7 @@ fn without_use_soundboard_there_is_no_soundboard_button_and_no_server_sound_is_r
     });
     let mut detached = window.call_window();
     assert!(detached.shows("own-microphone"));
-    assert!(!detached.shows("own-soundboard"));
+    assert!(greyed(&mut detached));
     drop(detached);
     window.click("return-call");
     window.pass(Duration::from_secs(1));
@@ -1273,7 +1281,7 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     let mut scene = proxied_scene(cx, &[]);
     add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
-    assert!(!window.shows("own-soundboard"));
+    assert!(greyed(window));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -1281,7 +1289,7 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = window.call_window();
-    assert!(!detached.shows("own-soundboard"));
+    assert!(greyed(&mut detached));
     drop(detached);
     window.click("return-call");
     window.pass(Duration::from_secs(1));
@@ -1299,7 +1307,7 @@ fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut Te
     open_panel(&mut scene.window);
     scene.revoke(ServerPermission::UseSoundboard);
     scene.window.until("the panel is put away", |window| {
-        !window.shows("soundboard-panel") && !window.shows("own-soundboard")
+        !window.shows("soundboard-panel") && greyed(window)
     });
     let lists = list_requests(scene.proxy());
     let files = file_requests(scene.proxy());
@@ -1314,13 +1322,15 @@ fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut Te
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = scene.window.call_window();
-    detached.until("the button", |window| window.shows("own-soundboard"));
+    detached.until("the button is not greyed", |window| {
+        window.shows("own-soundboard") && !greyed(window)
+    });
     open_panel(&mut detached);
     drop(detached);
     scene.revoke(ServerPermission::UseSoundboard);
     let mut detached = scene.window.call_window();
     detached.until("the panel of the call window is put away", |window| {
-        !window.shows("soundboard-panel") && !window.shows("own-soundboard")
+        !window.shows("soundboard-panel") && greyed(window)
     });
     drop(detached);
     let lists = list_requests(scene.proxy());

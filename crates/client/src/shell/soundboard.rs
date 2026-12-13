@@ -61,13 +61,14 @@ fn heights(button: Bounds<Pixels>, rem: Pixels) -> (Pixels, Pixels) {
     (room, list)
 }
 
-/// How the Soundboard button is offered: absent without "use soundboard" on a server that has
-/// a soundboard, and disabled with its reason while the state refuses a play (ADR 0790).
+/// How the Soundboard button is offered: disabled with its reason while the state refuses a
+/// play, and also without "use soundboard" on a server that has a soundboard, where the
+/// state of the call holds no soundboard (an exception to ADR 0790).
 pub(crate) fn soundboard_offer(board: Option<&SoundboardView>) -> Offer {
-    Offer::permitted_now(
-        board.is_some(),
-        board.and_then(|board| board.unusable).map(words::reason),
-    )
+    match board {
+        Some(board) => Offer::now(board.unusable.map(words::reason)),
+        None => Offer::Unavailable(Some(words::NOT_ALLOWED.into())),
+    }
 }
 
 impl Shell {
@@ -79,8 +80,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let offer = soundboard_offer(strip.soundboard.as_ref());
-        let board = strip.soundboard.clone().filter(|_| offer.shown())?;
-        let open = matches!(self.layer, Layer::Soundboard);
+        let board = strip.soundboard.clone();
+        let open = board.is_some() && matches!(self.layer, Layer::Soundboard);
         let button = Button::new("own-soundboard")
             .kind(if open {
                 ButtonKind::CallOn
@@ -89,7 +90,10 @@ impl Shell {
             })
             .icon(Icon::Speaker)
             .tooltip(words::SOUNDBOARD)
-            .accessible_label(words::button_label(board.unusable))
+            .accessible_label(match &board {
+                Some(board) => words::button_label(board.unusable),
+                None => words::button_label_without_permission(),
+            })
             .selector("own-soundboard")
             .offer(&offer)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -102,7 +106,9 @@ impl Shell {
                 this.state.update(cx, |state, cx| state.open_soundboard(cx));
                 this.open_layer(Layer::Soundboard, window, cx);
             }));
-        let panel = open.then(|| self.render_soundboard_panel(&board, theme, cx));
+        let panel = board
+            .filter(|_| open)
+            .map(|board| self.render_soundboard_panel(&board, theme, cx));
         let placed = self.soundboard.heights.clone();
         let measure = canvas(
             move |bounds, window, _| {
@@ -359,7 +365,12 @@ mod tests {
     #[test]
     fn the_soundboard_button_follows_the_permission_and_the_state_of_the_call() {
         let offered = |soundboard: Option<SoundboardView>| soundboard_offer(soundboard.as_ref());
-        assert!(!offered(None).shown());
+        let refused = offered(None);
+        assert!(refused.shown() && refused.disabled());
+        assert_eq!(
+            refused.reason().as_deref(),
+            Some("You do not have the permission to use the soundboard on this server.")
+        );
         let free = offered(Some(board(None)));
         assert!(free.shown() && !free.disabled());
         for unusable in [

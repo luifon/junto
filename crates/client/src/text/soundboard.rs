@@ -14,6 +14,8 @@ pub const NO_SERVER_SOUNDS: &str = "This server has no sounds.";
 pub const READING: &str = "Reading the sounds…";
 pub const STOP: &str = "Stop";
 pub const UNSUPPORTED: &str = "This server does not support the soundboard.";
+pub const NOT_ALLOWED: &str =
+    "You do not have the permission to use the soundboard on this server.";
 pub const MUTED: &str = "Your microphone is muted. Open it to play a sound.";
 pub const BLOCKED: &str = "Your microphone is blocked in this call, so no sound can be played.";
 pub const NO_MICROPHONE: &str =
@@ -53,6 +55,11 @@ pub fn button_label(unusable: Option<Unusable>) -> String {
         Some(unusable) => format!("{SOUNDBOARD}. {}", reason(unusable)),
         None => SOUNDBOARD.to_owned(),
     }
+}
+
+/// The accessible label of the Soundboard button of a person without "use soundboard".
+pub fn button_label_without_permission() -> String {
+    format!("{SOUNDBOARD}. {NOT_ALLOWED}")
 }
 
 /// A sound as its button names it: the emoji and the name.
