@@ -103,7 +103,6 @@ pub(super) struct SoundboardWork {
     call: Option<String>,
     /// The server of the call on which the panel was opened in this call.
     opened: Option<ServerId>,
-    /// The servers whose list waits for the state after a notice of changed permissions.
     reads: ListReads,
     /// The window and its context, for a read of the list that a change of the state
     /// starts, which comes without a context.
@@ -112,8 +111,6 @@ pub(super) struct SoundboardWork {
     pub(super) unsupported: HashSet<ServerId>,
 }
 
-/// A step of the event stream of a server, as the read of its list of sounds tells them
-/// apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListNotice {
     /// The permissions of the account on the server changed: until the state that the
@@ -121,7 +118,6 @@ pub(super) enum ListNotice {
     Permissions,
     /// A snapshot replaced the state, or the reader missed steps.
     Replaced,
-    /// A sound of the server was added, changed or removed.
     Sounds,
     Other,
 }
@@ -142,25 +138,18 @@ impl ListNotice {
     }
 }
 
-/// What the state of one server, as the window holds it at a step, tells the read of its
-/// list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListView {
-    /// The event stream of the server is live.
     pub live: bool,
-    /// Whether the state lets the person use the soundboard; `None` without a state.
+    /// `None` without a state.
     pub allowed: Option<bool>,
-    /// The panel is open on a call of the server.
     pub open: bool,
 }
 
-/// What the window does after a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListStep {
     Nothing,
-    /// Stop the fetch of the server sounds of this server.
     Stop,
-    /// Read the list of the server once.
     Read,
 }
 
@@ -197,7 +186,6 @@ impl ListReads {
         }
     }
 
-    /// The servers whose list is read now, after a change of the state.
     pub(super) fn reconciled(&mut self, view: impl Fn(ServerId) -> ListView) -> Vec<ServerId> {
         let installed: Vec<ServerId> = self.installed.iter().copied().collect();
         installed
@@ -240,7 +228,6 @@ impl ListReads {
     }
 }
 
-/// The state of the server as the read of its list sees it now.
 fn list_view(
     client: &junto_client_core::Client,
     known: &super::view::Known,
@@ -921,8 +908,8 @@ mod tests {
         );
     }
 
-    /// The steps of the read of the list of one server, as the window takes them, with the
-    /// number of reads that they started.
+    /// The steps of the read of the list of one server, with the number of reads that they
+    /// started.
     struct Steps {
         reads: ListReads,
         server_id: ServerId,
@@ -931,8 +918,6 @@ mod tests {
     }
 
     impl Steps {
-        /// The panel is open on a call of the server, whose stream is live with a state that
-        /// lets the person use the soundboard.
         fn open() -> Self {
             Self {
                 reads: ListReads::default(),
@@ -954,17 +939,11 @@ mod tests {
             step
         }
 
-        /// A change of the state of the window, after which it reconciles the soundboard.
         fn changed(&mut self, live: bool, allowed: Option<bool>) {
             self.view.live = live;
             self.view.allowed = allowed;
             let view = self.view;
             self.started += self.reads.reconciled(|_| view).len();
-        }
-
-        /// The seat of the call changed, or the device left the call.
-        fn seat_changed(&mut self) {
-            self.reads.clear();
         }
     }
 
@@ -1032,7 +1011,7 @@ mod tests {
         steps.notice(ListNotice::Permissions);
         steps.changed(false, Some(true));
         steps.notice(ListNotice::Replaced);
-        steps.seat_changed();
+        steps.reads.clear();
         steps.changed(true, Some(true));
         assert_eq!(steps.started, 0);
         assert!(!steps.reads.waits(steps.server_id));
