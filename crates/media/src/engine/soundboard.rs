@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::share::Arriving;
 use super::{
     Actor, Command, Connection, Engine, PUBLISH_LIMIT, Publication, ShareState, account_of,
 };
@@ -40,8 +41,14 @@ const QUEUE_MS: u32 = 50;
 /// a receiver starts (three blocks) and plays out before the track is muted.
 const TAIL_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
-/// How often a track that waits for a picture publication or for the connection checks again.
+/// How often a track that waits for a picture publication or for the connection checks again,
+/// and how often the mute state is applied again while the publication is gone.
 const WAIT: Duration = Duration::from_millis(100);
+/// The longest wait for a publication: then the next prepare or play tries again.
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+/// The longest time for which the mute state is applied again: a publication that the call
+/// library publishes again is back within it.
+const MUTE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_TRIES: usize = 5;
 
 /// What the person does with the soundboard in a call.
@@ -94,8 +101,13 @@ pub(super) enum Message {
     /// The play of a number has given its last frame.
     Played(u64),
     GateDue,
+    /// The mute state is applied again, in the connection of a number.
+    MuteDue(u64),
     #[cfg(feature = "test-support")]
     Check(oneshot::Sender<SoundboardCheck>),
+    /// Withdraws the own publication, as the media server can.
+    #[cfg(feature = "test-support")]
+    Withdraw,
 }
 
 /// The soundboard of an engine, for a test.
@@ -110,6 +122,12 @@ pub struct SoundboardCheck {
     pub received: Vec<(AccountId, f32)>,
     /// The commands that the engine took.
     pub taken: Vec<&'static str>,
+    /// Each answer of the guard before a publication: whether a picture publication was
+    /// under way.
+    pub guards: Vec<bool>,
+    /// For each answer to a publication of the own track: whether the publication was muted,
+    /// as the call library sent it to the media server.
+    pub published_muted: Vec<bool>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -127,19 +145,22 @@ fn gain(volume: f32, muted: bool, open: bool) -> f32 {
     }
 }
 
-/// A picture publication is under way: the camera starts and is not held, or a share starts
-/// or publishes its picture (ADR 0737).
+/// A picture publication is under way: the camera starts and is not held, a share starts or
+/// publishes its picture, or the picture track of an ended share has not been answered
+/// (ADR 0737).
 fn picture_under_way(
     camera: Option<&CameraState>,
     camera_held: bool,
     shares: &[ShareState],
     pictures_publishing: bool,
+    pictures_arriving: bool,
 ) -> bool {
     camera.is_some_and(|state| *state == CameraState::Starting && !camera_held)
         || shares
             .iter()
             .any(|share| matches!(share, ShareState::Starting))
         || pictures_publishing
+        || pictures_arriving
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,13 +170,61 @@ enum Step {
     Nothing,
 }
 
+/// While the call library connects anew it holds a lock in which a publication waits until
+/// it times out: the track waits.
 fn next_step(connection: Connection, joined: bool, under_way: bool, may_send: bool) -> Step {
     match connection {
-        Connection::Connecting | Connection::Reconnecting if !joined => Step::Wait,
+        Connection::Connecting | Connection::Reconnecting => Step::Wait,
         _ if !joined => Step::Nothing,
         _ if under_way => Step::Wait,
         _ if !may_send => Step::Nothing,
         _ => Step::Publish,
+    }
+}
+
+/// The own publication is gone while the connection holds: the call library did not publish
+/// it again after it connected anew, or the media server withdrew it.
+fn publication_lost(track: Track, connection: Connection, found: bool) -> bool {
+    track == Track::Published && connection == Connection::Connected && !found
+}
+
+/// The wait for a publication goes on while a prepare or a play waits, for a bounded time.
+fn wait_goes_on(now: Instant, since: Instant, prepared: bool, pending: bool) -> bool {
+    (prepared || pending) && now.saturating_duration_since(since) < WAIT_LIMIT
+}
+
+/// The mute state is applied again while the publication is gone, for a bounded time.
+fn mute_again(track: Track, settled: bool, since: Instant, now: Instant) -> bool {
+    track == Track::Published && !settled && now.saturating_duration_since(since) < MUTE_LIMIT
+}
+
+fn sound_length(samples: usize) -> Duration {
+    let samples = u64::try_from(samples).unwrap_or(u64::MAX);
+    Duration::from_micros(samples.saturating_mul(1_000_000) / u64::from(SAMPLE_RATE))
+}
+
+/// The own track, muted from its start: the call library sends the mute state of a track
+/// with its publication, and the listeners see that state first.
+fn own_track(source: &NativeAudioSource) -> LocalAudioTrack {
+    let track =
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
+    track.mute();
+    track
+}
+
+/// A play asked for before the track was published. It starts at the latest after its length
+/// and the margin of the gates from the time it was asked for: the listeners heard of it then.
+struct Pending {
+    samples: Arc<[i16]>,
+    latest: Instant,
+}
+
+impl Pending {
+    fn new(samples: Arc<[i16]>, asked: Instant) -> Self {
+        let latest = asked
+            .checked_add(sound_length(samples.len()).saturating_add(GATE_MARGIN))
+            .unwrap_or(asked);
+        Self { samples, latest }
     }
 }
 
@@ -235,11 +304,15 @@ enum Track {
 struct Own {
     track: Track,
     source: Option<NativeAudioSource>,
-    /// A play asked for before the track was published.
-    pending: Option<Arc<[i16]>>,
+    pending: Option<Pending>,
+    /// A prepare waits for the publication.
+    prepared: bool,
+    waiting_since: Option<Instant>,
     play: Option<Play>,
     /// The track is muted, or is to be.
     muted: bool,
+    /// Since when the mute state is applied again.
+    mute_since: Option<Instant>,
 }
 
 impl Own {
@@ -254,7 +327,9 @@ impl Own {
         if self.track != Track::Published {
             return false;
         }
-        let (Some(samples), Some(source)) = (self.pending.take(), self.source.clone()) else {
+        let (Some(Pending { samples, .. }), Some(source)) =
+            (self.pending.take(), self.source.clone())
+        else {
             return false;
         };
         self.play = None;
@@ -287,6 +362,32 @@ impl Own {
             self.muted = true;
         }
     }
+
+    fn drop_spent(&mut self, now: Instant) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now > pending.latest)
+        {
+            self.pending = None;
+        }
+    }
+
+    fn end_wait(&mut self) {
+        self.pending = None;
+        self.prepared = false;
+        self.waiting_since = None;
+    }
+
+    /// The publication is gone: the next publication starts from none, and what waits for it
+    /// stays.
+    fn forget_track(&mut self) {
+        self.track = Track::None;
+        self.source = None;
+        self.play = None;
+        self.muted = false;
+        self.mute_since = None;
+    }
 }
 
 /// The soundboard of an engine.
@@ -305,6 +406,10 @@ pub(super) struct State {
     taken: Vec<&'static str>,
     #[cfg(feature = "test-support")]
     beside: Option<Vec<TrackSource>>,
+    #[cfg(feature = "test-support")]
+    guards: Vec<bool>,
+    #[cfg(feature = "test-support")]
+    published_muted: Vec<bool>,
 }
 
 impl State {
@@ -323,6 +428,10 @@ impl State {
             taken: Vec::new(),
             #[cfg(feature = "test-support")]
             beside: None,
+            #[cfg(feature = "test-support")]
+            guards: Vec::new(),
+            #[cfg(feature = "test-support")]
+            published_muted: Vec::new(),
         }
     }
 
@@ -471,6 +580,11 @@ impl Engine {
             .send(Command::Soundboard(Message::Check(reply)));
         async move { check.await.ok() }
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_withdraw(&self) {
+        let _ = self.commands.send(Command::Soundboard(Message::Withdraw));
+    }
 }
 
 impl Actor {
@@ -488,8 +602,21 @@ impl Actor {
                 if generation == self.soundboard.generation
                     && self.soundboard.own.track == Track::Waiting
                 {
-                    self.soundboard.own.track = Track::None;
-                    self.publish_soundboard();
+                    let own = &mut self.soundboard.own;
+                    let now = Instant::now();
+                    own.drop_spent(now);
+                    own.track = Track::None;
+                    let since = own.waiting_since.unwrap_or(now);
+                    if wait_goes_on(now, since, own.prepared, own.pending.is_some()) {
+                        self.publish_soundboard();
+                    } else {
+                        own.end_wait();
+                    }
+                }
+            }
+            Message::MuteDue(generation) => {
+                if generation == self.soundboard.generation {
+                    self.retry_soundboard_mute();
                 }
             }
             Message::Played(number) => {
@@ -504,15 +631,24 @@ impl Actor {
             Message::Check(reply) => {
                 let _ = reply.send(self.soundboard_check());
             }
+            #[cfg(feature = "test-support")]
+            Message::Withdraw => {
+                if let Some(publication) = self.soundboard_publication() {
+                    self.withdraw(publication);
+                }
+            }
         }
     }
 
     fn soundboard_asked(&mut self, asked: Soundboard) {
         let board = &mut self.soundboard;
         match asked {
-            Soundboard::Prepare => self.publish_soundboard(),
+            Soundboard::Prepare => {
+                board.own.prepared = true;
+                self.publish_soundboard();
+            }
             Soundboard::Play(samples) => {
-                board.own.pending = Some(samples);
+                board.own.pending = Some(Pending::new(samples, Instant::now()));
                 self.publish_soundboard();
                 self.start_soundboard_play();
             }
@@ -571,35 +707,59 @@ impl Actor {
             .own_shares
             .values()
             .any(|share| matches!(share.picture, Publication::Publishing));
+        let arriving = self
+            .arriving
+            .iter()
+            .any(|track| matches!(track, Arriving::Picture(_)));
         picture_under_way(
             self.camera.as_ref().map(|_| &state.camera),
             self.controls.camera_held,
             &shares,
             publishing,
+            arriving,
         )
     }
 
     /// Publishes the own track, once a connection holds and no picture publication is
     /// under way (ADR 0737). It stays until the connection ends.
     fn publish_soundboard(&mut self) {
-        if self.soundboard.own.track != Track::None {
-            return;
+        let connection = self.connection();
+        if publication_lost(
+            self.soundboard.own.track,
+            connection,
+            self.soundboard_publication().is_some(),
+        ) {
+            tracing::info!("the soundboard track is gone and is published again");
+            self.soundboard.own.forget_track();
         }
+        match self.soundboard.own.track {
+            Track::None => {}
+            Track::Published => {
+                self.soundboard.own.prepared = false;
+                return;
+            }
+            Track::Waiting | Track::Publishing => return,
+        }
+        let under_way = self.picture_publication_under_way();
+        #[cfg(feature = "test-support")]
+        self.soundboard.guards.push(under_way);
         let step = next_step(
-            self.connection(),
+            connection,
             self.joined(),
-            self.picture_publication_under_way(),
+            under_way,
             self.may_send(UNKNOWN_SOURCE),
         );
         match step {
             Step::Wait => {
-                self.soundboard.own.track = Track::Waiting;
+                let own = &mut self.soundboard.own;
+                own.track = Track::Waiting;
+                own.waiting_since.get_or_insert_with(Instant::now);
                 let generation = self.soundboard.generation;
                 self.soundboard.tell_later(WAIT, Message::Due(generation));
                 return;
             }
             Step::Nothing => {
-                self.soundboard.own.pending = None;
+                self.soundboard.own.end_wait();
                 return;
             }
             Step::Publish => {}
@@ -617,8 +777,7 @@ impl Actor {
             1,
             QUEUE_MS,
         );
-        let track =
-            LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
+        let track = own_track(&source);
         let options = TrackPublishOptions {
             source: TrackSource::Unknown,
             audio_encoding: Some(AudioEncoding {
@@ -639,8 +798,12 @@ impl Actor {
                     .collect(),
             );
         }
-        self.soundboard.own.source = Some(source);
-        self.soundboard.own.track = Track::Publishing;
+        let own = &mut self.soundboard.own;
+        own.source = Some(source);
+        own.track = Track::Publishing;
+        own.muted = true;
+        own.prepared = false;
+        own.waiting_since = None;
         let (generation, commands) = (self.soundboard.generation, self.soundboard.commands.clone());
         self.runtime.spawn(async move {
             let publishing = participant.publish_track(LocalTrack::Audio(track), options);
@@ -663,6 +826,8 @@ impl Actor {
         match result {
             Ok(publication) if current => {
                 tracing::info!(track = %publication.sid(), "the soundboard track was published");
+                #[cfg(feature = "test-support")]
+                self.soundboard.published_muted.push(publication.is_muted());
                 self.soundboard.own.track = Track::Published;
                 if !self.start_soundboard_play() && self.soundboard.own.play.is_none() {
                     self.soundboard.own.muted = true;
@@ -680,6 +845,7 @@ impl Actor {
 
     fn start_soundboard_play(&mut self) -> bool {
         let board = &mut self.soundboard;
+        board.own.drop_spent(Instant::now());
         if board.own.track != Track::Published || board.own.pending.is_none() {
             return false;
         }
@@ -703,17 +869,48 @@ impl Actor {
         })
     }
 
-    fn apply_soundboard_mute(&self) {
+    /// Gives the own publication the intended mute state. While the publication is out of the
+    /// map of the participant, as while the call library publishes it again, it tries again.
+    fn apply_soundboard_mute(&mut self) {
+        if !self.set_soundboard_mute() && self.soundboard.own.mute_since.is_none() {
+            self.soundboard.own.mute_since = Some(Instant::now());
+            let generation = self.soundboard.generation;
+            self.soundboard
+                .tell_later(WAIT, Message::MuteDue(generation));
+        }
+    }
+
+    fn retry_soundboard_mute(&mut self) {
+        let Some(since) = self.soundboard.own.mute_since else {
+            return;
+        };
+        let settled = self.set_soundboard_mute();
+        if mute_again(self.soundboard.own.track, settled, since, Instant::now()) {
+            let generation = self.soundboard.generation;
+            self.soundboard
+                .tell_later(WAIT, Message::MuteDue(generation));
+        } else {
+            self.soundboard.own.mute_since = None;
+        }
+    }
+
+    /// Returns whether nothing is left to apply.
+    fn set_soundboard_mute(&self) -> bool {
+        if self.soundboard.own.track != Track::Published {
+            return true;
+        }
         let muted = self.soundboard.own.muted;
-        if let Some(publication) = self.soundboard_publication()
-            && publication.is_muted() != muted
-        {
+        let Some(publication) = self.soundboard_publication() else {
+            return false;
+        };
+        if publication.is_muted() != muted {
             if muted {
                 publication.mute();
             } else {
                 publication.unmute();
             }
         }
+        publication.is_muted() == muted
     }
 
     /// A soundboard track of another person was subscribed. One track per person is
@@ -780,6 +977,8 @@ impl Actor {
             beside: self.soundboard.beside.clone(),
             received,
             taken: self.soundboard.taken.clone(),
+            guards: self.soundboard.guards.clone(),
+            published_muted: self.soundboard.published_muted.clone(),
         }
     }
 }

@@ -67,7 +67,7 @@ impl Bench {
     }
 
     fn play(&mut self, number: u64, samples: Arc<[i16]>) -> bool {
-        self.own.pending = Some(samples);
+        self.own.pending = Some(Pending::new(samples, Instant::now()));
         let ear = self.mixer.add(1.0);
         self.own.start(
             number,
@@ -217,23 +217,27 @@ fn the_guard_of_the_soundboard_arm_takes_only_the_source_unknown() {
 fn the_track_waits_while_a_picture_publication_is_under_way() {
     let starting = CameraState::Starting;
     let running = CameraState::Running;
-    assert!(picture_under_way(Some(&starting), false, &[], false));
+    assert!(picture_under_way(Some(&starting), false, &[], false, false));
     // A camera that is held publishes nothing, and no camera is no camera.
-    assert!(!picture_under_way(Some(&starting), true, &[], false));
-    assert!(!picture_under_way(Some(&running), false, &[], false));
-    assert!(!picture_under_way(None, false, &[], false));
+    assert!(!picture_under_way(Some(&starting), true, &[], false, false));
+    assert!(!picture_under_way(Some(&running), false, &[], false, false));
+    assert!(!picture_under_way(None, false, &[], false, false));
     assert!(picture_under_way(
         None,
         false,
         &[ShareState::Starting],
+        false,
         false
     ));
-    assert!(picture_under_way(None, false, &[], true));
+    assert!(picture_under_way(None, false, &[], true, false));
+    // The picture track of a share that ended while its publication had no answer.
+    assert!(picture_under_way(None, false, &[], false, true));
 
     use Connection::{Connected, Connecting, Lost, Reconnecting};
     assert_eq!(next_step(Connected, true, true, true), Step::Wait);
     assert_eq!(next_step(Connected, true, false, true), Step::Publish);
-    assert_eq!(next_step(Reconnecting, true, false, true), Step::Publish);
+    // The call library connects anew: a publication would wait in its lock.
+    assert_eq!(next_step(Reconnecting, true, false, true), Step::Wait);
     assert_eq!(next_step(Connecting, false, false, true), Step::Wait);
     assert_eq!(next_step(Reconnecting, false, false, true), Step::Wait);
     assert_eq!(
@@ -242,6 +246,87 @@ fn the_track_waits_while_a_picture_publication_is_under_way() {
     );
     // The media server does not let the person send the source.
     assert_eq!(next_step(Connected, true, false, false), Step::Nothing);
+}
+
+#[test]
+fn the_soundboard_track_is_muted_before_its_publication() {
+    let source = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    assert!(own_track(&source).is_muted());
+}
+
+#[test]
+fn a_lost_publication_is_published_again_only_while_the_connection_holds() {
+    use Connection::{Connected, Connecting, Reconnecting};
+    assert!(publication_lost(Track::Published, Connected, false));
+    assert!(!publication_lost(Track::Published, Connected, true));
+    // The call library publishes every track again before it is connected again.
+    assert!(!publication_lost(Track::Published, Reconnecting, false));
+    assert!(!publication_lost(Track::Published, Connecting, false));
+    for track in [Track::None, Track::Waiting, Track::Publishing] {
+        assert!(!publication_lost(track, Connected, false), "{track:?}");
+    }
+}
+
+#[test]
+fn the_mute_state_is_applied_again_until_the_publication_is_back_for_at_most_ten_seconds() {
+    let since = Instant::now();
+    assert!(mute_again(Track::Published, false, since, since));
+    assert!(mute_again(
+        Track::Published,
+        false,
+        since,
+        since + Duration::from_millis(9_900)
+    ));
+    assert!(!mute_again(
+        Track::Published,
+        false,
+        since,
+        since + MUTE_LIMIT
+    ));
+    assert!(!mute_again(Track::Published, true, since, since));
+    for track in [Track::None, Track::Waiting, Track::Publishing] {
+        assert!(!mute_again(track, false, since, since), "{track:?}");
+    }
+}
+
+#[test]
+fn a_waiting_play_is_dropped_after_its_length_and_the_margin() {
+    let asked = Instant::now();
+    let mut own = Own {
+        pending: Some(Pending::new(sound(1_000.0, 1_000.0, 2_000), asked)),
+        ..Own::default()
+    };
+    own.drop_spent(asked + Duration::from_millis(2_900));
+    assert!(own.pending.is_some());
+    own.drop_spent(asked + Duration::from_millis(3_100));
+    assert!(own.pending.is_none());
+}
+
+#[test]
+fn the_wait_for_a_publication_ends_after_thirty_seconds_or_when_nothing_waits() {
+    let since = Instant::now();
+    let later = since + Duration::from_secs(29);
+    assert!(wait_goes_on(later, since, true, false));
+    assert!(wait_goes_on(later, since, false, true));
+    assert!(!wait_goes_on(later, since, false, false));
+    assert!(!wait_goes_on(since + WAIT_LIMIT, since, true, true));
+}
+
+#[test]
+fn a_stop_drops_a_waiting_play() {
+    let mut own = Own {
+        track: Track::Waiting,
+        pending: Some(Pending::new(sound(1_000.0, 1_000.0, 100), Instant::now())),
+        ..Own::default()
+    };
+    own.stop();
+    assert!(own.pending.is_none());
+    assert!(!wait_goes_on(
+        Instant::now(),
+        Instant::now(),
+        own.prepared,
+        false
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

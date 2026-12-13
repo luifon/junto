@@ -469,6 +469,11 @@ async fn a_prepare_during_a_camera_publication_publishes_after_it() {
         })
         .await;
         let check = ann.check().await;
+        assert!(
+            check.guards.first() == Some(&true),
+            "the prepare was handled while the camera publication was under way: {check:?}"
+        );
+        assert_eq!(check.guards.last(), Some(&false), "{check:?}");
         let beside = check.beside.clone().unwrap_or_default();
         assert!(beside.contains(&TrackSource::Camera), "{check:?}");
         assert!(
@@ -478,6 +483,118 @@ async fn a_prepare_during_a_camera_publication_publishes_after_it() {
                 .any(|(_, source, _)| *source == TrackSource::Camera),
             "{check:?}"
         );
+    })
+    .await;
+}
+
+/// A participant of the room without an engine: what the media server tells it is what every
+/// listener sees first.
+async fn observer(
+    room: &str,
+) -> (
+    livekit::Room,
+    tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+) {
+    let mut options = livekit::RoomOptions::default();
+    options.auto_subscribe = false;
+    let url = std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server");
+    livekit::Room::connect(&url, token(room, "observer").expose(), options)
+        .await
+        .expect("the observer joins")
+}
+
+/// The first publication of the player that the observer sees with this name: whether it is
+/// muted.
+async fn first_sight(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+    of: &App,
+    name: &str,
+) -> bool {
+    step(format!("the observer sees the track {name}"));
+    let player = of.account.to_string();
+    loop {
+        let event = tokio::time::timeout(PATIENCE, events.recv())
+            .await
+            .expect("the observer saw the publication")
+            .expect("the observer is in the room");
+        if let livekit::RoomEvent::TrackPublished {
+            publication,
+            participant,
+        } = event
+            && publication.name() == name
+            && participant.identity().as_str().starts_with(&player)
+        {
+            return publication.is_muted();
+        }
+    }
+}
+
+/// The soundboard track is muted when the call library publishes it, at a prepare and at a
+/// first play; a play unmutes it after the answer. After a prepare a listener sees the
+/// publication muted first. After a play the unmute reaches the media server before it
+/// announces the track, so a listener sees it unmuted, as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_soundboard_track_is_published_muted() {
+    limited(async {
+        let _media = media_server_shared().await;
+        for (what, command) in [
+            ("prepare", Soundboard::Prepare),
+            ("play", Soundboard::Play(sound(5_000))),
+        ] {
+            let room = room_name();
+            let (seen, mut events) = observer(&room).await;
+            let ann = App::new(&room, 440.0, Controls::default());
+            first_sight(&mut events, &ann, "microphone").await;
+            let prepare = matches!(command, Soundboard::Prepare);
+            ann.engine.soundboard(command);
+            let first = first_sight(&mut events, &ann, "soundboard").await;
+            if prepare {
+                assert!(first, "the first sight after a prepare is unmuted");
+            }
+            ann.until_check("the answer to the publication", |check| {
+                !check.published_muted.is_empty()
+            })
+            .await;
+            let check = ann.check().await;
+            assert_eq!(check.published_muted, [true], "{what}: {check:?}");
+            ann.engine.close().await;
+            let _ = seen.close().await;
+        }
+    })
+    .await;
+}
+
+/// A publication of the soundboard track that is gone while the connection holds is published
+/// again at the next play, and the play is heard on the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_lost_soundboard_publication_is_published_again() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received.len() == 1
+        })
+        .await;
+        ann.engine.soundboard_withdraw();
+        ann.until_check("the soundboard track is gone", |check| {
+            soundboard_tracks(check).is_empty()
+        })
+        .await;
+        ben.until_check("Ben dropped it", |check| check.received.is_empty())
+            .await;
+
+        ben.announce(&ann);
+        ann.engine.soundboard(Soundboard::Play(sound(60_000)));
+        ann.until_check("the soundboard track is published again", |check| {
+            soundboard_tracks(check).len() == 1
+        })
+        .await;
+        ben.until_level(SOUND_HZ, "Ben hears the sound", |level| level > HEARD_DBFS)
+            .await;
+        ann.engine.soundboard(Soundboard::Stop);
     })
     .await;
 }
