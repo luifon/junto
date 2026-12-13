@@ -23,10 +23,10 @@ use tokio::time::Instant;
 
 use crate::access::Access;
 use crate::audit::{self, About};
-use crate::calls::Calls;
 use crate::calls::store::{
     self, By, CallRow, ENTRY_COLUMNS, INVITATION_COLUMNS, MOVE_COLUMNS, MemberRow, MoveRow, Seat,
 };
+use crate::calls::{Calls, plays};
 use crate::error::ApiResult;
 use crate::events;
 use crate::media::{
@@ -499,6 +499,7 @@ async fn apply(
     call_id: CallId,
     listed: &[Participant],
     after_a_gap: bool,
+    soundboard: &plays::Holders,
 ) -> ApiResult<Orders> {
     let limits = &app.config.limits.calls;
     let mut orders = Orders::default();
@@ -657,7 +658,8 @@ async fn apply(
             }
         }
 
-        let wanted = store::publishing_of(&mut *connection, &call, member.account_id).await?;
+        let mut wanted = store::publishing_of(&mut *connection, &call, member.account_id).await?;
+        soundboard.add_to(&mut wanted, member.account_id);
         if participant.publishing.as_ref() != Some(&wanted) {
             orders
                 .updates
@@ -706,7 +708,9 @@ async fn apply(
             call.started_at = call.started_at.or(Some(now));
             // The token of a move into a call that hides who is inside allows pictures
             // only (ADR 0517). The account is inside now and gets what it may publish.
-            let wanted = store::publishing_of(&mut *connection, &call, pending.account_id).await?;
+            let mut wanted =
+                store::publishing_of(&mut *connection, &call, pending.account_id).await?;
+            soundboard.add_to(&mut wanted, pending.account_id);
             if participant.publishing.as_ref() != Some(&wanted) {
                 orders
                     .updates
@@ -895,9 +899,19 @@ async fn observe(
     };
     let after_a_gap = !app.calls.continues(room, era);
     let now = app.now();
+    let soundboard = plays::holders(app, call_id).await;
     let applied: ApiResult<Orders> = async {
         transact!(app.background(), |connection| {
-            apply(connection, app, now, call_id, &participants, after_a_gap).await
+            apply(
+                connection,
+                app,
+                now,
+                call_id,
+                &participants,
+                after_a_gap,
+                &soundboard,
+            )
+            .await
         })
     }
     .await;

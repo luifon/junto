@@ -1,7 +1,8 @@
 //! What a person may publish in a call, with and without the server permission
-//! `use_soundboard`: the answer of `publishing_of` and the sources of the join token. A holder
-//! that may send the microphone also may publish a track of the source `unknown`, the second
-//! track of the soundboard (ADR 0524). Every other answer is the one of a server without the
+//! `use_soundboard`: the answer of `publishing_of`, the sources of the join token and the
+//! orders of the room check. The room check lets a holder that may send the microphone also
+//! publish a track of the source `unknown`, the second track of the soundboard (ADR 0524).
+//! Every other answer, and the join token of everyone, is the one of a server without the
 //! soundboard.
 
 use std::collections::BTreeSet;
@@ -220,7 +221,8 @@ async fn without_speak_neither_person_may_send_sound() {
     }
 }
 
-/// In the room for people who are away nobody publishes anything.
+/// In the room for people who are away nobody publishes anything, and the room check gives a
+/// holder no `unknown` there.
 #[tokio::test]
 async fn in_the_room_for_people_who_are_away_nobody_publishes() {
     let scene = scene().await;
@@ -231,15 +233,20 @@ async fn in_the_room_for_people_who_are_away_nobody_publishes() {
         assert_eq!(token_sources(&join), json!([]));
         assert_eq!(claims(&join)["video"]["canPublish"], false);
         let call_id = join.call.id;
-        server.connect(join);
+        let seat = server.connect(join);
         server.check().await;
         assert_eq!(publishing(server, call_id, member).await, set(&[]));
+        assert_eq!(granted_by_media(server, &seat), Some(set(&[])));
+        assert_eq!(
+            updates_of(server, &seat.identity),
+            Vec::<BTreeSet<_>>::new()
+        );
     }
 }
 
-/// A holder of `use_soundboard` that may send the microphone gets the source `unknown` in
-/// the answer and in the token, in a channel and in a direct call; once the permission is
-/// taken away, the next answer has none.
+/// A holder of `use_soundboard` that may send the microphone gets the source `unknown` from
+/// the room check, in a channel and in a direct call; the join token is the one of a server
+/// without the soundboard. Once the permission is taken away, the next check takes it.
 #[tokio::test]
 async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_taken() {
     let scene = Scene::start().await;
@@ -250,20 +257,15 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
     let join = server.join_call(ann, scene.voice.id).await;
     assert_eq!(
         token_sources(&join),
-        json!([
-            "camera",
-            "microphone",
-            "screen_share",
-            "screen_share_audio",
-            "unknown"
-        ])
+        json!(["camera", "microphone", "screen_share", "screen_share_audio"])
     );
     let call_id = join.call.id;
-    server.connect(join);
+    let seat = server.connect(join);
     server.check().await;
     let mut granted = open();
     granted.insert(Unknown);
-    assert_eq!(publishing(server, call_id, ann).await, granted);
+    assert_eq!(granted_by_media(server, &seat), Some(granted.clone()));
+    assert_eq!(publishing(server, call_id, ann).await, open());
 
     server
         .delete(
@@ -272,7 +274,8 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
         )
         .await
         .empty(StatusCode::NO_CONTENT);
-    assert_eq!(publishing(server, call_id, ann).await, open());
+    server.check().await;
+    assert_eq!(granted_by_media(server, &seat), Some(open()));
 
     server.leave_call(ann).await;
     server
@@ -280,155 +283,12 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
         .await;
     let direct = server.enter_direct(ben, ann).await;
     assert!(
-        token_sources(&direct.join)
+        !token_sources(&direct.join)
             .as_array()
             .unwrap()
             .contains(&json!("unknown"))
     );
-    assert_eq!(publishing(server, direct.join.call.id, ben).await, granted);
-}
-
-/// Makes the permission read of the grant fail on one connection: a temporary view that
-/// refuses every read hides the table of the person rules of the server. No hook of the
-/// server makes that one read fail.
-async fn refuse_permission_reads(connection: &mut sqlx::PgConnection) {
-    for statement in [
-        "create function pg_temp.refused_account() returns uuid language plpgsql as $$
-         begin
-             raise exception 'refused read';
-         end $$",
-        "create temporary view server_person_overrides as
-         select account_id, allow, deny from public.server_person_overrides
-         union all
-         select pg_temp.refused_account(), 0::bigint, 0::bigint",
-    ] {
-        sqlx::query(statement)
-            .execute(&mut *connection)
-            .await
-            .unwrap();
-    }
-}
-
-/// The answer of `publishing_of` inside a transaction in which every read of the person
-/// rules of the server fails. The transaction goes on after the answer.
-async fn publishing_after_a_failed_read(
-    server: &TestServer,
-    call_id: CallId,
-    member: &Member,
-) -> BTreeSet<TrackSource> {
-    let mut connection = server.db.acquire().await.unwrap();
-    // A statement that the connection prepared before would still read the table.
-    sqlx::Connection::clear_cached_statements(&mut *connection)
-        .await
-        .unwrap();
-    let mut transaction = sqlx::Connection::begin(&mut *connection).await.unwrap();
-    refuse_permission_reads(&mut transaction).await;
-    let call = store::call(&mut transaction, By::Id(call_id), false)
-        .await
-        .unwrap()
-        .unwrap();
-    let sources = store::publishing_of(&mut transaction, &call, member.account_id)
-        .await
-        .unwrap()
-        .sources;
-    let alive: i32 = sqlx::query_scalar("select 1")
-        .fetch_one(&mut *transaction)
-        .await
-        .unwrap();
-    assert_eq!(alive, 1);
-    transaction.rollback().await.unwrap();
-    sources
-}
-
-/// Writes the log lines of a scoped subscriber.
-#[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The value of `work` and the lines of warning and error of the server that it logged.
-async fn logged<T>(work: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
-    use tracing::instrument::WithSubscriber;
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let value = work.with_subscriber(subscriber).await;
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let lines = text
-        .lines()
-        .filter(|line| line.contains("junto_server"))
-        .map(str::to_owned)
-        .collect();
-    (value, lines)
-}
-
-const SOUNDBOARD_WARNING: &str =
-    "use_soundboard could not be read; the person gets no track of the soundboard";
-
-/// A permission read that fails logs one warning, the one of the soundboard, and no error:
-/// the request goes on.
-#[tokio::test]
-async fn a_failed_permission_read_logs_one_warning_and_no_error() {
-    let scene = scene().await;
-    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
-    let direct = server.enter_direct(ann, ben).await;
-    let call_id = direct.join.call.id;
-    let (sources, lines) = logged(publishing_after_a_failed_read(server, call_id, ann)).await;
-    assert_eq!(sources, open());
-    assert_eq!(lines.len(), 1, "{lines:#?}");
-    assert!(lines[0].contains(" WARN "), "{lines:#?}");
-    assert!(lines[0].contains(SOUNDBOARD_WARNING), "{lines:#?}");
-}
-
-/// A permission read that fails leaves the open list without `unknown`, for a holder and for
-/// a person without the permission, and does not end the transaction.
-#[tokio::test]
-async fn a_failed_permission_read_gives_the_open_list_without_unknown() {
-    let scene = scene().await;
-    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
-    let direct = server.enter_direct(ann, ben).await;
-    let call_id = direct.join.call.id;
-    let mut granted = open();
-    granted.insert(Unknown);
-    assert_eq!(publishing(server, call_id, ann).await, granted);
-    assert_eq!(
-        publishing_after_a_failed_read(server, call_id, ann).await,
-        open()
-    );
-    assert_eq!(
-        publishing_after_a_failed_read(server, call_id, ben).await,
-        open()
-    );
-    assert_eq!(publishing(server, call_id, ann).await, granted);
-}
-
-/// The permission read runs only for the open list: in the room for people who are away a
-/// read that would fail is not made.
-#[tokio::test]
-async fn the_permission_read_is_not_made_in_the_room_for_people_who_are_away() {
-    let scene = scene().await;
-    let (server, ann) = (&scene.server, &scene.ann);
-    let afk = afk_channel(&scene).await;
-    let join = server.join_call(ann, afk).await;
-    let call_id = join.call.id;
-    server.connect(join);
-    server.check().await;
-    let (sources, lines) = logged(publishing_after_a_failed_read(server, call_id, ann)).await;
-    assert_eq!(sources, set(&[]));
-    assert!(lines.is_empty(), "{lines:#?}");
+    assert_eq!(granted_by_media(server, &direct), Some(granted));
 }
 
 /// The updates of what `identity` may publish that the server ordered to the media server.
@@ -554,20 +414,19 @@ async fn a_person_without_the_soundboard_who_publishes_the_source_unknown_is_rem
     }
 }
 
-/// The fake media server keeps `unknown` of a join token, as LiveKit does: the first check
-/// after the join of a holder orders no update.
+/// The first check after the join of a holder orders the update that adds `unknown`, and the
+/// check after it orders none.
 #[tokio::test]
-async fn the_first_check_after_the_join_of_a_holder_orders_no_update() {
+async fn the_first_check_after_the_join_of_a_holder_gives_unknown() {
     let scene = scene().await;
     let (server, ann) = (&scene.server, &scene.ann);
     let join = server.join_call(ann, scene.voice.id).await;
     let seat = server.connect(join);
+    assert_eq!(granted_by_media(server, &seat), Some(open()));
+    server.check().await;
     let mut granted = open();
     granted.insert(Unknown);
-    assert_eq!(granted_by_media(server, &seat), Some(granted));
+    assert_eq!(updates_of(server, &seat.identity), vec![granted.clone()]);
     server.check().await;
-    assert_eq!(
-        updates_of(server, &seat.identity),
-        Vec::<BTreeSet<_>>::new()
-    );
+    assert_eq!(updates_of(server, &seat.identity), vec![granted]);
 }

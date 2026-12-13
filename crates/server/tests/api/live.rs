@@ -697,13 +697,14 @@ impl Drop for UpdateCounter {
     }
 }
 
-/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): the join token
-/// states it, LiveKit lists the permission with it, and the room checks, from the first one
-/// after the real join, order no update. Every update request that the server sends to
-/// LiveKit from its start passes a counter. Taking the permission away then orders one.
+/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): the join token is
+/// the one of a server without the soundboard, the first room check after the real join
+/// orders one update that adds `unknown`, LiveKit lists the permission with it, and the
+/// checks after it order none. Every update request that the server sends to LiveKit from
+/// its start passes a counter. Taking the permission away then orders one more.
 #[tokio::test]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
-async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
+async fn the_source_unknown_of_a_holder_of_the_soundboard_comes_with_one_update() {
     limited(async {
         let counter = UpdateCounter::start(setting("JUNTO_TEST_LIVEKIT_API_URL")).await;
         let proxy = counter.address.clone();
@@ -734,6 +735,16 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
         assert_eq!(counter.updates(), 0);
 
         let join = server.join_call(ann, voice).await;
+        let payload = join.token.expose().split('.').nth(1).unwrap();
+        let claims: Value = serde_json::from_slice(
+            &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claims["video"]["canPublishSources"],
+            serde_json::json!(["camera", "microphone", "screen_share", "screen_share_audio"])
+        );
         let room = room_of(&join);
         let client = Client::publisher(&join, &["--mic-hz", "440"]);
         client.until("joined").await;
@@ -744,9 +755,12 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
 
         let mut granted = Publishing::open();
         granted.sources.insert(TrackSource::Unknown);
-        let participants = listed(server, &room).await;
-        assert_eq!(participants.len(), 1);
-        assert_eq!(participants[0].publishing, Some(granted.clone()));
+        until("the room check has given unknown", async || {
+            listed(server, &room).await[0].publishing == Some(granted.clone())
+        })
+        .await;
+        assert_eq!(listed(server, &room).await.len(), 1);
+        assert_eq!(counter.updates(), 1);
         for _ in 0..3 {
             assert_eq!(
                 server.check().await,
@@ -756,7 +770,11 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
                 }
             );
         }
-        assert_eq!(counter.updates(), 0, "an update was sent after the join");
+        assert_eq!(
+            counter.updates(),
+            1,
+            "a second update was sent after the join"
+        );
         assert_eq!(listed(server, &room).await[0].publishing, Some(granted));
         assert!(!client.saw("disconnected"), "{:?}", client.lines());
 
@@ -771,7 +789,7 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
             listed(server, &room).await[0].publishing == Some(Publishing::open())
         })
         .await;
-        assert_eq!(counter.updates(), 1);
+        assert_eq!(counter.updates(), 2);
         assert!(!client.saw("disconnected"), "{:?}", client.lines());
     })
     .await;
