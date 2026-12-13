@@ -625,17 +625,102 @@ async fn a_notification_of_livekit_is_verified_and_starts_a_check() {
     .await;
 }
 
-/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): LiveKit lists
-/// the permission of the join token with it, and the admission check, which compares that
-/// list with `publishing_of`, orders no update.
+/// A forwarding proxy between the server and the API of LiveKit. It counts every request
+/// that sets what a participant may publish, also one that fails.
+struct UpdateCounter {
+    address: String,
+    updates: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UpdateCounter {
+    async fn start(target: String) -> Self {
+        use axum::response::IntoResponse;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = updates.clone();
+        let client = reqwest::Client::new();
+        let forward = move |request: axum::extract::Request| {
+            let (client, target, counted) = (client.clone(), target.clone(), counted.clone());
+            async move {
+                let (parts, body) = request.into_parts();
+                if parts.uri.path().ends_with("/UpdateParticipant") {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = axum::body::to_bytes(body, usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+                let mut sent = client.request(parts.method.clone(), format!("{target}{path}"));
+                for (name, value) in &parts.headers {
+                    if name != reqwest::header::HOST {
+                        sent = sent.header(name, value);
+                    }
+                }
+                match sent.body(body).send().await {
+                    Ok(answer) => {
+                        let status = answer.status();
+                        let kind = answer.headers().get(reqwest::header::CONTENT_TYPE).cloned();
+                        let bytes = answer.bytes().await.unwrap_or_default();
+                        let mut response = (status, bytes).into_response();
+                        if let Some(kind) = kind {
+                            response
+                                .headers_mut()
+                                .insert(reqwest::header::CONTENT_TYPE, kind);
+                        }
+                        response
+                    }
+                    Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }
+        };
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().fallback(forward)).await;
+        });
+        Self {
+            address,
+            updates,
+            task,
+        }
+    }
+
+    fn updates(&self) -> usize {
+        self.updates.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for UpdateCounter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): the join token
+/// states it, LiveKit lists the permission with it, and the room checks, from the first one
+/// after the real join, order no update. Every update request that the server sends to
+/// LiveKit from its start passes a counter. Taking the permission away then orders one.
 #[tokio::test]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
     limited(async {
-        let scene = scene().await;
+        let counter = UpdateCounter::start(setting("JUNTO_TEST_LIVEKIT_API_URL")).await;
+        let proxy = counter.address.clone();
+        let server = TestServer::start_live(
+            move |config| {
+                media(config);
+                if let Some(settings) = config.media.as_mut() {
+                    settings.api_url = proxy;
+                }
+            },
+            None,
+        )
+        .await;
+        let scene = Scene::on(server).await;
         let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
         let voice = scene.voice.id;
-        server
+        let role = server
             .grant_server(
                 owner,
                 ann,
@@ -646,6 +731,7 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
             server.state.calls.reachable() == Some(true)
         })
         .await;
+        assert_eq!(counter.updates(), 0);
 
         let join = server.join_call(ann, voice).await;
         let room = room_of(&join);
@@ -661,21 +747,6 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
         let participants = listed(server, &room).await;
         assert_eq!(participants.len(), 1);
         assert_eq!(participants[0].publishing, Some(granted.clone()));
-        let mut connection = server.db.acquire().await.unwrap();
-        let call = junto_server::calls::store::call(
-            &mut connection,
-            junto_server::calls::store::By::Id(join.call.id),
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let wanted =
-            junto_server::calls::store::publishing_of(&mut connection, &call, ann.account_id)
-                .await
-                .unwrap();
-        drop(connection);
-        assert_eq!(wanted, granted);
         for _ in 0..3 {
             assert_eq!(
                 server.check().await,
@@ -685,7 +756,22 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_orders_no_update() {
                 }
             );
         }
+        assert_eq!(counter.updates(), 0, "an update was sent after the join");
         assert_eq!(listed(server, &room).await[0].publishing, Some(granted));
+        assert!(!client.saw("disconnected"), "{:?}", client.lines());
+
+        server
+            .delete(
+                owner,
+                &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+            )
+            .await
+            .empty(StatusCode::NO_CONTENT);
+        until("the room check has taken unknown away", async || {
+            listed(server, &room).await[0].publishing == Some(Publishing::open())
+        })
+        .await;
+        assert_eq!(counter.updates(), 1);
         assert!(!client.saw("disconnected"), "{:?}", client.lines());
     })
     .await;
