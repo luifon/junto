@@ -41,6 +41,9 @@ const QUEUE_MS: u32 = 50;
 /// a receiver starts (three blocks) and plays out before the track is muted.
 const TAIL_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
+/// The longest sound of the protocol: no announce keeps a gate or its timer longer.
+const LONGEST_SOUND: Duration =
+    Duration::from_secs(junto_client_core::protocol::soundboard::LONGEST_SECONDS as u64);
 /// How often a track that waits for a picture publication or for the connection checks again,
 /// and how often the mute state is applied again while the publication is gone.
 const WAIT: Duration = Duration::from_millis(100);
@@ -132,6 +135,9 @@ pub struct SoundboardCheck {
     /// For each answer to a publication of the own track: whether the publication was muted,
     /// as the call library sent it to the media server.
     pub published_muted: Vec<bool>,
+    /// The people whose gate has not been closed, by the end of the play or by its time.
+    pub unclosed: Vec<AccountId>,
+    pub listening: bool,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -353,6 +359,18 @@ impl Gates {
             .get(&person)
             .and_then(|(_, until)| *until)
             .is_some_and(|until| now < until)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn unclosed(&self) -> Vec<AccountId> {
+        let mut unclosed: Vec<AccountId> = self
+            .0
+            .iter()
+            .filter(|(_, (_, until))| until.is_some())
+            .map(|(person, _)| *person)
+            .collect();
+        unclosed.sort();
+        unclosed
     }
 
     fn expire(&mut self, now: Instant) {
@@ -666,6 +684,7 @@ impl State {
     /// A play of a person started: the gate opens, and closes by itself after the length and
     /// the margin.
     fn announce(&mut self, person: AccountId, play: SoundPlayId, length: Duration) {
+        let length = length.min(LONGEST_SOUND);
         if self.gates.announce(person, play, length, Instant::now()) {
             self.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
         }
@@ -1273,6 +1292,8 @@ impl Actor {
             taken: self.soundboard.taken.clone(),
             guards: self.soundboard.guards.clone(),
             published_muted: self.soundboard.published_muted.clone(),
+            unclosed: self.soundboard.gates.unclosed(),
+            listening: self.soundboard.listen.is_some(),
         }
     }
 }

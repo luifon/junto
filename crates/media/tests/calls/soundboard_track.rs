@@ -688,3 +688,21 @@ async fn a_second_soundboard_publication_is_withdrawn_after_the_own_one() {
     })
     .await;
 }
+
+/// A listen through the engine plays to this device and ends: the engine drops it at the end
+/// that its task tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_listen_is_heard_on_the_device_and_ends() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Listen(sound(1_000)));
+        assert!(ann.check().await.listening, "the listen started");
+        ann.until_level(SOUND_HZ, "Ann hears her listen", |level| level > HEARD_DBFS)
+            .await;
+        ann.until_check("the listen ended", |check| !check.listening)
+            .await;
+    })
+    .await;
+}

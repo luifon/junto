@@ -662,38 +662,50 @@ fn the_longest_length_panics_nothing() {
     assert!(pending.latest > now);
 }
 
-/// A received track whose gate opened at an announce goes silent after the length and the
-/// margin with no other command: the state tells itself when the gate is due.
-#[tokio::test]
-async fn an_idle_received_track_goes_silent_after_the_length_and_the_margin() {
-    let ann = AccountId::generate();
-    let (commands, mut told) = mpsc::unbounded_channel();
-    let mut state = State::new(commands.downgrade());
-    let mixer = Mixer::shared();
-    state.received.insert(
-        ann,
-        Received {
-            sid: TrackSid::try_from("TR_received".to_owned()).unwrap(),
-            source: Arc::new(mixer.add(0.0)),
-            task: tokio::spawn(async {}),
-            gain: 0.0,
+/// An engine whose connection fails: its actor takes the soundboard commands.
+fn unjoined_engine() -> Engine {
+    Engine::start(
+        &tokio::runtime::Handle::current(),
+        super::super::EngineOptions {
+            camera: Arc::new(crate::camera::synthetic::SyntheticCamera::new()),
+            host: Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0)),
+            permission: Arc::new(crate::permission::FixedPermission::allowed()),
+            capture: Arc::new(crate::share::synthetic::SyntheticCapture::new()),
         },
-    );
+        super::super::MediaJoin {
+            url: "ws://127.0.0.1:1".into(),
+            token: junto_client_core::protocol::secret::CallToken::new("unused"),
+            shares: 1,
+        },
+        super::super::VoiceConfig::default(),
+        super::super::Controls::default(),
+        HashMap::new(),
+        super::super::Watching::default(),
+    )
+}
+
+/// A gate that opened at an announce through the engine is closed after the length and the
+/// margin with no other command: the engine tells itself when the gate is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_gate_is_closed_after_the_length_and_the_margin() {
+    let engine = unjoined_engine();
+    let ann = AccountId::generate();
     let started = Instant::now();
-    state.announce(ann, SoundPlayId::generate(), Duration::from_millis(100));
-    assert_eq!(state.received[&ann].gain, 1.0);
-    loop {
-        let message = tokio::time::timeout(Duration::from_secs(3), told.recv())
-            .await
-            .expect("the gate was due")
-            .unwrap();
-        if let Command::Soundboard(Message::GateDue) = message {
-            state.gate_due();
-            break;
-        }
+    engine.soundboard(Soundboard::Announce {
+        person: ann,
+        play: SoundPlayId::generate(),
+        length: Duration::from_millis(100),
+    });
+    assert_eq!(engine.soundboard_check().await.unwrap().unclosed, [ann]);
+    while !engine.soundboard_check().await.unwrap().unclosed.is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the gate was not closed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(started.elapsed() >= Duration::from_millis(1_100));
-    assert_eq!(state.received[&ann].gain, 0.0);
+    engine.close().await;
 }
 
 fn sid(text: &str) -> TrackSid {
@@ -909,4 +921,23 @@ fn a_publication_started_in_the_wait_for_it_ends_with_the_wait() {
         publish_limit(since + Duration::from_secs(31), Some(since)),
         Duration::ZERO
     );
+}
+
+/// An announce longer than the longest sound of the protocol keeps its gate and its timer
+/// only for that sound and the margin.
+#[tokio::test(start_paused = true)]
+async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound() {
+    let ann = AccountId::generate();
+    let (commands, mut told) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    let started = Instant::now();
+    state.announce(ann, SoundPlayId::generate(), Duration::from_secs(3_600));
+    assert_eq!(
+        state.gates.0[&ann].1,
+        Some(started + LONGEST_SOUND + GATE_MARGIN)
+    );
+    let Some(Command::Soundboard(Message::GateDue)) = told.recv().await else {
+        panic!("another message");
+    };
+    assert_eq!(started.elapsed(), LONGEST_SOUND + GATE_MARGIN);
 }
