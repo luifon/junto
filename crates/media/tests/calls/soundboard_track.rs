@@ -320,8 +320,10 @@ async fn the_microphone_track_carries_nothing_of_a_sound() {
         // Two steps and three seconds.
         let length = Duration::from_secs(40);
         let played = tokio::time::Instant::now();
-        ann.engine
-            .soundboard(Soundboard::Play(sound(length.as_millis() as usize)));
+        ann.engine.soundboard(Soundboard::Play(
+            sound(length.as_millis() as usize),
+            tokio::time::Instant::now(),
+        ));
         ben.until_check("Ben receives the soundboard track of Ann", |check| {
             check.received == [(ann.account, 0.0)]
         })
@@ -381,8 +383,10 @@ async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settin
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
         let played = tokio::time::Instant::now();
-        ann.engine
-            .soundboard(Soundboard::Play(sound(LONG.as_millis() as usize)));
+        ann.engine.soundboard(Soundboard::Play(
+            sound(LONG.as_millis() as usize),
+            tokio::time::Instant::now(),
+        ));
         ben.until_check("Ben receives the soundboard track of Ann", |check| {
             check.received.len() == 1
         })
@@ -466,7 +470,8 @@ async fn a_sound_raises_no_speaking_level_of_the_player() {
             .await;
         ben.announce(&ann);
         // One step and three seconds.
-        ann.engine.soundboard(Soundboard::Play(sound(30_000)));
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
         ben.until_level(SOUND_HZ, "Ben hears the sound", |level| level > HEARD_DBFS)
             .await;
         let levels = ben.engine.levels();
@@ -567,16 +572,17 @@ async fn first_sight(
 async fn the_soundboard_track_is_published_muted() {
     limited(async {
         let _media = media_server_shared().await;
-        for (what, command) in [
-            ("prepare", Soundboard::Prepare),
-            ("play", Soundboard::Play(sound(5_000))),
-        ] {
+        for what in ["prepare", "play"] {
             let room = room_name();
             let (seen, mut events) = observer(&room).await;
             let ann = App::new(&room, 440.0, Controls::default());
             first_sight(&mut events, &ann, "microphone").await;
-            let prepare = matches!(command, Soundboard::Prepare);
-            ann.engine.soundboard(command);
+            let prepare = what == "prepare";
+            ann.engine.soundboard(if prepare {
+                Soundboard::Prepare
+            } else {
+                Soundboard::Play(sound(5_000), tokio::time::Instant::now())
+            });
             let first = first_sight(&mut events, &ann, "soundboard").await;
             if prepare {
                 assert!(first, "the first sight after a prepare is unmuted");
@@ -614,7 +620,8 @@ async fn a_lost_soundboard_publication_is_published_again() {
             .await;
 
         ben.announce(&ann);
-        ann.engine.soundboard(Soundboard::Play(sound(60_000)));
+        ann.engine
+            .soundboard(Soundboard::Play(sound(60_000), tokio::time::Instant::now()));
         ann.until_check("the soundboard track is published again", |check| {
             soundboard_tracks(check).len() == 1
         })
@@ -633,7 +640,8 @@ async fn the_track_is_muted_at_the_end_of_a_sound() {
         let _media = media_server_shared().await;
         let (ann, _ben) = two(Controls::default()).await;
         let played = tokio::time::Instant::now();
-        ann.engine.soundboard(Soundboard::Play(sound(2_000)));
+        ann.engine
+            .soundboard(Soundboard::Play(sound(2_000), tokio::time::Instant::now()));
         ann.until_check("the track is published and unmuted", |check| {
             soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
         })
@@ -670,7 +678,8 @@ async fn a_second_soundboard_publication_is_withdrawn_after_the_own_one() {
             soundboard_tracks(check).len() == 1
         })
         .await;
-        ann.engine.soundboard(Soundboard::Play(sound(5_000)));
+        ann.engine
+            .soundboard(Soundboard::Play(sound(5_000), tokio::time::Instant::now()));
         ann.until_check("the one that stays is the own one, unmuted", |check| {
             soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
         })

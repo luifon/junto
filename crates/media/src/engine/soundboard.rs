@@ -55,8 +55,9 @@ const CAPTURE_TRIES: usize = 5;
 pub enum Soundboard {
     /// The person opened the soundboard: the track is published, muted.
     Prepare,
-    /// Plays mono samples at 48 kHz into the track; a running play ends.
-    Play(Arc<[i16]>),
+    /// Plays mono samples at 48 kHz into the track; a running play ends. The time is when the
+    /// media library took the command.
+    Play(Arc<[i16]>, Instant),
     Stop,
     /// Plays mono samples at 48 kHz to this device only.
     Listen(Arc<[i16]>),
@@ -80,7 +81,7 @@ impl Soundboard {
     fn name(&self) -> &'static str {
         match self {
             Self::Prepare => "prepare",
-            Self::Play(_) => "play",
+            Self::Play(..) => "play",
             Self::Stop => "stop",
             Self::Listen(_) => "listen",
             Self::Volume(_) => "volume",
@@ -256,6 +257,13 @@ fn wait_goes_on(now: Instant, since: Instant, prepared: bool, pending: bool) -> 
     (prepared || pending) && now.saturating_duration_since(since) < WAIT_LIMIT
 }
 
+/// The time that a publication may take: a publication started in a wait ends with the wait.
+fn publish_limit(now: Instant, waiting_since: Option<Instant>) -> Duration {
+    waiting_since.map_or(PUBLISH_LIMIT, |since| {
+        PUBLISH_LIMIT.min(WAIT_LIMIT.saturating_sub(now.saturating_duration_since(since)))
+    })
+}
+
 /// The mute state is applied again while the publication is gone, for a bounded time.
 fn mute_again(track: Track, settled: bool, since: Instant, now: Instant) -> bool {
     track == Track::Published && !settled && now.saturating_duration_since(since) < MUTE_LIMIT
@@ -381,19 +389,42 @@ impl Drop for Task {
     }
 }
 
-impl Task {
-    /// Aborts the task now; the future ends with the task. An abort does not end a poll that
-    /// runs on another thread, so a frame of the task can still reach the source until then.
-    fn end(mut self) -> impl Future<Output = ()> + Send + 'static {
-        let task = self.0.take();
-        if let Some(task) = &task {
+/// The tasks that give frames to the own source or empty it. Each holds the turn of the source
+/// for its whole life, so a task starts its work only once every earlier one has ended: an
+/// abort does not end a poll that runs on another thread, and the turn is given back only when
+/// the task is dropped after that poll. The engine aborts every task that it has not seen end.
+#[derive(Default)]
+struct Work {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Work {
+    fn abort(&mut self) {
+        self.tasks.retain(|task| !task.is_finished());
+        for task in &self.tasks {
             task.abort();
         }
-        async move {
-            if let Some(task) = task {
-                let _ = task.await;
-            }
-        }
+    }
+
+    /// Aborts every earlier task and starts `work` once they have ended.
+    fn replace(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.abort();
+        let turn = self.turn.clone();
+        self.tasks.push(runtime.spawn(async move {
+            let _turn = turn.lock_owned().await;
+            work.await;
+        }));
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -429,12 +460,18 @@ struct Own {
     prepared: bool,
     waiting_since: Option<Instant>,
     play: Option<Play>,
-    /// The last work on the source: the frames of a play, or the clear after a stop.
-    work: Task,
+    /// The work on the source: the frames of a play, or the clear after a stop.
+    work: Work,
     /// The track is muted, or is to be.
     muted: bool,
     /// Since when the mute state is applied again.
     mute_since: Option<Instant>,
+    /// The next play holds its thread inside a poll before its first frame reaches the source.
+    #[cfg(test)]
+    in_poll: Option<Arc<tests::Hook>>,
+    /// The next play holds its thread after it emptied the source.
+    #[cfg(test)]
+    cleared: Option<Arc<tests::Hook>>,
 }
 
 impl Own {
@@ -449,21 +486,34 @@ impl Own {
         if self.track != Track::Published {
             return false;
         }
-        let (Some(Pending { samples, .. }), Some(source)) =
+        let (Some(Pending { samples, latest }), Some(source)) =
             (self.pending.take(), self.source.clone())
         else {
             return false;
         };
-        let before = std::mem::take(&mut self.work).end();
         self.play = None;
         self.muted = false;
         let ear = Arc::new(ear);
-        let weak = Arc::downgrade(&ear);
-        self.work = Task(Some(runtime.spawn(async move {
-            before.await;
+        let feed = Feed {
+            source: source.clone(),
+            ear: Arc::downgrade(&ear),
+            samples,
+            latest,
+            commands,
+            number,
+            #[cfg(test)]
+            in_poll: self.in_poll.take(),
+        };
+        #[cfg(test)]
+        let cleared = self.cleared.take();
+        self.work.replace(runtime, async move {
             source.clear_buffer();
-            feed(source, weak, samples, commands, number).await;
-        })));
+            #[cfg(test)]
+            if let Some(hook) = cleared {
+                hook.hold();
+            }
+            feed.run().await;
+        });
         self.play = Some(Play { number, ear });
         true
     }
@@ -472,12 +522,11 @@ impl Own {
         self.pending = None;
         self.play = None;
         self.muted = true;
-        let before = std::mem::take(&mut self.work).end();
-        if let Some(source) = self.source.clone() {
-            self.work = Task(Some(runtime.spawn(async move {
-                before.await;
-                source.clear_buffer();
-            })));
+        match self.source.clone() {
+            Some(source) => self
+                .work
+                .replace(runtime, async move { source.clear_buffer() }),
+            None => self.work.abort(),
         }
     }
 
@@ -511,7 +560,7 @@ impl Own {
         self.source = None;
         self.sid = None;
         self.play = None;
-        self.work = Task::default();
+        self.work = Work::default();
         self.muted = false;
         self.mute_since = None;
     }
@@ -687,22 +736,41 @@ fn with_tail(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_
     frames(samples).chain(std::iter::repeat_n([0i16; FRAME_SAMPLES], TAIL_FRAMES))
 }
 
-/// Plays a sound into the own track and into the own ear, then the silence after it. The
-/// source takes the frames at their time, so the ear gets them at that time too.
-async fn feed(
+struct Feed {
     source: NativeAudioSource,
     ear: Weak<SourceHandle>,
     samples: Arc<[i16]>,
+    /// No frame reaches the source or the ear after this time.
+    latest: Instant,
     commands: mpsc::WeakUnboundedSender<Command>,
     number: u64,
-) {
-    for frame in with_tail(&samples) {
-        if let Some(ear) = ear.upgrade() {
-            ear.push(&stereo(&frame));
+    #[cfg(test)]
+    in_poll: Option<Arc<tests::Hook>>,
+}
+
+impl Feed {
+    /// Plays a sound into the own track and into the own ear, then the silence after it. The
+    /// source takes the frames at their time, so the ear gets them at that time too.
+    async fn run(self) {
+        if Instant::now() > self.latest {
+            tracing::info!("a soundboard play passed its time before its first frame");
+            tell(&self.commands, Message::Played(self.number));
+            return;
         }
-        capture(&source, &frame).await;
+        #[cfg(test)]
+        let mut in_poll = self.in_poll.clone();
+        for frame in with_tail(&self.samples) {
+            if let Some(ear) = self.ear.upgrade() {
+                ear.push(&stereo(&frame));
+            }
+            #[cfg(test)]
+            if let Some(hook) = in_poll.take() {
+                hook.hold();
+            }
+            capture(&self.source, &frame).await;
+        }
+        tell(&self.commands, Message::Played(self.number));
     }
-    tell(&commands, Message::Played(number));
 }
 
 async fn listen(
@@ -847,8 +915,8 @@ impl Actor {
                 board.own.prepared = true;
                 self.publish_soundboard();
             }
-            Soundboard::Play(samples) => {
-                board.own.pending = Some(Pending::new(samples, Instant::now()));
+            Soundboard::Play(samples, asked) => {
+                board.own.pending = Some(Pending::new(samples, asked));
                 self.publish_soundboard();
                 self.start_soundboard_play();
             }
@@ -995,11 +1063,11 @@ impl Actor {
         own.track = Track::Publishing;
         own.muted = true;
         own.prepared = false;
-        own.waiting_since = None;
+        let limit = publish_limit(Instant::now(), own.waiting_since.take());
         let (generation, commands) = (self.soundboard.generation, self.soundboard.commands.clone());
         self.runtime.spawn(async move {
             let publishing = participant.publish_track(LocalTrack::Audio(track), options);
-            let result = match tokio::time::timeout(PUBLISH_LIMIT, publishing).await {
+            let result = match tokio::time::timeout(limit, publishing).await {
                 Ok(Ok(publication)) => Ok(publication),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err("no answer of the media server".to_owned()),

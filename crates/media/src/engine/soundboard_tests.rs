@@ -762,3 +762,151 @@ fn a_mute_is_settled_only_on_the_track_that_was_muted_and_is_in_the_map_now() {
     assert!(!mute_settled(&detached, Some(&with(&first, true)), true));
     assert!(!mute_settled(&detached, Some(&detached), true));
 }
+
+/// A point at which a task of a play holds its thread, inside a poll, until the test opens it.
+#[derive(Default)]
+pub(super) struct Hook {
+    reached: tokio::sync::Notify,
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Hook {
+    pub(super) fn hold(&self) {
+        self.reached.notify_one();
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+
+    async fn reached_within(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.reached.notified())
+            .await
+            .is_ok()
+    }
+}
+
+/// Commands in a row with no wait between them, while the task of the first play is in a
+/// poll: from the clear of the newest play on, the source and the ear give nothing of an
+/// earlier sound. The task of the first play goes on once the newest play has emptied the
+/// source, or after half a second when the newest play waits for it.
+async fn after_commands_in_a_row(between: impl FnOnce(&mut Bench)) {
+    let mut bench = Bench::new();
+    let (in_poll, cleared) = (Arc::new(Hook::default()), Arc::new(Hook::default()));
+    bench.own.in_poll = Some(in_poll.clone());
+    assert!(bench.play(1, sound(1_000.0, 12_000.0, 400)));
+    assert!(in_poll.reached_within(Duration::from_secs(5)).await);
+    between(&mut bench);
+    bench.own.cleared = Some(cleared.clone());
+    assert!(bench.play(3, sound(3_000.0, 12_000.0, 6_000)));
+    if !cleared.reached_within(Duration::from_millis(500)).await {
+        in_poll.open();
+        assert!(cleared.reached_within(Duration::from_secs(5)).await);
+    }
+    bench.drain();
+    in_poll.open();
+    let mut sent = bench.sent(150).await;
+    cleared.open();
+    sent.extend(bench.sent(1_000).await);
+    for old in [1_000.0, 2_000.0] {
+        let level = loudest_frame(&sent, old);
+        assert!(level < -40.0, "{old} Hz after the newest clear: {level}");
+    }
+    assert!(tone_level(&sent, SAMPLE_RATE, 3_000.0) > -20.0);
+    bench.ears_until(1).await;
+    let mut ear = Vec::new();
+    for _ in 0..8 {
+        ear.extend(bench.mixed());
+    }
+    for old in [1_000.0, 2_000.0] {
+        let level = loudest_frame(&ear, old);
+        assert!(level < -40.0, "{old} Hz in the ear: {level}");
+    }
+    assert!(tone_level(&ear[960..], SAMPLE_RATE, 3_000.0) > -20.0);
+}
+
+/// The level of a tone in the frame of 10 ms where it is loudest: the window of a level over
+/// a longer span hides a frame at its edge.
+fn loudest_frame(samples: &[f32], hz: f32) -> f32 {
+    samples
+        .chunks_exact(FRAME_SAMPLES)
+        .map(|frame| tone_level(frame, SAMPLE_RATE, hz))
+        .fold(-200.0, f32::max)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn play_play_play_leaves_nothing_of_the_earlier_sounds() {
+    after_commands_in_a_row(|bench| {
+        assert!(bench.play(2, sound(2_000.0, 12_000.0, 6_000)));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn play_stop_play_leaves_nothing_of_the_earlier_sound() {
+    after_commands_in_a_row(|bench| bench.own.stop(&tokio::runtime::Handle::current())).await;
+}
+
+/// The task of a play is held after its clear until past the deadline of the play: no frame
+/// reaches the source or the ear, and the end of the play is told, so the track is muted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_play_whose_task_waits_past_its_deadline_gives_no_frame() {
+    let mut bench = Bench::new();
+    let cleared = Arc::new(Hook::default());
+    bench.own.cleared = Some(cleared.clone());
+    let pending = Pending::new(sound(1_000.0, 12_000.0, 10), Instant::now());
+    let latest = pending.latest;
+    bench.own.pending = Some(pending);
+    assert!(bench.own.start(
+        6,
+        bench.mixer.add(1.0),
+        &tokio::runtime::Handle::current(),
+        bench.commands.downgrade(),
+    ));
+    assert!(cleared.reached_within(Duration::from_secs(5)).await);
+    tokio::time::sleep_until(latest + Duration::from_millis(20)).await;
+    bench.drain();
+    cleared.open();
+    let sent = bench.sent(300).await;
+    assert!(
+        sent.iter().all(|sample| *sample == 0.0),
+        "a frame reached the source"
+    );
+    let mut ear = Vec::new();
+    for _ in 0..30 {
+        ear.extend(bench.mixed());
+    }
+    assert!(
+        ear.iter().all(|sample| *sample == 0.0),
+        "a frame reached the ear"
+    );
+    let told = tokio::time::timeout(Duration::from_secs(5), bench.told.recv())
+        .await
+        .unwrap();
+    let Some(Command::Soundboard(Message::Played(number))) = told else {
+        panic!("the dropped play was not told");
+    };
+    assert_eq!(number, 6);
+}
+
+#[test]
+fn a_publication_started_in_the_wait_for_it_ends_with_the_wait() {
+    let since = Instant::now();
+    assert_eq!(publish_limit(since, None), PUBLISH_LIMIT);
+    assert_eq!(
+        publish_limit(since + Duration::from_secs(5), Some(since)),
+        PUBLISH_LIMIT
+    );
+    let late = since + Duration::from_millis(29_500);
+    assert_eq!(late + publish_limit(late, Some(since)), since + WAIT_LIMIT);
+    assert_eq!(
+        publish_limit(since + Duration::from_secs(31), Some(since)),
+        Duration::ZERO
+    );
+}

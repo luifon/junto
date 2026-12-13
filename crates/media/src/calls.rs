@@ -1071,7 +1071,10 @@ impl Calls {
 
     /// Plays mono samples at 48 kHz into the soundboard track of the call.
     pub fn soundboard_play(&self, samples: Arc<[i16]>) {
-        self.soundboard(crate::engine::soundboard::Soundboard::Play(samples));
+        self.soundboard(crate::engine::soundboard::Soundboard::Play(
+            samples,
+            Instant::now(),
+        ));
     }
 
     pub fn soundboard_stop(&self) {
