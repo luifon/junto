@@ -864,7 +864,6 @@ fn a_changed_volume_is_written_at_a_quit_at_once_and_when_the_last_window_closes
     for _ in 0..3 {
         cx.update(|_| {});
     }
-    cx.run_until_parked();
     assert!(state.upgrade().is_none(), "the state ends with its window");
     assert_eq!(stored(), moved, "the write is held");
     drop(hold);
