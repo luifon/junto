@@ -371,7 +371,6 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
-    /// A soundboard command, for the call that it names, if it names one.
     Soundboard(Option<CallId>, crate::engine::soundboard::Soundboard),
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,

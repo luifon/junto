@@ -146,7 +146,6 @@ pub(super) fn takes(source: TrackSource) -> bool {
     source == TrackSource::Unknown
 }
 
-/// A volume of the soundboard: 0.0 to 1.0, and 0.0 for a number that is not finite.
 fn volume_of(volume: f32) -> f32 {
     if volume.is_finite() {
         volume.clamp(0.0, 1.0)

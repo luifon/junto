@@ -565,8 +565,7 @@ async fn first_sight(
 
 /// The soundboard track is muted when the call library publishes it, at a prepare and at a
 /// first play; a play unmutes it after the answer. After a prepare a listener sees the
-/// publication muted first. After a play the unmute reaches the media server before it
-/// announces the track, so a listener sees it unmuted, as it is.
+/// publication muted first; after a play the first sight is muted or unmuted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_soundboard_track_is_published_muted() {
