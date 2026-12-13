@@ -1282,6 +1282,9 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
     assert!(greyed(window));
+    window.press_as_drawn("own-soundboard");
+    window.pass(Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -1289,6 +1292,10 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = window.call_window();
+    assert!(greyed(&mut detached));
+    detached.press_as_drawn("own-soundboard");
+    detached.pass(Duration::from_millis(300));
+    assert!(!detached.shows("soundboard-panel"));
     assert!(greyed(&mut detached));
     drop(detached);
     window.click("return-call");

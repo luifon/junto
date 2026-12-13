@@ -93,6 +93,8 @@ struct Scene {
     call: ActiveCall,
     sound: UserSound,
     sounds: Vec<UserSound>,
+    /// The proxy in front of the server, in a scene without "use soundboard".
+    proxy: Option<crate::support::FaultProxy>,
 }
 
 fn scene(cx: &mut TestAppContext) -> Scene {
@@ -109,7 +111,11 @@ fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
     let world = World::new();
     let server = world.server("Harbor");
     let admin = world.owner(&server);
-    let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Reader");
+    let proxy = (!playing).then(|| world.run(crate::support::FaultProxy::start(&server)));
+    let address = proxy
+        .as_ref()
+        .map_or_else(|| server.address(), |proxy| proxy.address());
+    let (directory, mut window) = member(cx, &world, &address, &admin, "Reader");
     if playing {
         players(&world, &admin, &mut window);
     }
@@ -134,6 +140,7 @@ fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
         call,
         sound,
         sounds,
+        proxy,
     }
 }
 
@@ -386,8 +393,10 @@ fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
         mut window,
         call,
         keep: _keep,
+        proxy,
         ..
     } = scene_of(cx, 1, false);
+    let proxy = proxy.expect("the scene has a proxy");
     let reason = "You do not have the permission to use the soundboard on this server.";
     assert_eq!(junto_client::text::soundboard::NOT_ALLOWED, reason);
     show(&mut window, &call);
@@ -410,8 +419,20 @@ fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
             .is_some_and(|(label, disabled)| disabled && label.contains(reason))
     });
     assert!(!detached.shows("soundboard-panel"));
+    detached.press_as_drawn("own-soundboard");
+    detached.pass(std::time::Duration::from_millis(300));
+    assert!(!detached.shows("soundboard-panel"));
     drop(detached);
     window.click("return-call");
+    window.pass(std::time::Duration::from_secs(1));
+    assert!(!window.shows("soundboard-panel"));
+    let lists = proxy.seen("/api/v1/server/sounds").len();
+    let files = proxy
+        .all()
+        .iter()
+        .filter(|seen| seen.path.starts_with("/api/v1/server/sounds/"))
+        .count();
+    assert_eq!((lists, files), (0, 0));
 }
 
 /// A sound that cannot be played is faded as a whole in the open panel, its emoji with it,
