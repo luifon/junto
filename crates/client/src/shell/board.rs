@@ -233,6 +233,15 @@ impl Shell {
             .update(cx, |field, cx| field.set_value(name, window, cx));
     }
 
+    /// The slider of the Soundboard volume, once the section has drawn it.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_volume_slider(&self) -> Option<Entity<SliderState>> {
+        self.board
+            .volume
+            .as_ref()
+            .map(|control| control.state.clone())
+    }
+
     /// The text of the field of the name of the new sound.
     pub fn board_new_name(&self, cx: &gpui::App) -> String {
         self.board.name.read(cx).value().to_string()
@@ -536,6 +545,17 @@ impl Shell {
                     this.state.update(cx, |state, cx| {
                         state.set_soundboard_volume(shown_percent(value), release, cx);
                     });
+                }),
+                // The accessibility actions Increment and Decrement set the value without an
+                // event; a drag tells its value by an event before this.
+                cx.observe(&state, |this, slider, cx| {
+                    let percent = shown_percent(slider.read(cx).value().end());
+                    let held = this.state.read(cx).soundboard_listening().volume_percent;
+                    if percent != i64::from(held) {
+                        this.state.update(cx, |state, cx| {
+                            state.set_soundboard_volume(percent, true, cx);
+                        });
+                    }
                 }),
                 // A drag whose release does not come, because the settings close, another
                 // section opens or the window closes, is written with what it showed.

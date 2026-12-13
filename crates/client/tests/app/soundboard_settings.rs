@@ -523,3 +523,49 @@ fn a_volume_moved_without_a_release_is_kept_at_quit_and_when_the_settings_close(
     window.release_at(pressed, gpui::MouseButton::Left);
     assert_eq!(shown_volume(&mut window), moved_again);
 }
+
+/// Moves the slider one step as its accessibility actions Increment and Decrement do: the
+/// value changes without an event of the slider (`gpui_base::slider`). The test platform has
+/// no way to send the action of a screen reader itself.
+fn step_as_accessibility(window: &mut Window, by: f32) {
+    let slider = window
+        .in_shell(|shell, _, _| shell.soundboard_volume_slider())
+        .expect("the slider is drawn");
+    window.in_shell(move |_, w, cx| {
+        slider.update(cx, |slider, cx| {
+            let value = (slider.value().end() + by * slider.step_value())
+                .clamp(slider.min_value(), slider.max_value());
+            slider.set_value(value, w, cx);
+        });
+    });
+}
+
+/// Decrement and Increment of the accessibility change the volume of the window and of its
+/// file by one step each, and a later drawing keeps the value.
+#[gpui::test]
+fn the_accessibility_actions_of_the_slider_change_and_store_the_volume(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    step_as_accessibility(&mut window, -1.0);
+    window.until_read(
+        "the volume of the window and of its file",
+        |window| (shown_volume(window), stored_volume(window)),
+        |volumes| *volumes == (99, 99),
+    );
+    window.in_shell(|_, w, _| w.refresh());
+    let slider = window
+        .in_shell(|shell, _, _| shell.soundboard_volume_slider())
+        .expect("the slider is drawn");
+    assert_eq!(
+        window.cx.read(|cx| slider.read(cx).value().end()),
+        99.0,
+        "a drawing keeps the value"
+    );
+    step_as_accessibility(&mut window, 1.0);
+    window.until_read(
+        "the volume of the window and of its file",
+        |window| (shown_volume(window), stored_volume(window)),
+        |volumes| *volumes == (100, 100),
+    );
+}
