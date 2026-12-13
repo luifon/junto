@@ -406,7 +406,7 @@ async fn a_sound_whose_time_limit_ends_before_its_commit_keeps_its_file_and_is_u
 }
 
 #[tokio::test]
-async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
+async fn a_sound_whose_commit_postgresql_refuses_keeps_its_directory_until_unnamed_files() {
     let board = Board::open().await;
     let (server, owner) = (&board.server, &board.owner);
     // The trigger is deferred to the commit; a step of a sequence is not rolled back, so it
@@ -435,6 +435,29 @@ async fn a_sound_whose_commit_postgresql_refuses_leaves_no_directory() {
             .unwrap();
     assert_eq!((last, called), (1, true));
     assert!(stored_ids(server).await.is_empty());
+    let kept = directories(&board);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    // The function of `junto-server unnamed-files --remove`, at a time after which it takes
+    // the directory.
+    let roots = junto_server::backup::Roots {
+        attachments: Some(board.directory.0.clone()),
+        recordings: None,
+        exports: None,
+    };
+    let later = time::OffsetDateTime::now_utc()
+        + junto_server::backup::UNNAMED_AGE
+        + time::Duration::hours(1);
+    let mut lines = Vec::new();
+    junto_server::backup::unnamed(
+        &server.database_with(|_| {}).await,
+        later,
+        &roots,
+        true,
+        |line| lines.push(line.to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines, [format!("removed attachments/{}", kept[0])]);
     assert!(directories(&board).is_empty(), "{:?}", directories(&board));
 }
 

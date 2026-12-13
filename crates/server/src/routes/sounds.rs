@@ -296,30 +296,17 @@ pub async fn add_sound(
     }
     .await;
     if let Err(error) = added {
-        if !reached_commit || matches!(row_exists(&app, id).await, Ok(false)) {
-            discard(root, id).await;
-        } else {
+        if reached_commit {
             tracing::warn!(
                 sound = %id,
                 "the file of a sound stays: its row may have committed although its commit ended with an error"
             );
+        } else {
+            discard(root, id).await;
         }
         return Err(error);
     }
     Ok((StatusCode::CREATED, Json(held)))
-}
-
-/// Whether the row of a sound exists, read in a new transaction after its commit ended with
-/// an error (ADR 0524).
-async fn row_exists(app: &AppState, id: SoundId) -> ApiResult<bool> {
-    read!(app, |connection| {
-        Ok(sqlx::query_scalar::<_, bool>(
-            "select exists (select 1 from server_sounds where id = $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *connection)
-        .await?)
-    })
 }
 
 /// Deletes the directory of a sound that was not added.
