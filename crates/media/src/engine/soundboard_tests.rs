@@ -90,6 +90,13 @@ impl Bench {
         samples
     }
 
+    /// Drops the frames that the read-back stream holds already: the frames read after this
+    /// left the source from now on.
+    fn drain(&mut self) {
+        use futures_util::FutureExt;
+        while let Some(Some(_)) = self.readback.next().now_or_never() {}
+    }
+
     /// The next 10 ms of the mix of this device, on its left channel.
     fn mixed(&self) -> Vec<f32> {
         let mut block = [0i16; BLOCK_SAMPLES];
@@ -351,14 +358,14 @@ fn the_wait_for_a_publication_ends_after_thirty_seconds_or_when_nothing_waits() 
     assert!(!wait_goes_on(since + WAIT_LIMIT, since, true, true));
 }
 
-#[test]
-fn a_stop_drops_a_waiting_play() {
+#[tokio::test]
+async fn a_stop_drops_a_waiting_play() {
     let mut own = Own {
         track: Track::Waiting,
         pending: Some(Pending::new(sound(1_000.0, 1_000.0, 100), Instant::now())),
         ..Own::default()
     };
-    own.stop();
+    own.stop(&tokio::runtime::Handle::current());
     assert!(own.pending.is_none());
     assert!(!wait_goes_on(
         Instant::now(),
@@ -407,7 +414,7 @@ async fn a_stop_empties_the_source_and_mutes() {
     bench.play(1, sound(1_000.0, 12_000.0, 3_000));
     let sent = bench.sent(200).await;
     assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
-    bench.own.stop();
+    bench.own.stop(&tokio::runtime::Handle::current());
     assert!(bench.own.muted);
     assert!(bench.own.play.is_none() && bench.own.pending.is_none());
     assert!(bench.mixer.queues().is_empty(), "the ear left the mix");
@@ -529,4 +536,122 @@ async fn the_microphone_frames_are_those_of_the_frame_queue_with_and_without_a_s
             }
         }
     }
+}
+
+/// The mix of this device, block by block at the pace of a device, for `millis`.
+async fn mix_for(mixer: &Mixer, millis: usize) -> Vec<f32> {
+    let mut mixed = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    for _ in 0..millis / 10 {
+        tick.tick().await;
+        let mut block = [0i16; BLOCK_SAMPLES];
+        mixer.mix(&mut block);
+        mixed.extend(
+            block
+                .iter()
+                .step_by(2)
+                .map(|sample| f32::from(*sample) / 32768.0),
+        );
+    }
+    mixed
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0, |peak, sample| sample.abs().max(peak))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clip_of_one_frame_reaches_the_own_ear() {
+    let mut bench = Bench::new();
+    assert!(bench.play(1, sound(1_000.0, 12_000.0, 10)));
+    let mixed = mix_for(&bench.mixer, 500).await;
+    assert!(peak(&mixed) > 0.2, "{}", peak(&mixed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clip_of_one_frame_reaches_the_ear_of_a_listen() {
+    let mixer = Mixer::shared();
+    let (commands, _told) = mpsc::unbounded_channel();
+    let _listening = start_listen(
+        1,
+        mixer.add(1.0),
+        sound(1_000.0, 12_000.0, 10),
+        &tokio::runtime::Handle::current(),
+        commands.downgrade(),
+    );
+    let mixed = mix_for(&mixer, 500).await;
+    assert!(peak(&mixed) > 0.2, "{}", peak(&mixed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listen_leaves_the_mix_at_its_end() {
+    let mixer = Mixer::shared();
+    let (commands, mut told) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    state.listen = Some(start_listen(
+        7,
+        mixer.add(1.0),
+        sound(1_000.0, 12_000.0, 100),
+        &tokio::runtime::Handle::current(),
+        commands.downgrade(),
+    ));
+    let message = tokio::time::timeout(Duration::from_secs(3), told.recv())
+        .await
+        .expect("the end of the listen was told");
+    let Some(Command::Soundboard(Message::Listened(number))) = message else {
+        panic!("another message");
+    };
+    assert_eq!(number, 7);
+    state.listened(6);
+    assert!(state.listen.is_some(), "the end of another listen");
+    state.listened(number);
+    assert!(state.listen.is_none());
+    assert!(mixer.queues().is_empty(), "the ear left the mix");
+}
+
+/// The new play waits for the end of the work of the old one before it clears the source, so
+/// no frame of the old sound reaches the track after the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_replacement_the_source_holds_no_frame_of_the_old_sound() {
+    let mut bench = Bench::new();
+    for round in 0..5u64 {
+        let (old, new) = if round % 2 == 0 {
+            (1_000.0, 3_000.0)
+        } else {
+            (3_000.0, 1_000.0)
+        };
+        if round == 0 {
+            bench.play(1, sound(old, 12_000.0, 3_000));
+        }
+        bench.sent(150).await;
+        bench.drain();
+        assert!(bench.play(round + 2, sound(new, 12_000.0, 3_000)));
+        bench.sent(20).await;
+        let sent = bench.sent(300).await;
+        let level = tone_level(&sent, SAMPLE_RATE, old);
+        assert!(level < -55.0, "round {round}: {level}");
+        assert!(tone_level(&sent, SAMPLE_RATE, new) > -20.0);
+    }
+}
+
+#[test]
+fn a_volume_that_is_no_number_reaches_no_mix() {
+    assert_eq!(volume_of(f32::NAN), 0.0);
+    assert_eq!(volume_of(f32::INFINITY), 0.0);
+    assert_eq!(volume_of(f32::NEG_INFINITY), 0.0);
+    assert_eq!(volume_of(0.4), 0.4);
+    assert_eq!(gain(f32::NAN, false, true), 0.0);
+}
+
+#[test]
+fn the_longest_length_panics_nothing() {
+    let ann = AccountId::generate();
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    assert!(!gates.announce(ann, SoundPlayId::generate(), Duration::MAX, now));
+    assert!(!gates.open(ann, now));
+    let pending = Pending::new(sound(1_000.0, 1_000.0, 10), now);
+    assert!(pending.latest > now);
 }

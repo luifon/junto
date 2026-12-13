@@ -101,6 +101,8 @@ pub(super) enum Message {
     /// The play of a number has given its last frame.
     Played(u64),
     GateDue,
+    /// The listen of a number has given its last frame.
+    Listened(u64),
     /// The mute state is applied again, in the connection of a number.
     MuteDue(u64),
     #[cfg(feature = "test-support")]
@@ -136,12 +138,21 @@ pub(super) fn takes(source: TrackSource) -> bool {
     source == TrackSource::Unknown
 }
 
+/// A volume of the soundboard: 0.0 to 1.0, and 0.0 for a number that is not finite.
+fn volume_of(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// The gain of a received soundboard track: never above 100 %.
 fn gain(volume: f32, muted: bool, open: bool) -> f32 {
     if muted || !open {
         0.0
     } else {
-        volume.clamp(0.0, 1.0)
+        volume_of(volume)
     }
 }
 
@@ -246,8 +257,13 @@ impl Gates {
         if self.0.get(&person).is_some_and(|(held, _)| *held >= play) {
             return false;
         }
-        self.0
-            .insert(person, (play, Some(now + length + GATE_MARGIN)));
+        let Some(until) = now
+            .checked_add(length)
+            .and_then(|until| until.checked_add(GATE_MARGIN))
+        else {
+            return false;
+        };
+        self.0.insert(person, (play, Some(until)));
         true
     }
 
@@ -288,18 +304,44 @@ impl Drop for Received {
     }
 }
 
-/// A sound on its way: into the own track and the own ear, or to this device only. Its work
-/// holds the ear weakly, so the ear leaves the mix when the play is dropped.
+/// A task that is aborted when this value is dropped.
+#[derive(Default)]
+struct Task(Option<JoinHandle<()>>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+impl Task {
+    /// Aborts the task now; the future ends with the task. An abort does not end a poll that
+    /// runs on another thread, so a frame of the task can still reach the source until then.
+    fn end(mut self) -> impl Future<Output = ()> + Send + 'static {
+        let task = self.0.take();
+        if let Some(task) = &task {
+            task.abort();
+        }
+        async move {
+            if let Some(task) = task {
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+/// A sound on its way into the own ear, or to this device only. Its work holds the ear weakly,
+/// so the ear leaves the mix when the play is dropped.
 struct Play {
     number: u64,
     ear: Arc<SourceHandle>,
-    task: JoinHandle<()>,
 }
 
-impl Drop for Play {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+struct Listening {
+    play: Play,
+    _task: Task,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -321,6 +363,8 @@ struct Own {
     prepared: bool,
     waiting_since: Option<Instant>,
     play: Option<Play>,
+    /// The last work on the source: the frames of a play, or the clear after a stop.
+    work: Task,
     /// The track is muted, or is to be.
     muted: bool,
     /// Since when the mute state is applied again.
@@ -344,28 +388,31 @@ impl Own {
         else {
             return false;
         };
+        let before = std::mem::take(&mut self.work).end();
         self.play = None;
-        source.clear_buffer();
         self.muted = false;
         let ear = Arc::new(ear);
-        let task = runtime.spawn(feed(
-            source,
-            Arc::downgrade(&ear),
-            samples,
-            commands,
-            number,
-        ));
-        self.play = Some(Play { number, ear, task });
+        let weak = Arc::downgrade(&ear);
+        self.work = Task(Some(runtime.spawn(async move {
+            before.await;
+            source.clear_buffer();
+            feed(source, weak, samples, commands, number).await;
+        })));
+        self.play = Some(Play { number, ear });
         true
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self, runtime: &tokio::runtime::Handle) {
         self.pending = None;
         self.play = None;
-        if let Some(source) = &self.source {
-            source.clear_buffer();
-        }
         self.muted = true;
+        let before = std::mem::take(&mut self.work).end();
+        if let Some(source) = self.source.clone() {
+            self.work = Task(Some(runtime.spawn(async move {
+                before.await;
+                source.clear_buffer();
+            })));
+        }
     }
 
     fn played(&mut self, number: u64) {
@@ -397,6 +444,7 @@ impl Own {
         self.track = Track::None;
         self.source = None;
         self.play = None;
+        self.work = Task::default();
         self.muted = false;
         self.mute_since = None;
     }
@@ -413,7 +461,7 @@ pub(super) struct State {
     gates: Gates,
     volume: f32,
     muted: HashSet<AccountId>,
-    listen: Option<Play>,
+    listen: Option<Listening>,
     #[cfg(feature = "test-support")]
     taken: Vec<&'static str>,
     #[cfg(feature = "test-support")]
@@ -458,6 +506,16 @@ impl State {
         self.own = Own::default();
         self.received.clear();
         self.listen = None;
+    }
+
+    fn listened(&mut self, number: u64) {
+        if self
+            .listen
+            .as_ref()
+            .is_some_and(|listening| listening.play.number == number)
+        {
+            self.listen = None;
+        }
     }
 
     /// A soundboard track of this person with another identifier is received already.
@@ -535,6 +593,12 @@ async fn capture(source: &NativeAudioSource, frame: &[i16; FRAME_SAMPLES]) {
     }
 }
 
+/// The frames of a sound and the silence after it: the mix of this device starts a source
+/// only once it holds three blocks, so a clip of one frame is heard too.
+fn with_tail(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_ {
+    frames(samples).chain(std::iter::repeat_n([0i16; FRAME_SAMPLES], TAIL_FRAMES))
+}
+
 /// Plays a sound into the own track and into the own ear, then the silence after it. The
 /// source takes the frames at their time, so the ear gets them at that time too.
 async fn feed(
@@ -544,27 +608,44 @@ async fn feed(
     commands: mpsc::WeakUnboundedSender<Command>,
     number: u64,
 ) {
-    for frame in frames(&samples) {
+    for frame in with_tail(&samples) {
         if let Some(ear) = ear.upgrade() {
             ear.push(&stereo(&frame));
         }
         capture(&source, &frame).await;
     }
-    let silence = [0i16; FRAME_SAMPLES];
-    for _ in 0..TAIL_FRAMES {
-        capture(&source, &silence).await;
-    }
     tell(&commands, Message::Played(number));
 }
 
-async fn listen(ear: Weak<SourceHandle>, samples: Arc<[i16]>) {
+async fn listen(
+    ear: Weak<SourceHandle>,
+    samples: Arc<[i16]>,
+    commands: mpsc::WeakUnboundedSender<Command>,
+    number: u64,
+) {
     let mut tick = tokio::time::interval(Duration::from_millis(10));
-    for frame in frames(&samples) {
+    for frame in with_tail(&samples) {
         tick.tick().await;
         let Some(ear) = ear.upgrade() else {
             return;
         };
         ear.push(&stereo(&frame));
+    }
+    tell(&commands, Message::Listened(number));
+}
+
+fn start_listen(
+    number: u64,
+    ear: SourceHandle,
+    samples: Arc<[i16]>,
+    runtime: &tokio::runtime::Handle,
+    commands: mpsc::WeakUnboundedSender<Command>,
+) -> Listening {
+    let ear = Arc::new(ear);
+    let task = runtime.spawn(listen(Arc::downgrade(&ear), samples, commands, number));
+    Listening {
+        play: Play { number, ear },
+        _task: Task(Some(task)),
     }
 }
 
@@ -639,6 +720,7 @@ impl Actor {
                 self.soundboard.gates.expire(Instant::now());
                 self.soundboard.sync_gains();
             }
+            Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
             Message::Check(reply) => {
                 let _ = reply.send(self.soundboard_check());
@@ -665,24 +747,27 @@ impl Actor {
                 self.start_soundboard_play();
             }
             Soundboard::Stop => {
-                board.own.stop();
+                board.own.stop(&self.runtime);
                 board.listen = None;
                 self.apply_soundboard_mute();
             }
             Soundboard::Listen(samples) => {
                 if self.joined() {
-                    let ear = Arc::new(self.mixer.add(self.soundboard.volume));
-                    let task = self.runtime.spawn(listen(Arc::downgrade(&ear), samples));
-                    self.soundboard.listen = Some(Play {
-                        number: 0,
-                        ear,
-                        task,
-                    });
+                    let board = &mut self.soundboard;
+                    board.plays += 1;
+                    board.listen = Some(start_listen(
+                        board.plays,
+                        self.mixer.add(board.volume),
+                        samples,
+                        &self.runtime,
+                        board.commands.clone(),
+                    ));
                 }
             }
             Soundboard::Volume(volume) => {
-                board.volume = volume.clamp(0.0, 1.0);
-                for play in board.own.play.iter().chain(&board.listen) {
+                board.volume = volume_of(volume);
+                let listening = board.listen.as_ref().map(|listening| &listening.play);
+                for play in board.own.play.iter().chain(listening) {
                     play.ear.set_gain(board.volume);
                 }
                 board.sync_gains();
@@ -701,7 +786,7 @@ impl Actor {
                 length,
             } => {
                 if board.gates.announce(person, play, length, Instant::now()) {
-                    board.tell_later(length + GATE_MARGIN, Message::GateDue);
+                    board.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
                 }
                 board.sync_gains();
             }
