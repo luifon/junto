@@ -501,3 +501,21 @@ async fn a_person_without_the_soundboard_who_publishes_the_source_unknown_is_rem
         assert!(removed(server, &seat), "{kind:?}");
     }
 }
+
+/// The fake media server keeps `unknown` of a join token, as LiveKit does: the first check
+/// after the join of a holder orders no update.
+#[tokio::test]
+async fn the_first_check_after_the_join_of_a_holder_orders_no_update() {
+    let scene = scene().await;
+    let (server, ann) = (&scene.server, &scene.ann);
+    let join = server.join_call(ann, scene.voice.id).await;
+    let seat = server.connect(join);
+    let mut granted = open();
+    granted.insert(Unknown);
+    assert_eq!(granted_by_media(server, &seat), Some(granted));
+    server.check().await;
+    assert_eq!(
+        updates_of(server, &seat.identity),
+        Vec::<BTreeSet<_>>::new()
+    );
+}

@@ -59,11 +59,13 @@ pub enum Refusal {
     Expired,
 }
 
-const SOURCES: [TrackSource; 4] = [
+/// The sources that a join token can name; LiveKit also keeps `unknown` (ADR 0524).
+const SOURCES: [TrackSource; 5] = [
     TrackSource::Camera,
     TrackSource::Microphone,
     TrackSource::ScreenShare,
     TrackSource::ScreenShareAudio,
+    TrackSource::Unknown,
 ];
 
 impl FakeMedia {
