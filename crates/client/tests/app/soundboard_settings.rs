@@ -670,3 +670,47 @@ fn at_quit_the_soundboard_volume_is_written_after_the_drafts_of_every_window(
     assert_eq!(stored_volume(&mut window), moved);
     window.release_at(pressed, gpui::MouseButton::Left);
 }
+
+/// A settings file that cannot be read stays as it is at quit when the person did not change
+/// the volume: the window shows the defaults and writes nothing.
+#[gpui::test]
+fn a_settings_file_that_cannot_be_read_is_not_written_at_quit_without_a_change(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    let data = data_dir(&mut window);
+    window.close();
+    let file = data
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    std::fs::write(&file, b"not the settings").unwrap();
+    assert!(SoundboardSettingsStore::new(data).load().is_err());
+
+    let mut window = open(cx, directory.path());
+    window.cx.update(|window, _| window.activate_window());
+    assert_eq!(shown_volume(&mut window), 100);
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(std::fs::read(&file).unwrap(), b"not the settings");
+
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    window.press("right");
+    window.press("escape");
+    assert!(!window.shows("settings-dialog"));
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(shown_volume(&mut window), 100);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not the settings");
+
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    window.press("left");
+    window.until("a change is written", |window| {
+        SoundboardSettingsStore::new(data_dir(window))
+            .load()
+            .is_ok_and(|stored| stored.volume_percent == 99)
+    });
+}
