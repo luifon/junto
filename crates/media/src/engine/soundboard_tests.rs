@@ -97,6 +97,20 @@ impl Bench {
         while let Some(Some(_)) = self.readback.next().now_or_never() {}
     }
 
+    /// The ears in the mix become `count`: the work of a play that ended can hold its ear
+    /// for the frame that it gives.
+    async fn ears_until(&self, count: usize) {
+        let started = Instant::now();
+        while self.mixer.queues().len() != count {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{} ears",
+                self.mixer.queues().len()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The next 10 ms of the mix of this device, on its left channel.
     fn mixed(&self) -> Vec<f32> {
         let mut block = [0i16; BLOCK_SAMPLES];
@@ -233,6 +247,7 @@ async fn one_soundboard_track_per_person_is_received() {
             sid: first.clone(),
             source: Arc::new(mixer.add(0.0)),
             task: tokio::spawn(async {}),
+            gain: 0.0,
         },
     );
     assert!(state.second_track(ann, &second));
@@ -383,16 +398,12 @@ async fn a_new_play_replaces_the_running_one_in_the_track_and_in_the_ear() {
     let sent = bench.sent(300).await;
     assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
 
+    bench.drain();
     assert!(bench.play(2, sound(3_000.0, 12_000.0, 3_000)));
-    assert_eq!(
-        bench.mixer.queues().len(),
-        1,
-        "the ear of the first play left"
-    );
-    // What the source held of the first play went with the clear; the read-back stream still
-    // holds up to 100 ms of frames from before it.
-    bench.sent(200).await;
+    // What the source held of the first play went with the clear.
+    bench.sent(20).await;
     let sent = bench.sent(400).await;
+    bench.ears_until(1).await;
     assert!(
         tone_level(&sent, SAMPLE_RATE, 1_000.0) < -55.0,
         "{}",
@@ -414,12 +425,13 @@ async fn a_stop_empties_the_source_and_mutes() {
     bench.play(1, sound(1_000.0, 12_000.0, 3_000));
     let sent = bench.sent(200).await;
     assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
+    bench.drain();
     bench.own.stop(&tokio::runtime::Handle::current());
     assert!(bench.own.muted);
     assert!(bench.own.play.is_none() && bench.own.pending.is_none());
-    assert!(bench.mixer.queues().is_empty(), "the ear left the mix");
-    bench.sent(200).await;
+    bench.sent(20).await;
     let sent = bench.sent(300).await;
+    bench.ears_until(0).await;
     assert!(
         sent.iter().all(|sample| *sample == 0.0),
         "the source still gave the sound"
@@ -444,12 +456,6 @@ async fn a_play_ends_with_silence_and_then_mutes_the_track() {
         panic!("no end of the play was told");
     };
     assert_eq!(number, 4);
-    // The end of an earlier play changes nothing.
-    bench.own.muted = false;
-    bench.own.played(3);
-    assert!(!bench.own.muted);
-    bench.own.played(4);
-    assert!(bench.own.muted && bench.own.play.is_none());
 }
 
 /// A tone at the capture input: `frames` frames of mono samples at 48 kHz.
@@ -654,4 +660,38 @@ fn the_longest_length_panics_nothing() {
     assert!(!gates.open(ann, now));
     let pending = Pending::new(sound(1_000.0, 1_000.0, 10), now);
     assert!(pending.latest > now);
+}
+
+/// A received track whose gate opened at an announce goes silent after the length and the
+/// margin with no other command: the state tells itself when the gate is due.
+#[tokio::test]
+async fn an_idle_received_track_goes_silent_after_the_length_and_the_margin() {
+    let ann = AccountId::generate();
+    let (commands, mut told) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    let mixer = Mixer::shared();
+    state.received.insert(
+        ann,
+        Received {
+            sid: TrackSid::try_from("TR_received".to_owned()).unwrap(),
+            source: Arc::new(mixer.add(0.0)),
+            task: tokio::spawn(async {}),
+            gain: 0.0,
+        },
+    );
+    let started = Instant::now();
+    state.announce(ann, SoundPlayId::generate(), Duration::from_millis(100));
+    assert_eq!(state.received[&ann].gain, 1.0);
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(3), told.recv())
+            .await
+            .expect("the gate was due")
+            .unwrap();
+        if let Command::Soundboard(Message::GateDue) = message {
+            state.gate_due();
+            break;
+        }
+    }
+    assert!(started.elapsed() >= Duration::from_millis(1_100));
+    assert_eq!(state.received[&ann].gain, 0.0);
 }

@@ -25,6 +25,11 @@ use crate::scene::{
 };
 
 const SOUND_HZ: f32 = 1_000.0;
+/// The bound of each step that polls a level or the soundboard while a sound or a gate must
+/// last: each sound and gate of a test outlasts the bounds of all the steps that need it.
+const STEP: Duration = Duration::from_secs(15);
+/// A sound and a gate that outlast every step of the longest test: ten steps.
+const LONG: Duration = Duration::from_secs(160);
 
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -148,6 +153,16 @@ impl App {
     }
 
     async fn until_level(&self, hz: f32, what: &str, holds: impl Fn(f32) -> bool) -> f32 {
+        self.until_level_within(STEP, hz, what, holds).await
+    }
+
+    async fn until_level_within(
+        &self,
+        patience: Duration,
+        hz: f32,
+        what: &str,
+        holds: impl Fn(f32) -> bool,
+    ) -> f32 {
         step(format!("{what}: {hz} Hz"));
         let started = tokio::time::Instant::now();
         loop {
@@ -156,8 +171,8 @@ impl App {
                 return level;
             }
             assert!(
-                started.elapsed() < PATIENCE,
-                "after {PATIENCE:?} this did not hold: {what}; {hz} Hz is at {level} dBFS; {:?}",
+                started.elapsed() < patience,
+                "after {patience:?} this did not hold: {what}; {hz} Hz is at {level} dBFS; {:?}",
                 self.check().await
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -173,8 +188,8 @@ impl App {
                 return;
             }
             assert!(
-                started.elapsed() < PATIENCE,
-                "after {PATIENCE:?} this did not hold: {what}; {check:?}"
+                started.elapsed() < STEP,
+                "after {STEP:?} this did not hold: {what}; {check:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -195,7 +210,7 @@ impl App {
         self.engine.soundboard(Soundboard::Announce {
             person: of.account,
             play,
-            length: Duration::from_secs(30),
+            length: LONG,
         });
         play
     }
@@ -212,8 +227,10 @@ async fn two(controls: Controls) -> (App, App) {
         App::new(&room, 440.0, controls),
         App::new(&room, 880.0, Controls::default()),
     );
-    ben.until_level(ann.hz, "Ben hears Ann", |level| level > HEARD_DBFS)
-        .await;
+    ben.until_level_within(PATIENCE, ann.hz, "Ben hears Ann", |level| {
+        level > HEARD_DBFS
+    })
+    .await;
     (ann, ben)
 }
 
@@ -300,7 +317,11 @@ async fn the_microphone_track_carries_nothing_of_a_sound() {
         let check = ann.check().await;
         assert!(soundboard_tracks(&check).is_empty(), "{check:?}");
 
-        ann.engine.soundboard(Soundboard::Play(sound(20_000)));
+        // Two steps and three seconds.
+        let length = Duration::from_secs(40);
+        let played = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(sound(length.as_millis() as usize)));
         ben.until_check("Ben receives the soundboard track of Ann", |check| {
             check.received == [(ann.account, 0.0)]
         })
@@ -309,6 +330,7 @@ async fn the_microphone_track_carries_nothing_of_a_sound() {
             .await;
         ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(3))
             .await;
+        assert!(played.elapsed() < length, "the sound ended");
         let heard = ben.hears(ann.hz);
         assert!(
             heard > HEARD_DBFS,
@@ -359,7 +381,9 @@ async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settin
     limited(async {
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
-        ann.engine.soundboard(Soundboard::Play(sound(60_000)));
+        let played = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(sound(LONG.as_millis() as usize)));
         ben.until_check("Ben receives the soundboard track of Ann", |check| {
             check.received.len() == 1
         })
@@ -394,6 +418,7 @@ async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settin
         ben.announce(&ann);
         ben.until_level(SOUND_HZ, "a new play", |level| level > HEARD_DBFS)
             .await;
+        assert!(played.elapsed() < LONG, "the sound ended before the stop");
         ann.engine.soundboard(Soundboard::Stop);
         ben.until_level(SOUND_HZ, "the stop", |level| level < ABSENT_DBFS)
             .await;
@@ -406,6 +431,14 @@ async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settin
         ben.until_level(SOUND_HZ, "Ben listens", |level| level > HEARD_DBFS)
             .await;
         assert!(ann.hears(SOUND_HZ) < ABSENT_DBFS, "{}", ann.hears(SOUND_HZ));
+        let check = ben.check().await;
+        assert!(
+            check
+                .own
+                .iter()
+                .all(|(_, source, _)| *source != TrackSource::Unknown),
+            "a listen publishes nothing: {check:?}"
+        );
 
         ann.engine.close().await;
         ben.until_check("the track of Ann is dropped", |check| {
@@ -435,7 +468,8 @@ async fn a_sound_raises_no_speaking_level_of_the_player() {
         ann.until_level(ben.hz, "Ann hears Ben", |level| level > HEARD_DBFS)
             .await;
         ben.announce(&ann);
-        ann.engine.soundboard(Soundboard::Play(sound(20_000)));
+        // One step and three seconds.
+        ann.engine.soundboard(Soundboard::Play(sound(30_000)));
         ben.until_level(SOUND_HZ, "Ben hears the sound", |level| level > HEARD_DBFS)
             .await;
         let levels = ben.engine.levels();
@@ -595,6 +629,29 @@ async fn a_lost_soundboard_publication_is_published_again() {
         ben.until_level(SOUND_HZ, "Ben hears the sound", |level| level > HEARD_DBFS)
             .await;
         ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// At the natural end of a sound the engine mutes its published track, with no stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_track_is_muted_at_the_end_of_a_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        let played = tokio::time::Instant::now();
+        ann.engine.soundboard(Soundboard::Play(sound(2_000)));
+        ann.until_check("the track is published and unmuted", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
+        })
+        .await;
+        ann.until_check("the track is muted after the sound", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, true)]
+        })
+        .await;
+        assert!(played.elapsed() >= Duration::from_secs(2));
+        assert_eq!(ann.check().await.taken, ["play"]);
     })
     .await;
 }

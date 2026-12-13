@@ -120,7 +120,7 @@ pub struct SoundboardCheck {
     pub own: Vec<(String, TrackSource, bool)>,
     /// The sources of the own publications when the soundboard track was published.
     pub beside: Option<Vec<TrackSource>>,
-    /// The received soundboard tracks with their gains.
+    /// The received soundboard tracks with the gains that their sources were given last.
     pub received: Vec<(AccountId, f32)>,
     /// The commands that the engine took.
     pub taken: Vec<&'static str>,
@@ -296,6 +296,8 @@ struct Received {
     sid: TrackSid,
     source: Arc<SourceHandle>,
     task: JoinHandle<()>,
+    /// The gain that the source was given last.
+    gain: f32,
 }
 
 impl Drop for Received {
@@ -533,11 +535,33 @@ impl State {
         )
     }
 
-    fn sync_gains(&self) {
+    fn sync_gains(&mut self) {
         let now = Instant::now();
-        for (person, received) in &self.received {
-            received.source.set_gain(self.gain_of(*person, now));
+        let gains: Vec<(AccountId, f32)> = self
+            .received
+            .keys()
+            .map(|person| (*person, self.gain_of(*person, now)))
+            .collect();
+        for (person, gain) in gains {
+            if let Some(received) = self.received.get_mut(&person) {
+                received.source.set_gain(gain);
+                received.gain = gain;
+            }
         }
+    }
+
+    /// A play of a person started: the gate opens, and closes by itself after the length and
+    /// the margin.
+    fn announce(&mut self, person: AccountId, play: SoundPlayId, length: Duration) {
+        if self.gates.announce(person, play, length, Instant::now()) {
+            self.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
+        }
+        self.sync_gains();
+    }
+
+    fn gate_due(&mut self) {
+        self.gates.expire(Instant::now());
+        self.sync_gains();
     }
 
     fn tell_later(&self, after: Duration, message: Message) {
@@ -716,10 +740,7 @@ impl Actor {
                 self.soundboard.own.played(number);
                 self.apply_soundboard_mute();
             }
-            Message::GateDue => {
-                self.soundboard.gates.expire(Instant::now());
-                self.soundboard.sync_gains();
-            }
+            Message::GateDue => self.soundboard.gate_due(),
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
             Message::Check(reply) => {
@@ -784,12 +805,7 @@ impl Actor {
                 person,
                 play,
                 length,
-            } => {
-                if board.gates.announce(person, play, length, Instant::now()) {
-                    board.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
-                }
-                board.sync_gains();
-            }
+            } => board.announce(person, play, length),
             Soundboard::Ended { person, play } => {
                 board.gates.ended(person, play);
                 board.sync_gains();
@@ -1028,19 +1044,23 @@ impl Actor {
             publication.set_subscribed(false);
             return;
         }
-        let source = Arc::new(
-            self.mixer
-                .add(self.soundboard.gain_of(person, Instant::now())),
-        );
+        let gain = self.soundboard.gain_of(person, Instant::now());
+        let source = Arc::new(self.mixer.add(gain));
         let stream = NativeAudioStream::new(
             track.rtc_track(),
             SAMPLE_RATE as i32,
             PLAYOUT_CHANNELS as i32,
         );
         let task = self.runtime.spawn(carry(stream, source.clone()));
-        self.soundboard
-            .received
-            .insert(person, Received { sid, source, task });
+        self.soundboard.received.insert(
+            person,
+            Received {
+                sid,
+                source,
+                task,
+                gain,
+            },
+        );
     }
 
     #[cfg(feature = "test-support")]
@@ -1061,12 +1081,11 @@ impl Actor {
             own.sort_by(|a, b| a.0.cmp(&b.0));
             own
         });
-        let now = Instant::now();
         let mut received: Vec<_> = self
             .soundboard
             .received
-            .keys()
-            .map(|person| (*person, self.soundboard.gain_of(*person, now)))
+            .iter()
+            .map(|(person, received)| (*person, received.gain))
             .collect();
         received.sort_by_key(|(person, _)| *person);
         SoundboardCheck {
