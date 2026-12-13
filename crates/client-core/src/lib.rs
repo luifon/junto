@@ -42,6 +42,7 @@ pub mod secret;
 pub mod settings;
 pub mod sound_cache;
 pub mod soundboard;
+pub mod soundboard_settings;
 pub mod startup;
 pub mod storage;
 pub mod stream;
