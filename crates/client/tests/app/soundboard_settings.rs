@@ -569,3 +569,44 @@ fn the_accessibility_actions_of_the_slider_change_and_store_the_volume(cx: &mut 
         |volumes| *volumes == (100, 100),
     );
 }
+
+/// Tab brings the Soundboard volume into view below a list of sounds longer than the page of
+/// a small window.
+#[gpui::test]
+fn tab_brings_the_soundboard_volume_into_view(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(600.0))));
+    let board = UserSoundboard::new(data_dir(&mut window));
+    for index in 1..=14 {
+        board
+            .add(&wav(100), &format!("Sound {index}"), None)
+            .unwrap();
+    }
+    open_section(&mut window);
+    window.until("the sounds are listed", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            matches!(&state.known_soundboard().user, Some(Ok(sounds)) if sounds.len() == 14)
+        })
+    });
+    let scroll = window.in_shell(|shell, _, _| shell.settings_scroll_handle());
+    let inside = |window: &mut Window| {
+        let view = scroll.bounds();
+        let slider = bounds(window, "soundboard-volume-slider");
+        (
+            view,
+            slider,
+            slider.top() >= view.top() && slider.bottom() <= view.bottom(),
+        )
+    };
+    let (view, slider, shown) = inside(&mut window);
+    assert!(
+        !shown,
+        "the slider starts below the view: {slider:?} {view:?}"
+    );
+    window.tab_to("soundboard-volume-slider");
+    window.until_read(
+        "the slider is in the view",
+        |window| inside(window),
+        |(_, _, shown)| *shown,
+    );
+}

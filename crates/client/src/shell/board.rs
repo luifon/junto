@@ -2,7 +2,9 @@
 //! the forms of a new sound, of a name and of an emoji in the row that they belong to, and
 //! the question before a removal. It needs no server and no call.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -70,6 +72,8 @@ pub(crate) struct BoardUi {
     pub(crate) admin_filled: Option<usize>,
     /// The slider of the Soundboard volume, made at its first drawing.
     volume: Option<VolumeSlider>,
+    /// The control of the section that Tab brought into the view of the page last.
+    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
 }
 
 /// The slider of the Soundboard volume, and what follows its changes.
@@ -110,6 +114,7 @@ impl BoardUi {
             admin_emoji: None,
             admin_filled: None,
             volume: None,
+            revealed: Rc::default(),
         };
         (ui, subscriptions)
     }
@@ -418,7 +423,10 @@ impl Shell {
         let known = self.state.read(cx).known_soundboard().clone();
         let board = known.board.clone();
         self.settle_board_form(&board);
+        // Tab brings each control of the section into the view of the page, the Soundboard
+        // volume below a long list too.
         let mut parts = vec![
+            crate::ui::reveal::start().into_any_element(),
             group_label(txt::SOUNDBOARD, theme).into_any_element(),
             div()
                 .debug_selector(|| "soundboard-settings-help".to_owned())
@@ -523,6 +531,10 @@ impl Shell {
             }
         }
         parts.push(self.render_soundboard_volume(theme, window, cx));
+        parts.push(
+            crate::ui::reveal::end(self.settings_scroll(), self.board.revealed.clone())
+                .into_any_element(),
+        );
         parts
     }
 
