@@ -610,22 +610,51 @@ fn pause_after_take(directory: Identity) {
 /// The pauses of `pause_next_lock`, one for each directory, so that tests that run at the
 /// same time do not take each other's pause.
 #[cfg(test)]
-static PAUSES: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+static PAUSES: std::sync::Mutex<Vec<(u64, Pause)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static PAUSE_NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The receiver of `pause_next_lock`. Dropped before a thread paused, it takes its pause
+/// away, so that a test that ends early leaves none behind.
+#[cfg(test)]
+pub(crate) struct PausedLock {
+    number: u64,
+    has_paused: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for PausedLock {
+    type Target = std::sync::mpsc::Receiver<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.has_paused
+    }
+}
+
+#[cfg(test)]
+impl Drop for PausedLock {
+    fn drop(&mut self) {
+        PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(number, _)| *number != self.number);
+    }
+}
 
 /// Pauses the next thread that takes the lock of `directory`, after the entry among the
 /// threads and before the lock of the file. Returns the receiver that tells that it paused
 /// and the sender that resumes it.
 #[cfg(test)]
-pub(crate) fn pause_next_lock(
-    directory: &Dir,
-) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+pub(crate) fn pause_next_lock(directory: &Dir) -> (PausedLock, std::sync::mpsc::Sender<()>) {
     let (paused, has_paused) = std::sync::mpsc::channel();
     let (resume, resumed) = std::sync::mpsc::channel();
+    let number = PAUSE_NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     PAUSES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((directory.identity, paused, resumed));
-    (has_paused, resume)
+        .push((number, (directory.identity, paused, resumed)));
+    (PausedLock { number, has_paused }, resume)
 }
 
 #[cfg(test)]
@@ -636,10 +665,10 @@ fn pause_listed_after_take(directory: Identity) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pauses
             .iter()
-            .position(|(held, ..)| *held == directory)
+            .position(|(_, (held, ..))| *held == directory)
             .map(|index| pauses.remove(index))
     };
-    if let Some((_, paused, resume)) = pause {
+    if let Some((_, (_, paused, resume))) = pause {
         let _ = paused.send(());
         let _ = resume.recv();
     }
@@ -1476,5 +1505,25 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A pause of the next lock that the test drops before any thread took the lock leaves
+    /// no registration behind.
+    #[test]
+    fn a_dropped_pause_of_the_next_lock_leaves_no_registration() {
+        let (_directory, private) = private();
+        let registered = || {
+            PAUSES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(_, (held, ..))| *held == private.identity)
+                .count()
+        };
+        let (paused, resume) = pause_next_lock(&private);
+        assert_eq!(registered(), 1);
+        drop(paused);
+        drop(resume);
+        assert_eq!(registered(), 0);
     }
 }
