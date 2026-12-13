@@ -199,9 +199,6 @@ impl ListReads {
 
     /// The servers whose list is read now, after a change of the state.
     pub(super) fn reconciled(&mut self, view: impl Fn(ServerId) -> ListView) -> Vec<ServerId> {
-        if self.installed.is_empty() {
-            return Vec::new();
-        }
         let installed: Vec<ServerId> = self.installed.iter().copied().collect();
         installed
             .into_iter()
@@ -233,6 +230,10 @@ impl ListReads {
         self.installed.contains(&server_id)
     }
 
+    pub(super) fn has_installed(&self) -> bool {
+        !self.installed.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.pending.clear();
         self.installed.clear();
@@ -253,6 +254,15 @@ fn list_view(
     let allowed = view
         .and_then(|view| view.model)
         .map(|model| holds_server(&model, ServerPermission::UseSoundboard));
+    ListView {
+        live,
+        allowed,
+        open: panel_open(known, opened, server_id),
+    }
+}
+
+/// The panel is open on a call of the server, or read its sounds in this call.
+fn panel_open(known: &super::view::Known, opened: Option<ServerId>, server_id: ServerId) -> bool {
     let in_call = known
         .media
         .calls
@@ -260,11 +270,7 @@ fn list_view(
         .as_ref()
         .is_some_and(|call| call.target.server_id == server_id);
     let shown = known.soundboard.server.contains_key(&server_id) || opened == Some(server_id);
-    ListView {
-        live,
-        allowed,
-        open: in_call && shown,
-    }
+    in_call && shown
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -465,15 +471,17 @@ impl super::AppState {
             self.stop_server_refresh();
         }
         self.end_own_play();
-        let (client, known, opened) = (&self.client, &self.known, self.soundboard.opened);
-        let reads = self
-            .soundboard
-            .reads
-            .reconciled(|server_id| list_view(client, known, opened, server_id));
-        if !reads.is_empty()
-            && let Some((this, app)) = self.soundboard.app.clone()
-        {
-            self.fetch_server_sounds_in(this, &app);
+        if self.soundboard.reads.has_installed() {
+            let (client, known, opened) = (&self.client, &self.known, self.soundboard.opened);
+            let reads = self
+                .soundboard
+                .reads
+                .reconciled(|server_id| list_view(client, known, opened, server_id));
+            if !reads.is_empty()
+                && let Some((this, app)) = self.soundboard.app.clone()
+            {
+                self.fetch_server_sounds_in(this, &app);
+            }
         }
     }
 
@@ -574,11 +582,21 @@ impl super::AppState {
         notice: Option<&Notice>,
         cx: &mut Context<Self>,
     ) {
+        let notice = ListNotice::of(notice);
+        match notice {
+            ListNotice::Other => return,
+            ListNotice::Sounds => {
+                if panel_open(&self.known, self.soundboard.opened, server_id)
+                    && !self.soundboard.reads.waits(server_id)
+                {
+                    self.fetch_server_sounds(cx);
+                }
+                return;
+            }
+            ListNotice::Permissions | ListNotice::Replaced => {}
+        }
         let view = list_view(&self.client, &self.known, self.soundboard.opened, server_id);
-        let step = self
-            .soundboard
-            .reads
-            .noticed(server_id, ListNotice::of(notice), view);
+        let step = self.soundboard.reads.noticed(server_id, notice, view);
         if self.soundboard.reads.installed(server_id) {
             self.soundboard.app = Some((cx.weak_entity(), cx.to_async()));
         }
