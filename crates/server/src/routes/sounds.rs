@@ -192,14 +192,14 @@ pub async fn download_sound(
 }
 
 /// The routes of `/api/v1/server/sounds`. The body of an added sound is bounded by the
-/// largest sound, by a layer of this route only (ADR 0524).
+/// largest sound, by a layer of the add only (ADR 0524).
 pub fn listed_and_added() -> utoipa_axum::router::UtoipaMethodRouter<AppState> {
-    let (schemas, paths, routes) = utoipa_axum::routes!(list_sounds, add_sound);
-    (
-        schemas,
-        paths,
-        routes.route_layer(axum::middleware::from_fn(bounded_body)),
-    )
+    let (mut schemas, mut paths, listed) = utoipa_axum::routes!(list_sounds);
+    let (added_schemas, added_paths, added) = utoipa_axum::routes!(add_sound);
+    schemas.extend(added_schemas);
+    paths.merge(added_paths);
+    let added = added.route_layer(axum::middleware::from_fn(bounded_body));
+    (schemas, paths, listed.merge(added))
 }
 
 /// Refuses a body larger than the largest sound, with the answer of the body middleware to a
