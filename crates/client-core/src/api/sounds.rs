@@ -404,12 +404,21 @@ mod tests {
         assert!(api.remove_server_sound(added.id).await.is_err());
     }
 
-    /// A server on 127.0.0.1 that answers one request with `body` and returns the value of
-    /// the `Accept` header that the request carried.
-    fn accepted_on_the_wire(
+    /// What a server on 127.0.0.1 read of the one request that it answered: its request line
+    /// and the values of its `Accept` header.
+    struct OnTheWire {
+        request_line: String,
+        accepted: Vec<String>,
+    }
+
+    /// A server on 127.0.0.1 that answers one request with `status`, `content_type` and
+    /// `body`, and returns what it read of the request.
+    fn on_the_wire(
+        status: &'static str,
+        content_type: Option<&'static str>,
         body: &'static [u8],
         ask: impl AsyncFnOnce(super::ServerApi),
-    ) -> String {
+    ) -> OnTheWire {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -417,6 +426,8 @@ mod tests {
         let recorder = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
             let mut accepted = Vec::new();
             loop {
                 let mut line = String::new();
@@ -432,14 +443,20 @@ mod tests {
                 }
             }
             let mut stream = stream;
+            let content_type = content_type
+                .map(|value| format!("Content-Type: {value}\r\n"))
+                .unwrap_or_default();
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .unwrap();
             stream.write_all(body).unwrap();
-            accepted
+            OnTheWire {
+                request_line: request_line.trim_end().to_owned(),
+                accepted,
+            }
         });
         let api = crate::api::ApiClient::new(
             std::sync::Arc::new(crate::api::ReqwestTransport::new().unwrap()),
@@ -456,9 +473,17 @@ mod tests {
             .build()
             .unwrap()
             .block_on(ask(api));
-        let accepted = recorder.join().unwrap();
-        assert_eq!(accepted.len(), 1, "{accepted:?}");
-        accepted[0].clone()
+        recorder.join().unwrap()
+    }
+
+    /// The value of the one `Accept` header of a request that returned `body`.
+    fn accepted_on_the_wire(
+        body: &'static [u8],
+        ask: impl AsyncFnOnce(super::ServerApi),
+    ) -> String {
+        let read = on_the_wire("200 OK", None, body, ask);
+        assert_eq!(read.accepted.len(), 1, "{:?}", read.accepted);
+        read.accepted[0].clone()
     }
 
     #[test]
@@ -472,6 +497,41 @@ mod tests {
         assert_eq!(accepted, "audio/wav, application/json");
     }
 
+    #[test]
+    fn a_file_of_a_sound_is_read_with_its_type_from_a_get_of_its_path() {
+        let sound = SoundId::generate();
+        let read = on_the_wire("200 OK", Some("audio/wav"), b"RIFF0000WAVE", async |api| {
+            assert_eq!(api.server_sound_file(sound).await.unwrap(), b"RIFF0000WAVE");
+        });
+        assert_eq!(
+            read.request_line,
+            format!("GET /api/v1/server/sounds/{sound}/file HTTP/1.1")
+        );
+        assert_eq!(read.accepted, ["audio/wav, application/json"]);
+    }
+
+    #[test]
+    fn an_error_of_the_api_is_read_from_the_download_of_the_file_of_a_sound() {
+        let sound = SoundId::generate();
+        let read = on_the_wire(
+            "404 Not Found",
+            Some("application/json"),
+            br#"{"error":{"code":"not_found","message":"no such sound"}}"#,
+            async |api| match api.server_sound_file(sound).await {
+                Err(ApiError::Rejected(rejection)) => {
+                    assert_eq!(rejection.code, junto_protocol::error::ErrorCode::NotFound);
+                    assert_eq!(rejection.status, 404);
+                    assert_eq!(rejection.message, "no such sound");
+                }
+                other => panic!("{other:?}"),
+            },
+        );
+        assert_eq!(
+            read.request_line,
+            format!("GET /api/v1/server/sounds/{sound}/file HTTP/1.1")
+        );
+        assert_eq!(read.accepted, ["audio/wav, application/json"]);
+    }
     #[test]
     fn a_list_of_the_sounds_asks_for_what_every_request_asks_for_on_the_wire() {
         let accepted = accepted_on_the_wire(b"[]", async |api| {

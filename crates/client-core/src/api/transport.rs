@@ -321,18 +321,17 @@ fn build(
     request: HttpRequest,
     accepted: &str,
 ) -> reqwest::RequestBuilder {
-    let accepted = if request.method == Method::GetSoundFile {
-        ACCEPTED_SOUND
-    } else {
-        accepted
-    };
     let method = match request.method {
         Method::Get => reqwest::Method::GET,
         Method::Post => reqwest::Method::POST,
         Method::Put => reqwest::Method::PUT,
         Method::Patch => reqwest::Method::PATCH,
         Method::Delete => reqwest::Method::DELETE,
-        Method::GetSoundFile => reqwest::Method::GET,
+        Method::GetSoundFile => {
+            let mut request = request;
+            request.method = Method::Get;
+            return build(client, request, ACCEPTED_SOUND);
+        }
     };
     let mut builder = client
         .request(method, request.url)
