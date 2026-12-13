@@ -555,8 +555,9 @@ fn play_refused(message: &'static str) -> ApiError {
     ApiError::invalid(message)
 }
 
-/// The sound that a play request names, as the participant shows it, and its duration in
-/// milliseconds. A sound of the server takes its emoji and duration from the soundboard.
+/// The value of the play row for the sound that a play request names, and its duration in
+/// milliseconds; no participant that the server sends shows it. A sound of the server takes
+/// its emoji and duration from the soundboard.
 async fn requested_sound(
     connection: &mut PgConnection,
     body: &PlaySound,
