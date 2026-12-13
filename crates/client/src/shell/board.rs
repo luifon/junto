@@ -5,10 +5,12 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PathPromptOptions, SharedString, Styled, Subscription, Window, div,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, PathPromptOptions, SharedString, Styled, Subscription, Window,
+    div,
 };
 use gpui_base::input::InputState;
+use gpui_base::slider::{SliderEvent, SliderState};
 use junto_client_core::protocol::ids::SoundId;
 use junto_client_core::soundboard::UserSound;
 
@@ -19,7 +21,10 @@ use crate::state::board::{BoardChange, BoardPlace, BoardSettings, Import};
 use crate::text;
 use crate::text::soundboard as txt;
 use crate::theme::{Theme, u};
-use crate::ui::{Button, ButtonKind, Field, FieldEvent, FormSpace, Notice, StyleExt};
+use crate::ui::{Button, ButtonKind, Field, FieldEvent, FormSpace, LevelSlider, Notice, StyleExt};
+
+/// The Soundboard volume in percent: none to the level at which a sound was stored.
+const VOLUME_RANGE: (f32, f32) = (0.0, 100.0);
 
 /// A form or a question of the section, in the row that it belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +68,8 @@ pub(crate) struct BoardUi {
     /// import whose name its form holds.
     pub(crate) admin_emoji: Option<String>,
     pub(crate) admin_filled: Option<usize>,
+    /// The slider of the Soundboard volume, made at its first drawing.
+    volume: Option<super::call::VolumeControl>,
 }
 
 impl BoardUi {
@@ -90,6 +97,7 @@ impl BoardUi {
             filled: None,
             admin_emoji: None,
             admin_filled: None,
+            volume: None,
         };
         (ui, subscriptions)
     }
@@ -396,6 +404,7 @@ impl Shell {
                 .child(help(txt::SETTINGS_HELP, theme))
                 .into_any_element(),
         ];
+        parts.push(self.render_soundboard_volume(theme, window, cx));
         let busy = board.busy.is_some();
         let reading = matches!(board.import, Some(Import::Reading));
         parts.push(
@@ -494,6 +503,93 @@ impl Shell {
             }
         }
         parts
+    }
+
+    /// The state of the slider of the Soundboard volume, created at its first drawing.
+    fn soundboard_volume_control(
+        &mut self,
+        percent: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SliderState>, FocusHandle) {
+        let control = self.board.volume.get_or_insert_with(|| {
+            let state = cx.new(|_| LevelSlider::state(VOLUME_RANGE, f32::from(percent)));
+            let changes = cx.subscribe(&state, |this, _, event: &SliderEvent, cx| {
+                let (value, release) = match event {
+                    SliderEvent::Change(value) => (value.end(), false),
+                    SliderEvent::Release(value) => (value.end(), true),
+                };
+                let percent = value.round().clamp(VOLUME_RANGE.0, VOLUME_RANGE.1) as i64;
+                this.state.update(cx, |state, cx| {
+                    state.set_soundboard_volume(percent, release, cx);
+                });
+            });
+            super::call::VolumeControl {
+                state,
+                focus: cx.focus_handle(),
+                _changes: changes,
+            }
+        });
+        let shown = control.state.read(cx).value().end().round() as i64;
+        if shown != i64::from(percent) {
+            control.state.update(cx, |state, cx| {
+                state.set_value(f32::from(percent), window, cx)
+            });
+        }
+        (control.state.clone(), control.focus.clone())
+    }
+
+    /// The Soundboard volume: how loud the sounds of other people play, from none to the
+    /// level at which they were stored.
+    fn render_soundboard_volume(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (percent, failed) = {
+            let state = self.state.read(cx);
+            (
+                state.soundboard_listening().volume_percent,
+                state.soundboard_listening_error().map(str::to_owned),
+            )
+        };
+        let (slider, focus) = self.soundboard_volume_control(percent, window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(u(4.0))
+            .mt(u(10.0))
+            .debug_selector(|| "soundboard-volume".to_owned())
+            .child(
+                div()
+                    .typeface(theme.types.control, theme)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .ink(theme.colors.ink)
+                    .child(txt::VOLUME),
+            )
+            .child(
+                div()
+                    .typeface(theme.types.small, theme)
+                    .ink(theme.colors.ink_2)
+                    .debug_selector(|| "soundboard-volume-help".to_owned())
+                    .child(txt::VOLUME_HELP),
+            )
+            .child(
+                LevelSlider::new(
+                    "soundboard-volume-slider",
+                    &slider,
+                    &focus,
+                    txt::VOLUME,
+                    VOLUME_RANGE,
+                )
+                .in_percent()
+                .selector("soundboard-volume-slider"),
+            )
+            .children(
+                failed.map(|reason| Notice::error(reason).selector("soundboard-volume-failed")),
+            )
+            .into_any_element()
     }
 
     fn render_new_sound(

@@ -84,6 +84,8 @@ pub fn plays(emoji: Option<&str>) -> String {
 pub const SETTINGS_HELP: &str =
     "Your sounds play in calls on servers where you may use the soundboard.";
 pub const SETTINGS_EMPTY: &str = "You have no sounds yet.";
+pub const VOLUME: &str = "Soundboard volume";
+pub const VOLUME_HELP: &str = "How loud other people's sounds play for you.";
 pub const ADD_SOUND: &str = "Add sound";
 pub const ADD: &str = "Add";
 pub const NEW_SOUND: &str = "New sound";

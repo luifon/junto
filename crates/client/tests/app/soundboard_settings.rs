@@ -9,6 +9,7 @@ use gpui::{Bounds, Pixels, TestAppContext};
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
+use junto_client_core::soundboard_settings::SoundboardSettingsStore;
 
 use crate::harness::{ABSENT_DBFS, Window, heard, named, open, selector};
 
@@ -417,4 +418,62 @@ fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAp
     });
     assert!(window.shows(of("row-sign", &plain)));
     assert!(!window.shows(of("row-sign", &bell)));
+}
+
+/// The Soundboard volume that the window shows.
+fn shown_volume(window: &mut Window) -> u8 {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_listening().volume_percent
+    })
+}
+
+/// The Soundboard volume of the file of the data directory.
+fn stored_volume(window: &mut Window) -> u8 {
+    SoundboardSettingsStore::new(data_dir(window))
+        .load()
+        .unwrap()
+        .volume_percent
+}
+
+/// The section has the Soundboard volume with its line: full by default, moved from the
+/// keyboard between none and full and never past them, written to its file and read again
+/// after a restart.
+#[gpui::test]
+fn the_soundboard_volume_is_full_at_first_stays_between_none_and_full_and_after_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    assert!(window.shows("soundboard-volume-help"));
+    assert_eq!(junto_client::text::soundboard::VOLUME, "Soundboard volume");
+    assert_eq!(
+        junto_client::text::soundboard::VOLUME_HELP,
+        "How loud other people's sounds play for you."
+    );
+    assert_eq!(shown_volume(&mut window), 100);
+    assert_eq!(stored_volume(&mut window), 100);
+
+    window.tab_to("soundboard-volume-slider");
+    window.press("right right right");
+    assert_eq!(shown_volume(&mut window), 100);
+    window.press(&["left"; 110].join(" "));
+    window.until("the volume is none, also in its file", |window| {
+        shown_volume(window) == 0 && stored_volume(window) == 0
+    });
+    window.press(&["right"; 35].join(" "));
+    window.until("the volume is 35 %, also in its file", |window| {
+        shown_volume(window) == 35 && stored_volume(window) == 35
+    });
+    window.close();
+
+    let mut window = open(cx, directory.path());
+    assert_eq!(shown_volume(&mut window), 35);
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    assert_eq!(shown_volume(&mut window), 35);
 }
