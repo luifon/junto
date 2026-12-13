@@ -1,0 +1,483 @@
+//! The soundboard track (ADR 0709). The test of a call without a soundboard runs two clients
+//! against the server of this repository. The other tests run two engines in a room of the
+//! LiveKit server of the test run, with a join token that the test signs with the key of that
+//! server: the server of this repository grants no source Unknown yet, and an empty list of
+//! sources in a token allows every source.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
+use junto_client_core::protocol::secret::CallToken;
+use junto_media::audio::synthetic::{SyntheticHost, tone_level};
+use junto_media::camera::synthetic::SyntheticCamera;
+use junto_media::engine::soundboard::{Soundboard, SoundboardCheck};
+use junto_media::engine::{Controls, Engine, EngineOptions, MediaJoin, Watching};
+use junto_media::permission::FixedPermission;
+use junto_media::share::synthetic::SyntheticCapture;
+use livekit::prelude::TrackSource;
+use sha2::{Digest, Sha256};
+
+use crate::limit::{limited, step};
+use crate::scene::{
+    ABSENT_DBFS, HEARD_DBFS, PATIENCE, Person, Room, media_server_shared, plain_voice,
+};
+
+const SOUND_HZ: f32 = 1_000.0;
+
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |value, (index, byte)| {
+            value | u32::from(*byte) << (16 - 8 * index)
+        });
+        for index in 0..=chunk.len() {
+            text.push(char::from(
+                ALPHABET[(value >> (18 - 6 * index) & 63) as usize],
+            ));
+        }
+    }
+    text
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |byte: u8| block.iter().map(|key| key ^ byte).collect::<Vec<u8>>();
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .to_vec()
+}
+
+/// A join token of the LiveKit server of the test run for one room, with every source.
+fn token(room: &str, identity: &str) -> CallToken {
+    let key = std::env::var("JUNTO_TEST_LIVEKIT_API_KEY").expect("the key of the media server");
+    let secret = std::env::var("JUNTO_TEST_LIVEKIT_API_SECRET").expect("its secret");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let claims = serde_json::json!({
+        "iss": key,
+        "sub": identity,
+        "name": identity,
+        "nbf": now - 10,
+        "exp": now + 3_600,
+        "video": {
+            "room": room,
+            "roomJoin": true,
+            "canSubscribe": true,
+            "canPublish": true,
+            "canPublishData": false,
+        },
+    });
+    let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let signed = format!("{header}.{}", base64url(claims.to_string().as_bytes()));
+    let signature = base64url(&hmac_sha256(secret.as_bytes(), signed.as_bytes()));
+    CallToken::new(format!("{signed}.{signature}"))
+}
+
+/// A sound of the soundboard: a tone, `millis` long.
+fn sound(millis: usize) -> Arc<[i16]> {
+    (0..millis * 48)
+        .map(|index| {
+            let time = index as f32 / 48_000.0;
+            (8_000.0 * (std::f32::consts::TAU * SOUND_HZ * time).sin()) as i16
+        })
+        .collect()
+}
+
+/// One device in the room: an engine with a tone as its microphone and a sink that measures.
+struct App {
+    engine: Engine,
+    host: SyntheticHost,
+    account: AccountId,
+    hz: f32,
+}
+
+impl App {
+    fn new(room: &str, hz: f32, controls: Controls) -> Self {
+        let host = SyntheticHost::with_tone(hz);
+        let account = AccountId::generate();
+        let identity = format!("{account}:0123456789abcdef0123456789abcdef");
+        let engine = Engine::start(
+            &tokio::runtime::Handle::current(),
+            EngineOptions {
+                camera: Arc::new(SyntheticCamera::new()),
+                host: Arc::new(host.clone()),
+                permission: Arc::new(FixedPermission::allowed()),
+                capture: Arc::new(SyntheticCapture::new()),
+            },
+            MediaJoin {
+                url: std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server"),
+                token: token(room, &identity),
+                shares: 3,
+            },
+            plain_voice(),
+            controls,
+            HashMap::new(),
+            Watching::default(),
+        );
+        Self {
+            engine,
+            host,
+            account,
+            hz,
+        }
+    }
+
+    fn hears(&self, hz: f32) -> f32 {
+        let (played, rate) = self.host.played(Duration::from_millis(500));
+        tone_level(&played, rate, hz)
+    }
+
+    async fn check(&self) -> SoundboardCheck {
+        self.engine
+            .soundboard_check()
+            .await
+            .expect("the engine runs")
+    }
+
+    async fn until_level(&self, hz: f32, what: &str, holds: impl Fn(f32) -> bool) -> f32 {
+        step(format!("{what}: {hz} Hz"));
+        let started = tokio::time::Instant::now();
+        loop {
+            let level = self.hears(hz);
+            if holds(level) {
+                return level;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "after {PATIENCE:?} this did not hold: {what}; {hz} Hz is at {level} dBFS; {:?}",
+                self.check().await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn until_check(&self, what: &str, holds: impl Fn(&SoundboardCheck) -> bool) {
+        step(what);
+        let started = tokio::time::Instant::now();
+        loop {
+            let check = self.check().await;
+            if holds(&check) {
+                return;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "after {PATIENCE:?} this did not hold: {what}; {check:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The level of a tone stays below `limit` for `span`.
+    async fn stays_below(&self, hz: f32, limit: f32, span: Duration) {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < span {
+            let level = self.hears(hz);
+            assert!(level < limit, "{hz} Hz is at {level} dBFS");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn announce(&self, of: &App) -> SoundPlayId {
+        let play = SoundPlayId::generate();
+        self.engine.soundboard(Soundboard::Announce {
+            person: of.account,
+            play,
+            length: Duration::from_secs(30),
+        });
+        play
+    }
+}
+
+fn room_name() -> String {
+    format!("soundboard-{}", uuid::Uuid::new_v4())
+}
+
+/// Two engines in one room that hear each other.
+async fn two(controls: Controls) -> (App, App) {
+    let room = room_name();
+    let (ann, ben) = (
+        App::new(&room, 440.0, controls),
+        App::new(&room, 880.0, Controls::default()),
+    );
+    ben.until_level(ann.hz, "Ben hears Ann", |level| level > HEARD_DBFS)
+        .await;
+    (ann, ben)
+}
+
+fn soundboard_tracks(check: &SoundboardCheck) -> Vec<&(String, TrackSource, bool)> {
+    check
+        .own
+        .iter()
+        .filter(|(name, _, _)| name == "soundboard")
+        .collect()
+}
+
+/// Test 3 of the acceptance (C6): two clients in a call send no soundboard command, and each
+/// publishes and receives the tracks that it does on `main`: its microphone, and the
+/// microphone of the other. The list of `main` is what this test gave on the base commit,
+/// whose media engine is that of `main`, before the soundboard was added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_call_without_a_soundboard_has_the_tracks_of_main() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Acme", &ann, "Ann").await;
+        room.member(&ann_at, &ben, "Ben").await;
+        ann.calls.set_voice(plain_voice());
+        ben.calls.set_voice(plain_voice());
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ben.until_heard(&ann).await;
+        ann.until_heard(&ben).await;
+        for (listener, other) in [(&ann, &ben), (&ben, &ann)] {
+            let check = listener.calls.sound_check().await.unwrap();
+            let other_identity = other.calls.view().call.unwrap().identity;
+            let mut tracks: Vec<(String, String, String, bool)> = check
+                .remote_participants
+                .iter()
+                .flat_map(|participant| {
+                    let identity = participant.identity().as_str().to_owned();
+                    participant
+                        .track_publications()
+                        .into_values()
+                        .map(move |publication| {
+                            (
+                                identity.clone(),
+                                format!("{:?}", publication.source()),
+                                publication.name(),
+                                publication.is_subscribed(),
+                            )
+                        })
+                })
+                .collect();
+            tracks.sort();
+            assert!(
+                tracks.iter().all(|(_, source, _, _)| source != "Unknown"),
+                "{tracks:?}"
+            );
+            assert_eq!(
+                tracks,
+                [(
+                    other_identity,
+                    "Microphone".to_owned(),
+                    "microphone".to_owned(),
+                    true
+                )]
+            );
+            assert_eq!(check.own_track, Some(false), "the own microphone track");
+            assert_eq!(check.remote_share_tracks, []);
+        }
+    })
+    .await;
+}
+
+/// The microphone track carries nothing of a sound: with no soundboard command, and while a
+/// sound plays into the soundboard track of the same device, a listener whose gate of that
+/// person is closed hears the microphone and nothing of the sound. The frames of the pump
+/// byte for byte: `engine::soundboard::tests::the_microphone_frames_are_those_of_the_frame_queue_with_and_without_a_sound`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_microphone_track_carries_nothing_of_a_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(1))
+            .await;
+        let check = ann.check().await;
+        assert!(soundboard_tracks(&check).is_empty(), "{check:?}");
+
+        ann.engine.soundboard(Soundboard::Play(sound(20_000)));
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received == [(ann.account, 0.0)]
+        })
+        .await;
+        ann.until_level(SOUND_HZ, "Ann hears her sound", |level| level > HEARD_DBFS)
+            .await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(3))
+            .await;
+        let heard = ben.hears(ann.hz);
+        assert!(
+            heard > HEARD_DBFS,
+            "the microphone of Ann is at {heard} dBFS"
+        );
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// After a prepare the player publishes one track of source Unknown named `soundboard`, muted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published and muted", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, true)]
+        })
+        .await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ben.until_check("Ben receives it", |check| {
+            check.received == [(ann.account, 0.0)]
+        })
+        .await;
+        let check = ann.check().await;
+        assert_eq!(soundboard_tracks(&check).len(), 1, "{check:?}");
+        assert_eq!(
+            check
+                .own
+                .iter()
+                .filter(|(_, source, _)| *source == TrackSource::Unknown)
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+/// The listener hears a sound only while the gate of the player is open, the player is not
+/// muted for it and its volume is above 0; a stop silences it, and the end of the connection
+/// of the player drops the track. A listen is heard on this device only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settings() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Play(sound(60_000)));
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received.len() == 1
+        })
+        .await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(1))
+            .await;
+
+        let play = ben.announce(&ann);
+        ben.until_level(SOUND_HZ, "the gate is open", |level| level > HEARD_DBFS)
+            .await;
+        ben.engine
+            .soundboard(Soundboard::MutePerson(ann.account, true));
+        ben.until_level(SOUND_HZ, "Ann is muted", |level| level < ABSENT_DBFS)
+            .await;
+        ben.engine
+            .soundboard(Soundboard::MutePerson(ann.account, false));
+        ben.until_level(SOUND_HZ, "Ann is not muted", |level| level > HEARD_DBFS)
+            .await;
+        ben.engine.soundboard(Soundboard::Volume(0.0));
+        ben.until_level(SOUND_HZ, "the volume is 0", |level| level < ABSENT_DBFS)
+            .await;
+        ben.engine.soundboard(Soundboard::Volume(1.0));
+        ben.until_level(SOUND_HZ, "the volume is back", |level| level > HEARD_DBFS)
+            .await;
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play,
+        });
+        ben.until_level(SOUND_HZ, "the play ended", |level| level < ABSENT_DBFS)
+            .await;
+
+        ben.announce(&ann);
+        ben.until_level(SOUND_HZ, "a new play", |level| level > HEARD_DBFS)
+            .await;
+        ann.engine.soundboard(Soundboard::Stop);
+        ben.until_level(SOUND_HZ, "the stop", |level| level < ABSENT_DBFS)
+            .await;
+        ann.until_check("the track is muted", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, true)]
+        })
+        .await;
+
+        ben.engine.soundboard(Soundboard::Listen(sound(3_000)));
+        ben.until_level(SOUND_HZ, "Ben listens", |level| level > HEARD_DBFS)
+            .await;
+        assert!(ann.hears(SOUND_HZ) < ABSENT_DBFS, "{}", ann.hears(SOUND_HZ));
+
+        ann.engine.close().await;
+        ben.until_check("the track of Ann is dropped", |check| {
+            check.received.is_empty()
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A sound of a player whose microphone is muted raises no speaking level of the player at
+/// the listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_sound_raises_no_speaking_level_of_the_player() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let muted = Controls {
+            muted: true,
+            ..Controls::default()
+        };
+        let (ann, ben) = (
+            App::new(&room, 440.0, muted),
+            App::new(&room, 880.0, Controls::default()),
+        );
+        ann.until_level(ben.hz, "Ann hears Ben", |level| level > HEARD_DBFS)
+            .await;
+        ben.announce(&ann);
+        ann.engine.soundboard(Soundboard::Play(sound(20_000)));
+        ben.until_level(SOUND_HZ, "Ben hears the sound", |level| level > HEARD_DBFS)
+            .await;
+        let levels = ben.engine.levels();
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            let ann_level = levels.borrow().people.get(&ann.account).copied();
+            assert!(
+                ann_level.is_none_or(|level| level.level < 0.05 && !level.speaking),
+                "{ann_level:?}"
+            );
+            assert!(ben.hears(SOUND_HZ) > HEARD_DBFS);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// A prepare while a camera publication is under way publishes the soundboard track only after
+/// the camera track (ADR 0737).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_prepare_during_a_camera_publication_publishes_after_it() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine.start_camera(None);
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            !soundboard_tracks(check).is_empty()
+        })
+        .await;
+        let check = ann.check().await;
+        let beside = check.beside.clone().unwrap_or_default();
+        assert!(beside.contains(&TrackSource::Camera), "{check:?}");
+        assert!(
+            check
+                .own
+                .iter()
+                .any(|(_, source, _)| *source == TrackSource::Camera),
+            "{check:?}"
+        );
+    })
+    .await;
+}
