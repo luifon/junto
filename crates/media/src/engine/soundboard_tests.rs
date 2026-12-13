@@ -258,8 +258,9 @@ async fn a_new_play_replaces_the_running_one_in_the_track_and_in_the_ear() {
         1,
         "the ear of the first play left"
     );
-    // What the source held of the first play went with the clear.
-    bench.sent(30).await;
+    // What the source held of the first play went with the clear; the read-back stream still
+    // holds up to 100 ms of frames from before it.
+    bench.sent(200).await;
     let sent = bench.sent(400).await;
     assert!(
         tone_level(&sent, SAMPLE_RATE, 1_000.0) < -55.0,
@@ -286,7 +287,7 @@ async fn a_stop_empties_the_source_and_mutes() {
     assert!(bench.own.muted);
     assert!(bench.own.play.is_none() && bench.own.pending.is_none());
     assert!(bench.mixer.queues().is_empty(), "the ear left the mix");
-    bench.sent(20).await;
+    bench.sent(200).await;
     let sent = bench.sent(300).await;
     assert!(
         sent.iter().all(|sample| *sample == 0.0),

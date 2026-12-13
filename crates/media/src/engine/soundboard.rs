@@ -378,7 +378,12 @@ fn tell(commands: &mpsc::WeakUnboundedSender<Command>, message: Message) {
 
 fn stereo(frame: &[i16; FRAME_SAMPLES]) -> [i16; BLOCK_SAMPLES] {
     let mut block = [0i16; BLOCK_SAMPLES];
-    for (pair, sample) in block.chunks_exact_mut(PLAYOUT_CHANNELS).zip(frame) {
+    for (pair, sample) in block
+        .as_chunks_mut::<PLAYOUT_CHANNELS>()
+        .0
+        .iter_mut()
+        .zip(frame)
+    {
         pair.fill(*sample);
     }
     block
