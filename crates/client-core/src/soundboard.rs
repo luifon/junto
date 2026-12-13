@@ -129,7 +129,10 @@ impl UserSoundboard {
             format_version: SOUNDBOARD_FORMAT_VERSION,
             sounds,
         };
-        INDEX.store(self.data_dir.files(), &index)
+        INDEX.store(self.data_dir.files(), &index)?;
+        #[cfg(test)]
+        failed_store::after_index_store(self.data_dir.files())?;
+        Ok(())
     }
 
     /// Adds a file of the canonical form with a name and an optional emoji.
@@ -305,3 +308,61 @@ pub fn samples_of(bytes: &[u8]) -> Option<Vec<i16>> {
 
 #[cfg(test)]
 mod tests;
+
+/// A one-shot failure of `UserSoundboard::store` after the index was stored, as after a failed
+/// sync of its directory.
+#[cfg(test)]
+mod failed_store {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn after_index_store(files: &Dir) -> Result<(), StorageError> {
+        if !ARMED.with(|armed| armed.replace(false)) {
+            return Ok(());
+        }
+        Err(StorageError::io(
+            "sync",
+            files.path(),
+            std::io::Error::other("the injected failure after the index was stored"),
+        ))
+    }
+
+    fn tone(samples: usize) -> Vec<u8> {
+        let values: Vec<i16> = (0..samples)
+            .map(|index| ((index as f64 * 0.05).sin() * 3_000.0) as i16)
+            .collect();
+        soundboard::encode(&values)
+    }
+
+    /// The index is stored and the store then fails: the add answers the error, and the file
+    /// of the sound stays because the index on disk names it.
+    #[test]
+    fn a_failure_after_the_index_was_stored_keeps_the_file_of_the_sound() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::open(directory.path().join("junto")).unwrap();
+        let board = UserSoundboard::new(data_dir.clone());
+        let first = board.add(&tone(480), "Drum", None).unwrap();
+        ARMED.with(|armed| armed.set(true));
+        let failed = board.add(&tone(960), "Bell", None);
+        assert!(
+            matches!(failed, Err(SoundboardError::Storage(_))),
+            "{failed:?}"
+        );
+        assert!(!ARMED.with(Cell::get));
+        let sounds = board.list().unwrap();
+        assert_eq!(sounds.len(), 2);
+        assert_eq!(sounds[0], first);
+        let bell = &sounds[1];
+        assert_eq!(bell.name, "Bell");
+        assert_eq!(
+            std::fs::read(data_dir.root().join(SOUNDBOARD_DIR).join(&bell.file)).unwrap(),
+            tone(960)
+        );
+        assert_eq!(board.samples(bell.id).unwrap().len(), 960);
+    }
+}
