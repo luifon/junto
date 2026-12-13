@@ -341,7 +341,6 @@ async fn the_microphone_track_carries_nothing_of_a_sound() {
     .await;
 }
 
-/// After a prepare the player publishes one track of source Unknown named `soundboard`, muted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
@@ -449,8 +448,6 @@ async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settin
     .await;
 }
 
-/// A sound of a player whose microphone is muted raises no speaking level of the player at
-/// the listener.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_raises_no_speaking_level_of_the_player() {
@@ -488,8 +485,6 @@ async fn a_sound_raises_no_speaking_level_of_the_player() {
     .await;
 }
 
-/// A prepare while a camera publication is under way publishes the soundboard track only after
-/// the camera track (ADR 0737).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_prepare_during_a_camera_publication_publishes_after_it() {
@@ -599,8 +594,6 @@ async fn the_soundboard_track_is_published_muted() {
     .await;
 }
 
-/// A publication of the soundboard track that is gone while the connection holds is published
-/// again at the next play, and the play is heard on the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_lost_soundboard_publication_is_published_again() {
@@ -633,7 +626,6 @@ async fn a_lost_soundboard_publication_is_published_again() {
     .await;
 }
 
-/// At the natural end of a sound the engine mutes its published track, with no stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_track_is_muted_at_the_end_of_a_sound() {

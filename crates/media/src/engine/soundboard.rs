@@ -51,7 +51,6 @@ const WAIT_LIMIT: Duration = Duration::from_secs(30);
 const MUTE_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_TRIES: usize = 5;
 
-/// What the person does with the soundboard in a call.
 #[derive(Debug, Clone)]
 pub enum Soundboard {
     /// The person opened the soundboard: the track is published, muted.
@@ -112,7 +111,6 @@ pub(super) enum Message {
     Withdraw,
 }
 
-/// The soundboard of an engine, for a test.
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundboardCheck {
@@ -122,7 +120,6 @@ pub struct SoundboardCheck {
     pub beside: Option<Vec<TrackSource>>,
     /// The received soundboard tracks with the gains that their sources were given last.
     pub received: Vec<(AccountId, f32)>,
-    /// The commands that the engine took.
     pub taken: Vec<&'static str>,
     /// Each answer of the guard before a publication: whether a picture publication was
     /// under way.
@@ -291,7 +288,6 @@ impl Gates {
     }
 }
 
-/// The soundboard track of another person in the mix.
 struct Received {
     sid: TrackSid,
     source: Arc<SourceHandle>,
@@ -306,7 +302,6 @@ impl Drop for Received {
     }
 }
 
-/// A task that is aborted when this value is dropped.
 #[derive(Default)]
 struct Task(Option<JoinHandle<()>>);
 
@@ -355,7 +350,6 @@ enum Track {
     Published,
 }
 
-/// The own soundboard track.
 #[derive(Default)]
 struct Own {
     track: Track,
@@ -452,7 +446,6 @@ impl Own {
     }
 }
 
-/// The soundboard of an engine.
 pub(super) struct State {
     commands: mpsc::WeakUnboundedSender<Command>,
     /// Counts the ends of connections: an answer of an earlier connection is not used.
