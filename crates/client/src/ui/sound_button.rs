@@ -259,7 +259,7 @@ impl RenderOnce for SoundButton {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, Context, Render, TestAppContext, VisualTestContext};
+    use gpui::{Context, Render, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -325,80 +325,100 @@ mod tests {
         assert!(cx.debug_bounds(selector(faded_name("ready"))).is_none());
     }
 
-    /// A button without an emoji that can be played above one that cannot, each in a band
-    /// of `BAND` pixels.
-    struct Bands;
+    /// The pixels of the renderer, on Linux only: there the headless platform can be made on
+    /// the thread of a test.
+    #[cfg(target_os = "linux")]
+    mod drawn {
+        use gpui::{
+            AppContext as _, Context, IntoElement, ParentElement, Render, Styled, Window, div,
+        };
 
-    const BAND: f32 = 60.0;
+        use super::REASON;
+        use crate::ui::SoundButton;
 
-    impl Render for Bands {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let band = |button: SoundButton| {
+        /// A button without an emoji that can be played above one that cannot, each in a band
+        /// of `BAND` pixels on white.
+        struct Bands;
+
+        const BAND: f32 = 60.0;
+
+        /// How much darker than white the darkest pixel of a band with a button is at least.
+        const DRAWN: u8 = 40;
+
+        impl Render for Bands {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let band = |button: SoundButton| {
+                    div()
+                        .h(gpui::px(BAND))
+                        .w_full()
+                        .px(gpui::px(10.0))
+                        .flex()
+                        .items_center()
+                        .child(button)
+                };
                 div()
-                    .h(gpui::px(BAND))
-                    .w_full()
-                    .px(gpui::px(10.0))
-                    .flex()
-                    .items_center()
-                    .child(button)
-            };
-            div()
-                .size_full()
-                .bg(gpui::white())
-                .child(band(
-                    SoundButton::new("ready", "ready-progress", "Bell", None, "Bell")
-                        .on_play(|_, _, _| {}),
-                ))
-                .child(band(
-                    SoundButton::new("refused", "refused-progress", "Bell", None, "Bell")
-                        .tooltip(Some(REASON.into()))
-                        .disabled(true)
-                        .on_play(|_, _, _| {}),
-                ))
+                    .size_full()
+                    .bg(gpui::white())
+                    .child(band(
+                        SoundButton::new("ready", "ready-progress", "Bell", None, "Bell")
+                            .on_play(|_, _, _| {}),
+                    ))
+                    .child(band(
+                        SoundButton::new("refused", "refused-progress", "Bell", None, "Bell")
+                            .tooltip(Some(REASON.into()))
+                            .disabled(true)
+                            .on_play(|_, _, _| {}),
+                    ))
+            }
         }
-    }
 
-    /// The darkest luminance of the pixels of the band `index`, from 0 to 255.
-    fn darkest(image: &image::RgbaImage, index: u32) -> u8 {
-        let band = image.height() / 2;
-        (index * band..(index + 1) * band)
-            .flat_map(|y| (0..image.width()).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let [red, green, blue, _] = image.get_pixel(x, y).0;
-                let luminance =
-                    (u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114) / 1000;
-                u8::try_from(luminance).unwrap_or(u8::MAX)
-            })
-            .min()
-            .unwrap_or(u8::MAX)
-    }
+        /// The darkest luminance of the pixels of the band `index`, from 0 to 255.
+        fn darkest(image: &image::RgbaImage, index: u32) -> u8 {
+            let band = image.height() / 2;
+            (index * band..(index + 1) * band)
+                .flat_map(|y| (0..image.width()).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let [red, green, blue, _] = image.get_pixel(x, y).0;
+                    let luminance =
+                        (u32::from(red) * 299 + u32::from(green) * 587 + u32::from(blue) * 114)
+                            / 1000;
+                    u8::try_from(luminance).unwrap_or(u8::MAX)
+                })
+                .min()
+                .unwrap_or(u8::MAX)
+        }
 
-    /// The renderer draws a sound that cannot be played lighter as a whole: its name, in the
-    /// same ink as the name of a sound that can be played, is no longer as dark.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn a_sound_that_cannot_be_played_is_drawn_faded() {
-        let text_system = gpui_platform::current_platform(true).text_system();
-        let mut cx = gpui::HeadlessAppContext::with_platform(
-            text_system,
-            std::sync::Arc::new(crate::assets::Assets),
-            gpui_platform::current_headless_renderer,
-        );
-        cx.update(crate::app::init).unwrap();
-        let window = cx
-            .open_window(
-                gpui::size(gpui::px(320.0), gpui::px(BAND * 2.0)),
-                |_, cx| cx.new(|_| Bands),
-            )
-            .unwrap();
-        cx.run_until_parked();
-        let image = cx.capture_screenshot(window.into()).unwrap();
-        let (ready, refused) = (darkest(&image, 0), darkest(&image, 1));
-        assert!(ready < 100, "the name of the sound is drawn: {ready}");
-        assert!(
-            refused > ready + 60,
-            "the darkest pixel of the faded sound is {refused}, of the other {ready}"
-        );
+        /// The renderer draws a sound that cannot be played lighter as a whole: its name, in
+        /// the same ink as the name of a sound that can be played, is no longer as dark, and
+        /// it is still drawn.
+        #[test]
+        fn a_sound_that_cannot_be_played_is_drawn_faded() {
+            let text_system = gpui_platform::current_platform(true).text_system();
+            let mut cx = gpui::HeadlessAppContext::with_platform(
+                text_system,
+                std::sync::Arc::new(crate::assets::Assets),
+                gpui_platform::current_headless_renderer,
+            );
+            cx.update(crate::app::init).unwrap();
+            let window = cx
+                .open_window(
+                    gpui::size(gpui::px(320.0), gpui::px(BAND * 2.0)),
+                    |_, cx| cx.new(|_| Bands),
+                )
+                .unwrap();
+            cx.run_until_parked();
+            let image = cx.capture_screenshot(window.into()).unwrap();
+            let (ready, refused) = (darkest(&image, 0), darkest(&image, 1));
+            assert!(ready < 100, "the name of the sound is drawn: {ready}");
+            assert!(
+                refused > ready + 60,
+                "the darkest pixel of the faded sound is {refused}, of the other {ready}"
+            );
+            assert!(
+                refused < u8::MAX - DRAWN,
+                "the faded sound is drawn on its white band: its darkest pixel is {refused}"
+            );
+        }
     }
 
     fn selector(name: String) -> &'static str {
