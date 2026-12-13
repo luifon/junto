@@ -1462,3 +1462,121 @@ fn a_new_seat_on_the_same_server_reads_and_shows_no_list_of_the_seat_before(
     scene.window.press("escape");
     scene.leave();
 }
+
+/// Fix round 1 of the S2a rewrite, item 4: a fetch of the server sounds deleted the file of a
+/// listed sound and waits for the file of another at the proxy when a notice of changed
+/// permissions stops it. Until the snapshot is installed the panel shows no sound as ready,
+/// and no file is asked for before the list is read again.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_file(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(
+        cx,
+        &[
+            ServerPermission::UseSoundboard,
+            ServerPermission::ManageSoundboard,
+        ],
+    );
+    let gong = add_server_sound(&scene.world, &scene.admin, "Gong", None, 300);
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    open_panel(&mut scene.window);
+    let cache = SoundCache::new(data_dir(&mut scene.window));
+    let server_id = scene.admin.handle.id();
+    scene.window.until(
+        "the sound is listed and its file is in the cache",
+        |window| {
+            window.shows(server_key(&gong)) && cache.samples(server_id, &gong).unwrap().is_some()
+        },
+    );
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    let files = file_requests(scene.proxy());
+
+    scene.proxy().hold_request("GET", "/file");
+    let step = Step::begin();
+    let bell = add_server_sound(&scene.world, &scene.admin, "Bell", None, 500);
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the file of the added sound waits at the proxy",
+        |_| file_requests(proxy) == files + 1,
+    );
+    scene
+        .world
+        .run(scene.admin.handle.api().remove_server_sound(gong.id))
+        .unwrap();
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the next fetch deleted the file of the removed sound and waits for the other",
+        |_| file_requests(proxy) == files + 2 && cache.samples(server_id, &gong).unwrap().is_none(),
+    );
+
+    let snapshots = snapshot_requests(scene.proxy());
+    scene.proxy().hold_request("GET", "/snapshot");
+    scene.change_role(ServerPermission::ManageSoundboard, false);
+    let noticed = std::time::Instant::now();
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the snapshot after the notice waits at the proxy",
+        |_| snapshot_requests(proxy) > snapshots,
+    );
+    settled(&mut scene.window, step);
+    let gong_ready = control_in(&mut scene.window, step, server_key(&gong))
+        .is_some_and(|(_, disabled)| !disabled);
+    assert!(
+        !gong_ready && on_screen(&mut scene.window, "soundboard-reading"),
+        "after the notice the panel shows a sound of the stopped fetch as ready"
+    );
+    assert_eq!(file_requests(scene.proxy()), files + 2);
+    scene.proxy().release_requests();
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        step,
+        "the snapshot brings the new permissions",
+        |window| !holds(window, admin, ServerPermission::ManageSoundboard),
+    );
+
+    let step = Step::begin();
+    within(
+        &mut scene.window,
+        step,
+        "the list is read again and the added sound is ready",
+        |window| {
+            on_screen(window, server_key(&bell))
+                && !on_screen(window, server_key(&gong))
+                && cache.samples(server_id, &bell).unwrap().is_some()
+        },
+    );
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    let seen = scene.proxy().all();
+    let read_again = seen
+        .iter()
+        .filter(|seen| {
+            seen.method == "GET" && seen.path.split('?').next() == Some("/api/v1/server/sounds")
+        })
+        .map(|seen| seen.arrived)
+        .filter(|arrived| *arrived > noticed)
+        .min()
+        .expect("the list is read after the notice");
+    let early = seen
+        .iter()
+        .filter(|seen| {
+            let path = seen.path.split('?').next().unwrap_or_default();
+            path.starts_with("/api/v1/server/sounds/") && path.ends_with("/file")
+        })
+        .filter(|seen| seen.arrived > noticed && seen.arrived < read_again)
+        .count();
+    assert_eq!(
+        early, 0,
+        "a file was asked for before the list was read again"
+    );
+    scene.window.press("escape");
+    scene.leave();
+}

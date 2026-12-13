@@ -176,10 +176,14 @@ impl ListReads {
                 ListStep::Stop
             }
             ListNotice::Replaced => {
-                if self.pending.remove(&server_id) || view.open {
+                let installs = self.pending.remove(&server_id) || view.open;
+                if installs {
                     self.installed.insert(server_id);
                 }
-                self.check(server_id, view)
+                match self.check(server_id, view) {
+                    ListStep::Nothing if installs => ListStep::Stop,
+                    step => step,
+                }
             }
             ListNotice::Sounds if !self.waits(server_id) && view.open => ListStep::Read,
             ListNotice::Sounds | ListNotice::Other => ListStep::Nothing,
@@ -561,9 +565,9 @@ impl super::AppState {
     }
 
     /// The sounds of a server, or the permission to use them, may have changed: the panel of
-    /// a call on it, which was opened or read them once, reads them again (ADR 0709). After
-    /// a notice of changed permissions nothing is asked until the snapshot with the new
-    /// permissions is installed and the stream is live; the list is then read once.
+    /// a call on it, which was opened or read them once, reads them again (ADR 0709). A
+    /// notice of changed permissions or a replaced state stops the running fetch, and nothing
+    /// is asked until the snapshot is installed and the stream is live (ADR 0524).
     pub(super) fn server_sounds_changed(
         &mut self,
         server_id: ServerId,
@@ -590,19 +594,34 @@ impl super::AppState {
         }
         match step {
             ListStep::Stop => {
-                if self
-                    .soundboard
-                    .refresh
-                    .as_ref()
-                    .is_some_and(|refresh| refresh.server_id == server_id)
-                {
-                    self.stop_server_refresh();
+                if self.stop_replaced_refresh(server_id) {
                     cx.notify();
                 }
             }
-            ListStep::Read => self.fetch_server_sounds(cx),
+            ListStep::Read => {
+                self.stop_replaced_refresh(server_id);
+                self.fetch_server_sounds(cx);
+            }
             ListStep::Nothing => {}
         }
+    }
+
+    /// Ends the fetch of the sounds of this server when the state of the server is replaced.
+    /// The fetch may have deleted files that the list of the panel names, so the panel waits
+    /// for the next read and shows no sound as ready.
+    fn stop_replaced_refresh(&mut self, server_id: ServerId) -> bool {
+        let Some(refresh) = self
+            .soundboard
+            .refresh
+            .take_if(|refresh| refresh.server_id == server_id)
+        else {
+            return false;
+        };
+        refresh.work.abort();
+        if let Some(sounds) = self.known.soundboard.server.get_mut(&server_id) {
+            *sounds = ServerSounds::Reading;
+        }
+        true
     }
 
     fn fetch_server_sounds(&mut self, cx: &mut Context<Self>) {
@@ -1002,6 +1021,18 @@ mod tests {
         assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Read);
         steps.started = 0;
         assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Read);
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_snapshot_while_the_stream_connects_stops_the_running_fetch_and_reads_once_it_is_live() {
+        let mut steps = Steps::open();
+        steps.view.live = false;
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Stop);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.started, 0);
+        steps.changed(true, Some(true));
         steps.changed(true, Some(true));
         assert_eq!(steps.started, 1);
     }
