@@ -80,6 +80,7 @@ mod soundboard;
 mod soundboard_grant;
 mod soundboard_play;
 mod soundboard_read;
+mod soundboard_read_cost;
 mod statement_statistics;
 mod stream;
 mod stream_access;
