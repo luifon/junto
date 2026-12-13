@@ -41,6 +41,14 @@ const SIGN: f32 = 14.0;
 const HEIGHT: f32 = 30.0;
 /// The name of Stop beside the button of the sound that plays.
 const STOP: &str = "soundboard-stop";
+/// The opacity of a button whose sound cannot be played: its frame, its emoji or sign and its
+/// name fade together.
+const FADED: f32 = 0.45;
+
+/// The name of the mark of a faded button, for a test.
+fn faded_name(name: &str) -> String {
+    format!("{name}:faded")
+}
 
 #[derive(IntoElement)]
 pub struct SoundButton {
@@ -176,7 +184,12 @@ impl RenderOnce for SoundButton {
             .border_color(Hsla::from(colors.rule))
             .bg(Hsla::from(colors.travertine))
             .typeface(theme.types.control, &theme)
-            .ink(if disabled { colors.ink_3 } else { colors.ink });
+            .ink(colors.ink)
+            .when(disabled, |play| {
+                let faded = faded_name(&self.name);
+                play.opacity(FADED)
+                    .child(div().debug_selector(move || faded).absolute().inset_0())
+            });
         #[cfg(feature = "test-support")]
         let play = play.child(placed);
         let play = play
@@ -263,6 +276,57 @@ mod tests {
                     .on_play(|_, _, _| {}),
             )
         }
+    }
+
+    /// A button with an emoji that can be played and one that cannot.
+    struct Pair;
+
+    impl Render for Pair {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    SoundButton::new("ready", "ready-progress", "Bell", Some("🔔".into()), "Bell")
+                        .on_play(|_, _, _| {}),
+                )
+                .child(
+                    SoundButton::new(
+                        "refused",
+                        "refused-progress",
+                        "Horn",
+                        Some("📯".into()),
+                        "Horn",
+                    )
+                    .tooltip(Some(REASON.into()))
+                    .disabled(true)
+                    .on_play(|_, _, _| {}),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn a_sound_that_cannot_be_played_is_faded_as_a_whole(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_base::init(cx);
+            crate::theme::install(crate::theme::Theme::stone(), cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Pair);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("refused").is_some());
+        assert!(cx.debug_bounds("ready").is_some());
+        let faded = cx.debug_bounds(selector(faded_name("refused")));
+        let button = cx.debug_bounds("refused");
+        assert!(
+            faded.zip(button).is_some_and(|(faded, button)| {
+                faded.size.width > button.size.width * 0.9 && button.contains(&faded.center())
+            }),
+            "{faded:?} {button:?}"
+        );
+        assert!(cx.debug_bounds(selector(faded_name("ready"))).is_none());
+    }
+
+    fn selector(name: String) -> &'static str {
+        Box::leak(name.into_boxed_str())
     }
 
     /// The node of the accessibility tree whose label is `label`.

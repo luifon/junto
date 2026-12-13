@@ -79,6 +79,11 @@ Members of a call play short sounds to the others. The sounds of a server are sh
 - The section "Soundboard" of the settings has "Soundboard volume" with the line "How loud other people's sounds play for you." and a slider in percent. The window uses each step at once and writes the file on a background thread at the release of the slider; each key press of the slider is a step and a release.
 - Known limits: the window does not yet give the two settings to the media engine, and it has no control of the muted accounts yet. The muted accounts of a server that leaves the book stay in the file.
 
+### The panel of a call
+
+- A sound whose button cannot be played (its file was not downloaded, or the state of the call refuses every play) is drawn faded as a whole, at an opacity of 0.45: its frame, its emoji or the general sign of a sound, and its name together, so that a colour emoji does not look playable beside a dimmed name. Stop beside a sound that plays is not faded. Its reason stays its tooltip and its accessible description.
+- Tests: `soundboard_settings::tests` of `junto-client-core` (the defaults, a change kept after a restart, the bounds, an unknown value, a damaged and a newer file, the bound of muted accounts), `soundboard_settings::the_soundboard_volume_is_full_at_first_stays_between_none_and_full_and_after_a_restart` and `soundboard_call::a_sound_that_cannot_be_played_is_faded_in_the_panel` of the window tests, and `ui::sound_button::tests::a_sound_that_cannot_be_played_is_faded_as_a_whole`.
+
 ### Playing
 
 Added with the play request.

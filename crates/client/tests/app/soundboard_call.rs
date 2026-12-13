@@ -413,3 +413,37 @@ fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
     drop(detached);
     window.click("return-call");
 }
+
+/// A sound that cannot be played is faded as a whole in the open panel, its emoji with it,
+/// and is drawn plainly again once it can be played.
+#[gpui::test]
+fn a_sound_that_cannot_be_played_is_faded_in_the_panel(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let faded = selector(format!("{}:faded", sound_key(&sound)));
+    show(&mut window, &call);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    usable(&mut window, &sound);
+    assert!(!window.shows(faded));
+    let interrupted = ActiveCall {
+        phase: Phase::Reconnecting,
+        interrupted_at: Some(time::OffsetDateTime::now_utc()),
+        microphone: MicrophoneState::Closed,
+        ..call.clone()
+    };
+    show(&mut window, &interrupted);
+    window.until("the sound is faded", |window| window.shows(faded));
+    let (_, disabled) = control(&mut window, sound_key(&sound)).unwrap();
+    assert!(disabled);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    assert!(!window.shows(faded));
+}
