@@ -50,6 +50,7 @@ mod permissions;
 mod sent;
 use camera::{OwnCamera, RemoteCamera};
 mod share;
+pub mod soundboard;
 pub(crate) mod statistics;
 
 pub use share::{
@@ -288,6 +289,7 @@ enum Command {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
+    Soundboard(soundboard::Message),
     /// Makes the call library connect anew and publish its tracks again, as it does by
     /// itself after some interruptions.
     #[cfg(feature = "test-support")]
@@ -586,6 +588,7 @@ impl Engine {
                 size: DEFAULT_VIEW,
             }),
             pictures,
+            soundboard: soundboard::State::new(commands.downgrade()),
         };
         runtime.spawn(actor.run(join, taken, internal_taken));
         Self {
@@ -951,6 +954,7 @@ struct Actor {
     view_size: (u32, u32),
     view: watch::Sender<View>,
     pictures: Pictures,
+    soundboard: soundboard::State,
 }
 
 fn recent(at: Option<Instant>) -> bool {
@@ -1212,6 +1216,7 @@ impl Actor {
             }
             Command::ViewSize(width, height) => self.set_view_size(width, height),
             Command::CameraViews(views) => self.set_camera_views(views),
+            Command::Soundboard(message) => self.soundboard(message),
             #[cfg(feature = "test-support")]
             Command::SimulateConnectionLoss => self.lost(Lost::Failed, events).await,
             #[cfg(feature = "test-support")]
@@ -1455,6 +1460,13 @@ impl Actor {
                 track: RemoteTrack::Audio(track),
                 publication,
                 participant,
+            } if soundboard::takes(publication.source()) => {
+                self.soundboard_received(&track, publication, participant.identity().as_str());
+            }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(track),
+                publication,
+                participant,
             } => {
                 let sid = publication.sid();
                 let account_id = account_of(participant.identity().as_str());
@@ -1494,6 +1506,7 @@ impl Actor {
             RoomEvent::TrackUnsubscribed { publication, .. }
             | RoomEvent::TrackUnpublished { publication, .. } => {
                 let sid = publication.sid();
+                self.soundboard.drop_received(&sid);
                 self.camera_track_ended(&sid);
                 if !self.remote_track_ended(&sid) {
                     self.remotes.remove(&sid);
@@ -1627,6 +1640,7 @@ impl Actor {
         self.forget_remote_shares();
         self.tell_shares();
         self.remotes.clear();
+        self.soundboard.end_connection();
         self.forget_publication();
         self.close_capture();
         self.close_playout();

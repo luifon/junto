@@ -1,0 +1,407 @@
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Mutex;
+
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+
+use super::*;
+use crate::audio::capture::{CaptureChain, CaptureLink, FrameQueue};
+use crate::audio::playout::Mixer;
+use crate::audio::processing::Processor;
+use crate::audio::synthetic::tone_level;
+use crate::audio::{Format, Processing};
+
+const MONO: Format = Format {
+    sample_rate: SAMPLE_RATE,
+    channels: 1,
+};
+
+fn options() -> AudioSourceOptions {
+    AudioSourceOptions {
+        echo_cancellation: false,
+        noise_suppression: false,
+        auto_gain_control: false,
+    }
+}
+
+/// A sound: a tone of `hz` at `peak`, `millis` long.
+fn sound(hz: f32, peak: f32, millis: usize) -> Arc<[i16]> {
+    (0..millis * SAMPLE_RATE as usize / 1000)
+        .map(|index| {
+            let time = index as f32 / SAMPLE_RATE as f32;
+            (peak * (std::f32::consts::TAU * hz * time).sin()) as i16
+        })
+        .collect()
+}
+
+/// The own track without a room: its source, and a stream that reads every frame that the
+/// source gives the encoder.
+struct Bench {
+    own: Own,
+    mixer: Arc<Mixer>,
+    readback: NativeAudioStream,
+    commands: mpsc::UnboundedSender<Command>,
+    told: mpsc::UnboundedReceiver<Command>,
+    _track: LocalAudioTrack,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let source = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+        let track =
+            LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
+        let readback = NativeAudioStream::new(track.rtc_track(), SAMPLE_RATE as i32, 1);
+        let (commands, told) = mpsc::unbounded_channel();
+        Self {
+            own: Own {
+                track: Track::Published,
+                source: Some(source),
+                ..Own::default()
+            },
+            mixer: Mixer::shared(),
+            readback,
+            commands,
+            told,
+            _track: track,
+        }
+    }
+
+    fn play(&mut self, number: u64, samples: Arc<[i16]>) -> bool {
+        self.own.pending = Some(samples);
+        let ear = self.mixer.add(1.0);
+        self.own.start(
+            number,
+            ear,
+            &tokio::runtime::Handle::current(),
+            self.commands.downgrade(),
+        )
+    }
+
+    /// The next `millis` of what the source gives the encoder.
+    async fn sent(&mut self, millis: usize) -> Vec<f32> {
+        let mut samples = Vec::new();
+        while samples.len() < millis * SAMPLE_RATE as usize / 1000 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), self.readback.next())
+                .await
+                .unwrap()
+                .unwrap();
+            samples.extend(frame.data.iter().map(|sample| f32::from(*sample) / 32768.0));
+        }
+        samples
+    }
+
+    /// The next 10 ms of the mix of this device, on its left channel.
+    fn mixed(&self) -> Vec<f32> {
+        let mut block = [0i16; BLOCK_SAMPLES];
+        self.mixer.mix(&mut block);
+        block
+            .iter()
+            .step_by(2)
+            .map(|sample| f32::from(*sample) / 32768.0)
+            .collect()
+    }
+}
+
+#[test]
+fn the_gate_opens_at_an_announce_and_closes_at_its_end_or_after_its_length_and_a_margin() {
+    let (ann, ben) = (AccountId::generate(), AccountId::generate());
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    assert!(!gates.open(ann, now), "the gate starts closed");
+    let first = SoundPlayId::generate();
+    assert!(gates.announce(ann, first, Duration::from_secs(2), now));
+    assert!(gates.open(ann, now));
+    assert!(!gates.open(ben, now), "a gate is of one person");
+    // The end of another play changes nothing; the end of this one closes it.
+    gates.ended(ann, SoundPlayId::generate());
+    assert!(gates.open(ann, now));
+    gates.ended(ann, first);
+    assert!(!gates.open(ann, now));
+
+    // Without an end, the gate closes after the length and a margin of one second.
+    let second = SoundPlayId::generate();
+    gates.announce(ann, second, Duration::from_secs(2), now);
+    assert!(gates.open(ann, now + Duration::from_millis(2_900)));
+    assert!(!gates.open(ann, now + Duration::from_millis(3_000)));
+    gates.expire(now + Duration::from_secs(3));
+    assert!(gates.0.is_empty());
+}
+
+#[test]
+fn a_newer_play_replaces_an_older_one_and_an_older_one_changes_nothing() {
+    let ann = AccountId::generate();
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    let (older, newer) = (SoundPlayId::generate(), SoundPlayId::generate());
+    assert!(older < newer);
+    gates.announce(ann, older, Duration::from_secs(1), now);
+    assert!(gates.announce(ann, newer, Duration::from_secs(5), now));
+    // The end of the older play does not close the gate of the newer one.
+    gates.ended(ann, older);
+    assert!(gates.open(ann, now + Duration::from_secs(4)));
+    // An older play that is told late does not replace the newer one.
+    assert!(!gates.announce(ann, older, Duration::from_secs(1), now));
+    assert!(gates.open(ann, now + Duration::from_secs(4)));
+    gates.ended(ann, newer);
+    assert!(!gates.open(ann, now));
+}
+
+#[test]
+fn the_gain_is_the_volume_and_nothing_while_the_person_is_muted_or_the_gate_is_closed() {
+    assert_eq!(gain(0.6, false, true), 0.6);
+    assert_eq!(gain(1.0, false, true), 1.0);
+    assert_eq!(gain(1.8, false, true), 1.0, "never above 100 %");
+    assert_eq!(gain(-1.0, false, true), 0.0);
+    assert_eq!(gain(0.6, true, true), 0.0);
+    assert_eq!(gain(0.6, false, false), 0.0);
+
+    let ann = AccountId::generate();
+    let (commands, _taken) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    let now = Instant::now();
+    assert_eq!(state.gain_of(ann, now), 0.0, "the gate starts closed");
+    state
+        .gates
+        .announce(ann, SoundPlayId::generate(), Duration::from_secs(1), now);
+    assert_eq!(state.gain_of(ann, now), 1.0);
+    state.volume = 0.25;
+    assert_eq!(state.gain_of(ann, now), 0.25);
+    state.muted.insert(ann);
+    assert_eq!(state.gain_of(ann, now), 0.0);
+}
+
+#[tokio::test]
+async fn one_soundboard_track_per_person_is_received() {
+    let (ann, ben) = (AccountId::generate(), AccountId::generate());
+    let (first, second) = (
+        TrackSid::try_from("TR_first".to_owned()).unwrap(),
+        TrackSid::try_from("TR_second".to_owned()).unwrap(),
+    );
+    let (commands, _taken) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    let mixer = Mixer::shared();
+    assert!(!state.second_track(ann, &first));
+    state.received.insert(
+        ann,
+        Received {
+            sid: first.clone(),
+            source: Arc::new(mixer.add(0.0)),
+            task: tokio::spawn(async {}),
+        },
+    );
+    assert!(state.second_track(ann, &second));
+    assert!(!state.second_track(ann, &first), "the same track again");
+    assert!(!state.second_track(ben, &second));
+    // Another track does not take the place of the received one.
+    state.drop_received(&second);
+    assert!(state.received.contains_key(&ann));
+    state.drop_received(&first);
+    assert!(state.received.is_empty());
+    assert!(mixer.queues().is_empty(), "the track left the mix");
+}
+
+#[test]
+fn the_guard_of_the_soundboard_arm_takes_only_the_source_unknown() {
+    for source in [
+        TrackSource::Microphone,
+        TrackSource::ScreenshareAudio,
+        TrackSource::Camera,
+        TrackSource::Screenshare,
+    ] {
+        assert!(!takes(source), "{source:?}");
+    }
+    assert!(takes(TrackSource::Unknown));
+}
+
+#[test]
+fn the_track_waits_while_a_picture_publication_is_under_way() {
+    let starting = CameraState::Starting;
+    let running = CameraState::Running;
+    assert!(picture_under_way(Some(&starting), false, &[], false));
+    // A camera that is held publishes nothing, and no camera is no camera.
+    assert!(!picture_under_way(Some(&starting), true, &[], false));
+    assert!(!picture_under_way(Some(&running), false, &[], false));
+    assert!(!picture_under_way(None, false, &[], false));
+    assert!(picture_under_way(
+        None,
+        false,
+        &[ShareState::Starting],
+        false
+    ));
+    assert!(picture_under_way(None, false, &[], true));
+
+    use Connection::{Connected, Connecting, Lost, Reconnecting};
+    assert_eq!(next_step(Connected, true, true, true), Step::Wait);
+    assert_eq!(next_step(Connected, true, false, true), Step::Publish);
+    assert_eq!(next_step(Reconnecting, true, false, true), Step::Publish);
+    assert_eq!(next_step(Connecting, false, false, true), Step::Wait);
+    assert_eq!(next_step(Reconnecting, false, false, true), Step::Wait);
+    assert_eq!(
+        next_step(Lost(super::super::Lost::Failed), false, false, true),
+        Step::Nothing
+    );
+    // The media server does not let the person send the source.
+    assert_eq!(next_step(Connected, true, false, false), Step::Nothing);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_play_replaces_the_running_one_in_the_track_and_in_the_ear() {
+    let mut bench = Bench::new();
+    assert!(bench.play(1, sound(1_000.0, 12_000.0, 3_000)));
+    assert!(!bench.own.muted);
+    let sent = bench.sent(300).await;
+    assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
+
+    assert!(bench.play(2, sound(3_000.0, 12_000.0, 3_000)));
+    assert_eq!(
+        bench.mixer.queues().len(),
+        1,
+        "the ear of the first play left"
+    );
+    // What the source held of the first play went with the clear.
+    bench.sent(30).await;
+    let sent = bench.sent(400).await;
+    assert!(
+        tone_level(&sent, SAMPLE_RATE, 1_000.0) < -55.0,
+        "{}",
+        tone_level(&sent, SAMPLE_RATE, 1_000.0)
+    );
+    assert!(tone_level(&sent, SAMPLE_RATE, 3_000.0) > -20.0);
+    let mut ear = Vec::new();
+    for _ in 0..8 {
+        ear.extend(bench.mixed());
+    }
+    assert!(tone_level(&ear[960..], SAMPLE_RATE, 3_000.0) > -20.0);
+    assert!(tone_level(&ear, SAMPLE_RATE, 1_000.0) < -55.0);
+    assert!(!bench.own.muted);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_empties_the_source_and_mutes() {
+    let mut bench = Bench::new();
+    bench.play(1, sound(1_000.0, 12_000.0, 3_000));
+    let sent = bench.sent(200).await;
+    assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
+    bench.own.stop();
+    assert!(bench.own.muted);
+    assert!(bench.own.play.is_none() && bench.own.pending.is_none());
+    assert!(bench.mixer.queues().is_empty(), "the ear left the mix");
+    bench.sent(20).await;
+    let sent = bench.sent(300).await;
+    assert!(
+        sent.iter().all(|sample| *sample == 0.0),
+        "the source still gave the sound"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_play_ends_with_silence_and_then_mutes_the_track() {
+    let mut bench = Bench::new();
+    bench.play(4, sound(1_000.0, 12_000.0, 25));
+    let sent = bench.sent(300).await;
+    let first = sent
+        .iter()
+        .position(|sample| *sample != 0.0)
+        .unwrap_or(sent.len());
+    let last = sent.iter().rposition(|sample| *sample != 0.0).unwrap_or(0);
+    assert!(last > first && last - first < 1_300, "{first} {last}");
+    let told = tokio::time::timeout(Duration::from_secs(5), bench.told.recv())
+        .await
+        .unwrap();
+    let Some(Command::Soundboard(Message::Played(number))) = told else {
+        panic!("no end of the play was told");
+    };
+    assert_eq!(number, 4);
+    // The end of an earlier play changes nothing.
+    bench.own.muted = false;
+    bench.own.played(3);
+    assert!(!bench.own.muted);
+    bench.own.played(4);
+    assert!(bench.own.muted && bench.own.play.is_none());
+}
+
+/// A tone at the capture input: `frames` frames of mono samples at 48 kHz.
+fn voice(hz: f32, amplitude: f32, frames: usize) -> Vec<f32> {
+    (0..frames * FRAME_SAMPLES)
+        .map(|index| {
+            let time = index as f32 / SAMPLE_RATE as f32;
+            amplitude * (std::f32::consts::TAU * hz * time).sin()
+        })
+        .collect()
+}
+
+/// The frames of the frame queue for `samples`, as the engine of `main` hands them.
+async fn reference(open: bool, samples: &[f32]) -> Vec<Vec<i16>> {
+    let link = Arc::new(CaptureLink::default());
+    link.set_open(open);
+    let (frames, taken) = mpsc::channel(1000);
+    let mut chain = CaptureChain::new(
+        link.clone(),
+        Arc::new(Processor::new(Processing::OFF)),
+        frames,
+    );
+    for frame in samples.chunks(FRAME_SAMPLES) {
+        chain.deliver(frame, MONO);
+    }
+    let mut queue = FrameQueue::new(link, taken);
+    let mut handed = Vec::new();
+    for _ in 0..samples.len() / FRAME_SAMPLES {
+        handed.push(queue.next().await.unwrap());
+    }
+    handed
+}
+
+/// The frames that the microphone track gets from the pump of the engine are those of the
+/// frame queue, byte for byte, for both states of the microphone gate, also while a sound
+/// plays into the soundboard track and the ear of the same mix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_microphone_frames_are_those_of_the_frame_queue_with_and_without_a_sound() {
+    let tone = voice(440.0, 0.5, 40);
+    for open in [true, false] {
+        for playing in [false, true] {
+            let mut bench = Bench::new();
+            if playing {
+                bench.play(1, sound(1_000.0, 20_000.0, 2_000));
+            }
+            let link = Arc::new(CaptureLink::default());
+            link.set_open(open);
+            let (frames, taken) = mpsc::channel(1000);
+            let mut chain = CaptureChain::new(
+                link.clone(),
+                Arc::new(Processor::new(Processing::OFF)),
+                frames,
+            );
+            let microphone = NativeAudioSource::new(options(), SAMPLE_RATE, 1, 0);
+            let track = LocalAudioTrack::create_audio_track(
+                "microphone",
+                RtcAudioSource::Native(microphone.clone()),
+            );
+            let mut readback = NativeAudioStream::new(track.rtc_track(), SAMPLE_RATE as i32, 1);
+            let pump = tokio::spawn(super::super::pump(
+                FrameQueue::new(link.clone(), taken),
+                Arc::new(Mutex::new(Some(microphone))),
+            ));
+            let mut sent = Vec::new();
+            for frame in tone.chunks(FRAME_SAMPLES) {
+                chain.deliver(frame, MONO);
+                let frame = tokio::time::timeout(Duration::from_secs(5), readback.next())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("open {open}, playing {playing}: {} frames", sent.len())
+                    })
+                    .unwrap();
+                sent.push(frame.data.to_vec());
+            }
+            pump.abort();
+            assert_eq!(
+                sent,
+                reference(open, &tone).await,
+                "open {open}, playing {playing}"
+            );
+            if playing {
+                let played = bench.sent(200).await;
+                assert!(tone_level(&played, SAMPLE_RATE, 1_000.0) > -20.0);
+            }
+        }
+    }
+}
