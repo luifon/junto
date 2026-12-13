@@ -1381,3 +1381,84 @@ fn a_grant_whose_snapshot_arrives_while_the_stream_connects_reads_the_list_once_
     scene.window.press("escape");
     scene.leave();
 }
+
+/// The identity that the server gave the window for its call.
+fn seat(window: &mut Window) -> Option<String> {
+    window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().view().call)
+        .map(|call| call.identity)
+}
+
+/// Fix round 1 of the S2a rewrite, item 3: the list that the panel read in one seat of a
+/// call stays in that seat. In a new seat on the same server, a snapshot reads no list
+/// before the panel opens, and the panel that opens shows no row of the earlier seat before
+/// its own list is read.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_new_seat_on_the_same_server_reads_and_shows_no_list_of_the_seat_before(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    open_panel(&mut scene.window);
+    scene.window.until("the panel lists the sound", |window| {
+        window.shows(server_key(&fanfare))
+    });
+    scene.window.press("escape");
+    let first = seat(&mut scene.window);
+    assert!(first.is_some());
+    scene.window.click("own-leave");
+    scene
+        .window
+        .until("the window left the call", |window| seat(window).is_none());
+    scene.window.click("join-call");
+    scene.window.until("the new seat is connected", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Connected)
+            && seat(window).is_some_and(|identity| Some(identity) != first)
+    });
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    let lists = list_requests(scene.proxy());
+    assert_eq!(lists, 1);
+
+    scene.revoke(ServerPermission::UseSoundboard);
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    scene.grant(ServerPermission::UseSoundboard);
+    quiet(&mut scene.window, &scene.admin, Step::begin());
+    assert_eq!(
+        list_requests(scene.proxy()),
+        lists,
+        "a snapshot in the new seat read the list before its panel opened"
+    );
+
+    scene.proxy().hold_request("GET", "/server/sounds");
+    let step = Step::begin();
+    open_panel_in(&mut scene.window, step);
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the list request of the new seat waits at the proxy",
+        |_| list_requests(proxy) == lists + 1,
+    );
+    settled(&mut scene.window, step);
+    assert!(
+        on_screen(&mut scene.window, "soundboard-reading")
+            && !on_screen(&mut scene.window, server_key(&fanfare)),
+        "the panel of the new seat shows the list of the seat before"
+    );
+    scene.proxy().release_requests();
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the panel lists the sound of its own read",
+        |window| answered_lists(proxy) == 2 && on_screen(window, server_key(&fanfare)),
+    );
+    scene.window.press("escape");
+    scene.leave();
+}

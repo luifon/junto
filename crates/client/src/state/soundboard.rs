@@ -449,6 +449,7 @@ impl super::AppState {
             self.soundboard.opened = None;
             self.soundboard.reads.clear();
             self.known.soundboard.refused = None;
+            self.known.soundboard.server.clear();
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
