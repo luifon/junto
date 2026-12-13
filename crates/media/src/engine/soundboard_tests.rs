@@ -695,3 +695,70 @@ async fn an_idle_received_track_goes_silent_after_the_length_and_the_margin() {
     assert!(started.elapsed() >= Duration::from_millis(1_100));
     assert_eq!(state.received[&ann].gain, 0.0);
 }
+
+fn sid(text: &str) -> TrackSid {
+    TrackSid::try_from(text.to_owned()).unwrap()
+}
+
+/// The call library starts a full new connection and takes the own publication out to
+/// publish it again while the engine still holds the connection as connected.
+#[test]
+fn a_new_connection_of_the_room_is_no_lost_publication_and_no_first_publication() {
+    use Connection::{Connected, Connecting, Reconnecting};
+    let restarting = connection_now(Connected, Some(ConnectionState::Reconnecting));
+    assert!(!publication_lost(Track::Published, restarting, false));
+    assert_eq!(next_step(restarting, true, false, true), Step::Wait);
+    assert_eq!(
+        connection_now(Connected, Some(ConnectionState::Disconnected)),
+        Reconnecting
+    );
+    assert_eq!(connection_now(Connected, None), Reconnecting);
+    assert_eq!(
+        connection_now(Reconnecting, Some(ConnectionState::Connected)),
+        Reconnecting
+    );
+    assert_eq!(
+        connection_now(Connecting, Some(ConnectionState::Connected)),
+        Connecting
+    );
+    let held = connection_now(Connected, Some(ConnectionState::Connected));
+    assert!(publication_lost(Track::Published, held, false));
+    assert_eq!(next_step(held, true, false, true), Step::Publish);
+}
+
+#[test]
+fn after_a_publication_every_other_soundboard_publication_is_withdrawn() {
+    let new = sid("TR_new");
+    let publications = [
+        (sid("TR_microphone"), "microphone".to_owned()),
+        (sid("TR_old"), TRACK_NAME.to_owned()),
+        (new.clone(), TRACK_NAME.to_owned()),
+        (sid("TR_other"), TRACK_NAME.to_owned()),
+    ];
+    assert_eq!(
+        strays(publications.clone(), &new),
+        [sid("TR_old"), sid("TR_other")]
+    );
+    assert!(strays(publications[..1].to_vec(), &new).is_empty());
+    assert!(strays([(new.clone(), TRACK_NAME.to_owned())], &new).is_empty());
+}
+
+#[test]
+fn a_mute_is_settled_only_on_the_track_that_was_muted_and_is_in_the_map_now() {
+    let (first, second) = (sid("TR_first"), sid("TR_second"));
+    let with = |sid: &TrackSid, muted: bool| Seen {
+        track: Some((sid.clone(), muted)),
+    };
+    let before = with(&first, false);
+    assert!(mute_settled(&before, Some(&with(&first, true)), true));
+    assert!(!mute_settled(&before, Some(&with(&first, false)), true));
+    assert!(!mute_settled(&before, None, true));
+    // The call library took the track from the publication between the lookup and the mute.
+    let detached = Seen { track: None };
+    assert!(!mute_settled(&before, Some(&detached), true));
+    // Another publication with another track is in the map now.
+    assert!(!mute_settled(&before, Some(&with(&second, true)), true));
+    // The publication had no track when it was looked up.
+    assert!(!mute_settled(&detached, Some(&with(&first, true)), true));
+    assert!(!mute_settled(&detached, Some(&detached), true));
+}

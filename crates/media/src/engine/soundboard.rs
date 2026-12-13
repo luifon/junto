@@ -10,8 +10,8 @@ use futures_util::StreamExt;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
 use livekit::prelude::{
-    LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteAudioTrack, RemoteTrackPublication,
-    TrackSid, TrackSource,
+    ConnectionState, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteAudioTrack,
+    RemoteTrackPublication, TrackSid, TrackSource,
 };
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -109,6 +109,10 @@ pub(super) enum Message {
     /// Withdraws the own publication, as the media server can.
     #[cfg(feature = "test-support")]
     Withdraw,
+    /// Publishes a second track named as the own track, outside the state, as the call library
+    /// can hold one from before a new publication.
+    #[cfg(feature = "test-support")]
+    Stray,
 }
 
 #[cfg(feature = "test-support")]
@@ -190,6 +194,57 @@ fn next_step(connection: Connection, joined: bool, under_way: bool, may_send: bo
     }
 }
 
+/// The connection holds only while the engine and the room both say so: the room starts a full
+/// new connection, and takes the publications out to publish them again, before the engine
+/// hears of it.
+fn connection_now(cached: Connection, live: Option<ConnectionState>) -> Connection {
+    match (cached, live) {
+        (Connection::Connected, Some(ConnectionState::Connected)) => Connection::Connected,
+        (Connection::Connected, _) => Connection::Reconnecting,
+        (cached, _) => cached,
+    }
+}
+
+/// The publications named as the own track other than the new one.
+fn strays(
+    publications: impl IntoIterator<Item = (TrackSid, String)>,
+    new: &TrackSid,
+) -> Vec<TrackSid> {
+    publications
+        .into_iter()
+        .filter(|(sid, name)| name == TRACK_NAME && sid != new)
+        .map(|(sid, _)| sid)
+        .collect()
+}
+
+/// A publication as the mute reads it: its track, with the mute state of the track. Without
+/// a track a publication reads the mute state of its first metadata.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    track: Option<(TrackSid, bool)>,
+}
+
+impl Seen {
+    fn of(publication: &LocalTrackPublication) -> Self {
+        Self {
+            track: publication
+                .track()
+                .map(|track| (track.sid(), track.is_muted())),
+        }
+    }
+}
+
+/// The mute is settled only on the publication that is in the map after it was given, with
+/// the track that it was given to, and with that state on the track.
+fn mute_settled(before: &Seen, after: Option<&Seen>, muted: bool) -> bool {
+    match (&before.track, after.and_then(|after| after.track.as_ref())) {
+        (Some((looked_up, _)), Some((sid, track_muted))) => {
+            looked_up == sid && *track_muted == muted
+        }
+        _ => false,
+    }
+}
+
 /// The own publication is gone while the connection holds: the call library did not publish
 /// it again after it connected anew, or the media server withdrew it.
 fn publication_lost(track: Track, connection: Connection, found: bool) -> bool {
@@ -209,6 +264,19 @@ fn mute_again(track: Track, settled: bool, since: Instant, now: Instant) -> bool
 fn sound_length(samples: usize) -> Duration {
     let samples = u64::try_from(samples).unwrap_or(u64::MAX);
     Duration::from_micros(samples.saturating_mul(1_000_000) / u64::from(SAMPLE_RATE))
+}
+
+fn own_source() -> NativeAudioSource {
+    NativeAudioSource::new(
+        AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        },
+        SAMPLE_RATE,
+        1,
+        QUEUE_MS,
+    )
 }
 
 /// The own track, muted from its start: the call library sends the mute state of a track
@@ -354,6 +422,8 @@ enum Track {
 struct Own {
     track: Track,
     source: Option<NativeAudioSource>,
+    /// The identifier of the own publication at its answer.
+    sid: Option<TrackSid>,
     pending: Option<Pending>,
     /// A prepare waits for the publication.
     prepared: bool,
@@ -439,6 +509,7 @@ impl Own {
     fn forget_track(&mut self) {
         self.track = Track::None;
         self.source = None;
+        self.sid = None;
         self.play = None;
         self.work = Task::default();
         self.muted = false;
@@ -695,6 +766,11 @@ impl Engine {
     pub fn soundboard_withdraw(&self) {
         let _ = self.commands.send(Command::Soundboard(Message::Withdraw));
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_stray(&self) {
+        let _ = self.commands.send(Command::Soundboard(Message::Stray));
+    }
 }
 
 impl Actor {
@@ -743,6 +819,22 @@ impl Actor {
             Message::Withdraw => {
                 if let Some(publication) = self.soundboard_publication() {
                     self.withdraw(publication);
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Message::Stray => {
+                if let Some(room) = &self.room {
+                    let participant = room.local_participant();
+                    let track = own_track(&own_source());
+                    self.runtime.spawn(async move {
+                        let options = TrackPublishOptions {
+                            source: TrackSource::Unknown,
+                            ..TrackPublishOptions::default()
+                        };
+                        let _ = participant
+                            .publish_track(LocalTrack::Audio(track), options)
+                            .await;
+                    });
                 }
             }
         }
@@ -829,7 +921,10 @@ impl Actor {
     /// Publishes the own track, once a connection holds and no picture publication is
     /// under way (ADR 0737). It stays until the connection ends.
     fn publish_soundboard(&mut self) {
-        let connection = self.connection();
+        let connection = connection_now(
+            self.connection(),
+            self.room.as_ref().map(|room| room.connection_state()),
+        );
         if publication_lost(
             self.soundboard.own.track,
             connection,
@@ -873,16 +968,7 @@ impl Actor {
         let Some(room) = &self.room else {
             return;
         };
-        let source = NativeAudioSource::new(
-            AudioSourceOptions {
-                echo_cancellation: false,
-                noise_suppression: false,
-                auto_gain_control: false,
-            },
-            SAMPLE_RATE,
-            1,
-            QUEUE_MS,
-        );
+        let source = own_source();
         let track = own_track(&source);
         let options = TrackPublishOptions {
             source: TrackSource::Unknown,
@@ -935,6 +1021,8 @@ impl Actor {
                 #[cfg(feature = "test-support")]
                 self.soundboard.published_muted.push(publication.is_muted());
                 self.soundboard.own.track = Track::Published;
+                self.soundboard.own.sid = Some(publication.sid());
+                self.withdraw_strays(&publication.sid());
                 if !self.start_soundboard_play() && self.soundboard.own.play.is_none() {
                     self.soundboard.own.muted = true;
                     self.apply_soundboard_mute();
@@ -964,15 +1052,40 @@ impl Actor {
         started
     }
 
+    /// A publication of the own track that the call library still held from before the new
+    /// one is withdrawn, so that one soundboard publication stays.
+    fn withdraw_strays(&self, new: &TrackSid) {
+        let Some(room) = &self.room else {
+            return;
+        };
+        let publications = room.local_participant().track_publications();
+        let named = publications
+            .iter()
+            .map(|(sid, publication)| (sid.clone(), publication.name()));
+        for sid in strays(named, new) {
+            if let Some(publication) = publications.get(&sid) {
+                tracing::info!(track = %sid, "a second soundboard publication is withdrawn");
+                self.withdraw(publication.clone());
+            }
+        }
+    }
+
     /// The own publication, found by its name: after a new connection of the call library it
-    /// has another identifier.
+    /// has another identifier. Of two, the one of the last answer.
     fn soundboard_publication(&self) -> Option<LocalTrackPublication> {
-        self.room.as_ref().and_then(|room| {
-            room.local_participant()
-                .track_publications()
-                .into_values()
-                .find(|publication| publication.name() == TRACK_NAME)
-        })
+        let room = self.room.as_ref()?;
+        let named: Vec<LocalTrackPublication> = room
+            .local_participant()
+            .track_publications()
+            .into_values()
+            .filter(|publication| publication.name() == TRACK_NAME)
+            .collect();
+        let own = self.soundboard.own.sid.as_ref();
+        named
+            .iter()
+            .find(|publication| Some(&publication.sid()) == own)
+            .or(named.first())
+            .cloned()
     }
 
     /// Gives the own publication the intended mute state. While the publication is out of the
@@ -1009,6 +1122,7 @@ impl Actor {
         let Some(publication) = self.soundboard_publication() else {
             return false;
         };
+        let before = Seen::of(&publication);
         if publication.is_muted() != muted {
             if muted {
                 publication.mute();
@@ -1016,7 +1130,10 @@ impl Actor {
                 publication.unmute();
             }
         }
-        publication.is_muted() == muted
+        let after = self
+            .soundboard_publication()
+            .map(|publication| Seen::of(&publication));
+        mute_settled(&before, after.as_ref(), muted)
     }
 
     /// A soundboard track of another person was subscribed. One track per person is
