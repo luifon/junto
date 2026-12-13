@@ -340,6 +340,59 @@ async fn publishing_after_a_failed_read(
     sources
 }
 
+/// Writes the log lines of a scoped subscriber.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The value of `work` and the lines of warning and error of the server that it logged.
+async fn logged<T>(work: impl std::future::Future<Output = T>) -> (T, Vec<String>) {
+    use tracing::instrument::WithSubscriber;
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let value = work.with_subscriber(subscriber).await;
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let lines = text
+        .lines()
+        .filter(|line| line.contains("junto_server"))
+        .map(str::to_owned)
+        .collect();
+    (value, lines)
+}
+
+const SOUNDBOARD_WARNING: &str =
+    "use_soundboard could not be read; the person gets no track of the soundboard";
+
+/// A permission read that fails logs one warning, the one of the soundboard, and no error:
+/// the request goes on.
+#[tokio::test]
+async fn a_failed_permission_read_logs_one_warning_and_no_error() {
+    let scene = scene().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let direct = server.enter_direct(ann, ben).await;
+    let call_id = direct.join.call.id;
+    let (sources, lines) = logged(publishing_after_a_failed_read(server, call_id, ann)).await;
+    assert_eq!(sources, open());
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains(" WARN "), "{lines:#?}");
+    assert!(lines[0].contains(SOUNDBOARD_WARNING), "{lines:#?}");
+}
+
 /// A permission read that fails leaves the open list without `unknown`, for a holder and for
 /// a person without the permission, and does not end the transaction.
 #[tokio::test]

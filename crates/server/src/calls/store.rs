@@ -988,17 +988,17 @@ pub async fn publishing_of(
 
 /// Whether an account that may send the microphone also gets the track of the soundboard:
 /// it holds `use_soundboard`. The standing of the account is read in one statement inside a
-/// savepoint. A read that fails gives false and a warning, and the transaction goes on; a
-/// conflict is returned, so that the transaction is run again (ADR 0524).
+/// savepoint. A read that fails gives false and one warning, and the transaction goes on; a
+/// conflict and a failed savepoint are returned, so that the transaction is run again or
+/// ends (ADR 0524).
 async fn plays_sounds(connection: &mut PgConnection, account_id: AccountId) -> ApiResult<bool> {
-    use crate::database::TransactionError;
     match soundboard_standing(connection, account_id).await {
         Ok(holds) => Ok(holds),
-        Err(error) if error.is_conflict() => Err(error),
-        Err(error) => {
+        Err(Unread::Returned(error)) => Err(error.into()),
+        Err(Unread::Skipped(cause)) => {
             tracing::warn!(
                 account = %account_id,
-                code = ?error.code(),
+                %cause,
                 "use_soundboard could not be read; the person gets no track of the soundboard"
             );
             Ok(false)
@@ -1006,15 +1006,32 @@ async fn plays_sounds(connection: &mut PgConnection, account_id: AccountId) -> A
     }
 }
 
+/// Why `use_soundboard` was not read.
+enum Unread {
+    /// A conflict, or an error of the savepoint: the transaction cannot go on as it is.
+    Returned(sqlx::Error),
+    /// The statement failed, or the stored permissions are not known to the server.
+    Skipped(String),
+}
+
 /// Whether the account is the owner, the permission bits of its server roles, and its person
 /// rule of the server.
 type Standing = (bool, Vec<i64>, Option<i64>, Option<i64>);
 
+fn stored_permissions(bits: i64) -> Result<junto_protocol::ServerPermissions, Unread> {
+    u64::try_from(bits)
+        .ok()
+        .and_then(junto_protocol::ServerPermissions::from_bits)
+        .ok_or_else(|| Unread::Skipped(format!("unknown server permission bits {bits}")))
+}
+
 async fn soundboard_standing(
     connection: &mut PgConnection,
     account_id: AccountId,
-) -> ApiResult<bool> {
-    let mut savepoint = sqlx::Connection::begin(&mut *connection).await?;
+) -> Result<bool, Unread> {
+    let mut savepoint = sqlx::Connection::begin(&mut *connection)
+        .await
+        .map_err(Unread::Returned)?;
     let read: Result<Option<Standing>, sqlx::Error> = sqlx::query_as(
         "select coalesce(s.owner_account_id = a.id, false),
                     array(select r.permissions from account_server_roles x
@@ -1031,12 +1048,16 @@ async fn soundboard_standing(
     .await;
     let standing = match read {
         Ok(standing) => {
-            savepoint.commit().await?;
+            savepoint.commit().await.map_err(Unread::Returned)?;
             standing
         }
         Err(error) => {
-            savepoint.rollback().await?;
-            return Err(error.into());
+            savepoint.rollback().await.map_err(Unread::Returned)?;
+            return Err(if crate::database::is_conflict(&error) {
+                Unread::Returned(error)
+            } else {
+                Unread::Skipped(error.to_string())
+            });
         }
     };
     let Some((owner, roles, allow, deny)) = standing else {
@@ -1050,10 +1071,14 @@ async fn soundboard_standing(
         },
         server_roles: roles
             .into_iter()
-            .map(crate::db::server_permissions)
-            .collect::<ApiResult<_>>()?,
+            .map(stored_permissions)
+            .collect::<Result<_, _>>()?,
         server_override: match (allow, deny) {
-            (Some(allow), Some(deny)) => crate::access::permissions::server_rule(allow, deny)?,
+            (Some(allow), Some(deny)) => junto_authz::ServerOverride::new(
+                stored_permissions(allow)?,
+                stored_permissions(deny)?,
+            )
+            .map_err(|error| Unread::Skipped(error.to_string()))?,
             _ => Default::default(),
         },
     };
