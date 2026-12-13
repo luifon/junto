@@ -371,6 +371,7 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
+    Soundboard(crate::engine::soundboard::Soundboard),
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
     #[cfg(feature = "test-support")]
@@ -1059,6 +1060,79 @@ impl Calls {
             let _ = active
                 .commands
                 .send(SessionCommand::Volume(account_id, gain));
+        }
+    }
+
+    /// Publishes the soundboard track of the call, muted (ADR 0709).
+    pub fn soundboard_prepare(&self) {
+        self.soundboard(crate::engine::soundboard::Soundboard::Prepare);
+    }
+
+    /// Plays mono samples at 48 kHz into the soundboard track of the call.
+    pub fn soundboard_play(&self, samples: Arc<[i16]>) {
+        self.soundboard(crate::engine::soundboard::Soundboard::Play(samples));
+    }
+
+    pub fn soundboard_stop(&self) {
+        self.soundboard(crate::engine::soundboard::Soundboard::Stop);
+    }
+
+    /// Plays mono samples at 48 kHz to this device only, in the call.
+    pub fn soundboard_listen(&self, samples: Arc<[i16]>) {
+        self.soundboard(crate::engine::soundboard::Soundboard::Listen(samples));
+    }
+
+    /// The volume of the soundboard sounds for this listener: 0.0 to 1.0.
+    pub fn soundboard_volume(&self, volume: f32) {
+        self.soundboard(crate::engine::soundboard::Soundboard::Volume(volume));
+    }
+
+    pub fn soundboard_mute_person(&self, server_id: ServerId, account_id: AccountId, muted: bool) {
+        self.soundboard_of(
+            server_id,
+            crate::engine::soundboard::Soundboard::MutePerson(account_id, muted),
+        );
+    }
+
+    /// A play of a person started on the server of the call.
+    pub fn soundboard_announce(
+        &self,
+        server_id: ServerId,
+        person: AccountId,
+        play: junto_client_core::protocol::ids::SoundPlayId,
+        length: Duration,
+    ) {
+        self.soundboard_of(
+            server_id,
+            crate::engine::soundboard::Soundboard::Announce {
+                person,
+                play,
+                length,
+            },
+        );
+    }
+
+    pub fn soundboard_ended(
+        &self,
+        server_id: ServerId,
+        person: AccountId,
+        play: junto_client_core::protocol::ids::SoundPlayId,
+    ) {
+        self.soundboard_of(
+            server_id,
+            crate::engine::soundboard::Soundboard::Ended { person, play },
+        );
+    }
+
+    fn soundboard(&self, command: crate::engine::soundboard::Soundboard) {
+        self.inner.tell(SessionCommand::Soundboard(command));
+    }
+
+    fn soundboard_of(&self, server_id: ServerId, command: crate::engine::soundboard::Soundboard) {
+        if let Some(active) = &self.inner.shared().active
+            && active.target.server_id == server_id
+        {
+            let _ = active.commands.send(SessionCommand::Soundboard(command));
         }
     }
 
@@ -3333,6 +3407,7 @@ impl Session {
                 self.engine.set_talking_at(talking, stops);
             }
             SessionCommand::Volume(account_id, gain) => self.engine.set_volume(account_id, gain),
+            SessionCommand::Soundboard(command) => self.engine.soundboard(command),
             SessionCommand::Config(config) => self.engine.set_config(config),
             SessionCommand::ResumeStrong => self.engine.resume_strong(),
             SessionCommand::RetryMicrophone(seat) => {
