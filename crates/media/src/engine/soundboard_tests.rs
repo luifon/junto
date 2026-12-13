@@ -847,7 +847,9 @@ async fn after_commands_in_a_row(between: impl FnOnce(&mut Bench)) {
 /// a longer span hides a frame at its edge.
 fn loudest_frame(samples: &[f32], hz: f32) -> f32 {
     samples
-        .chunks_exact(FRAME_SAMPLES)
+        .as_chunks::<FRAME_SAMPLES>()
+        .0
+        .iter()
         .map(|frame| tone_level(frame, SAMPLE_RATE, hz))
         .fold(-200.0, f32::max)
 }
