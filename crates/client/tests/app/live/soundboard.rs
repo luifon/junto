@@ -964,3 +964,139 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
     scene.window.click("return-call");
     scene.leave();
 }
+
+impl Scene {
+    /// The administrator gives or takes the role of `permission` from the member, without
+    /// waiting for the window.
+    fn change_role(&mut self, permission: ServerPermission, given: bool) {
+        let member_id = own_account(&mut self.window);
+        let role = self
+            .roles
+            .iter()
+            .find(|(held, _)| *held == permission)
+            .map(|(_, role)| *role)
+            .unwrap();
+        let api = self.admin.handle.api();
+        let changed = if given {
+            self.world.run(api.assign_server_role(member_id, role))
+        } else {
+            self.world.run(api.unassign_server_role(member_id, role))
+        };
+        changed.unwrap();
+    }
+}
+
+/// The requests of the window for the state of the server.
+fn snapshot_requests(proxy: &crate::support::FaultProxy) -> usize {
+    proxy
+        .all()
+        .iter()
+        .filter(|seen| seen.method == "GET" && seen.path.ends_with("/snapshot"))
+        .count()
+}
+
+/// Fix round 2 of S2a: "use soundboard" is taken while the first read of the list waits at
+/// the proxy, and given again with the panel still open. The grant reads the list exactly
+/// once.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    scene.proxy().hold_request("GET", "/server/sounds");
+    open_panel(&mut scene.window);
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene
+        .window
+        .until("the first list request waits at the proxy", |_| {
+            list_requests(proxy) == 1
+        });
+    scene.revoke(ServerPermission::UseSoundboard);
+    scene.window.until("the panel states the reason", |window| {
+        window.shows("soundboard-panel") && window.shows("soundboard-reason")
+    });
+    scene.proxy().release_requests();
+    scene.window.pass(Duration::from_secs(1));
+    let lists = list_requests(scene.proxy());
+
+    scene.grant(ServerPermission::UseSoundboard);
+    scene
+        .window
+        .until("the open panel lists the sound", |window| {
+            window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason")
+        });
+    scene.window.pass(Duration::from_secs(1));
+    assert_eq!(list_requests(scene.proxy()), lists + 1);
+    assert!(scene.window.shows("soundboard-panel"));
+    scene.window.press("escape");
+    scene.leave();
+}
+
+/// Fix round 2 of S2a: between the notice of changed permissions and the snapshot with the
+/// new permissions, which waits at the proxy, the window asks for no list and no file of
+/// the server sounds, after a revoke and after a grant.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    open_panel(&mut scene.window);
+    let cache = SoundCache::new(data_dir(&mut scene.window));
+    let server_id = scene.admin.handle.id();
+    scene.window.until(
+        "the sound is listed and its file is in the cache",
+        |window| {
+            window.shows(server_key(&fanfare))
+                && cache.samples(server_id, &fanfare).unwrap().is_some()
+        },
+    );
+    scene.window.pass(Duration::from_secs(1));
+
+    for given in [false, true] {
+        let snapshots = snapshot_requests(scene.proxy());
+        let (lists, files) = (list_requests(scene.proxy()), file_requests(scene.proxy()));
+        scene.proxy().hold_request("GET", "/snapshot");
+        scene.change_role(ServerPermission::UseSoundboard, given);
+        let proxy = scene.proxy.as_ref().unwrap();
+        scene
+            .window
+            .until("the snapshot after the notice waits at the proxy", |_| {
+                snapshot_requests(proxy) > snapshots
+            });
+        scene.window.pass(Duration::from_secs(2));
+        let proxy = scene.proxy.as_ref().unwrap();
+        assert_eq!(
+            (list_requests(proxy), file_requests(proxy)),
+            (lists, files),
+            "a sound request between the notice and the snapshot, given: {given}"
+        );
+        assert_eq!(
+            holds(
+                &mut scene.window,
+                &scene.admin,
+                ServerPermission::UseSoundboard
+            ),
+            !given
+        );
+        scene.proxy().release_requests();
+        let admin = &scene.admin;
+        scene
+            .window
+            .until("the snapshot brings the new permissions", |window| {
+                holds(window, admin, ServerPermission::UseSoundboard) == given
+            });
+        if given {
+            scene
+                .window
+                .until("the panel lists the sound again", |window| {
+                    window.shows(server_key(&fanfare)) && !window.shows("soundboard-reason")
+                });
+        } else {
+            scene.window.until("the panel states the reason", |window| {
+                window.shows("soundboard-reason") && !window.shows(server_key(&fanfare))
+            });
+        }
+    }
+    scene.window.press("escape");
+    scene.leave();
+}
