@@ -99,6 +99,8 @@ pub(super) struct SoundboardWork {
     refresh: Option<Refresh>,
     /// The identity of the call of this device when the state was last reconciled.
     call: Option<String>,
+    /// The server of the call on which the panel was opened in this call.
+    opened: Option<ServerId>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
 }
@@ -114,6 +116,8 @@ impl gpui::EventEmitter<SoundboardTick> for super::AppState {}
 pub enum Unusable {
     /// The server has no soundboard. This is a state of the place, the same for every person.
     Unsupported,
+    /// The person does not hold "use soundboard" on the server (ADR 0790).
+    NotAllowed,
     /// The media server has not connected the call yet, or the server has not admitted this
     /// device yet.
     Joining,
@@ -176,8 +180,8 @@ pub struct SoundboardView {
     pub refused: Option<String>,
 }
 
-/// The soundboard of the call of this device. Absent on a server with a soundboard while
-/// the person does not hold "use soundboard" there: the control is then absent (ADR 0790).
+/// The soundboard of the call of this device. A person who does not hold "use soundboard"
+/// on a server with a soundboard sees it disabled with that reason (ADR 0790).
 pub(super) fn derive(
     known: &SoundboardKnown,
     active: &ActiveCall,
@@ -185,10 +189,7 @@ pub(super) fn derive(
 ) -> Option<SoundboardView> {
     let server_id = active.target.server_id;
     let supported = known.supported.contains(&server_id);
-    if supported && !model.is_some_and(|model| holds_server(model, ServerPermission::UseSoundboard))
-    {
-        return None;
-    }
+    let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
     let listed_block = model
         .and_then(|model| {
             model
@@ -198,7 +199,9 @@ pub(super) fn derive(
         .is_some_and(|own| own.microphone_block.is_some());
     let unusable = if !supported {
         Some(Unusable::Unsupported)
-    } else if matches!(active.phase, Phase::Connecting | Phase::Entering) {
+    } else if allowed == Some(false) {
+        Some(Unusable::NotAllowed)
+    } else if allowed.is_none() || matches!(active.phase, Phase::Connecting | Phase::Entering) {
         Some(Unusable::Joining)
     } else if active.phase == Phase::Reconnecting {
         Some(Unusable::Reconnecting)
@@ -222,7 +225,7 @@ pub(super) fn derive(
         ),
         Some(Err(reason)) => SoundList::Failed(reason.clone()),
     };
-    let server = if supported {
+    let server = if supported && allowed != Some(false) {
         match known.server.get(&server_id) {
             None | Some(ServerSounds::Reading) => SoundList::Reading,
             Some(ServerSounds::Read { sounds, failed }) => SoundList::Sounds(
@@ -288,6 +291,7 @@ impl super::AppState {
         let identity = self.call_identity();
         if self.soundboard.call != identity {
             self.soundboard.call.clone_from(&identity);
+            self.soundboard.opened = None;
             self.known.soundboard.refused = None;
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
@@ -370,6 +374,13 @@ impl super::AppState {
     /// hold "use soundboard".
     pub fn open_soundboard(&mut self, cx: &mut Context<Self>) {
         self.known.soundboard.refused = None;
+        self.soundboard.opened = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .map(|call| call.target.server_id);
         #[cfg(feature = "test-support")]
         if self.fixture.is_some() {
             cx.notify();
@@ -380,8 +391,8 @@ impl super::AppState {
         cx.notify();
     }
 
-    /// The sounds of a server may have changed: the panel of a call on it, which read them
-    /// once, reads them again (ADR 0709).
+    /// The sounds of a server, or the permission to use them, may have changed: the panel of
+    /// a call on it, which was opened or read them once, reads them again (ADR 0709).
     pub(super) fn server_sounds_changed(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
         let in_call = self
             .known
@@ -390,7 +401,9 @@ impl super::AppState {
             .call
             .as_ref()
             .is_some_and(|call| call.target.server_id == server_id);
-        if in_call && self.known.soundboard.server.contains_key(&server_id) {
+        let shown = self.known.soundboard.server.contains_key(&server_id)
+            || self.soundboard.opened == Some(server_id);
+        if in_call && shown {
             self.fetch_server_sounds(cx);
         }
     }
@@ -570,6 +583,128 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use junto_client_core::protocol::call::CallPlace;
+    use junto_client_core::protocol::ids::{ChannelId, WorkspaceId};
+    use junto_media::calls::CallTarget;
+    use junto_media::engine::{MicrophoneState, OutputState};
+    use junto_media::permission::MicrophoneAccess;
+
+    fn active(phase: Phase) -> ActiveCall {
+        ActiveCall {
+            camera: junto_media::camera::CameraState::Off,
+            cameras: Vec::new(),
+            target: CallTarget {
+                server_id: ServerId::generate(),
+                place: CallPlace::Channel {
+                    workspace_id: WorkspaceId::generate(),
+                    channel_id: ChannelId::generate(),
+                },
+            },
+            identity: "seat".to_owned(),
+            phase,
+            interrupted_at: None,
+            microphone: MicrophoneState::Running,
+            access: MicrophoneAccess::Allowed,
+            input_device: None,
+            output: OutputState::Running,
+            output_device: None,
+            microphone_block: None,
+            sound_block: None,
+            share_limit: junto_client_core::protocol::call::MAX_SHARES,
+            own_shares: Default::default(),
+            share_ended: None,
+            shares: Vec::new(),
+            share_sounds: Default::default(),
+            watched: None,
+            withheld: Default::default(),
+        }
+    }
+
+    fn model(permissions: &[ServerPermission]) -> ServerModel {
+        let mut model = crate::state::fixtures::model_at(1);
+        model.account.server_permissions = permissions.to_vec();
+        model
+    }
+
+    fn server_read(active: &ActiveCall) -> SoundboardKnown {
+        let sound = ServerSound {
+            id: SoundId::generate(),
+            name: "Fanfare".to_owned(),
+            emoji: None,
+            duration_ms: 600,
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        SoundboardKnown {
+            supported: HashSet::from([active.target.server_id]),
+            user: Some(Ok(Vec::new())),
+            server: HashMap::from([(
+                active.target.server_id,
+                ServerSounds::Read {
+                    sounds: vec![sound],
+                    failed: Vec::new(),
+                },
+            )]),
+            ..SoundboardKnown::default()
+        }
+    }
+
+    /// The server without a soundboard comes first, then the permission of the person, then
+    /// the state of the call. Without the permission the button is there, disabled, and the
+    /// panel shows no server sound.
+    #[test]
+    fn the_reasons_follow_the_server_then_the_permission_then_the_call() {
+        let unusable =
+            |known: &SoundboardKnown, active: &ActiveCall, model: Option<&ServerModel>| {
+                derive(known, active, model).map(|view| view.unusable)
+            };
+        let allowed = model(&[ServerPermission::UseSoundboard]);
+        let refused = model(&[]);
+        let connecting = active(Phase::Connecting);
+        let connected = active(Phase::Connected);
+        let mut blocked = active(Phase::Reconnecting);
+        blocked.withheld.microphone = true;
+
+        let unsupported = SoundboardKnown::default();
+        for call in [&connecting, &connected, &blocked] {
+            for held in [None, Some(&allowed), Some(&refused)] {
+                assert_eq!(
+                    unusable(&unsupported, call, held),
+                    Some(Some(Unusable::Unsupported))
+                );
+            }
+        }
+
+        for call in [&connecting, &connected, &blocked] {
+            let known = server_read(call);
+            assert_eq!(
+                unusable(&known, call, Some(&refused)),
+                Some(Some(Unusable::NotAllowed))
+            );
+            let view = derive(&known, call, Some(&refused));
+            assert_eq!(
+                view.map(|view| view.server),
+                Some(SoundList::Sounds(Vec::new()))
+            );
+            assert_eq!(unusable(&known, call, None), Some(Some(Unusable::Joining)));
+        }
+
+        let known = server_read(&connected);
+        assert_eq!(unusable(&known, &connected, Some(&allowed)), Some(None));
+        let view = derive(&known, &connected, Some(&allowed));
+        assert!(matches!(
+            view.map(|view| view.server),
+            Some(SoundList::Sounds(sounds)) if sounds.len() == 1
+        ));
+        assert_eq!(
+            unusable(&server_read(&connecting), &connecting, Some(&allowed)),
+            Some(Some(Unusable::Joining))
+        );
+        assert_eq!(
+            unusable(&server_read(&blocked), &blocked, Some(&allowed)),
+            Some(Some(Unusable::Reconnecting))
+        );
+    }
 
     #[test]
     fn the_progress_of_a_play_runs_from_zero_to_one() {

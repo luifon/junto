@@ -80,6 +80,16 @@ fn control(window: &mut Window, name: &str) -> Option<(String, bool)> {
         })
 }
 
+/// Whether the window draws the Soundboard button disabled with the reason that the person
+/// does not hold "use soundboard".
+fn not_allowed(window: &mut Window) -> bool {
+    use junto_client::state::soundboard::Unusable;
+    control(window, "own-soundboard").is_some_and(|(label, disabled)| {
+        disabled
+            && label == junto_client::text::soundboard::button_label(Some(Unusable::NotAllowed))
+    })
+}
+
 /// Whether the window draws this text.
 fn draws(window: &mut Window, text: &str) -> bool {
     crate::admin_pages::drawn_text(window)
@@ -385,18 +395,19 @@ fn the_soundboard_lists_both_parts_and_fetches_the_server_sounds_into_the_cache(
     scene.leave();
 }
 
-/// Test 4a: without "use soundboard" the call controls and the call window have no
-/// Soundboard button (ADR 0790), and the server's sounds are not requested.
+/// Test 4a: without "use soundboard" the call controls and the call window show the
+/// Soundboard button disabled with its reason (ADR 0790), and the server's sounds are not
+/// requested.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
-fn without_use_soundboard_there_is_no_soundboard_button_and_no_server_sound_is_requested(
+fn without_use_soundboard_the_soundboard_button_is_disabled_and_no_server_sound_is_requested(
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, false);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
     assert!(window.shows("own-microphone"));
-    assert!(!window.shows("own-soundboard"));
+    assert!(not_allowed(window));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -405,7 +416,7 @@ fn without_use_soundboard_there_is_no_soundboard_button_and_no_server_sound_is_r
     });
     let mut detached = window.call_window();
     assert!(detached.shows("own-microphone"));
-    assert!(!detached.shows("own-soundboard"));
+    assert!(not_allowed(&mut detached));
     drop(detached);
     window.click("return-call");
     window.pass(Duration::from_secs(1));
@@ -849,7 +860,7 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     let mut scene = proxied_scene(cx, &[]);
     add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
-    assert!(!window.shows("own-soundboard"));
+    assert!(not_allowed(window));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -857,7 +868,7 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = window.call_window();
-    assert!(!detached.shows("own-soundboard"));
+    assert!(not_allowed(&mut detached));
     drop(detached);
     window.click("return-call");
     window.pass(Duration::from_secs(1));
@@ -866,23 +877,50 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     scene.leave();
 }
 
-/// Step 7a fix 13: an open panel is put away when "use soundboard" is taken, in the main
-/// window and in the call window.
+/// Step 7a fix 13: an open panel stays when "use soundboard" is taken, in the main window
+/// and in the call window: it states the reason and shows no server sound, and nothing more
+/// is asked of the server. When the permission returns, the open panel reads the list again.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
-fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut TestAppContext) {
+fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows(
+    cx: &mut TestAppContext,
+) {
+    use junto_client::text::soundboard as words;
+
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     open_panel(&mut scene.window);
-    scene.revoke(ServerPermission::UseSoundboard);
-    scene.window.until("the panel is put away", |window| {
-        !window.shows("soundboard-panel") && !window.shows("own-soundboard")
+    scene.window.until("the server sound is listed", |window| {
+        window.shows(server_key(&fanfare))
     });
+    scene.revoke(ServerPermission::UseSoundboard);
+    scene.window.until(
+        "the panel states that the permission is missing",
+        |window| {
+            window.shows("soundboard-panel")
+                && window.shows("soundboard-reason")
+                && !window.shows(server_key(&fanfare))
+                && not_allowed(window)
+        },
+    );
+    assert!(draws(&mut scene.window, words::NOT_ALLOWED));
     let lists = list_requests(scene.proxy());
     let files = file_requests(scene.proxy());
     scene.window.pass(Duration::from_secs(1));
     assert_eq!(list_requests(scene.proxy()), lists);
+    assert!(scene.window.shows("soundboard-panel"));
 
     scene.grant(ServerPermission::UseSoundboard);
+    scene
+        .window
+        .until("the open panel reads the list again", |window| {
+            list_requests(scene.proxy.as_ref().unwrap()) > lists
+                && window.shows(server_key(&fanfare))
+                && !window.shows("soundboard-reason")
+        });
+    assert!(scene.window.shows("soundboard-panel"));
+    scene.window.press("escape");
+
     scene.window.click("detach-call");
     scene.window.until("the call has its own window", |window| {
         window
@@ -892,12 +930,22 @@ fn a_revoked_use_soundboard_puts_the_open_panel_away_in_both_windows(cx: &mut Te
     let mut detached = scene.window.call_window();
     detached.until("the button", |window| window.shows("own-soundboard"));
     open_panel(&mut detached);
+    detached.until("the server sound is listed", |window| {
+        window.shows(server_key(&fanfare))
+    });
     drop(detached);
     scene.revoke(ServerPermission::UseSoundboard);
     let mut detached = scene.window.call_window();
-    detached.until("the panel of the call window is put away", |window| {
-        !window.shows("soundboard-panel") && !window.shows("own-soundboard")
-    });
+    detached.until(
+        "the panel of the call window states that the permission is missing",
+        |window| {
+            window.shows("soundboard-panel")
+                && window.shows("soundboard-reason")
+                && !window.shows(server_key(&fanfare))
+                && not_allowed(window)
+        },
+    );
+    assert!(draws(&mut detached, words::NOT_ALLOWED));
     drop(detached);
     let lists = list_requests(scene.proxy());
     scene.window.pass(Duration::from_secs(1));
