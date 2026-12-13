@@ -433,3 +433,71 @@ async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
             .contains(&seat.identity)
     );
 }
+
+fn removed(server: &TestServer, seat: &Seat) -> bool {
+    server
+        .fake()
+        .removed()
+        .contains(&(seat.room.clone(), seat.identity.clone()))
+}
+
+/// A holder who publishes a video track of the source `unknown` is removed from the room: the
+/// track of the soundboard is audio.
+#[tokio::test]
+async fn a_holder_who_publishes_video_of_the_source_unknown_is_removed() {
+    let scene = scene().await;
+    let (server, ann) = (&scene.server, &scene.ann);
+    let seat = server.enter_call(ann, scene.voice.id).await;
+    server.check().await;
+    assert!(
+        server
+            .fake()
+            .publish(&seat.room, &seat.identity, TrackKind::Video, Unknown)
+    );
+    server.check().await;
+    assert!(removed(server, &seat));
+}
+
+/// A holder who publishes an audio track of the source `unknown` stays.
+#[tokio::test]
+async fn a_holder_who_publishes_audio_of_the_source_unknown_stays() {
+    let scene = scene().await;
+    let (server, ann) = (&scene.server, &scene.ann);
+    let seat = server.enter_call(ann, scene.voice.id).await;
+    server.check().await;
+    assert!(
+        server
+            .fake()
+            .publish(&seat.room, &seat.identity, TrackKind::Audio, Unknown)
+    );
+    server.check().await;
+    assert!(!removed(server, &seat));
+    assert!(
+        server
+            .fake()
+            .identities(&seat.room)
+            .contains(&seat.identity)
+    );
+}
+
+/// A person without `use_soundboard` whose track of the source `unknown` the media server
+/// lists is removed, audio or video, as on a server without the soundboard.
+#[tokio::test]
+async fn a_person_without_the_soundboard_who_publishes_the_source_unknown_is_removed() {
+    for kind in [TrackKind::Audio, TrackKind::Video] {
+        let scene = scene().await;
+        let (server, ben) = (&scene.server, &scene.ben);
+        let seat = server.enter_call(ben, scene.voice.id).await;
+        server.check().await;
+        assert!(
+            !server
+                .fake()
+                .publish(&seat.room, &seat.identity, kind, Unknown)
+        );
+        server
+            .fake()
+            .force_track(&seat.room, &seat.identity, kind, Unknown);
+        server.check().await;
+        assert!(removed(server, &seat), "{kind:?}");
+    }
+}

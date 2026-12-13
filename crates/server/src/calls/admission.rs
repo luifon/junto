@@ -665,6 +665,7 @@ async fn apply(
         } else if participant.tracks.iter().any(|track| {
             !wanted.allows(track.source)
                 || (!wanted.allows(TrackSource::Microphone) && track.kind == TrackKind::Audio)
+                || (track.source == TrackSource::Unknown && track.kind != TrackKind::Audio)
         }) {
             orders
                 .removals
