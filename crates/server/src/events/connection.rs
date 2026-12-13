@@ -151,6 +151,20 @@ pub async fn run<S>(
     who: Opened,
     epoch: StreamEpoch,
     registration: Registration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let revision = junto_protocol::events::EVENT_REVISION;
+    run_for_revision(app, socket, who, epoch, registration, revision).await;
+}
+
+/// [`run`] for a reader that stated the event revision `revision` (ADR 0216).
+pub async fn run_for_revision<S>(
+    app: AppState,
+    socket: WebSocketStream<Guarded<S>>,
+    who: Opened,
+    epoch: StreamEpoch,
+    registration: Registration,
     revision: u32,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,

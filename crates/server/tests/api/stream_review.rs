@@ -846,14 +846,7 @@ async fn a_control_message_survives_a_check_of_the_session() {
         .unwrap();
     let app = server.state.clone();
     let who = opened(&owner);
-    tokio::spawn(connection::run(
-        app,
-        socket,
-        who,
-        epoch,
-        registration,
-        junto_protocol::events::EVENT_REVISION,
-    ));
+    tokio::spawn(connection::run(app, socket, who, epoch, registration));
     let mut client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
 
     pause().await;

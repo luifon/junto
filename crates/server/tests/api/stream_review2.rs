@@ -240,7 +240,6 @@ async fn the_time_limit_of_a_write_is_not_renewed_by_interruptions() {
         opened(&owner),
         epoch,
         registration,
-        junto_protocol::events::EVENT_REVISION,
     ));
     let _client = WebSocketStream::from_raw_socket(far, Role::Client, None).await;
 
