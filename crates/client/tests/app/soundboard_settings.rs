@@ -714,3 +714,59 @@ fn a_settings_file_that_cannot_be_read_is_not_written_at_quit_without_a_change(
             .is_ok_and(|stored| stored.volume_percent == 99)
     });
 }
+
+/// Drags a finger on the track of the Soundboard volume from `from` to `to` of its length,
+/// without its end: gpui gives the slider the change without the keyboard focus.
+fn touch_volume(window: &mut Window, from: f32, to: f32) {
+    let slider = bounds(window, "soundboard-volume-slider");
+    let track = slider.size.width - gpui::px(60.0);
+    let at = |share: f32| gpui::point(slider.left() + track * share, slider.center().y);
+    window.move_pointer(at(from));
+    for (phase, share) in [
+        (gpui::TouchPhase::Started, from),
+        (gpui::TouchPhase::Moved, to),
+    ] {
+        window.dispatch(gpui::TouchDragEvent {
+            phase,
+            start_position: at(from),
+            position: at(share),
+        });
+    }
+}
+
+/// A volume changed by a touch drag, which does not focus the slider, is written when the
+/// settings close by Escape and when another section opens.
+#[gpui::test]
+fn a_volume_changed_without_the_focus_is_written_when_the_section_goes_away(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    for leave in ["escape", "another section"] {
+        open_section(&mut window);
+        window.until("the volume is drawn", |window| {
+            window.shows("soundboard-volume-slider")
+        });
+        let before = stored_volume(&mut window);
+        let (from, to) = if before > 50 { (0.9, 0.2) } else { (0.2, 0.9) };
+        touch_volume(&mut window, from, to);
+        let moved = shown_volume(&mut window);
+        assert!(moved.abs_diff(before) > 30, "{leave}: {before} to {moved}");
+        let focused =
+            window.in_shell(|shell, window, cx| shell.soundboard_volume_slider_focused(window, cx));
+        assert!(!focused, "{leave}: the slider is not focused");
+        assert_eq!(stored_volume(&mut window), before, "{leave}: no write yet");
+        if leave == "escape" {
+            window.press("escape");
+            assert!(!window.shows("settings-dialog"));
+        } else {
+            window.click_in_settings("settings-section-appearance");
+        }
+        window.until_read("the volume of the file", stored_volume, |stored| {
+            *stored == moved
+        });
+        if leave != "escape" {
+            window.press("escape");
+        }
+    }
+}

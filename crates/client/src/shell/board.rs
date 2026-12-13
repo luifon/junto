@@ -247,6 +247,15 @@ impl Shell {
             .map(|control| control.state.clone())
     }
 
+    /// True while the slider of the Soundboard volume holds the keyboard focus.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_volume_slider_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.board
+            .volume
+            .as_ref()
+            .is_some_and(|control| control.focus.contains_focused(window, cx))
+    }
+
     /// The text of the field of the name of the new sound.
     pub fn board_new_name(&self, cx: &gpui::App) -> String {
         self.board.name.read(cx).value().to_string()
