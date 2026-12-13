@@ -228,12 +228,14 @@ impl Pending {
     }
 }
 
-/// The plays that each person announced, with the time at which each gate closes.
+/// The newest play that each person announced, and while its gate is open the time at which
+/// it closes. The newest play stays after its end for the life of the engine, so that a late
+/// or repeated announce of it or of an older play changes nothing.
 #[derive(Debug, Default)]
-struct Gates(HashMap<AccountId, (SoundPlayId, Instant)>);
+struct Gates(HashMap<AccountId, (SoundPlayId, Option<Instant>)>);
 
 impl Gates {
-    /// Returns whether the gate took the play: an older play does not replace a newer one.
+    /// Returns whether the gate took the play.
     fn announce(
         &mut self,
         person: AccountId,
@@ -241,25 +243,35 @@ impl Gates {
         length: Duration,
         now: Instant,
     ) -> bool {
-        if self.0.get(&person).is_some_and(|(held, _)| *held > play) {
+        if self.0.get(&person).is_some_and(|(held, _)| *held >= play) {
             return false;
         }
-        self.0.insert(person, (play, now + length + GATE_MARGIN));
+        self.0
+            .insert(person, (play, Some(now + length + GATE_MARGIN)));
         true
     }
 
     fn ended(&mut self, person: AccountId, play: SoundPlayId) {
-        if self.0.get(&person).is_some_and(|(held, _)| *held == play) {
-            self.0.remove(&person);
+        if let Some((held, until)) = self.0.get_mut(&person)
+            && *held == play
+        {
+            *until = None;
         }
     }
 
     fn open(&self, person: AccountId, now: Instant) -> bool {
-        self.0.get(&person).is_some_and(|(_, until)| now < *until)
+        self.0
+            .get(&person)
+            .and_then(|(_, until)| *until)
+            .is_some_and(|until| now < until)
     }
 
     fn expire(&mut self, now: Instant) {
-        self.0.retain(|_, (_, until)| now < *until);
+        for (_, until) in self.0.values_mut() {
+            if until.is_some_and(|until| now >= until) {
+                *until = None;
+            }
+        }
     }
 }
 

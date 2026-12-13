@@ -371,7 +371,8 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
-    Soundboard(crate::engine::soundboard::Soundboard),
+    /// A soundboard command, for the call that it names, if it names one.
+    Soundboard(Option<CallId>, crate::engine::soundboard::Soundboard),
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
     #[cfg(feature = "test-support")]
@@ -1090,20 +1091,23 @@ impl Calls {
     pub fn soundboard_mute_person(&self, server_id: ServerId, account_id: AccountId, muted: bool) {
         self.soundboard_of(
             server_id,
+            None,
             crate::engine::soundboard::Soundboard::MutePerson(account_id, muted),
         );
     }
 
-    /// A play of a person started on the server of the call.
+    /// A play of a person started in a call of a server.
     pub fn soundboard_announce(
         &self,
         server_id: ServerId,
+        call_id: CallId,
         person: AccountId,
         play: junto_client_core::protocol::ids::SoundPlayId,
         length: Duration,
     ) {
         self.soundboard_of(
             server_id,
+            Some(call_id),
             crate::engine::soundboard::Soundboard::Announce {
                 person,
                 play,
@@ -1115,24 +1119,33 @@ impl Calls {
     pub fn soundboard_ended(
         &self,
         server_id: ServerId,
+        call_id: CallId,
         person: AccountId,
         play: junto_client_core::protocol::ids::SoundPlayId,
     ) {
         self.soundboard_of(
             server_id,
+            Some(call_id),
             crate::engine::soundboard::Soundboard::Ended { person, play },
         );
     }
 
     fn soundboard(&self, command: crate::engine::soundboard::Soundboard) {
-        self.inner.tell(SessionCommand::Soundboard(command));
+        self.inner.tell(SessionCommand::Soundboard(None, command));
     }
 
-    fn soundboard_of(&self, server_id: ServerId, command: crate::engine::soundboard::Soundboard) {
+    fn soundboard_of(
+        &self,
+        server_id: ServerId,
+        call_id: Option<CallId>,
+        command: crate::engine::soundboard::Soundboard,
+    ) {
         if let Some(active) = &self.inner.shared().active
             && active.target.server_id == server_id
         {
-            let _ = active.commands.send(SessionCommand::Soundboard(command));
+            let _ = active
+                .commands
+                .send(SessionCommand::Soundboard(call_id, command));
         }
     }
 
@@ -3407,7 +3420,11 @@ impl Session {
                 self.engine.set_talking_at(talking, stops);
             }
             SessionCommand::Volume(account_id, gain) => self.engine.set_volume(account_id, gain),
-            SessionCommand::Soundboard(command) => self.engine.soundboard(command),
+            SessionCommand::Soundboard(call_id, command) => {
+                if call_id.is_none_or(|call_id| call_id == self.grants.call_id) {
+                    self.engine.soundboard(command);
+                }
+            }
             SessionCommand::Config(config) => self.engine.set_config(config),
             SessionCommand::ResumeStrong => self.engine.resume_strong(),
             SessionCommand::RetryMicrophone(seat) => {

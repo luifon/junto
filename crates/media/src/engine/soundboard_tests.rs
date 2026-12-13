@@ -124,7 +124,46 @@ fn the_gate_opens_at_an_announce_and_closes_at_its_end_or_after_its_length_and_a
     assert!(gates.open(ann, now + Duration::from_millis(2_900)));
     assert!(!gates.open(ann, now + Duration::from_millis(3_000)));
     gates.expire(now + Duration::from_secs(3));
-    assert!(gates.0.is_empty());
+    assert!(!gates.open(ann, now));
+    assert!(gates.0.contains_key(&ann), "the newest play stays");
+}
+
+#[test]
+fn a_late_older_announce_after_the_end_of_a_newer_play_changes_nothing() {
+    let ann = AccountId::generate();
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    let (older, newer) = (SoundPlayId::generate(), SoundPlayId::generate());
+    gates.announce(ann, newer, Duration::from_secs(2), now);
+    gates.ended(ann, newer);
+    assert!(!gates.announce(ann, older, Duration::from_secs(2), now));
+    assert!(!gates.open(ann, now));
+}
+
+#[test]
+fn an_identical_announce_after_the_gate_expired_changes_nothing() {
+    let ann = AccountId::generate();
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    let play = SoundPlayId::generate();
+    gates.announce(ann, play, Duration::from_secs(1), now);
+    let later = now + Duration::from_millis(2_100);
+    gates.expire(later);
+    assert!(!gates.announce(ann, play, Duration::from_secs(1), later));
+    assert!(!gates.open(ann, later));
+}
+
+#[test]
+fn an_identical_announce_while_the_gate_is_open_does_not_extend_it() {
+    let ann = AccountId::generate();
+    let now = Instant::now();
+    let mut gates = Gates::default();
+    let play = SoundPlayId::generate();
+    gates.announce(ann, play, Duration::from_secs(1), now);
+    let again = now + Duration::from_millis(1_500);
+    assert!(!gates.announce(ann, play, Duration::from_secs(1), again));
+    assert!(gates.open(ann, now + Duration::from_millis(1_900)));
+    assert!(!gates.open(ann, now + Duration::from_millis(2_100)));
 }
 
 #[test]
