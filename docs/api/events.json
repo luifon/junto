@@ -2832,7 +2832,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PlayingSound",
-                "description": "The sound that the person plays now (ADR 0524). Absent: none."
+                "description": "The sound that the person plays now (ADR 0524). The server of this release leaves it\nabsent: a play is not shown on the participant. A later release fills it."
               },
               {
                 "type": "null"

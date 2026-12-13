@@ -220,7 +220,8 @@ pub struct CallParticipant {
     /// of the person reports it (ADR 0502). Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watching: Option<WatchedShare>,
-    /// The sound that the person plays now (ADR 0524). Absent: none.
+    /// The sound that the person plays now (ADR 0524). The server of this release leaves it
+    /// absent: a play is not shown on the participant. A later release fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<crate::soundboard::PlayingSound>,
 }

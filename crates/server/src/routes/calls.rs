@@ -632,14 +632,15 @@ async fn requested_sound(
 /// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of
 /// a session counts toward a bound of the requests. The server then checks, in this order: the
 /// permission `use_soundboard`; that the calling device is inside the call that the request
-/// names;
-/// that the microphone of the account may be sent there (no block of a moderator or of
-/// meeting mode, and the permission to speak in the channel); that the account did not report
-/// itself muted; the sound; and at most 5 play requests of the account in 10 seconds. The play
-/// shows on the participant until it is stopped, its time ends, the microphone is blocked or
-/// muted, the account leaves the call or plays another sound. The client sends the sound only
-/// after this answer. A play is not audited, as the other changes of the caller's own state in
-/// a call are not.
+/// names; that the microphone of the account may be sent there (no block of a moderator or of
+/// meeting mode, and the permission to speak in the channel); the sound; and at most 5 play
+/// requests of the account in 10 seconds. A person who reported the microphone muted, or whose
+/// device has no microphone, may play. The play is stored apart from the participant: no read,
+/// snapshot or event of the call shows it, and `CallParticipant.sound` stays absent. The
+/// answer has no `cursor`, and its event receipt is ordinarily null. The play lasts until it
+/// is stopped, its time ends, the account leaves the call or plays another sound. The client
+/// sends the sound on its own track only after this answer. A play is not audited, as the
+/// other changes of the caller's own state in a call are not.
 #[utoipa::path(
     post,
     path = "/api/v1/call/sound",
