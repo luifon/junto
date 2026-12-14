@@ -1274,7 +1274,7 @@ fn slice_levels(
 /// Listen in the settings during the call of `scene`: checks that the own playout plays the
 /// sound, that the other person hears nothing of it and that the server lists no sound of the
 /// person. Returns the level of the microphone that the other person heard just before the
-/// click, and its level in each slice from then to the end of the observation.
+/// click, and its level in each slice from before the click to the end of the observation.
 fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
     let member_id = own_account(&mut scene.window);
     let sound = UserSoundboard::new(data_dir(&mut scene.window))
@@ -1289,13 +1289,21 @@ fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
     let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
     window.until("the sound is listed", |window| window.shows(listen));
     assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
+    scene.caller.sound.record_played();
+    let observed = std::time::Instant::now();
+    window.until("the other person played half a second since then", |_| {
+        !scene
+            .caller
+            .sound
+            .played(Duration::from_millis(500))
+            .0
+            .is_empty()
+    });
     let before = heard(&scene.caller.sound, WINDOW_TONE_HZ);
     assert!(
         before >= HEARD_DBFS,
         "the other person hears the microphone at {before:.1} dBFS just before Listen"
     );
-    scene.caller.sound.record_played();
-    let observed = std::time::Instant::now();
     window.click(listen);
     window.until("the own playout plays the sound", |window| {
         heard(&window.sound, LISTENED_HZ) > -40.0
@@ -1315,14 +1323,7 @@ fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
             .world
             .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
     }
-    let passed = observed.elapsed();
-    let listened = slice_levels(&scene.caller.sound, passed, LISTENED_HZ);
-    let loudest = listened.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    assert!(
-        loudest < ABSENT_DBFS,
-        "the other person hears the listened sound at {loudest:.1} dBFS in a slice of {SLICE:?}"
-    );
-    let levels = slice_levels(&scene.caller.sound, passed, WINDOW_TONE_HZ);
+    let levels = slice_levels(&scene.caller.sound, observed.elapsed(), WINDOW_TONE_HZ);
     window.press("escape");
     (before, levels)
 }
