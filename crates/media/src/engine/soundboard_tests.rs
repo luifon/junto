@@ -119,15 +119,45 @@ struct Record {
     slot: Mutex<Option<Arc<Gate>>>,
     /// The captures that were started.
     started: AtomicUsize,
+    /// The clone of this count from now takes this long.
+    slow_clone: Mutex<Option<(usize, Duration)>>,
+    /// The next capture is taken, and completes at this time.
+    complete_at: Mutex<Option<Instant>>,
 }
 
 /// A source of a test: it records what it is given, takes a frame every 10 ms, and can hold a
 /// capture or a clear, or never complete a capture. Over a native source it gives that source
 /// each frame first.
-#[derive(Clone)]
 struct Probe {
     native: Option<NativeAudioSource>,
     record: Arc<Record>,
+}
+
+impl Clone for Probe {
+    fn clone(&self) -> Self {
+        let pause = {
+            let mut slow = self.record.slow_clone.lock().unwrap();
+            match slow.as_mut() {
+                Some((1, pause)) => {
+                    let pause = *pause;
+                    *slow = None;
+                    Some(pause)
+                }
+                Some((count, _)) => {
+                    *count -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(pause) = pause {
+            std::thread::sleep(pause);
+        }
+        Self {
+            native: self.native.clone(),
+            record: self.record.clone(),
+        }
+    }
 }
 
 impl Probe {
@@ -186,6 +216,14 @@ impl Probe {
         self.record.never.store(true, Ordering::SeqCst);
     }
 
+    fn slow_clone(&self, count: usize, pause: Duration) {
+        *self.record.slow_clone.lock().unwrap() = Some((count, pause));
+    }
+
+    fn complete_at(&self, at: Instant) {
+        *self.record.complete_at.lock().unwrap() = Some(at);
+    }
+
     async fn until(&self, what: &str, holds: impl Fn(&[Heard]) -> bool) {
         let started = Instant::now();
         while !holds(&self.heard()) {
@@ -238,6 +276,16 @@ impl Probe {
                 }
             }
             None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+        let at = self.record.complete_at.lock().unwrap().take();
+        if let Some(at) = at {
+            self.record
+                .heard
+                .lock()
+                .unwrap()
+                .push(Heard::Frame(frame[0]));
+            tokio::time::sleep_until(at).await;
+            return true;
         }
         let held = self.record.hold_completion.lock().unwrap().take();
         if let Some(gate) = held {
@@ -1912,19 +1960,72 @@ async fn after_the_end_of_a_play_only_its_owner_holds_the_clip() {
     assert_eq!(probe.heard(), heard, "the player acted after the end");
 }
 
+/// A play of this clip whose deadline is `deadline`, started now.
+fn play_until(probed: &mut Probed, clip: Arc<[i16]>, deadline: Instant) -> u64 {
+    let now = Instant::now();
+    let pending = Pending::new(
+        clip.clone(),
+        deadline - (sound_length(clip.len()) + GATE_MARGIN),
+    );
+    assert_eq!(pending.latest, deadline);
+    assert!(probed.own.play_asked(pending, now));
+    assert!(probed.own.start(probed.mixer.add(1.0), now, |_| {}));
+    probed.own.number
+}
+
 #[tokio::test(start_paused = true)]
 async fn no_capture_starts_at_the_deadline_of_its_play() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
-    let clip = constant(1_000, 10);
-    let now = Instant::now();
-    let asked = now - (sound_length(clip.len()) + GATE_MARGIN);
-    let pending = Pending::new(clip, asked);
-    assert_eq!(pending.latest, now);
-    assert!(probed.own.play_asked(pending, now));
-    assert!(probed.own.start(probed.mixer.add(1.0), now, |_| {}));
-    let number = probed.own.number;
+    let number = play_until(&mut probed, constant(1_000, 10), Instant::now());
     assert_eq!(probed.played().await, number);
+    assert_eq!(probe.record.started.load(Ordering::SeqCst), 0);
+    assert!(
+        !probe
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::Frame(_))),
+        "{:?}",
+        probe.heard()
+    );
+
+    // The deadline comes while the player waits for the completion of an earlier capture on
+    // the same source, which comes at the same time: the first frame of the play is checked
+    // at the deadline itself, right before its capture.
+    let started = Instant::now();
+    probe.complete_at(started + CAPTURE_LIMIT + Duration::from_millis(500));
+    let first = play_until(
+        &mut probed,
+        constant(2_000, 2_000),
+        started + Duration::from_secs(5),
+    );
+    assert_eq!(probed.played().await, first);
+    assert_eq!(Instant::now(), started + CAPTURE_LIMIT);
+    assert!(probed.own.played(first));
+    let deadline = started + CAPTURE_LIMIT + Duration::from_millis(500);
+    let second = play_until(&mut probed, constant(3_000, 10), deadline);
+    assert_eq!(probed.played().await, second);
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(probe.record.started.load(Ordering::SeqCst), 1);
+    assert!(
+        !probe.heard().contains(&Heard::Frame(3_000)),
+        "{:?}",
+        probe.heard()
+    );
+}
+
+#[tokio::test]
+async fn a_deadline_that_passes_before_the_first_poll_of_a_capture_gives_no_capture() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let number = play_until(&mut probed, constant(1_000, 10), deadline);
+    // The order that the player reads is the first clone, the source that it keeps for its
+    // clear the second: that one takes past the deadline after the guard of the frame.
+    probe.slow_clone(2, Duration::from_millis(400));
+    assert_eq!(probed.played().await, number);
+    assert!(Instant::now() > deadline);
+    assert!(probe.record.slow_clone.lock().unwrap().is_none());
     assert_eq!(probe.record.started.load(Ordering::SeqCst), 0);
     assert!(
         !probe

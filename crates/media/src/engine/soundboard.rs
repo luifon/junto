@@ -604,7 +604,20 @@ fn cut<S: Sink>(source: &S, given: &mut Option<S>) -> Ending {
     Ending::Played
 }
 
-type Capture = Pin<Box<dyn Future<Output = bool> + Send>>;
+/// A capture of one frame: nothing when it did not start.
+type Capture = Pin<Box<dyn Future<Output = Option<bool>> + Send>>;
+
+/// Gives a frame to the source only before the deadline, read at the first poll, right before
+/// the native call.
+fn capture_by<S: Sink>(source: &S, frame: [i16; FRAME_SAMPLES], deadline: Instant) -> Capture {
+    let source = source.clone();
+    Box::pin(async move {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        Some(source.give(frame).await)
+    })
+}
 
 /// A capture that the source took and whose completion did not come in time: the source
 /// refuses every other capture until it comes.
@@ -668,17 +681,15 @@ async fn play<S: Sink>(
                 return ending;
             }
             let now = Instant::now();
-            if now >= deadline {
-                return cut(source, given);
-            }
             if given.is_none() {
                 *given = Some(source.clone());
             }
             let limit = later(now, CAPTURE_LIMIT).min(deadline);
-            let mut capture: Capture = Box::pin(source.give(frame));
+            let mut capture = capture_by(source, frame, deadline);
             match tokio::time::timeout_at(limit, &mut capture).await {
-                Ok(true) => break,
-                Ok(false) => {
+                Ok(None) => return cut(source, given),
+                Ok(Some(true)) => break,
+                Ok(Some(false)) => {
                     tries += 1;
                     if tries == CAPTURE_TRIES {
                         break;
