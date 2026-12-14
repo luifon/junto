@@ -1409,8 +1409,6 @@ async fn a_publication_ends_at_its_time_and_is_not_made_after_it() {
     assert_eq!(Instant::now(), until);
 }
 
-/// Fact 7: a capture that never completes ends its play within the capture limit, and the
-/// player takes the next play; a play whose end is not told is ended by the tick.
 #[tokio::test(start_paused = true)]
 async fn a_capture_that_never_completes_ends_its_play_within_the_capture_limit() {
     let stalled = Probe::new();
@@ -1841,23 +1839,23 @@ async fn the_tick_of_the_actor_ends_a_play_whose_end_never_comes() {
     let check = engine.soundboard_check().await.unwrap();
     assert!(check.playing);
     let number = check.player.unwrap();
+    let poll = Duration::from_millis(5);
     loop {
         let check = engine.soundboard_check().await.unwrap();
+        let seen = Instant::now();
         if !check.playing {
             assert_eq!(check.player, Some(number + 1), "a stop order");
+            assert!(seen > deadline + WAIT, "{:?}", seen - deadline);
+            assert!(
+                seen <= deadline + WAIT * 2 + poll,
+                "the stop was seen {:?} after the deadline",
+                seen - deadline
+            );
             break;
         }
-        assert!(
-            Instant::now() <= deadline + WAIT * 2,
-            "the tick did not end the play"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(seen <= deadline + WAIT * 2, "the tick did not end the play");
+        tokio::time::sleep(poll).await;
     }
-    assert!(
-        Instant::now() > deadline + WAIT,
-        "{:?}",
-        Instant::now() - deadline
-    );
     assert!(ear.upgrade().is_none(), "the ear was dropped");
     engine.close().await;
 }
