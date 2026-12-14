@@ -1419,3 +1419,132 @@ fn a_publication_is_lost_only_when_the_bracketed_read_finds_it_absent() {
         assert!(!lost(&old, held, false, held, &old, engine));
     }
 }
+
+fn unmuted(own: &Own<Probe>) -> &LocalAudioTrack {
+    let kept = own.kept.as_ref().unwrap();
+    kept.track.unmute();
+    &kept.track
+}
+
+#[tokio::test]
+async fn a_loss_keeps_the_track_object_and_mutes_it() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
+    unmuted(&probed.own);
+    probed.own.lost_publication();
+    assert!(matches!(probed.own.track, Track::None));
+    let kept = probed.own.kept.as_ref().unwrap();
+    assert_eq!(kept.id, id);
+    assert_eq!(kept.track.rtc_track().id(), id);
+    assert!(kept.track.is_muted());
+}
+
+#[tokio::test]
+async fn the_end_of_a_connection_drops_the_kept_track_object_and_calls_nothing_on_it() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let track = unmuted(&probed.own).clone();
+    probed.own.reset();
+    assert!(probed.own.kept.is_none());
+    assert!(!track.is_muted());
+}
+
+#[tokio::test]
+async fn a_kept_track_object_in_the_map_is_taken_with_no_request() {
+    assert_eq!(object_step(true, true), Object::Take);
+    assert_eq!(object_step(true, false), Object::Again);
+    assert_eq!(object_step(false, false), Object::First);
+    assert_eq!(object_step(false, true), Object::First);
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
+    probed.own.lost_publication();
+    probed.own.prepared = true;
+    let attempt = probed.own.attempt;
+    probed.own.take_kept();
+    assert_eq!(probed.own.track_id(), Some(id.as_str()));
+    assert!(!probed.own.prepared);
+    assert_eq!(probed.own.attempt, attempt);
+}
+
+#[tokio::test]
+async fn the_request_after_a_loss_carries_the_kept_track_object_muted() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
+    unmuted(&probed.own);
+    probed.own.lost_publication();
+    probed.own.kept.as_ref().unwrap().track.unmute();
+    let (_, track) = probed
+        .own
+        .object(|| panic!("a second track object was made"));
+    assert_eq!(track.rtc_track().id(), id);
+    assert!(track.is_muted());
+}
+
+#[tokio::test]
+async fn an_error_after_a_loss_keeps_the_track_object() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
+    probed.own.lost_publication();
+    let kept = probed.own.kept.as_ref().unwrap();
+    probed.own.track = Track::Publishing {
+        attempt: 1,
+        track: kept.track.clone(),
+        source: kept.source.clone(),
+    };
+    probed.own.end_wait();
+    assert_eq!(
+        probed.own.kept.as_ref().map(|kept| kept.id.as_str()),
+        Some(id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn before_the_first_answer_every_attempt_has_a_track_object_of_its_own() {
+    let (commands, _told) = mpsc::unbounded_channel();
+    let mut own: Own<Probe> = Own::new(&tokio::runtime::Handle::current(), commands.downgrade());
+    let make = || {
+        let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+        let track = own_track(&native);
+        (Probe::over(native), track)
+    };
+    let (source, first) = own.object(make);
+    let (_, second) = own.object(make);
+    assert_ne!(first.rtc_track().id(), second.rtc_track().id());
+    own.track = Track::Publishing {
+        attempt: 1,
+        track: first.clone(),
+        source: source.clone(),
+    };
+    own.keep();
+    assert!(
+        own.kept.is_none(),
+        "an attempt without an answer is not kept"
+    );
+    let id = first.rtc_track().id();
+    own.track = Track::Published {
+        track: first,
+        source,
+        id: id.clone(),
+    };
+    own.keep();
+    let (source, track) = own.object(make);
+    own.track = Track::Published {
+        id: track.rtc_track().id(),
+        track,
+        source,
+    };
+    own.keep();
+    assert_eq!(
+        own.kept.as_ref().map(|kept| kept.id.as_str()),
+        Some(id.as_str())
+    );
+}

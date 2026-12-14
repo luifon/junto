@@ -111,9 +111,12 @@ pub(super) enum Message {
     Listened(u64),
     #[cfg(feature = "test-support")]
     Check(oneshot::Sender<SoundboardCheck>),
-    /// Withdraws the own publication, as the media server can.
+    /// Withdraws the own publication.
     #[cfg(feature = "test-support")]
     Withdraw,
+    /// Acts as when the read says lost, whatever the map holds.
+    #[cfg(feature = "test-support")]
+    Lose,
 }
 
 #[cfg(feature = "test-support")]
@@ -145,6 +148,12 @@ pub struct SoundboardCheck {
     /// The people whose gate has not been closed, by the end of the play or by its time.
     pub unclosed: Vec<AccountId>,
     pub listening: bool,
+    /// Every own publication: its name and its identifier.
+    pub publications: Vec<(String, TrackSid)>,
+    /// The connection holds as the publication step reads it.
+    pub connected: bool,
+    /// The publication attempts of the own track.
+    pub attempts: u64,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -225,6 +234,23 @@ fn ours<T>(publications: impl IntoIterator<Item = (T, Option<String>)>, id: &str
         .into_iter()
         .find(|(_, track)| track.as_deref() == Some(id))
         .map(|(publication, _)| publication)
+}
+
+/// What the publication step does with the own track while none is published: take the kept
+/// track object when it is in the map, publish it again when it is not, or publish a first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Object {
+    Take,
+    Again,
+    First,
+}
+
+fn object_step(kept: bool, in_map: bool) -> Object {
+    match (kept, in_map) {
+        (true, true) => Object::Take,
+        (true, false) => Object::Again,
+        (false, _) => Object::First,
+    }
 }
 
 /// The own publication is lost only when the five reads, taken in this order with no wait
@@ -630,12 +656,21 @@ enum Track<S> {
     },
 }
 
+/// The source and the track object of the first answered publication of a connection: the
+/// engine makes no other until the connection ends.
+struct Kept<S> {
+    track: LocalAudioTrack,
+    source: S,
+    id: String,
+}
+
 /// The own track and its player, made at the first prepare or play of the engine.
 struct Own<S = NativeAudioSource> {
     orders: watch::Sender<Order<S>>,
     /// The number of the last order.
     number: u64,
     track: Track<S>,
+    kept: Option<Kept<S>>,
     /// Counts the publication attempts of the engine.
     attempt: u64,
     pending: Option<Pending>,
@@ -658,6 +693,7 @@ impl<S: Sink> Own<S> {
             orders,
             number: 0,
             track: Track::None,
+            kept: None,
             attempt: 0,
             pending: None,
             prepared: false,
@@ -789,11 +825,62 @@ impl<S: Sink> Own<S> {
         self.order(Job::Stop);
     }
 
-    /// The connection ended: the player stays, and the track and what waits go.
+    /// The read says lost: the kept track object is muted, so that a publication of it carries
+    /// that state.
+    fn lost_publication(&mut self) {
+        self.lose();
+        if let Some(kept) = &self.kept
+            && !kept.track.is_muted()
+        {
+            kept.track.mute();
+        }
+    }
+
+    /// The kept track object is in the map: it is the own publication, with no request.
+    fn take_kept(&mut self) {
+        if let Some(kept) = &self.kept {
+            self.track = Track::Published {
+                track: kept.track.clone(),
+                source: kept.source.clone(),
+                id: kept.id.clone(),
+            };
+            self.prepared = false;
+        }
+    }
+
+    /// The connection ended: the player stays, and the track, its kept object and what waits
+    /// go.
     fn reset(&mut self) {
         self.lose();
+        self.kept = None;
         self.pending = None;
         self.prepared = false;
+    }
+
+    /// The first answered publication of a connection keeps its object.
+    fn keep(&mut self) {
+        if self.kept.is_some() {
+            return;
+        }
+        if let Track::Published { track, source, id } = &self.track {
+            self.kept = Some(Kept {
+                track: track.clone(),
+                source: source.clone(),
+                id: id.clone(),
+            });
+        }
+    }
+
+    /// The source and the track object of an attempt: the kept ones, muted, or new ones before
+    /// the first answered publication of the connection.
+    fn object(&self, make: impl FnOnce() -> (S, LocalAudioTrack)) -> (S, LocalAudioTrack) {
+        match &self.kept {
+            Some(kept) => {
+                kept.track.mute();
+                (kept.source.clone(), kept.track.clone())
+            }
+            None => make(),
+        }
     }
 
     fn open(&self) -> bool {
@@ -1042,6 +1129,11 @@ impl Engine {
     pub fn soundboard_withdraw(&self) {
         let _ = self.commands.send(Command::Soundboard(Message::Withdraw));
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_lose(&self) {
+        let _ = self.commands.send(Command::Soundboard(Message::Lose));
+    }
 }
 
 impl Actor {
@@ -1076,6 +1168,13 @@ impl Actor {
                 if let Some(publication) = publication {
                     self.withdraw(publication);
                 }
+            }
+            #[cfg(feature = "test-support")]
+            Message::Lose => {
+                if let Some(own) = &mut self.soundboard.own {
+                    own.lost_publication();
+                }
+                self.apply_soundboard_mute();
             }
         }
         self.arm_soundboard_tick();
@@ -1244,7 +1343,7 @@ impl Actor {
         };
         if lost {
             tracing::info!("the soundboard track is gone and is published again");
-            own.lose();
+            own.lost_publication();
         }
         let waited = match own.track {
             Track::None => None,
@@ -1255,6 +1354,18 @@ impl Actor {
             }
             Track::Publishing { .. } => return,
         };
+        let in_map = match (&own.kept, &self.room) {
+            (Some(kept), Some(room)) => our_publication(room, &kept.id).is_some(),
+            _ => false,
+        };
+        if object_step(own.kept.is_some(), in_map) == Object::Take {
+            tracing::info!("the kept soundboard track is published");
+            own.take_kept();
+            if !self.start_soundboard_play() {
+                self.apply_soundboard_mute();
+            }
+            return;
+        }
         let now = Instant::now();
         own.drop_spent(now);
         if !wait_goes_on(now, waited, own.prepared, own.pending.is_some()) {
@@ -1298,8 +1409,11 @@ impl Actor {
         let Some(room) = &self.room else {
             return;
         };
-        let source = own_source();
-        let track = own_track(&source);
+        let (source, track) = own.object(|| {
+            let source = own_source();
+            let track = own_track(&source);
+            (source, track)
+        });
         let options = TrackPublishOptions {
             source: TrackSource::Unknown,
             audio_encoding: Some(AudioEncoding {
@@ -1365,6 +1479,7 @@ impl Actor {
                     let id = track.rtc_track().id();
                     own.track = Track::Published { track, source, id };
                 }
+                own.keep();
                 if !self.start_soundboard_play() {
                     self.apply_soundboard_mute();
                 }
@@ -1523,6 +1638,15 @@ impl Actor {
             })
             .collect();
         soundboard.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut sids: Vec<_> = publications
+            .iter()
+            .map(|publication| (publication.name(), publication.sid()))
+            .collect();
+        sids.sort();
+        let connected = connection_now(
+            self.connection(),
+            self.room.as_ref().map(|room| room.connection_state()),
+        ) == Connection::Connected;
         let held = self.soundboard.own.as_ref();
         let track = held.and_then(|own| match &own.track {
             Track::Publishing { track, .. } | Track::Published { track, .. } => {
@@ -1550,6 +1674,9 @@ impl Actor {
             published_muted: self.soundboard.published_muted.clone(),
             unclosed: self.soundboard.gates.unclosed(),
             listening: self.soundboard.listen.is_some(),
+            publications: sids,
+            connected,
+            attempts: held.map_or(0, |own| own.attempt),
         }
     }
 }
