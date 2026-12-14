@@ -814,10 +814,15 @@ fn a_revoked_use_soundboard_stops_the_fetch_of_the_server_sounds(cx: &mut TestAp
         "the first file request waits at the proxy",
         |_| file_requests(proxy) >= 1,
     );
+    let asked = file_requests(scene.proxy());
     let before = handled(&mut scene.window, &scene.admin);
     scene.change_role_in(ServerPermission::UseSoundboard, false, step);
     quiet_after_permissions(&mut scene.window, &scene.admin, step, before);
-    let asked = file_requests(scene.proxy());
+    assert_eq!(
+        file_requests(scene.proxy()),
+        asked,
+        "a file was asked for while the permission was taken"
+    );
     scene.proxy().release();
     settled(&mut scene.window, step);
     assert_eq!(
@@ -911,9 +916,18 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     open_panel(&mut scene.window);
-    scene.window.until("the server sound is listed", |window| {
-        window.shows(server_key(&fanfare))
-    });
+    let cache = SoundCache::new(data_dir(&mut scene.window));
+    let server_id = scene.admin.handle.id();
+    scene.window.until(
+        "the server sound is listed and its file is in the cache",
+        |window| {
+            window.shows(server_key(&fanfare))
+                && cache.samples(server_id, &fanfare).unwrap().is_some()
+        },
+    );
+    quiet_now(&mut scene.window, &scene.admin);
+    let lists = list_requests(scene.proxy());
+    let files = file_requests(scene.proxy());
     let before = handled(&mut scene.window, &scene.admin);
     scene.revoke(ServerPermission::UseSoundboard);
     scene.window.until(
@@ -927,9 +941,8 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
     );
     assert!(draws(&mut scene.window, words::NOT_ALLOWED));
     quiet_after_permissions(&mut scene.window, &scene.admin, Step::begin(), before);
-    let lists = list_requests(scene.proxy());
-    let files = file_requests(scene.proxy());
     assert_eq!(list_requests(scene.proxy()), lists);
+    assert_eq!(file_requests(scene.proxy()), files);
     assert!(scene.window.shows("soundboard-panel"));
 
     scene.grant(ServerPermission::UseSoundboard);
@@ -956,6 +969,9 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
         window.shows(server_key(&fanfare))
     });
     drop(detached);
+    quiet_now(&mut scene.window, &scene.admin);
+    let lists = list_requests(scene.proxy());
+    let files = file_requests(scene.proxy());
     let before = handled(&mut scene.window, &scene.admin);
     scene.revoke(ServerPermission::UseSoundboard);
     let mut detached = scene.window.call_window();
@@ -971,7 +987,6 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
     assert!(draws(&mut detached, words::NOT_ALLOWED));
     drop(detached);
     quiet_after_permissions(&mut scene.window, &scene.admin, Step::begin(), before);
-    let lists = list_requests(scene.proxy());
     assert_eq!(list_requests(scene.proxy()), lists);
     assert_eq!(file_requests(scene.proxy()), files);
     scene.window.click("return-call");
@@ -1597,9 +1612,10 @@ fn a_new_seat_on_the_same_server_reads_and_shows_no_list_of_the_seat_before(
 
 /// Fix round 1 of the S2a rewrite, the ready rows after a notice of changed permissions: a
 /// fetch of the server sounds deleted the file of a listed sound and waits for the file of
-/// another at the proxy when a notice of changed permissions stops it. Until the snapshot is
-/// installed the panel shows no sound as ready, and no file is asked for before the list is
-/// read again.
+/// another at the proxy when a notice of changed permissions stops it. The fetch started with
+/// no fetch running, so only that notice ends it, and the panel draws the list that it read
+/// until then. Until the snapshot is installed the panel shows no sound as ready, and no file is
+/// asked for before the list is read again.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_file(
@@ -1612,50 +1628,14 @@ fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_fi
             ServerPermission::ManageSoundboard,
         ],
     );
-    let gong = add_server_sound(&scene.world, &scene.admin, "Gong", None, 300);
-    quiet_after_adds(&mut scene.window, &scene.admin, 1);
-    open_panel(&mut scene.window);
+    let (gong, bell, step) = deleting_fetch(&mut scene);
+    assert!(
+        ready_in(&mut scene.window, step, &gong),
+        "before the notice the panel draws the list that it read"
+    );
     let cache = SoundCache::new(data_dir(&mut scene.window));
     let server_id = scene.admin.handle.id();
-    scene.window.until(
-        "the sound is listed and its file is in the cache",
-        |window| {
-            window.shows(server_key(&gong)) && cache.samples(server_id, &gong).unwrap().is_some()
-        },
-    );
-    quiet_now(&mut scene.window, &scene.admin);
     let files = file_requests(scene.proxy());
-
-    let step = Step::begin();
-    scene.proxy().hold_request("GET", "/file");
-    let api = scene.admin.handle.api();
-    let bell = step
-        .run(
-            &scene.world,
-            "the add of a sound",
-            api.add_server_sound(tone(500), "Bell", None),
-        )
-        .unwrap();
-    let proxy = scene.proxy.as_ref().unwrap();
-    within(
-        &mut scene.window,
-        step,
-        "the file of the added sound waits at the proxy",
-        |_| file_requests(proxy) == files + 1,
-    );
-    step.run(
-        &scene.world,
-        "the removal of a sound",
-        api.remove_server_sound(gong.id),
-    )
-    .unwrap();
-    let proxy = scene.proxy.as_ref().unwrap();
-    within(
-        &mut scene.window,
-        step,
-        "the next fetch deleted the file of the removed sound and waits for the other",
-        |_| file_requests(proxy) == files + 2 && cache.samples(server_id, &gong).unwrap().is_none(),
-    );
 
     let snapshots = snapshot_requests(scene.proxy());
     let before = handled(&mut scene.window, &scene.admin);
@@ -1685,7 +1665,7 @@ fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_fi
         !gong_ready && on_screen(&mut scene.window, "soundboard-reading"),
         "after the notice the panel shows a sound of the stopped fetch as ready"
     );
-    assert_eq!(file_requests(scene.proxy()), files + 2);
+    assert_eq!(file_requests(scene.proxy()), files);
     scene.proxy().release_requests();
     let admin = &scene.admin;
     within(
@@ -1699,7 +1679,7 @@ fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_fi
     within(
         &mut scene.window,
         step,
-        "the list is read again and the added sound is ready",
+        "the list is read again and the other sound is ready",
         |window| {
             on_screen(window, server_key(&bell))
                 && !on_screen(window, server_key(&gong))
@@ -2069,6 +2049,7 @@ fn a_failed_read_after_a_stopped_fetch_shows_the_failure_and_not_the_earlier_lis
             .count()
     };
     let before = refused(scene.proxy());
+    let ended = fetch_ends(&mut scene.window, &scene.admin);
     scene.change_role_in(ServerPermission::UseSoundboard, true, step);
     let proxy = scene.proxy.as_ref().unwrap();
     within(
@@ -2077,9 +2058,19 @@ fn a_failed_read_after_a_stopped_fetch_shows_the_failure_and_not_the_earlier_lis
         "the proxy refused the list that the grant reads",
         |_| refused(proxy) > before,
     );
-    settled(&mut scene.window, step);
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        step,
+        "the window handled the end of the fetch whose list was refused",
+        |window| fetch_ends(window, admin).failed == ended.failed + 1,
+    );
+    settle_in(&mut scene.window, step);
     assert!(
-        on_screen(&mut scene.window, "soundboard-failed")
+        matches!(
+            drawn_server_list(&mut scene.window),
+            Some(SoundList::Failed(_))
+        ) && on_screen(&mut scene.window, "soundboard-failed")
             && !on_screen(&mut scene.window, server_key(&gong))
             && !on_screen(&mut scene.window, server_key(&bell)),
         "after the refused read the panel shows the list of before the stopped fetch"
