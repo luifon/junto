@@ -47,6 +47,9 @@ enum Heard {
     Clear,
     /// The mute state of a running play was applied.
     Unmute,
+    /// The source refused a frame: the completion of an earlier capture was outstanding.
+    Refused,
+    Completed,
 }
 
 /// A capture that waits, after the frame reached the source, until the test opens it.
@@ -96,6 +99,10 @@ struct Record {
     hold: Mutex<Option<Arc<Gate>>>,
     hold_clear: Mutex<Option<Arc<Latch>>>,
     never: AtomicBool,
+    /// The next capture is taken, and its completion waits until the test gives it.
+    hold_completion: Mutex<Option<Arc<Gate>>>,
+    /// The completion of a capture is outstanding: the source refuses every capture.
+    slot: Mutex<Option<Arc<Gate>>>,
 }
 
 /// A source of a test: it records what it is given, takes a frame every 10 ms, and can hold a
@@ -141,6 +148,24 @@ impl Probe {
         latch
     }
 
+    fn hold_next_completion(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            reached: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        *self.record.hold_completion.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// The outstanding completion arrives, whether its capture still waits for it or not.
+    fn complete(&self) {
+        let gate = self.record.slot.lock().unwrap().take();
+        if let Some(gate) = gate {
+            self.record.heard.lock().unwrap().push(Heard::Completed);
+            gate.open();
+        }
+    }
+
     fn never_complete(&self) {
         self.record.never.store(true, Ordering::SeqCst);
     }
@@ -159,17 +184,55 @@ impl Probe {
 }
 
 impl Sink for Probe {
-    async fn give(&self, frame: &[i16; FRAME_SAMPLES]) -> bool {
+    fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static {
+        let probe = self.clone();
+        async move { probe.take(&frame).await }
+    }
+
+    fn clear(&self) {
+        let latch = self.record.hold_clear.lock().unwrap().take();
+        if let Some(latch) = latch {
+            latch.hold();
+        }
+        if let Some(native) = &self.native {
+            native.clear_buffer();
+        }
+        self.record.heard.lock().unwrap().push(Heard::Clear);
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.record, &other.record)
+    }
+}
+
+impl Probe {
+    async fn take(&self, frame: &[i16; FRAME_SAMPLES]) -> bool {
         if self.record.never.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        if self.record.slot.lock().unwrap().is_some() {
+            self.record.heard.lock().unwrap().push(Heard::Refused);
+            return false;
+        }
         match &self.native {
             Some(native) => {
-                if !native.give(frame).await {
+                if !capture(native, frame).await {
                     return false;
                 }
             }
             None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+        let held = self.record.hold_completion.lock().unwrap().take();
+        if let Some(gate) = held {
+            *self.record.slot.lock().unwrap() = Some(gate.clone());
+            self.record
+                .heard
+                .lock()
+                .unwrap()
+                .push(Heard::Frame(frame[0]));
+            gate.reached.notify_one();
+            let _ = gate.open.acquire().await;
+            return true;
         }
         let gate = self.record.hold.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -182,17 +245,6 @@ impl Sink for Probe {
             .unwrap()
             .push(Heard::Frame(frame[0]));
         true
-    }
-
-    fn clear(&self) {
-        let latch = self.record.hold_clear.lock().unwrap().take();
-        if let Some(latch) = latch {
-            latch.hold();
-        }
-        if let Some(native) = &self.native {
-            native.clear_buffer();
-        }
-        self.record.heard.lock().unwrap().push(Heard::Clear);
     }
 }
 
@@ -1584,4 +1636,58 @@ async fn the_track_is_unmuted_before_the_first_frame_of_a_play_after_a_muted_end
     let unmute = heard.iter().position(|heard| *heard == Heard::Unmute);
     let first = heard.iter().position(|heard| *heard == Heard::Frame(2_000));
     assert!(unmute < first, "{heard:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_play_on_the_same_source_waits_for_the_completion_of_a_capture_that_timed_out() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let held = probe.hold_next_completion();
+    let first = probed.play(constant(1_000, 2_000));
+    assert!(held.reached_within(Duration::from_secs(5)).await);
+    assert_eq!(probed.played().await, first);
+    assert!(probed.own.played(first));
+    let second = probed.play(constant(2_000, 50));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    probe.complete();
+    assert_eq!(probed.played().await, second);
+    let heard = probe.heard();
+    assert!(!heard.contains(&Heard::Refused), "{heard:?}");
+    let completed = heard.iter().position(|heard| *heard == Heard::Completed);
+    let given = heard.iter().position(|heard| *heard == Heard::Frame(2_000));
+    assert!(completed.is_some() && completed < given, "{heard:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_play_whose_source_never_frees_its_slot_ends_as_a_stall_with_nothing_in_the_ear() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let held = probe.hold_next_completion();
+    let first = probed.play(constant(1_000, 2_000));
+    assert!(held.reached_within(Duration::from_secs(5)).await);
+    assert_eq!(probed.played().await, first);
+    assert!(probed.own.played(first));
+    let started = Instant::now();
+    let second = probed.play(constant(2_000, 3_000));
+    assert_eq!(probed.played().await, second);
+    assert!(
+        started.elapsed() <= CAPTURE_LIMIT,
+        "{:?}",
+        started.elapsed()
+    );
+    let heard = probe.heard();
+    assert!(!heard.contains(&Heard::Frame(2_000)), "{heard:?}");
+    assert!(!heard.contains(&Heard::Refused), "{heard:?}");
+    assert_eq!(heard.last(), Some(&Heard::Clear), "{heard:?}");
+    let mut ear = Vec::new();
+    for _ in 0..10 {
+        let mut block = [0i16; BLOCK_SAMPLES];
+        probed.mixer.mix(&mut block);
+        ear.extend(block);
+    }
+    assert!(
+        ear.iter().all(|sample| *sample == 0),
+        "a frame reached the ear"
+    );
+    assert!(probed.own.played(second));
 }

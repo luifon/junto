@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -484,23 +485,34 @@ struct Listening {
 /// What the player gives the frames of a sound to.
 trait Sink: Clone + Send + Sync + 'static {
     /// Returns whether the source took the frame.
-    fn give(&self, frame: &[i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send;
+    fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static;
     fn clear(&self);
+    /// The same source object, not a source made for another attempt.
+    fn same(&self, other: &Self) -> bool;
 }
 
-impl Sink for NativeAudioSource {
-    async fn give(&self, frame: &[i16; FRAME_SAMPLES]) -> bool {
-        let frame = AudioFrame {
-            data: frame[..].into(),
-            sample_rate: SAMPLE_RATE,
-            num_channels: 1,
-            samples_per_channel: FRAME_SAMPLES as u32,
-        };
-        self.capture_frame(&frame).await.is_ok()
+async fn capture(source: &NativeAudioSource, frame: &[i16; FRAME_SAMPLES]) -> bool {
+    let frame = AudioFrame {
+        data: frame[..].into(),
+        sample_rate: SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES as u32,
+    };
+    source.capture_frame(&frame).await.is_ok()
+}
+
+impl Sink for Arc<NativeAudioSource> {
+    fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static {
+        let source = self.clone();
+        async move { capture(&source, &frame).await }
     }
 
     fn clear(&self) {
         self.clear_buffer();
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
     }
 }
 
@@ -543,6 +555,39 @@ fn cut<S: Sink>(source: &S, given: &mut Option<S>) -> Ending {
     Ending::Played
 }
 
+type Capture = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// A capture that the source took and whose completion did not come in time: the source
+/// refuses every other capture until it comes.
+struct Outstanding<S> {
+    source: S,
+    capture: Capture,
+}
+
+/// Waits for the outstanding completion of a capture on this source, until the capture limit
+/// and the deadline. Returns whether the source can take a frame.
+async fn completed<S: Sink>(
+    outstanding: &mut Option<Outstanding<S>>,
+    source: &S,
+    deadline: Instant,
+) -> bool {
+    let Some(mut held) = outstanding.take() else {
+        return true;
+    };
+    if !held.source.same(source) {
+        return true;
+    }
+    let limit = later(Instant::now(), CAPTURE_LIMIT).min(deadline);
+    if tokio::time::timeout_at(limit, &mut held.capture)
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    *outstanding = Some(held);
+    false
+}
+
 /// The frames of a sound and the silence after it, into the own ear and the source, each at
 /// the time at which the source takes it.
 async fn play<S: Sink>(
@@ -552,6 +597,7 @@ async fn play<S: Sink>(
     ear: &Weak<SourceHandle>,
     deadline: Instant,
     given: &mut Option<S>,
+    outstanding: &mut Option<Outstanding<S>>,
 ) -> Ending {
     for frame in with_tail(samples) {
         if Instant::now() > deadline {
@@ -559,6 +605,10 @@ async fn play<S: Sink>(
         }
         if let Some(ending) = newer(orders) {
             return ending;
+        }
+        if !completed(outstanding, source, deadline).await {
+            tracing::info!("the soundboard source did not complete an earlier frame in time");
+            return cut(source, given);
         }
         if let Some(ear) = ear.upgrade() {
             ear.push(&stereo(&frame));
@@ -576,7 +626,8 @@ async fn play<S: Sink>(
                 *given = Some(source.clone());
             }
             let limit = later(now, CAPTURE_LIMIT).min(deadline);
-            match tokio::time::timeout_at(limit, source.give(&frame)).await {
+            let mut capture: Capture = Box::pin(source.give(frame));
+            match tokio::time::timeout_at(limit, &mut capture).await {
                 Ok(true) => break,
                 Ok(false) => {
                     tries += 1;
@@ -587,6 +638,10 @@ async fn play<S: Sink>(
                 }
                 Err(_) => {
                     tracing::info!("the soundboard source took no frame in time");
+                    *outstanding = Some(Outstanding {
+                        source: source.clone(),
+                        capture,
+                    });
                     return cut(source, given);
                 }
             }
@@ -603,6 +658,7 @@ async fn player<S: Sink>(
     commands: mpsc::WeakUnboundedSender<Command>,
 ) {
     let mut given: Option<S> = None;
+    let mut outstanding: Option<Outstanding<S>> = None;
     while orders.changed().await.is_ok() {
         loop {
             let order = orders.borrow_and_update().clone();
@@ -618,7 +674,17 @@ async fn player<S: Sink>(
             else {
                 break;
             };
-            match play(&orders, &samples, &source, &ear, deadline, &mut given).await {
+            let ending = play(
+                &orders,
+                &samples,
+                &source,
+                &ear,
+                deadline,
+                &mut given,
+                &mut outstanding,
+            )
+            .await;
+            match ending {
                 Ending::Newer => {}
                 Ending::Played => {
                     tell(&commands, Message::Played(order.number));
@@ -665,7 +731,7 @@ struct Kept<S> {
 }
 
 /// The own track and its player, made at the first prepare or play of the engine.
-struct Own<S = NativeAudioSource> {
+struct Own<S = Arc<NativeAudioSource>> {
     orders: watch::Sender<Order<S>>,
     /// The number of the last order.
     number: u64,
@@ -1448,7 +1514,7 @@ impl Actor {
         let (source, track) = own.object(|| {
             let source = own_source();
             let track = own_track(&source);
-            (source, track)
+            (Arc::new(source), track)
         });
         let options = TrackPublishOptions {
             source: TrackSource::Unknown,
