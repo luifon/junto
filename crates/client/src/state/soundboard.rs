@@ -109,6 +109,18 @@ pub(super) struct SoundboardWork {
     app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
+    #[cfg(feature = "test-support")]
+    handled: HashMap<ServerId, HandledNotices>,
+}
+
+/// A window test: the notices of a server that can change its list of sounds or the
+/// permission to use them, and that the window has handled.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandledNotices {
+    pub permissions: usize,
+    pub replaced: usize,
+    pub sounds: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,18 +498,26 @@ impl super::AppState {
             .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
     }
 
-    /// Ends the fetch of the server sounds: it asks for no further file. A list that it had
-    /// not read yet is read again when the panel opens.
+    /// Ends the fetch of the server sounds: it asks for no further file.
     fn stop_server_refresh(&mut self) {
         let Some(refresh) = self.soundboard.refresh.take() else {
             return;
         };
         refresh.work.abort();
-        if matches!(
-            self.known.soundboard.server.get(&refresh.server_id),
-            Some(ServerSounds::Reading)
-        ) {
-            self.known.soundboard.server.remove(&refresh.server_id);
+        self.stopped_list(refresh.server_id);
+    }
+
+    /// A fetch of the sounds of this server ended before it completed. It may have deleted
+    /// files that the list that was read names, so the panel waits for the next read and
+    /// shows no sound of that list as ready. A list that it had not read yet is read again
+    /// when the panel opens.
+    fn stopped_list(&mut self, server_id: ServerId) {
+        match self.known.soundboard.server.get_mut(&server_id) {
+            Some(sounds @ ServerSounds::Read { .. }) => *sounds = ServerSounds::Reading,
+            Some(ServerSounds::Reading) => {
+                self.known.soundboard.server.remove(&server_id);
+            }
+            Some(ServerSounds::Failed(_)) | None => {}
         }
     }
 
@@ -575,6 +595,8 @@ impl super::AppState {
         cx: &mut Context<Self>,
     ) {
         let notice = ListNotice::of(notice);
+        #[cfg(feature = "test-support")]
+        self.count_handled_notice(server_id, notice);
         match notice {
             ListNotice::Other => return,
             ListNotice::Sounds => {
@@ -702,7 +724,7 @@ impl super::AppState {
                 this.soundboard.refresh = None;
                 let failure = match result {
                     Ok(Ok((_, fetched))) if fetched.stopped => {
-                        this.stop_server_refresh_list(server_id);
+                        this.stopped_list(server_id);
                         cx.notify();
                         return;
                     }
@@ -746,18 +768,6 @@ impl super::AppState {
         .detach();
     }
 
-    /// A fetch that a newer one or the end of the permission stopped leaves no list that it
-    /// had not read.
-    fn stop_server_refresh_list(&mut self, server_id: ServerId) {
-        if matches!(
-            self.known.soundboard.server.get(&server_id),
-            Some(ServerSounds::Reading)
-        ) && self.soundboard.refresh.is_none()
-        {
-            self.known.soundboard.server.remove(&server_id);
-        }
-    }
-
     /// A press on a sound in the call of this device: playing a sound is not available until
     /// its second audio track is written (ADR 0524), so the panel states it and nothing is
     /// sent or played.
@@ -792,6 +802,27 @@ impl super::AppState {
         self.soundboard.unsupported.insert(server_id);
         self.reconcile_soundboard();
         cx.notify();
+    }
+
+    #[cfg(feature = "test-support")]
+    fn count_handled_notice(&mut self, server_id: ServerId, notice: ListNotice) {
+        let handled = self.soundboard.handled.entry(server_id).or_default();
+        match notice {
+            ListNotice::Permissions => handled.permissions += 1,
+            ListNotice::Replaced => handled.replaced += 1,
+            ListNotice::Sounds => handled.sounds += 1,
+            ListNotice::Other => {}
+        }
+    }
+
+    /// A window test: the notices of this server that the soundboard has handled.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_notices_for_test(&self, server_id: ServerId) -> HandledNotices {
+        self.soundboard
+            .handled
+            .get(&server_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Draws this soundboard in place of the one of the client, for the screen tool.
