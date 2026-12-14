@@ -106,7 +106,7 @@ pub(super) enum Message {
     /// The play of the order of a number has ended.
     Played(u64),
     /// The own track checks a running play, a wait for a publication and a mute again.
-    Tick,
+    Tick(Instant),
     GateDue,
     /// The listen of a number has given its last frame.
     Listened(u64),
@@ -118,6 +118,10 @@ pub(super) enum Message {
     /// Acts as when the read says lost, whatever the map holds.
     #[cfg(feature = "test-support")]
     Lose,
+    /// A running play of this deadline whose end the player never tells: the weak handle of
+    /// its ear is the answer.
+    #[cfg(feature = "test-support")]
+    Unended(Instant, oneshot::Sender<Weak<SourceHandle>>),
 }
 
 #[cfg(feature = "test-support")]
@@ -746,6 +750,8 @@ struct Own<S = Arc<NativeAudioSource>> {
     /// The mute state is not settled, and is applied again until then.
     mute_until: Option<Instant>,
     tick_armed: bool,
+    /// The time at which the tick that is handled now was due.
+    due: Option<Instant>,
 }
 
 impl<S: Sink> Own<S> {
@@ -766,6 +772,7 @@ impl<S: Sink> Own<S> {
             play: None,
             mute_until: None,
             tick_armed: false,
+            due: None,
         }
     }
 
@@ -958,13 +965,20 @@ impl<S: Sink> Own<S> {
             || self.play.is_some()
     }
 
-    /// Returns whether a tick is to be started: one at a time, while something is open.
-    fn arm(&mut self) -> bool {
+    /// The time of the next tick, when one is to be started: one at a time, while something is
+    /// open.
+    fn arm(&mut self, now: Instant) -> Option<Instant> {
+        let due = self.due.take();
         if self.tick_armed || !self.open() {
-            return false;
+            return None;
         }
         self.tick_armed = true;
-        true
+        Some(due.map_or_else(|| later(now, WAIT), |due| later(due, WAIT).max(now)))
+    }
+
+    fn ticked(&mut self, at: Instant) {
+        self.tick_armed = false;
+        self.due = Some(at);
     }
 }
 
@@ -1232,6 +1246,20 @@ impl Engine {
         let _ = self.commands.send(Command::Soundboard(Message::Withdraw));
     }
 
+    /// Gives the actor a running play whose end is never told; the answer holds its ear
+    /// weakly.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_unended(
+        &self,
+        deadline: Instant,
+    ) -> impl Future<Output = Option<Weak<SourceHandle>>> + Send + 'static + use<> {
+        let (reply, ear) = oneshot::channel();
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::Unended(deadline, reply)));
+        async move { ear.await.ok() }
+    }
+
     #[cfg(feature = "test-support")]
     pub fn soundboard_lose(&self) {
         let _ = self.commands.send(Command::Soundboard(Message::Lose));
@@ -1254,7 +1282,7 @@ impl Actor {
                     self.apply_soundboard_mute();
                 }
             }
-            Message::Tick => self.soundboard_tick(),
+            Message::Tick(at) => self.soundboard_tick(at),
             Message::GateDue => self.soundboard.gate_due(),
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
@@ -1270,6 +1298,17 @@ impl Actor {
                 if let Some(publication) = publication {
                     self.withdraw(publication);
                 }
+            }
+            #[cfg(feature = "test-support")]
+            Message::Unended(deadline, reply) => {
+                let ear = Arc::new(self.mixer.add(self.soundboard.volume));
+                let _ = reply.send(Arc::downgrade(&ear));
+                let own = self.soundboard.own_or_new(&self.runtime);
+                own.play = Some(Running {
+                    number: own.number,
+                    ear,
+                    deadline,
+                });
             }
             #[cfg(feature = "test-support")]
             Message::Lose => {
@@ -1353,21 +1392,21 @@ impl Actor {
 
     fn arm_soundboard_tick(&mut self) {
         if let Some(own) = &mut self.soundboard.own
-            && own.arm()
+            && let Some(at) = own.arm(Instant::now())
         {
             let commands = self.soundboard.commands.clone();
             self.runtime.spawn(async move {
-                tokio::time::sleep(WAIT).await;
-                tell(&commands, Message::Tick);
+                tokio::time::sleep_until(at).await;
+                tell(&commands, Message::Tick(at));
             });
         }
     }
 
-    fn soundboard_tick(&mut self) {
+    fn soundboard_tick(&mut self, at: Instant) {
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
-        own.tick_armed = false;
+        own.ticked(at);
         if own.overdue(Instant::now()) {
             tracing::info!("a soundboard play did not end by its deadline");
             own.stop();

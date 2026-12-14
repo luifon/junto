@@ -1347,7 +1347,7 @@ async fn a_thousand_plays_in_a_row_leave_one_order_one_end_and_one_tick() {
     let mut ticks = 0;
     for index in 1..=1_000i16 {
         probed.play(constant(index, 30));
-        if probed.own.arm() {
+        if probed.own.arm(Instant::now()).is_some() {
             ticks += 1;
         }
     }
@@ -1366,7 +1366,10 @@ async fn a_thousand_plays_in_a_row_leave_one_order_one_end_and_one_tick() {
         "{heard:?}"
     );
     probed.own.tick_armed = false;
-    assert!(!probed.own.arm(), "nothing is open after the end");
+    assert!(
+        probed.own.arm(Instant::now()).is_none(),
+        "nothing is open after the end"
+    );
 }
 
 /// Fact 2: the engine makes the player at its first prepare or play only, and keeps it, with
@@ -1690,4 +1693,61 @@ async fn a_play_whose_source_never_frees_its_slot_ends_as_a_stall_with_nothing_i
         "a frame reached the ear"
     );
     assert!(probed.own.played(second));
+}
+
+#[tokio::test]
+async fn a_late_tick_does_not_move_the_ticks_after_it() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.play(constant(1_000, 3_000));
+    let now = Instant::now();
+    let first = probed.own.arm(now).unwrap();
+    assert_eq!(first, now + WAIT);
+    assert_eq!(probed.own.arm(now), None, "one tick at a time");
+    probed.own.ticked(first);
+    let late = first + Duration::from_millis(30);
+    assert_eq!(probed.own.arm(late), Some(first + WAIT));
+    probed.own.ticked(first + WAIT);
+    let very_late = first + WAIT * 3;
+    assert_eq!(probed.own.arm(very_late), Some(very_late));
+    probed.own.ticked(very_late);
+    probed.own.stop();
+    assert_eq!(probed.own.arm(very_late), None, "nothing is open");
+    probed.play(constant(1_000, 3_000));
+    let again = very_late + Duration::from_secs(5);
+    assert_eq!(
+        probed.own.arm(again),
+        Some(again + WAIT),
+        "a new run of ticks"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tick_of_the_actor_ends_a_play_whose_end_never_comes() {
+    let engine = unjoined_engine();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let ear = engine.soundboard_unended(deadline).await.unwrap();
+    assert!(ear.upgrade().is_some());
+    let check = engine.soundboard_check().await.unwrap();
+    assert!(check.playing);
+    let number = check.player.unwrap();
+    loop {
+        let check = engine.soundboard_check().await.unwrap();
+        if !check.playing {
+            assert_eq!(check.player, Some(number + 1), "a stop order");
+            break;
+        }
+        assert!(
+            Instant::now() <= deadline + WAIT * 2,
+            "the tick did not end the play"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        Instant::now() > deadline + WAIT,
+        "{:?}",
+        Instant::now() - deadline
+    );
+    assert!(ear.upgrade().is_none(), "the ear was dropped");
+    engine.close().await;
 }
