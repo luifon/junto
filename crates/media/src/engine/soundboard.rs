@@ -8,12 +8,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
 use livekit::prelude::{
     ConnectionState, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteAudioTrack,
-    RemoteTrackPublication, Room, TrackSid, TrackSource,
+    RemoteTrack, RemoteTrackPublication, Room, TrackKind, TrackSid, TrackSource,
 };
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -151,7 +151,8 @@ pub struct SoundboardCheck {
     pub playing: bool,
     /// The sources of the own publications when the soundboard track was published.
     pub beside: Option<Vec<TrackSource>>,
-    /// The received soundboard tracks with the gains that their sources were given last.
+    /// For each received soundboard track, by its identifier: the person and the gain that
+    /// its source was given last.
     pub received: Vec<(AccountId, f32)>,
     pub taken: Vec<&'static str>,
     /// Each answer of the guard before a publication: whether a picture publication was
@@ -169,15 +170,13 @@ pub struct SoundboardCheck {
     pub connected: bool,
     /// The publication attempts of the own track.
     pub attempts: u64,
-    /// The received soundboard tracks: the person and the identifier of the publication.
+    /// For each received soundboard track, by its identifier: the person and the identifier.
     pub received_tracks: Vec<(AccountId, TrackSid)>,
     /// Every audio publication of source Unknown of the other people: its identifier, and
     /// whether this device subscribes to it.
     pub remote: Vec<(TrackSid, bool)>,
     /// The identifier of the subscription that the engine holds before it takes it.
     pub held_subscription: Option<TrackSid>,
-    /// Each identifier of a received track that was unsubscribed or unpublished, in order.
-    pub dropped: Vec<TrackSid>,
     /// For each listen that ended, the time from its start to its end as the actor took them.
     pub listened: Vec<Duration>,
 }
@@ -470,37 +469,49 @@ impl Gates {
     }
 }
 
-/// What the soundboard does with a subscribed track of a person: one track per person is
-/// mixed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Receiving {
-    /// The publication is not in the room now: its subscription came after its removal.
-    Ignore,
-    Take,
-    /// The received track of the person is not in the room now: it goes, and this one is taken.
-    Replace,
-    /// Another track of the person that is in the room now is received.
-    Refuse,
+/// The rank of a received track among those of its person: the join time of its participant,
+/// the identity of that participant, and the number of its arrival at this device. The track
+/// of the greatest rank is played.
+type Rank = (i64, String, u64);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    drop: Vec<TrackSid>,
+    build: Vec<TrackSid>,
 }
 
-fn receiving(current: bool, held: Option<(&TrackSid, bool)>, sid: &TrackSid) -> Receiving {
-    match held {
-        _ if !current => Receiving::Ignore,
-        Some((held, true)) if held != sid => Receiving::Refuse,
-        Some((held, false)) if held != sid => Receiving::Replace,
-        _ => Receiving::Take,
-    }
+/// The received tracks of a person follow the room: those that it no longer holds go, those
+/// that it holds come, and the track of an event that it holds is received anew.
+fn receive_plan(current: &[TrackSid], held: &[TrackSid], event: Option<&TrackSid>) -> Plan {
+    let renewed = event.filter(|sid| current.contains(sid));
+    let mut drop: Vec<TrackSid> = held
+        .iter()
+        .filter(|sid| !current.contains(sid) || renewed == Some(*sid))
+        .cloned()
+        .collect();
+    let mut build: Vec<TrackSid> = current
+        .iter()
+        .filter(|sid| !held.contains(sid) || renewed == Some(*sid))
+        .cloned()
+        .collect();
+    drop.sort();
+    build.sort();
+    build.dedup();
+    Plan { drop, build }
 }
 
-/// A track of a person that was unsubscribed because another one of that person is received:
-/// it is subscribed again when that one goes.
-struct Refused {
-    sid: TrackSid,
-    subscribe: Box<dyn Fn() + Send + Sync>,
+/// The played track of a person: the one of the greatest rank.
+fn played<'a>(ranks: impl IntoIterator<Item = (&'a TrackSid, &'a Rank)>) -> Option<&'a TrackSid> {
+    ranks
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+        .map(|(sid, _)| sid)
 }
 
 struct Received {
-    sid: TrackSid,
+    person: AccountId,
+    rank: Rank,
+    /// The only strong handle of the source: the source leaves the mix when this is dropped.
     source: Arc<SourceHandle>,
     task: JoinHandle<()>,
     /// The gain that the source was given last.
@@ -1130,8 +1141,8 @@ pub(super) struct State {
     commands: mpsc::WeakUnboundedSender<Command>,
     own: Option<Own>,
     plays: u64,
-    received: HashMap<AccountId, Received>,
-    refused: HashMap<AccountId, Refused>,
+    received: HashMap<TrackSid, Received>,
+    arrivals: u64,
     gates: Gates,
     volume: f32,
     muted: HashSet<AccountId>,
@@ -1147,8 +1158,6 @@ pub(super) struct State {
     #[cfg(feature = "test-support")]
     hold: Option<Option<(RemoteAudioTrack, RemoteTrackPublication, String)>>,
     #[cfg(feature = "test-support")]
-    dropped: Vec<TrackSid>,
-    #[cfg(feature = "test-support")]
     step: Option<Duration>,
     #[cfg(feature = "test-support")]
     listen_started: Option<Instant>,
@@ -1163,7 +1172,7 @@ impl State {
             own: None,
             plays: 0,
             received: HashMap::new(),
-            refused: HashMap::new(),
+            arrivals: 0,
             gates: Gates::default(),
             volume: 1.0,
             muted: HashSet::new(),
@@ -1179,8 +1188,6 @@ impl State {
             #[cfg(feature = "test-support")]
             hold: None,
             #[cfg(feature = "test-support")]
-            dropped: Vec::new(),
-            #[cfg(feature = "test-support")]
             step: None,
             #[cfg(feature = "test-support")]
             listen_started: None,
@@ -1189,23 +1196,14 @@ impl State {
         }
     }
 
-    /// A received soundboard track was unsubscribed or unpublished: a track of the same person
-    /// that was refused for it is subscribed again.
+    /// A received soundboard track was unsubscribed or unpublished: it leaves the mix, and the
+    /// newest track of its person that is left plays.
     pub(super) fn drop_received(&mut self, sid: &TrackSid) {
-        #[cfg(feature = "test-support")]
-        self.dropped.push(sid.clone());
-        let gone: Vec<AccountId> = self
-            .received
-            .iter()
-            .filter(|(_, received)| received.sid == *sid)
-            .map(|(person, _)| *person)
-            .collect();
-        self.received.retain(|_, received| received.sid != *sid);
-        self.refused.retain(|_, refused| refused.sid != *sid);
-        for person in gone {
-            if let Some(refused) = self.refused.remove(&person) {
-                (refused.subscribe)();
-            }
+        if self.received.is_empty() {
+            return;
+        }
+        if self.received.remove(sid).is_some() {
+            self.sync_gains();
         }
     }
 
@@ -1215,7 +1213,6 @@ impl State {
             own.reset();
         }
         self.received.clear();
-        self.refused.clear();
         self.listen = None;
     }
 
@@ -1246,15 +1243,36 @@ impl State {
         )
     }
 
+    /// Of the received tracks of a person only the played one has the gain of that person:
+    /// the others are set to nothing first, so that two of them are never mixed together.
     fn sync_gains(&mut self) {
         let now = Instant::now();
-        let gains: Vec<(AccountId, f32)> = self
+        let mut people: Vec<AccountId> = self
             .received
-            .keys()
-            .map(|person| (*person, self.gain_of(*person, now)))
+            .values()
+            .map(|received| received.person)
             .collect();
-        for (person, gain) in gains {
-            if let Some(received) = self.received.get_mut(&person) {
+        people.sort();
+        people.dedup();
+        let playing: Vec<(TrackSid, f32)> = people
+            .into_iter()
+            .filter_map(|person| {
+                let of_person = self
+                    .received
+                    .iter()
+                    .filter(|(_, received)| received.person == person)
+                    .map(|(sid, received)| (sid, &received.rank));
+                played(of_person).map(|sid| (sid.clone(), self.gain_of(person, now)))
+            })
+            .collect();
+        for (sid, received) in &mut self.received {
+            if !playing.iter().any(|(played, _)| played == sid) {
+                received.source.set_gain(0.0);
+                received.gain = 0.0;
+            }
+        }
+        for (sid, gain) in playing {
+            if let Some(received) = self.received.get_mut(&sid) {
                 received.source.set_gain(gain);
                 received.gain = gain;
             }
@@ -1350,22 +1368,56 @@ fn start_listen(
     }
 }
 
-async fn carry(mut stream: NativeAudioStream, source: Arc<SourceHandle>) {
+/// Carries the frames of a received track into its source, which it holds weakly: the source
+/// leaves the mix when its receiver is dropped, before this task ends.
+async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
+    mut stream: S,
+    source: Weak<SourceHandle>,
+) {
     while let Some(frame) = stream.next().await {
+        let Some(source) = source.upgrade() else {
+            return;
+        };
         source.push(&frame.data);
     }
 }
 
-/// A participant of this person has the publication in the room now.
-fn in_room(room: Option<&Room>, person: AccountId, sid: &TrackSid) -> bool {
-    room.is_some_and(|room| {
-        room.remote_participants()
-            .iter()
-            .any(|(identity, participant)| {
-                account_of(identity.as_str()) == Some(person)
-                    && participant.track_publications().contains_key(sid)
-            })
-    })
+/// A soundboard track that a participant of a person holds subscribed in the room now.
+struct Current {
+    sid: TrackSid,
+    track: RemoteAudioTrack,
+    joined: i64,
+    identity: String,
+}
+
+fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
+    let Some(room) = room else {
+        return Vec::new();
+    };
+    room.remote_participants()
+        .into_iter()
+        .filter(|(identity, _)| account_of(identity.as_str()) == Some(person))
+        .flat_map(|(identity, participant)| {
+            let joined = participant.joined_at();
+            participant
+                .track_publications()
+                .into_values()
+                .filter_map(move |publication| {
+                    if publication.kind() != TrackKind::Audio || !takes(publication.source()) {
+                        return None;
+                    }
+                    let Some(RemoteTrack::Audio(track)) = publication.track() else {
+                        return None;
+                    };
+                    Some(Current {
+                        sid: publication.sid(),
+                        track,
+                        joined,
+                        identity: identity.as_str().to_owned(),
+                    })
+                })
+        })
+        .collect()
 }
 
 /// The own publication in the map of the participant now.
@@ -1616,7 +1668,10 @@ impl Actor {
                 person,
                 play,
                 length,
-            } => board.announce(person, play, length),
+            } => {
+                board.announce(person, play, length);
+                self.soundboard_settle(person, None);
+            }
             Soundboard::Ended { person, play } => {
                 board.gates.ended(person, play);
                 board.sync_gains();
@@ -1915,10 +1970,9 @@ impl Actor {
             .is_none_or(|own| set_mute(own, self.room.as_ref()))
     }
 
-    /// A soundboard track of another person was subscribed. One track per person is mixed;
-    /// another one of the same person is unsubscribed. The call library can tell the
-    /// subscription of a publication after its removal: only a publication that is in the room
-    /// now is received, and a received one that is not gives its place.
+    /// A soundboard track of another person was subscribed. The event names the person only:
+    /// the call library can tell a subscription after its publication was removed, or added
+    /// again, and the received tracks of that person follow the room.
     pub(super) fn soundboard_received(
         &mut self,
         track: &RemoteAudioTrack,
@@ -1932,61 +1986,65 @@ impl Actor {
             *held = Some((track.clone(), publication, identity.to_owned()));
             return;
         }
-        let sid = publication.sid();
+        #[cfg(not(feature = "test-support"))]
+        let _ = track;
         let Some(person) = account_of(identity) else {
             publication.set_subscribed(false);
             return;
         };
-        let room = self.room.as_ref();
-        let held = self
-            .soundboard
+        self.soundboard_settle(person, Some(&publication.sid()));
+    }
+
+    /// Makes the received tracks of a person those that the room holds now, each from the
+    /// track object that the room holds. A track that is received anew keeps its number of
+    /// arrival.
+    fn soundboard_settle(&mut self, person: AccountId, event: Option<&TrackSid>) {
+        let current = current_tracks(self.room.as_ref(), person);
+        let board = &mut self.soundboard;
+        let sids: Vec<TrackSid> = current.iter().map(|track| track.sid.clone()).collect();
+        let held: Vec<TrackSid> = board
             .received
-            .get(&person)
-            .map(|held| (&held.sid, in_room(room, person, &held.sid)));
-        match receiving(in_room(room, person, &sid), held, &sid) {
-            Receiving::Ignore => {
-                tracing::info!(track = %sid, "a soundboard track that is not in the room is not received");
-                publication.set_subscribed(false);
-                return;
-            }
-            Receiving::Refuse => {
-                tracing::info!(track = %sid, "a second soundboard track of a person is not received");
-                publication.set_subscribed(false);
-                self.soundboard.refused.insert(
-                    person,
-                    Refused {
-                        sid,
-                        subscribe: Box::new(move || publication.set_subscribed(true)),
-                    },
-                );
-                return;
-            }
-            Receiving::Replace => {
-                tracing::info!(track = %sid, "a soundboard track that left the room gives its place");
-                self.soundboard.received.remove(&person);
-            }
-            Receiving::Take => {}
+            .iter()
+            .filter(|(_, received)| received.person == person)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let plan = receive_plan(&sids, &held, event);
+        if plan == Plan::default() {
+            return;
         }
-        self.soundboard
-            .refused
-            .retain(|held, refused| *held != person || refused.sid != sid);
-        let gain = self.soundboard.gain_of(person, Instant::now());
-        let source = Arc::new(self.mixer.add(gain));
-        let stream = NativeAudioStream::new(
-            track.rtc_track(),
-            SAMPLE_RATE as i32,
-            PLAYOUT_CHANNELS as i32,
-        );
-        let task = self.runtime.spawn(carry(stream, source.clone()));
-        self.soundboard.received.insert(
-            person,
-            Received {
+        let mut arrivals = HashMap::new();
+        for sid in plan.drop {
+            if let Some(received) = board.received.remove(&sid) {
+                arrivals.insert(sid, received.rank.2);
+            }
+        }
+        for sid in plan.build {
+            let Some(current) = current.iter().find(|track| track.sid == sid) else {
+                continue;
+            };
+            let arrival = arrivals.remove(&sid).unwrap_or_else(|| {
+                board.arrivals += 1;
+                board.arrivals
+            });
+            let source = Arc::new(self.mixer.add(0.0));
+            let stream = NativeAudioStream::new(
+                current.track.rtc_track(),
+                SAMPLE_RATE as i32,
+                PLAYOUT_CHANNELS as i32,
+            );
+            let task = self.runtime.spawn(carry(stream, Arc::downgrade(&source)));
+            board.received.insert(
                 sid,
-                source,
-                task,
-                gain,
-            },
-        );
+                Received {
+                    person,
+                    rank: (current.joined, current.identity.clone(), arrival),
+                    source,
+                    task,
+                    gain: 0.0,
+                },
+            );
+        }
+        board.sync_gains();
     }
 
     #[cfg(feature = "test-support")]
@@ -2035,20 +2093,16 @@ impl Actor {
             }
             Track::None | Track::Waiting { .. } => None,
         });
-        let mut received: Vec<_> = self
-            .soundboard
-            .received
+        let mut by_sid: Vec<_> = self.soundboard.received.iter().collect();
+        by_sid.sort_by(|a, b| a.0.cmp(b.0));
+        let received = by_sid
             .iter()
-            .map(|(person, received)| (*person, received.gain))
+            .map(|(_, received)| (received.person, received.gain))
             .collect();
-        received.sort_by_key(|(person, _)| *person);
-        let mut received_tracks: Vec<_> = self
-            .soundboard
-            .received
+        let received_tracks = by_sid
             .iter()
-            .map(|(person, received)| (*person, received.sid.clone()))
+            .map(|(sid, received)| (received.person, (*sid).clone()))
             .collect();
-        received_tracks.sort();
         let mut remote: Vec<_> = self.room.as_ref().map_or_else(Vec::new, |room| {
             room.remote_participants()
                 .into_values()
@@ -2085,7 +2139,6 @@ impl Actor {
                 .as_ref()
                 .and_then(|held| held.as_ref())
                 .map(|(_, publication, _)| publication.sid()),
-            dropped: self.soundboard.dropped.clone(),
             listened: self.soundboard.listened.clone(),
         }
     }

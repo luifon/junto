@@ -560,78 +560,193 @@ fn the_gain_is_the_volume_and_nothing_while_the_person_is_muted_or_the_gate_is_c
 }
 
 #[test]
-fn one_soundboard_track_per_person_is_received_and_only_one_in_the_room() {
+fn the_receive_plan_follows_the_room_and_not_the_event() {
     let (first, second) = (sid("TR_first"), sid("TR_second"));
-    assert_eq!(receiving(true, None, &first), Receiving::Take);
+    let one = |sid: &TrackSid| vec![sid.clone()];
+    let plan = |drop: &[&TrackSid], build: &[&TrackSid]| Plan {
+        drop: drop.iter().map(|sid| (*sid).clone()).collect(),
+        build: build.iter().map(|sid| (*sid).clone()).collect(),
+    };
     assert_eq!(
-        receiving(true, Some((&first, true)), &first),
-        Receiving::Take,
-        "the same track again"
+        receive_plan(&[], &[], Some(&first)),
+        Plan::default(),
+        "an event of a track that the room does not hold"
     );
     assert_eq!(
-        receiving(true, Some((&first, true)), &second),
-        Receiving::Refuse
+        receive_plan(&one(&second), &one(&second), Some(&first)),
+        Plan::default(),
+        "an event of a track that the room does not hold, beside a received one"
     );
     assert_eq!(
-        receiving(true, Some((&first, false)), &second),
-        Receiving::Replace
+        receive_plan(&one(&first), &[], Some(&first)),
+        plan(&[], &[&first])
     );
-    for held in [None, Some((&first, true)), Some((&first, false))] {
+    assert_eq!(
+        receive_plan(&one(&first), &one(&first), Some(&first)),
+        plan(&[&first], &[&first]),
+        "the track of the event is received anew"
+    );
+    assert_eq!(
+        receive_plan(
+            &[first.clone(), second.clone()],
+            &one(&first),
+            Some(&second)
+        ),
+        plan(&[], &[&second]),
+        "a second track of the person"
+    );
+    assert_eq!(
+        receive_plan(&one(&second), &one(&first), None),
+        plan(&[&first], &[&second]),
+        "an announce after events that did not come"
+    );
+    assert_eq!(
+        receive_plan(
+            &[first.clone(), second.clone()],
+            &[second.clone(), first.clone()],
+            None
+        ),
+        Plan::default(),
+        "an announce with every track of the room received"
+    );
+}
+
+#[test]
+fn the_newest_track_of_a_person_is_the_played_one() {
+    let (first, second) = (sid("TR_first"), sid("TR_second"));
+    let rank = |joined: i64, identity: &str, arrival: u64| (joined, identity.to_owned(), arrival);
+    for (what, of_first, of_second) in [
+        (
+            "a later join time wins over a later arrival",
+            rank(2, "ann:0", 1),
+            rank(1, "ann:f", 2),
+        ),
+        (
+            "with equal join times the greater identity wins",
+            rank(1, "ann:f", 1),
+            rank(1, "ann:0", 2),
+        ),
+        (
+            "within one seat the later arrival wins",
+            rank(1, "ann:0", 2),
+            rank(1, "ann:0", 1),
+        ),
+    ] {
         assert_eq!(
-            receiving(false, held, &second),
-            Receiving::Ignore,
-            "{held:?}"
+            played([(&first, &of_first), (&second, &of_second)]),
+            Some(&first),
+            "{what}"
         );
+        assert_eq!(
+            played([(&second, &of_second), (&first, &of_first)]),
+            Some(&first),
+            "{what}, in the other order"
+        );
+    }
+    let only = rank(1, "ann:0", 1);
+    assert_eq!(played([(&second, &only)]), Some(&second));
+    assert_eq!(played([]), None);
+}
+
+fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
+    Received {
+        person,
+        rank,
+        source: Arc::new(mixer.add(0.0)),
+        task: tokio::spawn(async {}),
+        gain: 0.0,
     }
 }
 
-fn refused(sid: TrackSid, subscribed: &Arc<AtomicUsize>) -> Refused {
-    let subscribed = subscribed.clone();
-    Refused {
-        sid,
-        subscribe: Box::new(move || {
-            subscribed.fetch_add(1, Ordering::SeqCst);
-        }),
+/// Each source holds the blocks at which a track starts, every sample of which is its value:
+/// the first sample of the mix is the sum of each value times its gain.
+fn mix_of(mixer: &Mixer, state: &State, values: &[(&TrackSid, i16)]) -> i16 {
+    for (sid, value) in values {
+        for _ in 0..3 {
+            state.received[*sid].source.push(&[*value; BLOCK_SAMPLES]);
+        }
     }
+    let mut block = [0i16; BLOCK_SAMPLES];
+    mixer.mix(&mut block);
+    block[0]
 }
 
 #[tokio::test]
-async fn a_refused_track_is_subscribed_again_when_the_received_one_of_its_person_goes() {
+async fn one_track_of_a_person_has_its_gain_and_the_others_none() {
     let (ann, ben) = (AccountId::generate(), AccountId::generate());
-    let (first, second, third) = (sid("TR_first"), sid("TR_second"), sid("TR_third"));
+    let (commands, _taken) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    state.volume = 0.6;
+    let now = Instant::now();
+    for person in [ann, ben] {
+        state.gates.announce(
+            person,
+            SoundPlayId::generate(),
+            Duration::from_secs(10),
+            now,
+        );
+    }
+    let mixer = Mixer::shared();
+    let (older, newer, other) = (sid("TR_older"), sid("TR_newer"), sid("TR_other"));
+    state.received.insert(
+        older.clone(),
+        received(ann, (5, "ann:0".to_owned(), 1), &mixer),
+    );
+    state.received.insert(
+        newer.clone(),
+        received(ann, (7, "ann:f".to_owned(), 2), &mixer),
+    );
+    state.received.insert(
+        other.clone(),
+        received(ben, (6, "ben:0".to_owned(), 3), &mixer),
+    );
+    state.sync_gains();
+    let gains = |state: &State| {
+        [&older, &newer, &other].map(|sid| state.received.get(sid).map(|held| held.gain))
+    };
+    assert_eq!(gains(&state), [Some(0.0), Some(0.6), Some(0.6)]);
+    assert_eq!(
+        mix_of(
+            &mixer,
+            &state,
+            &[(&older, 1_000), (&newer, 100), (&other, 10)]
+        ),
+        66,
+        "the mix takes the newer track of Ann and the track of Ben"
+    );
+    state.drop_received(&newer);
+    assert_eq!(gains(&state), [Some(0.6), None, Some(0.6)]);
+    let mut block = [0i16; BLOCK_SAMPLES];
+    mixer.mix(&mut block);
+    assert_eq!(block[0], 606, "the older track of Ann plays at once");
+}
+
+#[tokio::test]
+async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_stream() {
+    let ann = AccountId::generate();
     let (commands, _taken) = mpsc::unbounded_channel();
     let mut state = State::new(commands.downgrade());
     let mixer = Mixer::shared();
+    let source = Arc::new(mixer.add(0.0));
+    let task = tokio::spawn(carry(
+        futures_util::stream::pending::<AudioFrame<'static>>(),
+        Arc::downgrade(&source),
+    ));
+    let first = sid("TR_first");
     state.received.insert(
-        ann,
+        first.clone(),
         Received {
-            sid: first.clone(),
-            source: Arc::new(mixer.add(0.0)),
-            task: tokio::spawn(async {}),
+            person: ann,
+            rank: (1, "ann:0".to_owned(), 1),
+            source,
+            task,
             gain: 0.0,
         },
     );
-    let (of_ann, of_ben) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-    state.refused.insert(ann, refused(second.clone(), &of_ann));
-    state.refused.insert(ben, refused(third.clone(), &of_ben));
-    state.drop_received(&sid("TR_other"));
-    assert!(state.received.contains_key(&ann));
-    assert_eq!(of_ann.load(Ordering::SeqCst), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(mixer.queues().len(), 1);
     state.drop_received(&first);
-    assert!(state.received.is_empty());
     assert!(mixer.queues().is_empty(), "the track left the mix");
-    assert_eq!(of_ann.load(Ordering::SeqCst), 1);
-    assert!(!state.refused.contains_key(&ann));
-    state.drop_received(&third);
-    assert!(
-        state.refused.is_empty(),
-        "a refused track that went is forgotten"
-    );
-    assert_eq!(of_ben.load(Ordering::SeqCst), 0);
-    state.refused.insert(ann, refused(second, &of_ann));
-    state.end_connection();
-    assert!(state.refused.is_empty());
-    assert_eq!(of_ann.load(Ordering::SeqCst), 1);
 }
 
 #[test]

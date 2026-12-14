@@ -117,6 +117,10 @@ fn tone(hz: f32, millis: usize) -> Arc<[i16]> {
         .collect()
 }
 
+const FIRST_SEAT: &str = "0123456789abcdef0123456789abcdef";
+/// The seat of a second device of an account: greater than the first.
+const SECOND_SEAT: &str = "fedcba9876543210fedcba9876543210";
+
 /// One device in the room: an engine with a tone as its microphone and a sink that measures.
 struct App {
     engine: Engine,
@@ -127,9 +131,13 @@ struct App {
 
 impl App {
     fn new(room: &str, hz: f32, controls: Controls) -> Self {
+        Self::seat(room, hz, controls, AccountId::generate(), FIRST_SEAT)
+    }
+
+    /// A device of this account in this seat.
+    fn seat(room: &str, hz: f32, controls: Controls, account: AccountId, seat: &str) -> Self {
         let host = SyntheticHost::with_tone(hz);
-        let account = AccountId::generate();
-        let identity = format!("{account}:0123456789abcdef0123456789abcdef");
+        let identity = format!("{account}:{seat}");
         let engine = Engine::start(
             &tokio::runtime::Handle::current(),
             EngineOptions {
@@ -272,10 +280,13 @@ fn room_name() -> String {
 
 /// Two engines in one room that hear each other.
 async fn two(controls: Controls) -> (App, App) {
-    let room = room_name();
+    two_in(&room_name(), controls).await
+}
+
+async fn two_in(room: &str, controls: Controls) -> (App, App) {
     let (ann, ben) = (
-        App::new(&room, 440.0, controls),
-        App::new(&room, 880.0, Controls::default()),
+        App::new(room, 440.0, controls),
+        App::new(room, 880.0, Controls::default()),
     );
     ben.until_level_within(PATIENCE, ann.hz, "Ben hears Ann", |level| {
         level > HEARD_DBFS
@@ -865,6 +876,7 @@ async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_rec
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
         ben.engine.soundboard_hold_subscription();
+        ben.check().await;
         ann.engine.soundboard(Soundboard::Prepare);
         ann.until_check("the soundboard track is published", |check| {
             check.soundboard.len() == 1 && check.track.is_some()
@@ -876,12 +888,14 @@ async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_rec
         })
         .await;
         ann.engine.soundboard_withdraw();
-        ben.until_check("Ben handled the unsubscription and the removal", |check| {
-            check.dropped.iter().filter(|sid| **sid == removed).count() == 2
-                && check.remote.is_empty()
+        ben.until_check("the publication left the room of Ben", |check| {
+            check.remote.is_empty()
         })
         .await;
         ben.engine.soundboard_release_subscription();
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, [], "nothing was built: {check:?}");
+        assert_eq!(check.held_subscription, None, "{check:?}");
         ann.engine.soundboard(Soundboard::Prepare);
         ann.until_check("the soundboard track is published again", |check| {
             check.soundboard.len() == 1 && check.soundboard[0].0 != removed
@@ -904,6 +918,153 @@ async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_rec
         let check = ben.check().await;
         assert_eq!(check.received_tracks, expected, "{check:?}");
         assert_eq!(check.remote, [(current, true)], "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// A second seat of the account of Ann joins the room and prepares: Ben receives both
+/// soundboard tracks of Ann and plays the one of the seat that joined last. When that seat
+/// leaves, the track of the first seat plays with no new subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_second_seat_of_a_person_is_received_beside_the_first_and_heard_after_it_goes() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("seat 1 publishes its soundboard track", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let first = ann.check().await.soundboard[0].0.clone();
+        received_by(&ben, &ann, &first).await;
+
+        let second_seat = App::seat(&room, 660.0, Controls::default(), ann.account, SECOND_SEAT);
+        second_seat.engine.soundboard(Soundboard::Prepare);
+        second_seat
+            .until_check("seat 2 publishes its soundboard track", |check| {
+                check.soundboard.len() == 1 && check.track.is_some()
+            })
+            .await;
+        let second = second_seat.check().await.soundboard[0].0.clone();
+        let mut both = vec![(ann.account, first.clone()), (ann.account, second.clone())];
+        both.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut remote = vec![(first.clone(), true), (second.clone(), true)];
+        remote.sort();
+        ben.until_check("Ben receives both soundboard tracks of Ann", |check| {
+            check.received_tracks == both && check.remote == remote
+        })
+        .await;
+
+        let (_, opened) = ben.announce(&ann);
+        let check = ben.check().await;
+        let gains: Vec<(TrackSid, f32)> = check
+            .received_tracks
+            .iter()
+            .zip(&check.received)
+            .map(|((_, sid), (_, gain))| (sid.clone(), *gain))
+            .collect();
+        let mut expected = vec![(first.clone(), 0.0), (second.clone(), 1.0)];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(gains, expected, "the track of seat 2 plays: {check:?}");
+        second_seat.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_level_within(SHORT, LATER_HZ, "Ben hears seat 2", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the play of seat 2");
+
+        second_seat.engine.close().await;
+        let only_first = [(ann.account, first.clone())];
+        ben.until_check("seat 2 left: Ben receives the track of seat 1", |check| {
+            check.received_tracks == only_first
+        })
+        .await;
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears seat 1", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the play of seat 1 after seat 2 left");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, only_first, "{check:?}");
+        assert_eq!(check.remote, [(first, true)], "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// The subscription of the soundboard track of Ann reaches the soundboard of Ben after a full
+/// new connection of Ben, under the identifier that the room still holds: Ben keeps hearing
+/// the track of the current connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_late_subscription_after_a_new_connection_of_the_listener_keeps_the_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.engine.soundboard_hold_subscription();
+        ben.check().await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let sid = ann.check().await.soundboard[0].0.clone();
+        ben.until_check("Ben holds the subscription", |check| {
+            check.held_subscription.as_ref() == Some(&sid)
+        })
+        .await;
+        ben.engine.simulate_full_reconnect();
+        let expected = [(ann.account, sid.clone())];
+        ben.until_check(
+            "Ben is connected again and receives the soundboard track of Ann",
+            |check| check.connected && check.received_tracks == expected,
+        )
+        .await;
+        let check = ann.check().await;
+        assert_eq!(check.soundboard.len(), 1, "{check:?}");
+        assert_eq!(check.soundboard[0].0, sid, "the same identifier: {check:?}");
+
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears a first play", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the first play after the new connection");
+        ann.engine.soundboard(Soundboard::Stop);
+        ann.until_check("the track is muted after the stop", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+
+        ben.engine.soundboard_release_subscription();
+        let check = ben.check().await;
+        assert_eq!(check.held_subscription, None, "{check:?}");
+        let (_, opened) = ben.announce(&ann);
+        ann.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_level_within(
+            SHORT,
+            LATER_HZ,
+            "Ben hears a play after the late subscription",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the play after the late subscription");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, expected, "{check:?}");
         ann.engine.soundboard(Soundboard::Stop);
     })
     .await;
