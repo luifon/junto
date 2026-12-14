@@ -148,7 +148,7 @@ async fn one_check(
     (orders, outcome, took)
 }
 
-/// A group conversation of people who hold no server permission, without the owner.
+/// A group conversation of people who hold no server permission, and the owner.
 struct Group {
     server: TestServer,
     owner: Member,
@@ -167,6 +167,7 @@ impl Group {
         let others: Vec<_> = people[1..]
             .iter()
             .map(|(_, person)| person.account_id)
+            .chain([owner.account_id])
             .collect();
         let group: Value = server
             .post(
@@ -195,9 +196,9 @@ impl Group {
             .1
     }
 
-    async fn join(&self, name: &str) -> CallJoin {
+    async fn join(&self, member: &Member) -> CallJoin {
         self.server
-            .post(self.person(name), &self.join_path, &json!({}))
+            .post(member, &self.join_path, &json!({}))
             .await
             .ok(StatusCode::OK)
     }
@@ -705,7 +706,8 @@ async fn the_room_check_gives_unknown_to_each_holder_who_may_speak() {
 }
 
 /// Holders get `unknown` in a group call and in a direct call, which have no channel: by a
-/// role, by a person rule and as the owner; a person without the permission does not.
+/// role, by a person rule and as the owner; a person without the permission does not. Each
+/// of the four joins each kind of call.
 #[tokio::test]
 async fn the_room_check_gives_unknown_to_holders_in_a_group_call_and_a_direct_call() {
     let group = Group::start(&["ann", "ben", "cid"]).await;
@@ -719,26 +721,32 @@ async fn the_room_check_gives_unknown_to_holders_in_a_group_call_and_a_direct_ca
         .grant_server(&group.owner, ann, &[ServerPermission::UseSoundboard])
         .await;
     server_rule(server, ben, SOUNDBOARD_BIT, 0).await;
+    let everyone = [&group.owner, ann, ben, cid];
     let mut seats = Vec::new();
-    for name in ["ann", "ben", "cid"] {
-        seats.push(server.connect(group.join(name).await));
+    for member in everyone {
+        seats.push(server.connect(group.join(member).await));
     }
     server.check().await;
+    let expected = [
+        Some(WITH_SOUNDBOARD.to_vec()),
+        Some(WITH_SOUNDBOARD.to_vec()),
+        Some(WITH_SOUNDBOARD.to_vec()),
+        Some(OPEN.to_vec()),
+    ];
     let in_group: Vec<_> = seats.iter().map(|seat| granted(server, seat)).collect();
-    assert_eq!(
-        in_group,
-        [
-            Some(WITH_SOUNDBOARD.to_vec()),
-            Some(WITH_SOUNDBOARD.to_vec()),
-            Some(OPEN.to_vec()),
-        ]
-    );
+    assert_eq!(in_group, expected);
 
-    for member in [ann, ben, cid] {
+    for member in everyone {
         server.leave_call(member).await;
     }
-    let owner = server.enter_direct(&group.owner, cid).await;
-    let holder = server.enter_direct(ann, ben).await;
-    assert_eq!(granted(server, &owner), Some(WITH_SOUNDBOARD.to_vec()));
-    assert_eq!(granted(server, &holder), Some(WITH_SOUNDBOARD.to_vec()));
+    let seats = [
+        server.enter_direct(&group.owner, cid).await,
+        server.enter_direct(ann, ben).await,
+        server.enter_direct(ben, ann).await,
+        server.enter_direct(cid, &group.owner).await,
+    ];
+    let in_direct: Vec<_> = seats.iter().map(|seat| granted(server, seat)).collect();
+    assert_eq!(in_direct, expected);
+    assert_eq!(seats[0].room, seats[3].room);
+    assert_eq!(seats[1].room, seats[2].room);
 }

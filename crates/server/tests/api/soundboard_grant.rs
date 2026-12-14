@@ -59,6 +59,10 @@ fn open() -> BTreeSet<TrackSource> {
     set(&[Camera, Microphone, ScreenShare, ScreenShareAudio])
 }
 
+fn with_soundboard() -> BTreeSet<TrackSource> {
+    set(&[Camera, Microphone, ScreenShare, ScreenShareAudio, Unknown])
+}
+
 fn pictures() -> BTreeSet<TrackSource> {
     set(&[Camera, ScreenShare])
 }
@@ -154,14 +158,17 @@ async fn the_join_token_of_a_person_without_the_soundboard_has_the_claims_of_bef
 }
 
 /// A block of a moderator leaves pictures to both people, also in the token of a new join.
+/// The room check takes `unknown` from the blocked holder and does not give it back.
 #[tokio::test]
 async fn a_blocked_person_may_publish_pictures_only_with_or_without_the_soundboard() {
     let scene = scene().await;
     let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
     let voice = scene.voice.id;
-    let call_id = server.enter_call(ann, voice).await.join.call.id;
-    server.enter_call(ben, voice).await;
-    for member in [ann, ben] {
+    let ann_seat = server.enter_call(ann, voice).await;
+    let call_id = ann_seat.join.call.id;
+    let ben_seat = server.enter_call(ben, voice).await;
+    assert_eq!(granted_by_media(server, &ann_seat), Some(with_soundboard()));
+    for (member, seat) in [(ann, &ann_seat), (ben, &ben_seat)] {
         let block = format!(
             "/api/v1/channels/{voice}/call/participants/{}/microphone-block",
             member.account_id
@@ -171,7 +178,13 @@ async fn a_blocked_person_may_publish_pictures_only_with_or_without_the_soundboa
             .await
             .empty(StatusCode::NO_CONTENT);
         assert_eq!(publishing(server, call_id, member).await, pictures());
+        for _ in 0..2 {
+            server.check().await;
+            assert_eq!(granted_by_media(server, seat), Some(pictures()));
+        }
     }
+    let last = updates_of(server, &ann_seat.identity).pop();
+    assert_eq!(last, Some(pictures()));
     for member in [ann, ben] {
         server.leave_call(member).await;
         server.check().await;
@@ -181,7 +194,8 @@ async fn a_blocked_person_may_publish_pictures_only_with_or_without_the_soundboa
 }
 
 /// Meeting mode without the floor leaves pictures to both people, also to one who enters
-/// during the meeting.
+/// during the meeting. The room check takes `unknown` from the holder without the floor and
+/// does not give it back; the presenter, the owner, keeps it.
 #[tokio::test]
 async fn meeting_mode_without_the_floor_leaves_pictures_only_with_or_without_the_soundboard() {
     let scene = scene().await;
@@ -189,13 +203,24 @@ async fn meeting_mode_without_the_floor_leaves_pictures_only_with_or_without_the
     let voice = scene.voice.id;
     let presenter = server.enter_call(owner, voice).await;
     let call_id = presenter.join.call.id;
-    server.enter_call(ann, voice).await;
+    let ann_seat = server.enter_call(ann, voice).await;
+    assert_eq!(granted_by_media(server, &ann_seat), Some(with_soundboard()));
     share(server, owner, &presenter).await;
     server
         .put_empty(owner, &format!("/api/v1/channels/{voice}/call/meeting"))
         .await
         .empty(StatusCode::NO_CONTENT);
     assert_eq!(publishing(server, call_id, ann).await, pictures());
+    for _ in 0..2 {
+        server.check().await;
+        assert_eq!(granted_by_media(server, &ann_seat), Some(pictures()));
+        let floor = granted_by_media(server, &presenter);
+        assert!(floor.is_some_and(|sources| sources.contains(&Unknown)));
+    }
+    assert_eq!(
+        updates_of(server, &ann_seat.identity).pop(),
+        Some(pictures())
+    );
     assert_eq!(publishing(server, call_id, ben).await, pictures());
     let late = server.join_call(ben, voice).await;
     assert_eq!(token_sources(&late), json!(["camera", "screen_share"]));
