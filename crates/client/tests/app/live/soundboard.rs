@@ -563,8 +563,11 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
             })
         },
     );
-    let fanfare_play =
-        listed_sound(&scene.caller, &scene.target, member_id).map(|sound| sound.play_id);
+    let Some(fanfare_play) =
+        listed_sound(&scene.caller, &scene.target, member_id).map(|sound| sound.play_id)
+    else {
+        panic!("the server lists no play just after it listed Fanfare");
+    };
     scene
         .window
         .until("the button shows progress and Stop", |window| {
@@ -585,7 +588,7 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
 
     assert_eq!(
         listed_sound(&scene.caller, &scene.target, member_id).map(|sound| sound.play_id),
-        fanfare_play,
+        Some(fanfare_play),
         "Fanfare no longer plays before the second click"
     );
     click_without_waiting(&mut scene.window, user_key(&applause));
