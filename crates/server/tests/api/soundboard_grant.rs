@@ -313,8 +313,9 @@ fn granted_by_media(server: &TestServer, seat: &Seat) -> Option<BTreeSet<TrackSo
         .map(|publishing| publishing.sources)
 }
 
-/// A holder in a running room loses `use_soundboard`: the room check orders the media server
-/// an update without `unknown`.
+/// A holder in a running room who publishes the track of the soundboard loses
+/// `use_soundboard`: the room check orders the media server an update without `unknown`, and
+/// the holder is not removed, then or in the checks after it.
 #[tokio::test]
 async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
     let scene = Scene::start().await;
@@ -325,6 +326,11 @@ async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
     let seat = server.enter_call(ann, scene.voice.id).await;
     server.check().await;
     assert!(granted_by_media(server, &seat).is_some_and(|sources| sources.contains(&Unknown)));
+    assert!(
+        server
+            .fake()
+            .publish(&seat.room, &seat.identity, TrackKind::Audio, Unknown)
+    );
     let before = updates_of(server, &seat.identity).len();
 
     server
@@ -338,12 +344,64 @@ async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
     let after = updates_of(server, &seat.identity);
     assert_eq!(after.len(), before + 1, "{after:?}");
     assert_eq!(after[before], open());
+    for _ in 0..3 {
+        server.check().await;
+    }
+    assert_eq!(updates_of(server, &seat.identity).len(), before + 1);
+    assert!(!removed(server, &seat));
     assert!(
         server
             .fake()
             .identities(&seat.room)
             .contains(&seat.identity)
     );
+}
+
+/// A holder moved into another call has the permission of the move token after the check that
+/// completes the move, and gets `unknown` at the next check, as a member of the destination.
+#[tokio::test]
+async fn a_moved_holder_gets_unknown_at_the_check_after_the_one_that_completes_the_move() {
+    let scene = scene().await;
+    let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
+    let lounge = scene.voice.id;
+    let garden = server.voice(owner, scene.workspace_id, "garden").await.id;
+    let source = server.enter_call(ann, lounge).await;
+    server.check().await;
+    let mut granted = open();
+    granted.insert(Unknown);
+    assert_eq!(granted_by_media(server, &source), Some(granted.clone()));
+
+    let path = format!(
+        "/api/v1/channels/{lounge}/call/participants/{}/move",
+        ann.account_id
+    );
+    let pending: Value = server
+        .post(owner, &path, &json!({ "to_channel_id": garden }))
+        .await
+        .ok(StatusCode::CREATED);
+    let join: CallJoin = server
+        .post(
+            ann,
+            &format!(
+                "/api/v1/call/moves/{}/join",
+                pending["id"].as_str().unwrap()
+            ),
+            &Value::Null,
+        )
+        .await
+        .ok(StatusCode::OK);
+    let destination = server.connect(join);
+    server.check().await;
+    assert_eq!(server.occupants(owner, garden).await, [ann.account_id]);
+    assert_eq!(granted_by_media(server, &destination), Some(open()));
+    assert!(updates_of(server, &destination.identity).is_empty());
+
+    server.check().await;
+    assert_eq!(
+        granted_by_media(server, &destination),
+        Some(granted.clone())
+    );
+    assert_eq!(updates_of(server, &destination.identity), vec![granted]);
 }
 
 fn removed(server: &TestServer, seat: &Seat) -> bool {

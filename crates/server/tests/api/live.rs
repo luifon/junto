@@ -794,3 +794,155 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_comes_with_one_update(
     })
     .await;
 }
+
+/// A process of the test participant that reads lines from the test on its standard input.
+struct FedClient {
+    client: Client,
+    input: std::process::ChildStdin,
+}
+
+impl FedClient {
+    fn publisher(join: &CallJoin, arguments: &[&str]) -> Self {
+        let tool = std::env::var("JUNTO_TEST_PARTICIPANT").unwrap_or_else(|_| {
+            package_directory()
+                .join("../../spikes/test-participant/target/release/test-participant")
+                .display()
+                .to_string()
+        });
+        let mut child = Command::new(&tool)
+            .arg("publish")
+            .args(["--url", &join.media_url, "--token", join.token.expose()])
+            .args(arguments)
+            .env("JUNTO_STOP_WITH_PROCESS", std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let adopted = crate::limit::adopt(child.id());
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = lines.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(line) = serde_json::from_str::<Value>(&line) {
+                    kept.lock().unwrap().push(line);
+                }
+            }
+        });
+        let client = Client {
+            child,
+            lines,
+            _adopted: adopted,
+        };
+        Self { client, input }
+    }
+
+    fn send(&mut self, line: &str) {
+        use std::io::Write;
+        writeln!(self.input, "{line}").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn saw_source(&self, event: &str, source: &str) -> bool {
+        self.client
+            .lines()
+            .iter()
+            .any(|line| line["event"] == event && line["source"] == source)
+    }
+}
+
+/// C4 of ADR 0524: a holder of `use_soundboard` publishes the track of the soundboard on
+/// LiveKit and loses the permission. The room check orders the update without `unknown`,
+/// LiveKit ends the track by itself, and the holder stays in the call, with the microphone,
+/// across the room checks after it.
+#[tokio::test]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_holder_who_loses_the_soundboard_loses_its_track_and_stays_in_the_call() {
+    limited(async {
+        let scene = scene().await;
+        let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
+        let voice = scene.voice.id;
+        let role = server
+            .grant_server(
+                owner,
+                ann,
+                &[junto_protocol::ServerPermission::UseSoundboard],
+            )
+            .await;
+        until("the first check has reached LiveKit", async || {
+            server.state.calls.reachable() == Some(true)
+        })
+        .await;
+
+        let join = server.join_call(ann, voice).await;
+        let room = room_of(&join);
+        let mut holder =
+            FedClient::publisher(&join, &["--mic-hz", "440", "--soundboard-hz", "660"]);
+        holder.client.until("joined").await;
+        let mut granted = Publishing::open();
+        granted.sources.insert(TrackSource::Unknown);
+        until("the room check has given unknown", async || {
+            listed(server, &room)
+                .await
+                .first()
+                .is_some_and(|participant| participant.publishing == Some(granted.clone()))
+        })
+        .await;
+
+        holder.send("soundboard");
+        until("LiveKit lists the track of the soundboard", async || {
+            listed(server, &room)
+                .await
+                .first()
+                .is_some_and(|participant| {
+                    participant.publishes(TrackSource::Unknown)
+                        && participant.publishes(TrackSource::Microphone)
+                })
+        })
+        .await;
+        assert!(holder.saw_source("published", "unknown"));
+        assert!(!holder.client.saw("publish_refused"));
+
+        server
+            .delete(
+                owner,
+                &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+            )
+            .await
+            .empty(StatusCode::NO_CONTENT);
+        until("LiveKit ends the track of the soundboard", async || {
+            listed(server, &room)
+                .await
+                .first()
+                .is_some_and(|participant| {
+                    participant.publishing == Some(Publishing::open())
+                        && !participant.publishes(TrackSource::Unknown)
+                })
+        })
+        .await;
+
+        for _ in 0..3 {
+            assert_eq!(
+                server.check().await,
+                junto_server::calls::admission::Outcome::Checked {
+                    removed: 0,
+                    updated: 0
+                }
+            );
+        }
+        tokio::time::sleep(Wait::from_secs(2)).await;
+        let participants = listed(server, &room).await;
+        assert_eq!(participants.len(), 1);
+        assert_eq!(participants[0].identity, join.identity);
+        assert!(participants[0].publishes(TrackSource::Microphone));
+        assert_eq!(server.occupants(owner, voice).await, [ann.account_id]);
+        assert!(
+            !holder.client.saw("disconnected"),
+            "{:?}",
+            holder.client.lines()
+        );
+    })
+    .await;
+}

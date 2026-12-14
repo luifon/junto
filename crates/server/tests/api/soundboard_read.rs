@@ -1,12 +1,92 @@
 //! The soundboard permission of a room check (ADR 0524): the check decides `use_soundboard`
 //! from the access of each member that it loads anyway, in its own transaction, and makes no
-//! read of its own.
+//! read of its own. A check whose reads fail orders nothing, as on a server without the
+//! soundboard: nobody is removed and no permission changes.
+//!
+//! The tests disturb the reads of the person rules of the server: the table becomes a view
+//! whose extra row calls a function, which logs each read and refuses it on demand.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use junto_protocol::ServerPermission;
-use junto_server::media::Publishing;
+use junto_protocol::call::CallJoin;
+use junto_server::calls::admission::Outcome;
+use junto_server::media::{Publishing, TrackKind, TrackSource};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
 
 use crate::calls_support::{Scene, Seat};
 use crate::support::{Member, TestServer};
+
+const DISTURBANCE: [&str; 5] = [
+    "alter table server_person_overrides rename to server_person_overrides_kept",
+    "create table permission_read_mode (mode text not null)",
+    "insert into permission_read_mode values ('none')",
+    "create table permission_read_log (
+         id bigserial primary key, pid integer not null, began text not null,
+         alone boolean not null)",
+    "create function permission_read_seen() returns uuid language plpgsql volatile as $$
+     declare
+         chosen text;
+         statement text := statement_timestamp()::text;
+     begin
+         if current_setting('junto_test.read', true) is not distinct from statement then
+             return null;
+         end if;
+         perform set_config('junto_test.read', statement, false);
+         select mode into chosen from permission_read_mode;
+         if chosen = 'fails' then
+             raise exception 'refused read';
+         end if;
+         if current_setting('transaction_read_only') = 'off' then
+             insert into permission_read_log (pid, began, alone)
+             select pg_backend_pid(), transaction_timestamp()::text, not exists (
+                 select 1 from pg_locks
+                 where pid = pg_backend_pid() and relation = 'calls'::regclass
+                     and mode = 'AccessShareLock');
+         end if;
+         return null;
+     end $$",
+];
+
+const VIEW: &str = "create view server_person_overrides as
+    select account_id, allow, deny from server_person_overrides_kept
+    union all
+    select permission_read_seen(), 0::bigint, 0::bigint";
+
+/// Puts the function in front of every read of the person rules of the server, which
+/// `Access::load` makes for each member in each room check.
+async fn disturb(server: &TestServer) {
+    for statement in DISTURBANCE.into_iter().chain([VIEW]) {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+}
+
+async fn set_mode(server: &TestServer, mode: &str) {
+    sqlx::query("update permission_read_mode set mode = $1")
+        .bind(mode)
+        .execute(&server.db)
+        .await
+        .unwrap();
+}
+
+/// Each logged read of the person rules since [`disturb`]: its connection, the start of its
+/// transaction, and whether that transaction held no lock of `calls`, which every
+/// transaction of a room check reads first.
+async fn read_log(server: &TestServer) -> Vec<(i32, String, bool)> {
+    sqlx::query_as("select pid, began, alone from permission_read_log order by id")
+        .fetch_all(&server.db)
+        .await
+        .unwrap()
+}
+
+/// The orders of one room check, by the names of the people.
+#[derive(Debug, PartialEq, Eq)]
+struct Orders {
+    removals: BTreeSet<String>,
+    updates: BTreeSet<(String, Vec<&'static str>)>,
+}
 
 fn names_of(publishing: &Publishing) -> Vec<&'static str> {
     publishing
@@ -25,6 +105,84 @@ const WITH_SOUNDBOARD: [&str; 5] = [
     "unknown",
 ];
 
+/// Runs one room check and returns its orders, its outcome and its duration.
+async fn one_check(
+    server: &TestServer,
+    names: &HashMap<String, String>,
+) -> (Orders, Outcome, Duration) {
+    let name = |identity: &str| names.get(identity).cloned().unwrap_or_default();
+    let (removed, updated) = (server.fake().removed().len(), server.fake().updated().len());
+    let started = Instant::now();
+    let outcome = server.check().await;
+    let took = started.elapsed();
+    let orders = Orders {
+        removals: server.fake().removed()[removed..]
+            .iter()
+            .map(|(_, identity)| name(identity))
+            .collect(),
+        updates: server.fake().updated()[updated..]
+            .iter()
+            .map(|(_, identity, publishing)| (name(identity), names_of(publishing)))
+            .collect(),
+    };
+    (orders, outcome, took)
+}
+
+/// A group conversation of people who hold no server permission, without the owner.
+struct Group {
+    server: TestServer,
+    owner: Member,
+    people: Vec<(String, Member)>,
+    join_path: String,
+}
+
+impl Group {
+    async fn start(names: &[&str]) -> Self {
+        let server = TestServer::start_for_calls().await;
+        let owner = server.owner().await;
+        let mut people = Vec::new();
+        for name in names {
+            people.push(((*name).to_owned(), server.join(&owner, name).await));
+        }
+        let others: Vec<_> = people[1..]
+            .iter()
+            .map(|(_, person)| person.account_id)
+            .collect();
+        let group: Value = server
+            .post(
+                &people[0].1,
+                "/api/v1/group-conversations",
+                &json!({ "name": "Planning", "account_ids": others }),
+            )
+            .await
+            .ok(StatusCode::CREATED);
+        let id = group["id"].as_str().expect("the identifier of the group");
+        let join_path = format!("/api/v1/group-conversations/{id}/call/join");
+        Self {
+            server,
+            owner,
+            people,
+            join_path,
+        }
+    }
+
+    fn person(&self, name: &str) -> &Member {
+        &self
+            .people
+            .iter()
+            .find(|(own, _)| own == name)
+            .expect("a person of the group")
+            .1
+    }
+
+    async fn join(&self, name: &str) -> CallJoin {
+        self.server
+            .post(self.person(name), &self.join_path, &json!({}))
+            .await
+            .ok(StatusCode::OK)
+    }
+}
+
 /// What the media server lets `seat` publish now.
 fn granted(server: &TestServer, seat: &Seat) -> Option<Vec<&'static str>> {
     server
@@ -34,6 +192,174 @@ fn granted(server: &TestServer, seat: &Seat) -> Option<Vec<&'static str>> {
         .find(|participant| participant.identity == seat.identity)
         .and_then(|participant| participant.publishing)
         .map(|publishing| names_of(&publishing))
+}
+
+/// The call of `seats` holds what it held before: every participant is in the room with the
+/// permission that it had, and every member is still in the record.
+async fn unchanged(server: &TestServer, seats: &[&Seat], before: &[Option<Vec<&'static str>>]) {
+    let now: Vec<_> = seats.iter().map(|seat| granted(server, seat)).collect();
+    assert_eq!(now, before);
+    for seat in seats {
+        assert!(
+            server
+                .fake()
+                .identities(&seat.room)
+                .contains(&seat.identity)
+        );
+    }
+    let members = i64::try_from(seats.len()).unwrap();
+    assert_eq!(server.count("call_members").await, members);
+}
+
+const NOTHING: Outcome = Outcome::Checked {
+    removed: 0,
+    updated: 0,
+};
+
+fn no_orders() -> Orders {
+    Orders {
+        removals: BTreeSet::new(),
+        updates: BTreeSet::new(),
+    }
+}
+
+/// A room check whose read of the permissions of a member fails orders nothing, as on a
+/// server without the soundboard: a holder who has `unknown` and publishes the track of the
+/// soundboard keeps both, a person without the permission keeps what it has, and nobody is
+/// removed, over several failed checks. The first check that succeeds orders nothing. A call
+/// without a holder gives the same.
+#[tokio::test]
+async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
+    for holder in [true, false] {
+        let scene = Scene::start().await;
+        let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+        if holder {
+            server
+                .grant_server(&scene.owner, ann, &[ServerPermission::UseSoundboard])
+                .await;
+        }
+        let first = server.enter_call(ann, scene.voice.id).await;
+        let second = server.enter_call(ben, scene.voice.id).await;
+        server.check().await;
+        let soundboard = if holder {
+            &WITH_SOUNDBOARD[..]
+        } else {
+            &OPEN[..]
+        };
+        assert_eq!(granted(server, &first), Some(soundboard.to_vec()));
+        if holder {
+            assert!(server.fake().publish(
+                &first.room,
+                &first.identity,
+                TrackKind::Audio,
+                TrackSource::Unknown
+            ));
+        }
+        let before = [Some(soundboard.to_vec()), Some(OPEN.to_vec())];
+        let names = HashMap::from([
+            (first.identity.clone(), "ann".to_owned()),
+            (second.identity.clone(), "ben".to_owned()),
+        ]);
+        disturb(server).await;
+        set_mode(server, "fails").await;
+        for _ in 0..3 {
+            server.clock.advance(time::Duration::seconds(2));
+            let (orders, outcome, _) = one_check(server, &names).await;
+            assert_eq!(orders, no_orders(), "{holder}");
+            assert_eq!(outcome, NOTHING, "{holder}");
+            unchanged(server, &[&first, &second], &before).await;
+        }
+        let tracks = server
+            .fake()
+            .participants(&first.room)
+            .into_iter()
+            .find(|participant| participant.identity == first.identity)
+            .map(|participant| participant.tracks.len());
+        assert_eq!(tracks, Some(usize::from(holder)));
+
+        set_mode(server, "none").await;
+        let (orders, outcome, _) = one_check(server, &names).await;
+        assert_eq!(orders, no_orders(), "{holder}");
+        assert_eq!(outcome, NOTHING, "{holder}");
+        unchanged(server, &[&first, &second], &before).await;
+    }
+}
+
+/// A holder who joins and whose first room checks fail stays in the call with the permission
+/// of the join token, which has no `unknown`, and gets `unknown` at the first check that
+/// succeeds. A join into a room whose last check failed is refused, as on a server without
+/// the soundboard, so the checks fail after the join.
+#[tokio::test]
+async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good_check() {
+    let scene = Scene::start().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server
+        .grant_server(&scene.owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    let other = server.enter_call(ben, scene.voice.id).await;
+    let seat = server.connect(server.join_call(ann, scene.voice.id).await);
+    disturb(server).await;
+    set_mode(server, "fails").await;
+    let names = HashMap::from([
+        (seat.identity.clone(), "ann".to_owned()),
+        (other.identity.clone(), "ben".to_owned()),
+    ]);
+    for _ in 0..3 {
+        let (orders, outcome, _) = one_check(server, &names).await;
+        assert_eq!(orders, no_orders());
+        assert_eq!(outcome, NOTHING);
+        unchanged(
+            server,
+            &[&seat, &other],
+            &[Some(OPEN.to_vec()), Some(OPEN.to_vec())],
+        )
+        .await;
+    }
+
+    set_mode(server, "none").await;
+    let (orders, _, _) = one_check(server, &names).await;
+    assert_eq!(
+        orders,
+        Orders {
+            removals: BTreeSet::new(),
+            updates: BTreeSet::from([("ann".to_owned(), WITH_SOUNDBOARD.to_vec())]),
+        }
+    );
+    assert_eq!(granted(server, &seat), Some(WITH_SOUNDBOARD.to_vec()));
+}
+
+/// A room check of a call with holders decides `use_soundboard` without a statement of its
+/// own: each read of the person rules of the server is one of the reads of the access of a
+/// member, in the one transaction of the check, on its connection.
+#[tokio::test]
+async fn a_room_check_with_holders_reads_the_permissions_only_in_its_transaction() {
+    let scene = Scene::start().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server
+        .grant_server(&scene.owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    server_rule(server, ben, SOUNDBOARD_BIT, 0).await;
+    let seats = [
+        server.enter_call(ann, scene.voice.id).await,
+        server.enter_call(ben, scene.voice.id).await,
+    ];
+    server.check().await;
+    for seat in &seats {
+        assert_eq!(granted(server, seat), Some(WITH_SOUNDBOARD.to_vec()));
+    }
+    disturb(server).await;
+    for _ in 0..3 {
+        assert_eq!(server.check().await, NOTHING);
+    }
+    let log = read_log(server).await;
+    assert!(log.iter().all(|(_, _, alone)| !alone), "{log:#?}");
+    let mut transactions: HashMap<(i32, String), usize> = HashMap::new();
+    for (pid, began, _) in &log {
+        *transactions.entry((*pid, began.clone())).or_default() += 1;
+    }
+    assert_eq!(transactions.len(), 3, "{log:#?}");
+    let reads: BTreeSet<_> = transactions.values().collect();
+    assert_eq!(reads.len(), 1, "{log:#?}");
 }
 
 async fn server_rule(server: &TestServer, member: &Member, allow: i64, deny: i64) {
@@ -93,4 +419,43 @@ async fn the_room_check_gives_unknown_to_each_holder_who_may_speak() {
             Some(vec!["camera", "screen_share"]),
         ]
     );
+}
+
+/// Holders get `unknown` in a group call and in a direct call, which have no channel: by a
+/// role, by a person rule and as the owner; a person without the permission does not.
+#[tokio::test]
+async fn the_room_check_gives_unknown_to_holders_in_a_group_call_and_a_direct_call() {
+    let group = Group::start(&["ann", "ben", "cid"]).await;
+    let server = &group.server;
+    let (ann, ben, cid) = (
+        group.person("ann"),
+        group.person("ben"),
+        group.person("cid"),
+    );
+    server
+        .grant_server(&group.owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    server_rule(server, ben, SOUNDBOARD_BIT, 0).await;
+    let mut seats = Vec::new();
+    for name in ["ann", "ben", "cid"] {
+        seats.push(server.connect(group.join(name).await));
+    }
+    server.check().await;
+    let in_group: Vec<_> = seats.iter().map(|seat| granted(server, seat)).collect();
+    assert_eq!(
+        in_group,
+        [
+            Some(WITH_SOUNDBOARD.to_vec()),
+            Some(WITH_SOUNDBOARD.to_vec()),
+            Some(OPEN.to_vec()),
+        ]
+    );
+
+    for member in [ann, ben, cid] {
+        server.leave_call(member).await;
+    }
+    let owner = server.enter_direct(&group.owner, cid).await;
+    let holder = server.enter_direct(ann, ben).await;
+    assert_eq!(granted(server, &owner), Some(WITH_SOUNDBOARD.to_vec()));
+    assert_eq!(granted(server, &holder), Some(WITH_SOUNDBOARD.to_vec()));
 }
