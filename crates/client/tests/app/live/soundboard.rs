@@ -5,9 +5,10 @@
 
 use super::*;
 use crate::support::TestServer;
+use junto_client_core::live::LiveView;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::ids::{AccountId, ServerRoleId};
+use junto_client_core::protocol::ids::{AccountId, ServerRoleId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKind, encode};
 use junto_client_core::sound_cache::SoundCache;
@@ -99,12 +100,86 @@ fn own_account(window: &mut Window) -> AccountId {
 /// What the server lists as the sound that a person of the call plays, as the administrator
 /// reads it.
 fn listed_sound(caller: &Caller, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
-    caller.handle.live().view().model.and_then(|model| {
+    sound_in(&caller.handle.live().view(), target, account)
+}
+
+fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
+    view.model.as_ref().and_then(|model| {
         model
             .call_at(&target.place)
             .and_then(|call| call.participant(account))
             .and_then(|participant| participant.sound.clone())
     })
+}
+
+/// Each play that the server lists for a person, in its order, from each change of the state
+/// that the administrator reads from the start of the record on: a play that starts and ends
+/// while the window works is recorded too.
+struct ListedPlays {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<SoundPlayId>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ListedPlays {
+    fn record(caller: &Caller, target: &CallTarget, account: AccountId) -> Self {
+        let live = caller.handle.live();
+        let mut watch = live.watch();
+        let target = *target;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let note = {
+            let seen = seen.clone();
+            move |view: &LiveView| {
+                if let Some(sound) = sound_in(view, &target, account) {
+                    let mut seen = seen.lock().unwrap();
+                    if !seen.contains(&sound.play_id) {
+                        seen.push(sound.play_id);
+                    }
+                }
+            }
+        };
+        note(&live.view());
+        let stopped = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(Some(view)) =
+                        tokio::time::timeout(Duration::from_millis(20), watch.changed()).await
+                    {
+                        note(&view);
+                    }
+                }
+            });
+        });
+        Self {
+            seen,
+            stop,
+            reader: Some(reader),
+        }
+    }
+
+    /// Waits until the record holds `count` plays, and returns them.
+    #[track_caller]
+    fn until_count(&self, window: &mut Window, count: usize) -> Vec<SoundPlayId> {
+        window.until("the server lists each play", |_| {
+            self.seen.lock().unwrap().len() >= count
+        });
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ListedPlays {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
 }
 
 #[track_caller]
@@ -673,24 +748,12 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
     scene.window.until("the sounds are listed", |window| {
         sounds.iter().all(|sound| window.shows(user_key(sound)))
     });
-    let mut plays = Vec::new();
+    let listed = ListedPlays::record(&scene.caller, &scene.target, member_id);
     for turn in 0..5 {
-        let sound = &sounds[turn % 2];
-        scene.window.click(user_key(sound));
-        let before = plays.clone();
-        until_listed(
-            &scene.world,
-            &mut scene.window,
-            &scene.caller,
-            &scene.target,
-            member_id,
-            "a new play",
-            |listed| listed.is_some_and(|listed| !before.contains(&listed.play_id)),
-        );
-        plays.push(
-            listed_sound(&scene.caller, &scene.target, member_id)
-                .unwrap()
-                .play_id,
+        scene.window.click(user_key(&sounds[turn % 2]));
+        assert_eq!(
+            listed.until_count(&mut scene.window, turn + 1).len(),
+            turn + 1
         );
     }
     let window = &mut scene.window;
