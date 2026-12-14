@@ -1164,37 +1164,51 @@ const LISTEN_ALLOWED_DROP_DB: f32 = 6.0;
 const SLICE: Duration = Duration::from_millis(200);
 const SLICE_STEP: Duration = Duration::from_millis(50);
 
-/// The level of the tone `hz` in each slice of the last `last` that `sound` played.
+/// The most that the sink of the other person may play less than the time that passed since
+/// it started to keep everything: its own buffer and the steps of its thread.
+const PLAYED_SHORTFALL: Duration = Duration::from_millis(250);
+
+/// The level of the tone `hz` in each slice of everything that `sound` played since
+/// [`SyntheticHost::record_played`], the last slice ending at the last sample, after it
+/// checked that the sink played the time `passed` since then less at most
+/// [`PLAYED_SHORTFALL`].
+///
+/// [`SyntheticHost::record_played`]: junto_media::audio::synthetic::SyntheticHost::record_played
+#[track_caller]
 fn slice_levels(
     sound: &junto_media::audio::synthetic::SyntheticHost,
-    last: Duration,
+    passed: Duration,
     hz: f32,
 ) -> Vec<f32> {
-    let (played, rate) = sound.played(last);
+    let (played, rate) = sound.played_since_clear();
     let per_second = rate as f32;
     let length = (SLICE.as_secs_f32() * per_second) as usize;
     let step = (SLICE_STEP.as_secs_f32() * per_second) as usize;
-    (0..)
+    let covered = Duration::from_secs_f32(played.len() as f32 / per_second.max(1.0));
+    assert!(
+        step > 0 && played.len() >= length && covered + PLAYED_SHORTFALL >= passed,
+        "the other person played {covered:?} of the {passed:?} since the start of the \
+         observation"
+    );
+    let mut starts: Vec<usize> = (0..=(played.len() - length) / step)
         .map(|index| index * step)
-        .take_while(|start| step > 0 && start + length <= played.len())
+        .collect();
+    if starts.last() != Some(&(played.len() - length)) {
+        starts.push(played.len() - length);
+    }
+    starts
+        .into_iter()
         .map(|start| {
             junto_media::audio::synthetic::tone_level(&played[start..start + length], rate, hz)
         })
         .collect()
 }
 
-/// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
-/// the call of this device, and sends nothing: the other person hears nothing of it, and
-/// the server lists no sound of the person. The other person hears the microphone during
-/// Listen as before it. The processing of a voice is off, so that the level of the steady
-/// tone of the microphone does not change by itself.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
-    cx: &mut TestAppContext,
-) {
-    let mut scene = scene(cx, true);
-    super::turn_processing_off(&mut scene.window);
+/// Listen in the settings during the call of `scene`: checks that the own playout plays the
+/// sound, that the other person hears nothing of it and that the server lists no sound of the
+/// person. Returns the level of the microphone that the other person heard just before the
+/// click, and its level in each slice from then to the end of the observation.
+fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
     let member_id = own_account(&mut scene.window);
     let sound = UserSoundboard::new(data_dir(&mut scene.window))
         .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
@@ -1209,7 +1223,12 @@ fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
     window.until("the sound is listed", |window| window.shows(listen));
     assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
     let before = heard(&scene.caller.sound, WINDOW_TONE_HZ);
-    let clicked = std::time::Instant::now();
+    assert!(
+        before >= HEARD_DBFS,
+        "the other person hears the microphone at {before:.1} dBFS just before Listen"
+    );
+    scene.caller.sound.record_played();
+    let observed = std::time::Instant::now();
     window.click(listen);
     window.until("the own playout plays the sound", |window| {
         heard(&window.sound, LISTENED_HZ) > -40.0
@@ -1229,20 +1248,59 @@ fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
             .world
             .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
     }
-    let observed = clicked.elapsed().min(Duration::from_secs(11));
-    let levels = slice_levels(&scene.caller.sound, observed, WINDOW_TONE_HZ);
+    let passed = observed.elapsed();
+    let listened = slice_levels(&scene.caller.sound, passed, LISTENED_HZ);
+    let loudest = listened.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        levels.len() as f32 >= observed.as_secs_f32() / SLICE_STEP.as_secs_f32() - 5.0,
-        "the other person played too little of the last {observed:?}: {} slices",
-        levels.len()
+        loudest < ABSENT_DBFS,
+        "the other person hears the listened sound at {loudest:.1} dBFS in a slice of {SLICE:?}"
     );
+    let levels = slice_levels(&scene.caller.sound, passed, WINDOW_TONE_HZ);
+    window.press("escape");
+    (before, levels)
+}
+
+/// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
+/// the call of this device, and sends nothing: the other person hears nothing of it, and
+/// the server lists no sound of the person. The other person hears the microphone during
+/// Listen as before it. The processing of a voice is off, so that the level of the steady
+/// tone of the microphone does not change by itself.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    super::turn_processing_off(&mut scene.window);
+    let (before, levels) = listen_in_the_settings(&mut scene);
     let quietest = levels.iter().copied().fold(f32::INFINITY, f32::min);
     assert!(
         quietest >= before - LISTEN_ALLOWED_DROP_DB,
         "the other person heard the microphone at {before:.1} dBFS before Listen, and at \
          {quietest:.1} dBFS in its quietest slice of {SLICE:?} since the click: {levels:?}"
     );
-    window.press("escape");
+    scene.leave();
+}
+
+/// Step 7b, test 6 with the default processing of a voice, whose echo canceller has the
+/// playout with the listened sound as its reference: the other person hears nothing of the
+/// sound, the server lists no sound of the person, and the other person hears the
+/// microphone in each slice. The processing changes the level of the steady tone by itself
+/// (it settles at about -13 dBFS), so the level is compared with the level of a tone that
+/// arrives, not with the level before Listen.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn listen_during_a_call_with_the_default_processing_keeps_the_microphone_in_the_call(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let (_, levels) = listen_in_the_settings(&mut scene);
+    let quietest = levels.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(
+        quietest >= HEARD_DBFS,
+        "the other person heard the microphone at {quietest:.1} dBFS in its quietest slice \
+         of {SLICE:?} since the click: {levels:?}"
+    );
     scene.leave();
 }
 
