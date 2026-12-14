@@ -40,6 +40,10 @@ fn constant(value: i16, millis: usize) -> Arc<[i16]> {
     vec![value; millis * SAMPLE_RATE as usize / 1000].into()
 }
 
+/// A window in which a stopped or expired play must give nothing: two native ticks of 10 ms
+/// and the bound of two ticks of the own track in which a play is ended.
+const QUIET: Duration = Duration::from_millis(220);
+
 /// What a test source was given, in order: the first sample of each frame, and each clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Heard {
@@ -76,6 +80,16 @@ struct Latch {
     reached: tokio::sync::Notify,
     open: Mutex<bool>,
     opened: std::sync::Condvar,
+}
+
+/// Opens the latch when it is dropped, so that a failing test does not leave the player
+/// held in a clear.
+struct Opens(Arc<Latch>);
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 impl Latch {
@@ -1127,6 +1141,7 @@ async fn a_play_whose_task_waits_past_its_deadline_gives_no_frame() {
         .until("a frame of the first play", |heard| !heard.is_empty())
         .await;
     let latch = bench.probe.hold_next_clear();
+    let _opens = Opens(latch.clone());
     let pending = Pending::new(sound(1_000.0, 12_000.0, 10), Instant::now());
     let latest = pending.latest;
     let probed = &mut bench.probed;
@@ -1194,8 +1209,6 @@ async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound
     assert_eq!(started.elapsed(), LONGEST_SOUND + GATE_MARGIN);
 }
 
-/// Fact 4: a newer order takes effect only after the capture in flight, and its clear sits
-/// between the last frame of the earlier play and the first of the newer one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_clear_of_a_newer_order_follows_the_last_frame_of_the_earlier_play() {
     for stop in [false, true] {
@@ -1218,7 +1231,7 @@ async fn the_clear_of_a_newer_order_follows_the_last_frame_of_the_earlier_play()
             }
             None => {
                 probe.until("the clear", |heard| heard.len() >= 2).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(QUIET).await;
                 probe.heard()
             }
         };
@@ -1238,8 +1251,6 @@ async fn the_clear_of_a_newer_order_follows_the_last_frame_of_the_earlier_play()
     }
 }
 
-/// Fact 5: a play that passed its deadline is still the newest command: the running play
-/// ends as at a stop, and nothing of either sound follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_play_past_its_deadline_ends_the_running_play_as_a_stop() {
     let probe = Probe::new();
@@ -1258,15 +1269,13 @@ async fn a_play_past_its_deadline_ends_the_running_play_as_a_stop() {
     probe
         .until("the clear", |heard| heard.contains(&Heard::Clear))
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(QUIET).await;
     let heard = probe.heard();
     let clear = heard.iter().position(|heard| *heard == Heard::Clear);
     assert_eq!(clear, Some(heard.len() - 1), "{heard:?}");
     assert!(!heard.contains(&Heard::Frame(2_000)));
 }
 
-/// Fact 6: the end of a publication is a time, decided once; past it the publication is not
-/// made, and a publication without an answer ends there.
 #[tokio::test(start_paused = true)]
 async fn a_publication_ends_at_its_time_and_is_not_made_after_it() {
     let now = Instant::now();
@@ -1288,7 +1297,17 @@ async fn a_publication_ends_at_its_time_and_is_not_made_after_it() {
     .await;
     assert!(late.is_err());
     assert_eq!(made.load(Ordering::SeqCst), 0, "the publication was made");
-    let until = now + Duration::from_secs(2);
+    let at_end = now + Duration::from_secs(1);
+    let same_poll = publish_by(at_end, || async move {
+        tokio::time::sleep_until(at_end).await;
+        Ok::<(), String>(())
+    })
+    .await;
+    assert!(
+        same_poll.is_ok(),
+        "an answer in the poll of its end is kept"
+    );
+    let until = Instant::now() + Duration::from_secs(2);
     let slow = publish_by(until, || async {
         tokio::time::sleep(Duration::from_secs(5)).await;
         Ok::<(), String>(())
@@ -1341,20 +1360,22 @@ async fn a_capture_that_never_completes_ends_its_play_within_the_capture_limit()
     assert!(matches!(own.orders.borrow().job, Job::Stop));
 }
 
-/// Fact 8: a burst of plays keeps one order in the inbox of the player and one tick: the
-/// player plays the last one only, and tells one end.
 #[tokio::test]
-async fn a_thousand_plays_in_a_row_leave_one_order_one_end_and_one_tick() {
+async fn a_thousand_plays_in_a_row_during_a_capture_leave_one_order_one_end_and_arm_one_tick() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
-    let mut ticks = 0;
+    let held = probe.hold_next();
+    probed.play(constant(-1, 30));
+    assert!(held.reached_within(Duration::from_secs(5)).await);
+    let mut armed = 0;
     for index in 1..=1_000i16 {
         probed.play(constant(index, 30));
         if probed.own.arm(Instant::now()).is_some() {
-            ticks += 1;
+            armed += 1;
         }
     }
-    assert_eq!(ticks, 1, "one tick at a time");
+    assert_eq!(armed, 1, "one tick at a time");
+    held.open();
     let last = probed.own.number;
     assert_eq!(probed.played().await, last);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1362,21 +1383,20 @@ async fn a_thousand_plays_in_a_row_leave_one_order_one_end_and_one_tick() {
     assert!(probed.own.played(last));
     let heard = probe.heard();
     assert!(heard.contains(&Heard::Frame(1_000)), "{heard:?}");
+    assert_eq!(heard[..2], [Heard::Frame(-1), Heard::Clear], "{heard:?}");
     assert!(
-        heard
+        heard[2..]
             .iter()
             .all(|heard| matches!(heard, Heard::Frame(1_000 | 0))),
         "{heard:?}"
     );
-    probed.own.tick_armed = false;
+    probed.own.ticked(Instant::now());
     assert!(
         probed.own.arm(Instant::now()).is_none(),
         "nothing is open after the end"
     );
 }
 
-/// Fact 2: the engine makes the player at its first prepare or play only, and keeps it, with
-/// its track reset, across the end of a connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_player_is_made_by_a_prepare_or_a_play_only_and_outlives_a_connection() {
     let (commands, _told) = mpsc::unbounded_channel();
@@ -1422,8 +1442,6 @@ async fn a_player_is_made_by_a_prepare_or_a_play_only_and_outlives_a_connection(
     }
 }
 
-/// Fact 1: the own publication is found by its track object, under any identifier, and no
-/// other publication named as the own track is taken for it.
 #[test]
 fn the_own_publication_is_the_one_of_the_own_track_object() {
     let entry = |text: &str, name: &str, track: Option<&str>| {
@@ -1443,9 +1461,6 @@ fn the_own_publication_is_the_one_of_the_own_track_object() {
     assert_eq!(ours(publications[..3].to_vec(), "own-track"), None);
 }
 
-/// Fact 3: the loss is read from the identifier of the track, the room, the map, the room and
-/// the identifier: only an absent publication between two connected reads and two equal
-/// identifiers, with the connection of the engine held, is lost.
 #[test]
 fn a_publication_is_lost_only_when_the_bracketed_read_finds_it_absent() {
     let (old, new) = (sid("TR_old"), sid("TR_new"));
