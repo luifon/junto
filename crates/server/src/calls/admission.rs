@@ -95,14 +95,14 @@ async fn unallowed_recorder_jobs(
     }
 }
 
-/// Whether the account of a member may still be in the call: its session counts, and the
-/// permission function allows it to be at the place of the call now.
+/// The access of a member who may still be in the call: its session counts, and the
+/// permission function allows it to be at the place of the call now. `None` otherwise.
 async fn still_allowed(
     connection: &mut PgConnection,
     now: OffsetDateTime,
     place: &CallPlace,
     member: &MemberRow,
-) -> ApiResult<bool> {
+) -> ApiResult<Option<Access>> {
     let access = Access::of_session(
         &mut *connection,
         member.account_id,
@@ -112,9 +112,11 @@ async fn still_allowed(
     )
     .await?;
     let Some(access) = access else {
-        return Ok(false);
+        return Ok(None);
     };
-    may_be_at(connection, &access, place).await
+    Ok(may_be_at(connection, &access, place)
+        .await?
+        .then_some(access))
 }
 
 /// The decision of the permission function for an account and the place of a call.
@@ -340,7 +342,9 @@ async fn complete_move(
     };
     let places = [&source.place, &destination.place];
     if member.call_id != source.id
-        || !still_allowed(&mut *connection, now, &destination.place, &member).await?
+        || still_allowed(&mut *connection, now, &destination.place, &member)
+            .await?
+            .is_none()
         || !may_still_move(&mut *connection, pending, places).await?
     {
         store::fail_move(connection, now, pending, MoveOutcome::Abandoned).await?;
@@ -499,7 +503,6 @@ async fn apply(
     call_id: CallId,
     listed: &[Participant],
     after_a_gap: bool,
-    soundboard: &plays::Holders,
 ) -> ApiResult<Orders> {
     let limits = &app.config.limits.calls;
     let mut orders = Orders::default();
@@ -527,11 +530,11 @@ async fn apply(
     let mut sight = Sight::default();
     let mut lost: Vec<AccountId> = Vec::new();
     for member in store::members(&mut *connection, call_id).await? {
-        if !still_allowed(&mut *connection, now, &call.place, &member).await? {
+        let Some(access) = still_allowed(&mut *connection, now, &call.place, &member).await? else {
             let ended = LeaveReason::AccessEnded;
             store::remove_member(&mut *connection, now, &call, &member, ended).await?;
             continue;
-        }
+        };
         sight.decided.insert(member.account_id, true);
         let Some(participant) = present.get(member.identity.as_str()) else {
             let gone = match (member.connected_at, member.absent_since) {
@@ -659,7 +662,7 @@ async fn apply(
         }
 
         let mut wanted = store::publishing_of(&mut *connection, &call, member.account_id).await?;
-        soundboard.add_to(&mut wanted, member.account_id);
+        plays::add_soundboard(&mut wanted, &access);
         if participant.publishing.as_ref() != Some(&wanted) {
             orders
                 .updates
@@ -708,9 +711,7 @@ async fn apply(
             call.started_at = call.started_at.or(Some(now));
             // The token of a move into a call that hides who is inside allows pictures
             // only (ADR 0517). The account is inside now and gets what it may publish.
-            let mut wanted =
-                store::publishing_of(&mut *connection, &call, pending.account_id).await?;
-            soundboard.add_to(&mut wanted, pending.account_id);
+            let wanted = store::publishing_of(&mut *connection, &call, pending.account_id).await?;
             if participant.publishing.as_ref() != Some(&wanted) {
                 orders
                     .updates
@@ -899,19 +900,9 @@ async fn observe(
     };
     let after_a_gap = !app.calls.continues(room, era);
     let now = app.now();
-    let soundboard = plays::holders(app, call_id).await;
     let applied: ApiResult<Orders> = async {
         transact!(app.background(), |connection| {
-            apply(
-                connection,
-                app,
-                now,
-                call_id,
-                &participants,
-                after_a_gap,
-                &soundboard,
-            )
-            .await
+            apply(connection, app, now, call_id, &participants, after_a_gap).await
         })
     }
     .await;
