@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, canvas, div,
-    prelude::FluentBuilder, px,
+    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    canvas, div, prelude::FluentBuilder, px,
 };
 use gpui_base::FocusTrapElement as _;
 
@@ -37,17 +37,32 @@ const LIST_HEIGHT: f32 = 360.0;
 const LEAST_LIST: f32 = 64.0;
 
 /// What the panel of the soundboard keeps between drawings: the call of this device that it
-/// was opened for, the scroll of its list with the control that it showed last, and where its
-/// button lies in the window.
+/// was opened for, the parts of the panel from its first drawing, and where its button lies
+/// in the window.
 #[derive(Default)]
 pub(crate) struct SoundboardUi {
     /// The panel belongs to the call and the seat of this device that it was opened in.
     pub(crate) seat: Option<junto_media::calls::Seat>,
-    scroll: ScrollHandle,
-    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
+    panel: Option<Panel>,
     /// The highest panel and its highest list for the room above the button in the window,
     /// from the last drawing of the button.
-    heights: Rc<Cell<Option<(Pixels, Pixels)>>>,
+    heights: Option<Rc<Cell<Option<(Pixels, Pixels)>>>>,
+}
+
+impl SoundboardUi {
+    /// True once the panel was drawn open.
+    #[cfg(feature = "test-support")]
+    pub(super) fn panel_made(&self) -> bool {
+        self.panel.is_some()
+    }
+}
+
+/// The scroll of the list of the panel with the control that it showed last, and the
+/// progress of a play, which is drawn again while the panel is open.
+struct Panel {
+    scroll: ScrollHandle,
+    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
+    _tick: Subscription,
 }
 
 /// The highest panel and its highest list above a button with these bounds, in pixels, after
@@ -106,10 +121,15 @@ impl Shell {
                 this.state.update(cx, |state, cx| state.open_soundboard(cx));
                 this.open_layer(Layer::Soundboard, window, cx);
             }));
-        let panel = board
-            .filter(|_| open)
-            .map(|board| self.render_soundboard_panel(&board, theme, cx));
-        let placed = self.soundboard.heights.clone();
+        let panel = board.filter(|_| open).map(|board| {
+            let (scroll, revealed) = self.soundboard_panel(cx);
+            self.render_soundboard_panel(&board, scroll, revealed, theme, cx)
+        });
+        let placed = self
+            .soundboard
+            .heights
+            .get_or_insert_with(Rc::default)
+            .clone();
         let measure = canvas(
             move |bounds, window, _| {
                 let now = Some(heights(bounds, window.rem_size()));
@@ -132,19 +152,41 @@ impl Shell {
         )
     }
 
+    /// The scroll and the revealed control of the panel, made at its first drawing with the
+    /// subscription that draws the progress of a play again.
+    fn soundboard_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (ScrollHandle, Rc<RefCell<crate::ui::reveal::Revealed>>) {
+        let state = self.state.clone();
+        let panel = self.soundboard.panel.get_or_insert_with(|| Panel {
+            scroll: ScrollHandle::default(),
+            revealed: Rc::default(),
+            _tick: cx.subscribe(
+                &state,
+                |this, _, _: &crate::state::soundboard::SoundboardTick, cx| {
+                    if matches!(this.layer, Layer::Soundboard) {
+                        cx.notify();
+                    }
+                },
+            ),
+        });
+        (panel.scroll.clone(), panel.revealed.clone())
+    }
+
     fn render_soundboard_panel(
         &mut self,
         board: &SoundboardView,
+        scroll: ScrollHandle,
+        revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = theme.colors;
-        let (room, list_height) = match self.soundboard.heights.get() {
+        let (room, list_height) = match self.soundboard.heights.as_ref().and_then(|h| h.get()) {
             Some((room, list)) => (Some(room), gpui::DefiniteLength::from(list)),
             None => (None, u(LIST_HEIGHT).into()),
         };
-        let scroll = self.soundboard.scroll.clone();
-        let revealed = self.soundboard.revealed.clone();
         let close = cx.listener(|this, _: &(), window, cx| {
             this.own_menu_closed_by_press = !window.last_input_was_keyboard();
             this.close_layer(window, cx);

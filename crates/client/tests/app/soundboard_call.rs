@@ -2,13 +2,17 @@
 //! server (ADR 0524): it can be used only while the call is admitted and connected and the
 //! microphone is open, and every other state disables it with its reason.
 
+use std::time::{Duration, Instant};
+
 use gpui::TestAppContext;
+use junto_client::state::soundboard::{OwnPlay, SoundKey, SoundboardTick};
 use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use junto_media::calls::{ActiveCall, CallsView, Phase};
-use junto_media::engine::MicrophoneState;
+use junto_media::engine::{Levels, MicrophoneState, PersonLevel};
 
 use crate::harness::{Admin, Window, World, member, selector};
 
@@ -467,4 +471,167 @@ fn a_sound_that_cannot_be_played_is_faded_in_the_panel(cx: &mut TestAppContext) 
     show(&mut window, &call);
     usable(&mut window, &sound);
     assert!(!window.shows(faded));
+}
+
+/// Which parts of the soundboard the window has made: the section of the settings, its slider
+/// of the volume and the panel of the call.
+fn made(window: &mut Window) -> [bool; 3] {
+    let parts = window.in_shell(|shell, _, _| shell.soundboard_parts());
+    [parts.section, parts.volume, parts.panel]
+}
+
+/// A whole call in which nobody opens the section "Soundboard" of the settings or the panel,
+/// in the main window and in the call window, makes none of the parts of the soundboard.
+#[gpui::test]
+fn a_call_in_which_nobody_uses_the_soundboard_makes_none_of_its_parts(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    assert_eq!(
+        made(&mut window),
+        [false; 3],
+        "the main window at its start"
+    );
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    assert!(detached.shows("own-soundboard"));
+    assert_eq!(
+        made(&mut detached),
+        [false; 3],
+        "the call window at its start"
+    );
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_levels_for_test(Levels {
+        people: [(
+            AccountId::generate(),
+            PersonLevel {
+                level: 1.0,
+                speaking: true,
+            },
+        )]
+        .into(),
+        ..Default::default()
+    });
+    window.pass(Duration::from_millis(300));
+    detached.settle();
+    assert_eq!(
+        made(&mut detached),
+        [false; 3],
+        "the call window in the call"
+    );
+    assert_eq!(made(&mut window), [false; 3], "the main window in the call");
+    drop(detached);
+    calls.show_view_for_test(CallsView::default());
+    window.run_tasks();
+    window.settle();
+    assert_eq!(
+        made(&mut window),
+        [false; 3],
+        "the main window after the call"
+    );
+}
+
+/// A play of `sound` of this device that started now, as the answer of the server gives it.
+fn play_now(window: &mut Window, call: &ActiveCall, sound: &UserSound) {
+    let (identity, id) = (call.identity.clone(), sound.id);
+    window.state.update(&mut window.cx, |state, cx| {
+        let mut known = state.known_soundboard().clone();
+        known.play = Some(OwnPlay {
+            key: SoundKey::User(id),
+            play_id: SoundPlayId::generate(),
+            identity,
+            started: Instant::now(),
+            duration: Duration::from_secs(4),
+            seen: false,
+        });
+        state.show_soundboard_fixture(known, cx);
+    });
+}
+
+/// The tick of the progress of a play, as the timer of the state gives it.
+fn tick(window: &mut Window) {
+    window
+        .state
+        .update(&mut window.cx, |_, cx| cx.emit(SoundboardTick));
+}
+
+/// The width of the progress of `sound` as the window drew it last, after its work and
+/// without a frame of the display.
+fn progress_width(window: &mut Window, sound: &UserSound) -> Option<gpui::Pixels> {
+    window.park();
+    window
+        .cx
+        .debug_bounds(selector(format!("soundboard-progress:user:{}", sound.id)))
+        .map(|bounds| bounds.size.width)
+}
+
+/// The progress of the play in the open panel of `window` is wider after the clock moved
+/// 100 ms and the state gave a tick, with no other change of the state.
+#[track_caller]
+fn grows_at_a_tick(window: &mut Window, sound: &UserSound) {
+    window.until("the progress is drawn", |window| {
+        window.shows(sound_key(sound)) && progress_width(window, sound).is_some()
+    });
+    let early = progress_width(window, sound).unwrap();
+    window.pass(Duration::from_millis(100));
+    tick(window);
+    let later = progress_width(window, sound).unwrap();
+    assert!(later > early, "the progress {early:?} became {later:?}");
+}
+
+/// The progress of a play grows at each tick while the panel is open, also when the play
+/// started before the panel was opened for the first time; a tick before any opening does
+/// nothing.
+#[gpui::test]
+fn the_progress_of_a_play_grows_at_each_tick_of_the_open_panel(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    play_now(&mut window, &call, &sound);
+    tick(&mut window);
+    window.settle();
+    assert_eq!(made(&mut window), [false; 3], "a tick before any opening");
+    assert!(!window.shows("soundboard-panel"));
+    window.click("own-soundboard");
+    grows_at_a_tick(&mut window, &sound);
+    window.press("escape");
+    window.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    play_now(&mut window, &call, &sound);
+    grows_at_a_tick(&mut window, &sound);
+}
+
+/// In the call window, the progress of a play that started in the main window grows at each
+/// tick of its open panel.
+#[gpui::test]
+fn the_progress_of_a_play_from_the_main_window_grows_in_the_call_window(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    play_now(&mut window, &call, &sound);
+    detached.click("own-soundboard");
+    grows_at_a_tick(&mut detached, &sound);
 }

@@ -930,3 +930,110 @@ fn after_a_settings_file_that_cannot_be_read_a_change_back_to_full_is_written(
         100
     );
 }
+
+/// The field of the name of the new sound, once the window made the section.
+fn name_field(window: &mut Window) -> Option<gpui::EntityId> {
+    window.in_shell(|shell, _, _| shell.board_name_field())
+}
+
+/// The first drawing of the section makes its parts, and the section opened again keeps them.
+#[gpui::test]
+fn the_first_drawing_of_the_section_makes_its_parts_once(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.settle();
+    assert_eq!(name_field(&mut window), None);
+    open_volume(&mut window);
+    let first = name_field(&mut window);
+    assert!(first.is_some());
+    window.until("the settings are closed", |window| {
+        if window.shows("settings-dialog") {
+            window.press("escape");
+        }
+        !window.shows("settings-dialog")
+    });
+    open_volume(&mut window);
+    assert_eq!(name_field(&mut window), first);
+}
+
+/// Before any drawing of the section the name of the new sound is empty, and a chosen file
+/// with a typed name holds that name.
+#[gpui::test]
+fn the_name_of_a_new_sound_is_kept_before_the_section_is_drawn(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    assert_eq!(window.in_shell(|shell, _, cx| shell.board_new_name(cx)), "");
+    assert_eq!(name_field(&mut window), None);
+    let file = write(files.path(), "Gong.wav", &wav(400));
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(file, cx));
+    type_new_name(&mut window, "Bell");
+    window.run_tasks();
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Bell"
+    );
+}
+
+/// The page "Soundboard" of the administration, used alone to add a sound with an emoji and
+/// to rename it, makes no part of the section "Soundboard" of the settings.
+#[gpui::test]
+fn the_sounds_page_of_the_administration_makes_no_part_of_the_section(cx: &mut TestAppContext) {
+    use junto_client_core::protocol::ServerPermission;
+
+    use crate::admin_pages::{click_in_page, grant_server, open_page};
+
+    let files = tempfile::tempdir().unwrap();
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let account = window.view().person.account_id.unwrap();
+    grant_server(
+        &world,
+        &admin.handle,
+        account,
+        ServerPermission::ManageSoundboard,
+    );
+    let server_id = admin.handle.id();
+    window.until("the member holds the permission", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            state
+                .server(server_id)
+                .and_then(|server| server.live().view().model)
+                .is_some_and(|model| {
+                    model
+                        .account
+                        .server_permissions
+                        .contains(&ServerPermission::ManageSoundboard)
+                })
+        })
+    });
+    window.open_administration();
+    open_page(&mut window, "admin-nav-soundboard", |window| {
+        window.shows("admin-sounds-empty")
+    });
+    let file = write(files.path(), "Fanfare.wav", &wav(800));
+    window.in_shell(move |shell, _, cx| shell.use_server_sound_file(file, cx));
+    window.until("the form of the new sound", |window| {
+        window.shows("admin-sound-name")
+    });
+    click_in_page(&mut window, "admin-sound-new-emoji");
+    window.type_into("find-emoji", "trumpet");
+    click_in_page(&mut window, "emoji:🎺");
+    window.until("the form is back", |window| {
+        window.shows("admin-sound-name")
+    });
+    click_in_page(&mut window, "admin-form-send");
+    let listed = || world.run(admin.handle.api().server_sounds()).unwrap();
+    window.until("the server holds the sound", |_| listed().len() == 1);
+    let fanfare = listed().remove(0);
+    assert_eq!(fanfare.emoji.as_deref(), Some("🎺"));
+    click_in_page(
+        &mut window,
+        selector(format!("admin-sound-rename:{}", fanfare.id)),
+    );
+    window.in_shell(|shell, w, cx| shell.type_admin_name("Trumpet", w, cx));
+    click_in_page(&mut window, "admin-form-send");
+    window.until("renamed on the server", |_| listed()[0].name == "Trumpet");
+    let parts = window.in_shell(|shell, _, _| shell.soundboard_parts());
+    assert!(!parts.section && !parts.volume, "{parts:?}");
+}
