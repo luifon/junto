@@ -628,9 +628,10 @@ impl super::AppState {
         }
     }
 
-    /// Ends the fetch of the sounds of this server when the state of the server is replaced.
-    /// The fetch may have deleted files that the list of the panel names, so the panel waits
-    /// for the next read and shows no sound as ready.
+    /// A notice of changed permissions, and a snapshot or missed notices that replace the
+    /// state, end the running fetch of the server before anything more is asked. The fetch may
+    /// have deleted files that the list of the panel names, so the panel waits for the next
+    /// read and shows no sound as ready. Returns whether a fetch ran.
     fn stop_replaced_refresh(&mut self, server_id: ServerId) -> bool {
         let Some(refresh) = self
             .soundboard

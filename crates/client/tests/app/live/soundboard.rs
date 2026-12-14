@@ -1038,7 +1038,9 @@ impl Step {
 fn settle_in(window: &mut Window, step: Step) {
     window.holding(|window| {
         rest_in(window, step);
-        if window.frame() > 0 {
+        let drawn = window.frame();
+        step.check("the window draws its frame");
+        if drawn > 0 {
             rest_in(window, step);
         }
     });
@@ -1046,8 +1048,12 @@ fn settle_in(window: &mut Window, step: Step) {
 
 #[track_caller]
 fn rest_in(window: &mut Window, step: Step) {
-    while window.cx.executor().tick() {
+    loop {
+        let worked = window.cx.executor().tick();
         step.check("the application comes to rest");
+        if !worked {
+            return;
+        }
     }
 }
 
@@ -1062,11 +1068,13 @@ fn within(window: &mut Window, step: Step, what: &str, mut holds: impl FnMut(&mu
     crate::limit::step(what);
     loop {
         settle_in(window, step);
-        if holds(window) {
+        let held = holds(window);
+        step.check(what);
+        if held {
             return;
         }
-        step.check(what);
         window.pass(Duration::from_millis(20));
+        step.check(what);
     }
 }
 
@@ -1076,6 +1084,7 @@ fn within(window: &mut Window, step: Step, what: &str, mut holds: impl FnMut(&mu
 fn settled(window: &mut Window, step: Step) {
     settle_in(window, step);
     window.pass(Duration::from_secs(1));
+    step.check("the fixed time after the window came to rest");
     settle_in(window, step);
 }
 
@@ -1148,7 +1157,8 @@ fn quiet_after_permissions(window: &mut Window, admin: &Admin, step: Step, befor
     );
 }
 
-/// The requests of the window for the list of server sounds that the server answered.
+/// The list requests that the server answered with the list (status 200): a request that the
+/// proxy holds, refuses or loses is not counted.
 fn answered_lists(proxy: &crate::support::FaultProxy) -> usize {
     proxy
         .seen("/api/v1/server/sounds")
@@ -1585,10 +1595,11 @@ fn a_new_seat_on_the_same_server_reads_and_shows_no_list_of_the_seat_before(
     scene.leave();
 }
 
-/// Fix round 1 of the S2a rewrite, item 4: a fetch of the server sounds deleted the file of a
-/// listed sound and waits for the file of another at the proxy when a notice of changed
-/// permissions stops it. Until the snapshot is installed the panel shows no sound as ready,
-/// and no file is asked for before the list is read again.
+/// Fix round 1 of the S2a rewrite, the ready rows after a notice of changed permissions: a
+/// fetch of the server sounds deleted the file of a listed sound and waits for the file of
+/// another at the proxy when a notice of changed permissions stops it. Until the snapshot is
+/// installed the panel shows no sound as ready, and no file is asked for before the list is
+/// read again.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_permission_notice_during_a_fetch_shows_no_sound_as_ready_and_asks_for_no_file(
