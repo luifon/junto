@@ -128,6 +128,10 @@ pub(super) enum Message {
     /// The engine takes the held subscription now.
     #[cfg(feature = "test-support")]
     ReleaseSubscription,
+    /// A prepare whose wait ends after the first duration, and a publication step that holds
+    /// the actor for the second one between its reads of the map and its read of the time.
+    #[cfg(feature = "test-support")]
+    PublishLate(Duration, Duration),
 }
 
 #[cfg(feature = "test-support")]
@@ -1142,6 +1146,8 @@ pub(super) struct State {
     hold: Option<Option<(RemoteAudioTrack, RemoteTrackPublication, String)>>,
     #[cfg(feature = "test-support")]
     dropped: Vec<TrackSid>,
+    #[cfg(feature = "test-support")]
+    step: Option<Duration>,
 }
 
 impl State {
@@ -1168,6 +1174,8 @@ impl State {
             hold: None,
             #[cfg(feature = "test-support")]
             dropped: Vec::new(),
+            #[cfg(feature = "test-support")]
+            step: None,
         }
     }
 
@@ -1442,6 +1450,13 @@ impl Engine {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn soundboard_publish_late(&self, wait: Duration, step: Duration) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::PublishLate(wait, step)));
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn soundboard_release_subscription(&self) {
         let _ = self
             .commands
@@ -1499,6 +1514,16 @@ impl Actor {
                     own.lost_publication();
                 }
                 self.apply_soundboard_mute();
+            }
+            #[cfg(feature = "test-support")]
+            Message::PublishLate(wait, step) => {
+                let own = self.soundboard.own_or_new(&self.runtime);
+                own.prepared = true;
+                own.track = Track::Waiting {
+                    until: later(Instant::now(), wait),
+                };
+                self.soundboard.step = Some(step);
+                self.publish_soundboard();
             }
             #[cfg(feature = "test-support")]
             Message::HoldSubscription => self.soundboard.hold = Some(None),
@@ -1751,6 +1776,10 @@ impl Actor {
                     .map(|publication| publication.source())
                     .collect(),
             );
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(step) = self.soundboard.step.take() {
+            std::thread::sleep(step);
         }
         let Some(own) = &mut self.soundboard.own else {
             return;

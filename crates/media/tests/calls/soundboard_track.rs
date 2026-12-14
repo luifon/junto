@@ -824,6 +824,31 @@ async fn a_wrong_loss_takes_the_publication_in_the_map_with_no_request() {
     .await;
 }
 
+/// The actor reads the time of a publication attempt after its reads of the map: a wait whose
+/// end comes while the actor reads makes no attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_publication_whose_end_comes_during_the_reads_of_the_actor_is_not_made() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine
+            .soundboard_publish_late(Duration::from_millis(100), Duration::from_millis(300));
+        let check = ann.check().await;
+        assert_eq!(check.guards, [false], "the step ran: {check:?}");
+        assert_eq!(check.attempts, 0, "{check:?}");
+        assert_eq!(check.track, None, "{check:?}");
+        assert!(soundboard_tracks(&check).is_empty(), "{check:?}");
+        ann.engine
+            .soundboard_publish_late(Duration::from_secs(5), Duration::from_millis(10));
+        ann.until_check("a publication whose end comes later is made", |check| {
+            check.attempts == 1 && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+    })
+    .await;
+}
+
 /// The subscription of a publication reaches the soundboard of the listener after the
 /// publication was removed, then the same track object is published again: the listener
 /// receives the current publication, stays subscribed to it and hears it.
