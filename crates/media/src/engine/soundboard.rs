@@ -281,9 +281,9 @@ fn object_step(kept: bool, in_map: bool) -> Object {
 
 /// The own publication is lost only when the five reads, taken in this order with no wait
 /// between them, find it absent between two reads of a connected room and two equal
-/// identifiers of the track, and the engine holds its connection. The call library changes
-/// the map by itself only while the room is not connected, and gives the track a new
-/// identifier when it publishes it again.
+/// identifiers of the track, and the engine holds its connection. The call library gives the
+/// track a new identifier when it publishes it again; it changes the map and says the room is
+/// connected also during new connections that overlap.
 fn lost(
     sid_before: &TrackSid,
     before: ConnectionState,
