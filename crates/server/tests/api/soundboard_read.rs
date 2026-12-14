@@ -8,7 +8,7 @@
 //! read (`fails`), or the read of a number and the reads after it in one transaction (`3`
 //! refuses from the third read on).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use junto_protocol::ServerPermission;
@@ -531,6 +531,118 @@ async fn a_room_check_with_holders_reads_the_permissions_only_in_its_transaction
     assert_eq!(transactions.len(), 3, "{log:#?}");
     let reads: BTreeSet<_> = transactions.values().collect();
     assert_eq!(reads.len(), 1, "{log:#?}");
+}
+
+/// The statements of the database of `server` that `pg_stat_statements` counted on every
+/// connection, by their text, without the statements that read the counts.
+async fn statements(server: &TestServer) -> BTreeMap<String, i64> {
+    sqlx::query_as::<_, (String, i64)>(
+        "select query, sum(calls)::bigint from pg_stat_statements
+         where dbid = (select oid from pg_database where datname = current_database())
+             and query not like '%pg_stat_%'
+         group by query",
+    )
+    .fetch_all(&server.db)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
+/// The counts of [`statements`] once the work that a check started has ended: every
+/// transaction that began has ended, and the counts stay the same for 200 ms. A commit that
+/// can write wakes the event stream, whose read runs after the check has returned.
+async fn settled(server: &TestServer) -> BTreeMap<String, i64> {
+    let started = Instant::now();
+    let mut last = statements(server).await;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = statements(server).await;
+        let count = |kind: &dyn Fn(&str) -> bool| -> i64 {
+            now.iter()
+                .filter(|(query, _)| kind(&query.to_lowercase()))
+                .map(|(_, calls)| calls)
+                .sum()
+        };
+        let begun = count(&|query| query.starts_with("begin"));
+        let ended = count(&|query| query == "commit" || query == "rollback");
+        if now == last && begun == ended {
+            return now;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the statements did not settle: {now:#?}"
+        );
+        last = now;
+    }
+}
+
+/// The statements of one room check on every connection of the database, by their text and
+/// number, with the work that it started. Nothing else uses the database meanwhile.
+async fn statements_of_a_check(server: &TestServer) -> BTreeMap<String, i64> {
+    let before = settled(server).await;
+    assert_eq!(server.check().await, NOTHING);
+    settled(server)
+        .await
+        .into_iter()
+        .filter_map(|(query, calls)| {
+            let added = calls - before.get(&query).copied().unwrap_or(0);
+            assert!(added >= 0, "the statement statistics lost {query}");
+            (added > 0).then_some((query, added))
+        })
+        .collect()
+}
+
+/// The cost rule of the soundboard (ADR 0524): a room check of a call whose two members hold
+/// `use_soundboard`, by a role and by a person rule, makes the same statements, each the same
+/// number of times, on every connection of the database, as the check of the same call
+/// before they held it. A statement of its own, also one in a transaction of its own or on
+/// another connection, would add to the counts.
+#[tokio::test]
+async fn a_room_check_with_holders_makes_the_statements_of_one_without_holders() {
+    let scene = Scene::start().await;
+    let (first, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let seats = [
+        first.enter_call(ann, scene.voice.id).await,
+        first.enter_call(ben, scene.voice.id).await,
+    ];
+    let name: String = sqlx::query_scalar("select current_database()")
+        .fetch_one(&first.db)
+        .await
+        .unwrap();
+    for statement in [
+        "create extension if not exists pg_stat_statements".to_owned(),
+        format!("alter database {name} set pg_stat_statements.track = 'top'"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&first.db)
+            .await
+            .unwrap();
+    }
+    // The connections of a new process on the database are opened with the counts on.
+    let server = &first.restart().await;
+    let evictions = server.statement_evictions().await;
+    for _ in 0..2 {
+        server.check().await;
+    }
+    let without = statements_of_a_check(server).await;
+    assert_eq!(statements_of_a_check(server).await, without);
+    assert!(
+        without.contains_key("select allow,deny from server_person_overrides where account_id=$1")
+    );
+
+    server
+        .grant_server(owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    server_rule(server, ben, SOUNDBOARD_BIT, 0).await;
+    server.check().await;
+    for seat in &seats {
+        assert_eq!(granted(server, seat), Some(WITH_SOUNDBOARD.to_vec()));
+    }
+    for _ in 0..2 {
+        assert_eq!(statements_of_a_check(server).await, without);
+    }
+    server.require_no_statement_eviction(evictions).await;
 }
 
 async fn server_rule(server: &TestServer, member: &Member, allow: i64, deny: i64) {
