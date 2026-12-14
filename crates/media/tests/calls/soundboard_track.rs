@@ -878,8 +878,22 @@ async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_rec
     .await;
 }
 
-/// Two full new connections in a row, then a play: one publication of the same track object,
-/// heard. A run of the order of two restarts, not a proof of it.
+/// Ben receives the soundboard publication of Ann of this identifier, and only that one: the
+/// identifier that Ben received.
+async fn received_by(ben: &App, ann: &App, sid: &TrackSid) -> TrackSid {
+    let expected = [(ann.account, sid.clone())];
+    ben.until_check(
+        &format!("Ben receives the soundboard publication {sid} of Ann"),
+        |check| check.received_tracks == expected,
+    )
+    .await;
+    ben.check().await.received_tracks[0].1.clone()
+}
+
+/// Two full new connections of the call library, the second after the first completed: the
+/// room is connected again, the soundboard track of Ann is published under a new identifier
+/// and Ben received that identifier. Three identifiers of one publication of the same track
+/// object, then a play is heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn two_full_new_connections_in_a_row_keep_one_soundboard_track_object() {
@@ -892,34 +906,55 @@ async fn two_full_new_connections_in_a_row_keep_one_soundboard_track_object() {
         })
         .await;
         let before = ann.check().await;
-        let (old_sid, old_track) = before.soundboard[0].clone();
-        ann.engine.simulate_full_reconnect();
-        ann.engine.simulate_full_reconnect();
-        ann.until_check(
-            "one soundboard publication under a new identifier, connected",
-            |check| {
-                check.connected && check.soundboard.len() == 1 && check.soundboard[0].0 != old_sid
-            },
-        )
-        .await;
+        let (first, track) = before.soundboard[0].clone();
+        assert_eq!(track, before.track, "{before:?}");
+        let mut sids = vec![first.clone()];
+        let mut received = vec![received_by(&ben, &ann, &first).await];
+        let mut restarts = 0;
+        for restart in 1..=2 {
+            ann.engine.simulate_full_reconnect();
+            ann.until_check(
+                &format!("restart {restart}: connected, one soundboard publication under a new identifier"),
+                |check| {
+                    check.connected
+                        && check.soundboard.len() == 1
+                        && !sids.contains(&check.soundboard[0].0)
+                },
+            )
+            .await;
+            let check = ann.check().await;
+            assert_eq!(check.soundboard[0].1, track, "the same track object: {check:?}");
+            assert_eq!(check.track, track, "{check:?}");
+            let current = check.soundboard[0].0.clone();
+            received.push(received_by(&ben, &ann, &current).await);
+            sids.push(current);
+            restarts += 1;
+        }
+        assert_eq!(restarts, 2);
+        let mut distinct = sids.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "{sids:?}");
+        assert_eq!(received, sids, "Ben received the identifier of each stage");
+
         let (_, opened) = ben.announce(&ann);
         ann.engine
             .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
-        let started = tokio::time::Instant::now();
-        while ben.hears(SOUND_HZ) <= HEARD_DBFS {
-            assert!(
-                started.elapsed() < SHORT,
-                "Ben does not hear the sound after two new connections; Ann: {:?}; Ben: {:?}",
-                ann.check().await,
-                ben.check().await
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        ben.until_level_within(
+            SHORT,
+            SOUND_HZ,
+            "Ben hears the sound after two new connections",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
         inside_gate(opened, "the sound after two new connections");
         let check = ann.check().await;
         assert_eq!(check.soundboard.len(), 1, "{check:?}");
-        assert_eq!(check.soundboard[0].1, old_track, "{check:?}");
-        assert_eq!(check.track, old_track, "{check:?}");
+        assert_eq!(check.soundboard[0].1, track, "{check:?}");
+        assert_eq!(check.track, track, "{check:?}");
+        let current = check.soundboard[0].0.clone();
+        let heard = ben.check().await;
+        assert_eq!(heard.received_tracks, [(ann.account, current)], "{heard:?}");
         ann.engine.soundboard(Soundboard::Stop);
     })
     .await;
