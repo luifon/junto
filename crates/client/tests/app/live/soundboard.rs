@@ -115,9 +115,13 @@ fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<
     })
 }
 
-/// Each play that the server lists for a person, in its order, from each change of the state
-/// that the administrator reads from the start of the record on: a play that starts and ends
-/// while the window works is recorded too.
+/// Each play that the server lists for a person, in its order, from the states that the
+/// administrator reads from the start of the record on. A read gives only the newest state
+/// ([`LiveWatch::changed`]), so a play is recorded when a state that lists it is read: a test
+/// that starts the next play only after the record holds the last one loses no play while
+/// the administrator reads the server within the length of a play, [`LISTED_PLAY_MS`].
+///
+/// [`LiveWatch::changed`]: junto_client_core::live::LiveWatch::changed
 struct ListedPlays {
     seen: std::sync::Arc<std::sync::Mutex<Vec<SoundPlayId>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -754,10 +758,27 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// Uses the five plays of the limit of the server in a window of the limit of their own, at once
-/// and through the API of the device of the window, after the window of the earlier plays has
-/// ended. Each play lasts 1 ms.
-fn use_the_play_limit(scene: &mut Scene) {
+/// The length of each sound of the refusal test. A play that the record of the administrator
+/// does not read within it can end unread (see [`ListedPlays`]).
+const LISTED_PLAY_MS: u32 = 10_000;
+
+/// The window of the limit of plays of the server: five plays in ten seconds.
+const PLAY_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+
+/// The latest time after the first play of a window of the limit at which the test presses
+/// the sixth play: its press and its request then have the rest of the window, 7 seconds, to
+/// reach the server.
+const PRESS_MARGIN: Duration = Duration::from_secs(3);
+
+/// The setups of a window of the limit after which a press still later than
+/// [`PRESS_MARGIN`] fails the test as a setup failure.
+const LIMIT_SETUPS: usize = 3;
+
+/// Sends plays of 1 ms through the API of the device of the window until the server refuses
+/// one by its limit, however many windows of the limit they span, and waits until that window
+/// has ended. Then uses the five plays of the limit in a window of their own, and returns the
+/// time just before the first of them: the server starts that window no earlier.
+fn use_the_play_limit(scene: &mut Scene) -> std::time::Instant {
     let Scene {
         world,
         admin,
@@ -785,22 +806,30 @@ fn use_the_play_limit(scene: &mut Scene) {
         emoji: None,
         duration_ms: Some(1),
     };
-    let left = (0..11)
-        .find_map(|_| match world.run(api.play_sound(&play)) {
-            Ok(_) => None,
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let left = loop {
+        match world.run(api.play_sound(&play)) {
+            Ok(_) => assert!(
+                std::time::Instant::now() < deadline,
+                "after {PATIENCE:?} the server still refuses no play by its limit"
+            ),
             Err(error) => {
                 assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
-                error.retry_after()
+                break error
+                    .retry_after()
+                    .unwrap_or_else(|| panic!("a refusal without its wait: {error:?}"));
             }
-        })
-        .unwrap();
+        }
+    };
     let refused = std::time::Instant::now();
     window.until("the window of the limit has ended", |_| {
         refused.elapsed() > left + Duration::from_secs(1)
     });
+    let opened = std::time::Instant::now();
     for _ in 0..5 {
         world.run(api.play_sound(&play)).unwrap();
     }
+    opened
 }
 
 /// Test 5: a play that the server refuses, here by its limit of five plays in ten seconds,
@@ -812,7 +841,7 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
     let member_id = own_account(&mut scene.window);
     let sounds: Vec<UserSound> = ["One", "Two"]
         .into_iter()
-        .map(|name| add_user_sound(&mut scene.window, name, Some("🔔"), 3_000))
+        .map(|name| add_user_sound(&mut scene.window, name, Some("🔔"), LISTED_PLAY_MS))
         .collect();
     open_panel(&mut scene.window);
     scene.window.until("the sounds are listed", |window| {
@@ -848,9 +877,29 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
         !window.shows("soundboard-stop")
     });
     let placed = bounds(window);
-    use_the_play_limit(&mut scene);
+    let mut setups = 0;
+    let opened = loop {
+        let opened = use_the_play_limit(&mut scene);
+        if opened.elapsed() <= PRESS_MARGIN {
+            break opened;
+        }
+        setups += 1;
+        assert!(
+            setups < LIMIT_SETUPS,
+            "setup failure: in each of {LIMIT_SETUPS} windows of the limit the sixth play \
+             would be pressed more than {PRESS_MARGIN:?} after the first play, the last at \
+             {:?}",
+            opened.elapsed()
+        );
+    };
     let window = &mut scene.window;
-    window.click(user_key(&sounds[1]));
+    click_without_waiting(window, user_key(&sounds[1]));
+    let pressed = opened.elapsed();
+    assert!(
+        pressed < PLAY_LIMIT_WINDOW,
+        "setup failure: the press of the sixth play ended {pressed:?} after the first play of \
+         the window of the limit"
+    );
     window.until("the refusal is stated", |window| {
         window.shows("soundboard-refused")
     });
