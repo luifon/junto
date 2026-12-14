@@ -19,7 +19,7 @@ use junto_client_core::soundboard::UserSound;
 use super::Shell;
 use super::composer::TakeEmoji;
 use super::settings::{group_label, help};
-use crate::state::board::{BoardChange, BoardPlace, BoardSettings, Import};
+use crate::state::board::{BoardChange, BoardPlace, BoardSettings, Import, ImportedFile};
 use crate::text;
 use crate::text::soundboard as txt;
 use crate::theme::{Theme, u};
@@ -62,8 +62,11 @@ impl BoardForm {
 pub(crate) struct BoardUi {
     pub(crate) open: Option<BoardForm>,
     pub(crate) new_emoji: Option<String>,
-    /// The import whose suggested name the field of the new sound holds.
+    /// The import whose suggested name, or a name typed for it, the field of the new sound
+    /// holds.
     filled: Option<usize>,
+    /// A name was typed before the import was read: the field keeps it for that import.
+    typed: bool,
     /// The emoji of the new sound of the page "Soundboard" of the administration, and the
     /// import whose name its form holds.
     pub(crate) admin_emoji: Option<String>,
@@ -98,6 +101,11 @@ struct VolumeSlider {
     state: Entity<SliderState>,
     focus: FocusHandle,
     _follow: Vec<Subscription>,
+}
+
+/// What tells one import from another: the address of its bytes.
+fn import_identity(file: &ImportedFile) -> usize {
+    std::sync::Arc::as_ptr(&file.bytes).cast::<u8>() as usize
 }
 
 /// The whole percent that the slider shows for `value`.
@@ -196,6 +204,8 @@ impl Shell {
     /// Imports the file at this path as a new sound of the person, as the file dialog does.
     pub fn use_soundboard_file(&mut self, file: PathBuf, cx: &mut Context<Self>) {
         self.board.new_emoji = None;
+        self.board.filled = None;
+        self.board.typed = false;
         if self.board.open == Some(BoardForm::NewEmoji) {
             self.board.open = None;
         }
@@ -254,6 +264,10 @@ impl Shell {
         let name = name.to_owned();
         let field = self.board_section(window, cx).name.clone();
         field.update(cx, |field, cx| field.set_value(name, window, cx));
+        match &self.state.read(cx).known_soundboard().board.import {
+            Some(Import::Ready(file)) => self.board.filled = Some(import_identity(file)),
+            _ => self.board.typed = true,
+        }
     }
 
     /// The slider of the Soundboard volume, once the section has drawn it.
@@ -544,11 +558,13 @@ impl Shell {
                 .into_any_element(),
         );
         if let Some(Import::Ready(file)) = &board.import {
-            let identity = std::sync::Arc::as_ptr(&file.bytes).cast::<u8>() as usize;
+            let identity = import_identity(file);
             if self.board.filled != Some(identity) {
                 self.board.filled = Some(identity);
-                let suggested = file.suggested.clone();
-                name.update(cx, |field, cx| field.set_value(suggested, window, cx));
+                if !std::mem::take(&mut self.board.typed) {
+                    let suggested = file.suggested.clone();
+                    name.update(cx, |field, cx| field.set_value(suggested, window, cx));
+                }
                 self.focus_field(&name, window, cx);
             }
             parts.push(self.render_new_sound(

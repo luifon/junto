@@ -973,6 +973,60 @@ fn the_name_of_a_new_sound_is_kept_before_the_section_is_drawn(cx: &mut TestAppC
     );
 }
 
+fn file_ready(window: &mut Window) -> bool {
+    window.state.read_with(&window.cx, |state, _| {
+        matches!(
+            state.known_soundboard().board.import,
+            Some(junto_client::state::board::Import::Ready(_))
+        )
+    })
+}
+
+/// Chooses Gong.wav, types Bell before the section is drawn, while the file is read or after
+/// it was read, and draws the section with the file read; then chooses Horn.wav.
+fn type_before_the_first_drawing(cx: &mut TestAppContext, typed_when_read: bool) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    let gong = write(files.path(), "Gong.wav", &wav(400));
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(gong, cx));
+    if typed_when_read {
+        window.until("the file is read", file_ready);
+    }
+    type_new_name(&mut window, "Bell");
+    window.until("the file is read", file_ready);
+    assert!(!window.shows("soundboard-new"));
+    open_section(&mut window);
+    window.until("the form of the new sound", |window| {
+        window.shows("soundboard-new")
+    });
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Bell"
+    );
+    choose(&mut window, write(files.path(), "Horn.wav", &wav(400)));
+    window.until("the form of the new file", |window| {
+        window.shows("soundboard-new")
+    });
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Horn"
+    );
+}
+
+/// A name typed while the chosen file is read, before any drawing of the section, stays in
+/// the field when the section draws the file; a file chosen after it brings its own name.
+#[gpui::test]
+fn a_name_typed_while_the_file_is_read_stays_at_the_first_drawing(cx: &mut TestAppContext) {
+    type_before_the_first_drawing(cx, false);
+}
+
+/// A name typed after the chosen file was read, before any drawing of the section, stays in
+/// the field when the section draws the file; a file chosen after it brings its own name.
+#[gpui::test]
+fn a_name_typed_after_the_file_was_read_stays_at_the_first_drawing(cx: &mut TestAppContext) {
+    type_before_the_first_drawing(cx, true);
+}
+
 /// The page "Soundboard" of the administration, used alone to add a sound with an emoji and
 /// to rename it, makes no part of the section "Soundboard" of the settings.
 #[gpui::test]
