@@ -576,10 +576,11 @@ enum Job<S> {
 }
 
 /// What the engine asks of the player. Every order ends what runs, and a newer order replaces
-/// one that the player has not read.
+/// one that the player has not read. The generation counts the ends of the connection.
 #[derive(Clone)]
 struct Order<S> {
     number: u64,
+    generation: u64,
     job: Job<S>,
 }
 
@@ -700,16 +701,36 @@ async fn play<S: Sink>(
 
 /// The one task that gives frames to the own source and the own ear and empties the source.
 /// At the start of every order it empties the source that it gave frames to since its last
-/// clear, so no frame of an earlier order follows that clear.
+/// clear, so no frame of an earlier order follows that clear. A capture that timed out is
+/// dropped when its completion comes while the player is idle, and at an order of a newer
+/// generation, with its source.
 async fn player<S: Sink>(
     mut orders: watch::Receiver<Order<S>>,
     commands: mpsc::WeakUnboundedSender<Command>,
 ) {
     let mut given: Option<S> = None;
     let mut outstanding: Option<Outstanding<S>> = None;
-    while orders.changed().await.is_ok() {
+    let mut generation = 0;
+    loop {
+        let changed = match &mut outstanding {
+            Some(held) => tokio::select! {
+                changed = orders.changed() => changed,
+                _ = &mut held.capture => {
+                    outstanding = None;
+                    continue;
+                }
+            },
+            None => orders.changed().await,
+        };
+        if changed.is_err() {
+            return;
+        }
         loop {
             let order = orders.borrow_and_update().clone();
+            if order.generation != generation {
+                generation = order.generation;
+                outstanding = None;
+            }
             if let Some(source) = given.take() {
                 source.clear();
             }
@@ -783,6 +804,7 @@ struct Own<S = Arc<NativeAudioSource>> {
     orders: watch::Sender<Order<S>>,
     /// The number of the last order.
     number: u64,
+    generation: u64,
     track: Track<S>,
     kept: Option<Kept<S>>,
     /// Counts the publication attempts of the engine.
@@ -802,12 +824,14 @@ impl<S: Sink> Own<S> {
     fn new(runtime: &tokio::runtime::Handle, commands: mpsc::WeakUnboundedSender<Command>) -> Self {
         let (orders, taken) = watch::channel(Order {
             number: 0,
+            generation: 0,
             job: Job::Stop,
         });
         runtime.spawn(player(taken, commands));
         Self {
             orders,
             number: 0,
+            generation: 0,
             track: Track::None,
             kept: None,
             attempt: 0,
@@ -824,6 +848,7 @@ impl<S: Sink> Own<S> {
         self.number += 1;
         self.orders.send_replace(Order {
             number: self.number,
+            generation: self.generation,
             job,
         });
         self.number
@@ -974,9 +999,10 @@ impl<S: Sink> Own<S> {
         }
     }
 
-    /// The connection ended: the player stays, and the track, its kept object and what waits
-    /// go.
+    /// The connection ended: the player stays, and the track, its kept object, what waits and
+    /// a capture that the player keeps go.
     fn reset(&mut self) {
+        self.generation += 1;
         self.lose();
         self.kept = None;
         self.pending = None;

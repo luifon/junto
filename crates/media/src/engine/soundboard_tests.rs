@@ -1935,3 +1935,80 @@ async fn no_capture_starts_at_the_deadline_of_its_play() {
         probe.heard()
     );
 }
+
+/// A play whose capture timed out, with its completion held: the player keeps the capture and
+/// its source.
+async fn timed_out(probe: &Probe) -> (Probed, Arc<Gate>) {
+    let mut probed = Probed::of(probe);
+    let held = probe.hold_next_completion();
+    let number = probed.play(constant(1_000, 2_000));
+    assert!(held.reached_within(Duration::from_secs(5)).await);
+    assert_eq!(probed.played().await, number);
+    assert!(probed.own.played(number));
+    (probed, held)
+}
+
+async fn holders_until(record: &Arc<Record>, count: usize) {
+    let started = Instant::now();
+    while Arc::strong_count(record) != count {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{} holders of the source",
+            Arc::strong_count(record)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_connection_releases_a_source_whose_capture_timed_out() {
+    let probe = Probe::new();
+    let (mut probed, _held) = timed_out(&probe).await;
+    probed.own.reset();
+    probe.complete();
+    let record = Arc::downgrade(&probe.record);
+    drop(probe);
+    let started = Instant::now();
+    while record.upgrade().is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{} holders of the source",
+            record.strong_count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        probed.own.number, 2,
+        "no other order than the stop of the reset"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_connection_releases_a_source_whose_completion_never_comes() {
+    let probe = Probe::new();
+    let (mut probed, _held) = timed_out(&probe).await;
+    probed.own.reset();
+    let record = Arc::downgrade(&probe.record);
+    drop(probe);
+    let started = Instant::now();
+    while record.upgrade().is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{} holders of the source",
+            record.strong_count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_player_drops_a_capture_whose_completion_came() {
+    let probe = Probe::new();
+    let (probed, _held) = timed_out(&probe).await;
+    // The test and the published track.
+    let others = 2;
+    assert!(Arc::strong_count(&probe.record) > others);
+    probe.complete();
+    holders_until(&probe.record, others).await;
+    assert!(probed.own.published());
+}
