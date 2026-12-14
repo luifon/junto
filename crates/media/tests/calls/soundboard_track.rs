@@ -851,10 +851,16 @@ async fn two_full_new_connections_in_a_row_keep_one_soundboard_track_object() {
         let (_, opened) = ben.announce(&ann);
         ann.engine
             .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
-        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
-            level > HEARD_DBFS
-        })
-        .await;
+        let started = tokio::time::Instant::now();
+        while ben.hears(SOUND_HZ) <= HEARD_DBFS {
+            assert!(
+                started.elapsed() < SHORT,
+                "Ben does not hear the sound after two new connections; Ann: {:?}; Ben: {:?}",
+                ann.check().await,
+                ben.check().await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         inside_gate(opened, "the sound after two new connections");
         let check = ann.check().await;
         assert_eq!(check.soundboard.len(), 1, "{check:?}");
