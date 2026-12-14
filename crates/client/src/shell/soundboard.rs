@@ -133,7 +133,7 @@ impl Shell {
         let measure = canvas(
             move |bounds, window, _| {
                 let now = Some(heights(bounds, window.rem_size()));
-                if placed.replace(now) != now {
+                if placed.replace(now) != now && open {
                     window.on_next_frame(|window, _| window.refresh());
                 }
             },

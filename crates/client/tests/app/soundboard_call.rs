@@ -635,3 +635,54 @@ fn the_progress_of_a_play_from_the_main_window_grows_in_the_call_window(cx: &mut
     detached.click("own-soundboard");
     grows_at_a_tick(&mut detached, &sound);
 }
+
+/// With the panel closed, a change of the size of the call window asks for no frame from the
+/// Soundboard button, and the panel opened after it has its height for that size in its first
+/// frame.
+#[gpui::test]
+fn a_resize_with_the_panel_closed_asks_for_no_frame_and_the_panel_opens_at_its_height(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        sounds,
+        keep: _keep,
+        ..
+    } = scene_with(cx, 12);
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(1024.0), gpui::px(900.0))));
+    detached.settle();
+    detached.click("own-soundboard");
+    let first = sound_key(&sounds[0]);
+    detached.until("the panel lists the sounds", |window| window.shows(first));
+    let tall = bounds(&mut detached, "soundboard-panel");
+    assert!(tall.size.height > gpui::px(320.0), "{tall:?}");
+    detached.press("escape");
+    detached.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    detached.settle();
+    detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(480.0), gpui::px(320.0))));
+    detached.park();
+    let asked = detached
+        .cx
+        .update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(asked, 0, "the frames asked for after the resize");
+    detached.park();
+    // The panel is drawn at the press, before any other work of the window.
+    detached.press_as_drawn("own-soundboard");
+    let height = detached
+        .cx
+        .update(|window, _| window.viewport_size().height);
+    let panel = detached
+        .cx
+        .debug_bounds("soundboard-panel")
+        .expect("the panel is drawn");
+    assert!(
+        panel.top() >= gpui::px(0.0) && panel.bottom() <= height,
+        "the first frame of the panel {panel:?} is not inside the window of height {height:?}"
+    );
+}
