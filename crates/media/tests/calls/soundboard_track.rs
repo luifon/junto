@@ -824,6 +824,60 @@ async fn a_wrong_loss_takes_the_publication_in_the_map_with_no_request() {
     .await;
 }
 
+/// The subscription of a publication reaches the soundboard of the listener after the
+/// publication was removed, then the same track object is published again: the listener
+/// receives the current publication, stays subscribed to it and hears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_received() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.engine.soundboard_hold_subscription();
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let removed = ann.check().await.soundboard[0].0.clone();
+        ben.until_check("Ben holds the subscription", |check| {
+            check.held_subscription.as_ref() == Some(&removed) && check.received.is_empty()
+        })
+        .await;
+        ann.engine.soundboard_withdraw();
+        ben.until_check("Ben handled the unsubscription and the removal", |check| {
+            check.dropped.iter().filter(|sid| **sid == removed).count() == 2
+                && check.remote.is_empty()
+        })
+        .await;
+        ben.engine.soundboard_release_subscription();
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published again", |check| {
+            check.soundboard.len() == 1 && check.soundboard[0].0 != removed
+        })
+        .await;
+        let current = ann.check().await.soundboard[0].0.clone();
+        let expected = [(ann.account, current.clone())];
+        ben.until_check("Ben receives the current publication", |check| {
+            check.received_tracks == expected
+        })
+        .await;
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the sound on the current publication");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, expected, "{check:?}");
+        assert_eq!(check.remote, [(current, true)], "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
 /// Two full new connections in a row, then a play: one publication of the same track object,
 /// heard. A run of the order of two restarts, not a proof of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

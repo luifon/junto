@@ -122,6 +122,12 @@ pub(super) enum Message {
     /// its ear is the answer.
     #[cfg(feature = "test-support")]
     Unended(Instant, oneshot::Sender<Weak<SourceHandle>>),
+    /// Holds the next subscribed soundboard track before the engine takes it.
+    #[cfg(feature = "test-support")]
+    HoldSubscription,
+    /// The engine takes the held subscription now.
+    #[cfg(feature = "test-support")]
+    ReleaseSubscription,
 }
 
 #[cfg(feature = "test-support")]
@@ -159,6 +165,15 @@ pub struct SoundboardCheck {
     pub connected: bool,
     /// The publication attempts of the own track.
     pub attempts: u64,
+    /// The received soundboard tracks: the person and the identifier of the publication.
+    pub received_tracks: Vec<(AccountId, TrackSid)>,
+    /// Every audio publication of source Unknown of the other people: its identifier, and
+    /// whether this device subscribes to it.
+    pub remote: Vec<(TrackSid, bool)>,
+    /// The identifier of the subscription that the engine holds before it takes it.
+    pub held_subscription: Option<TrackSid>,
+    /// Each identifier of a received track that was unsubscribed or unpublished, in order.
+    pub dropped: Vec<TrackSid>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -447,6 +462,35 @@ impl Gates {
             }
         }
     }
+}
+
+/// What the soundboard does with a subscribed track of a person: one track per person is
+/// mixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receiving {
+    /// The publication is not in the room now: its subscription came after its removal.
+    Ignore,
+    Take,
+    /// The received track of the person is not in the room now: it goes, and this one is taken.
+    Replace,
+    /// Another track of the person that is in the room now is received.
+    Refuse,
+}
+
+fn receiving(current: bool, held: Option<(&TrackSid, bool)>, sid: &TrackSid) -> Receiving {
+    match held {
+        _ if !current => Receiving::Ignore,
+        Some((held, true)) if held != sid => Receiving::Refuse,
+        Some((held, false)) if held != sid => Receiving::Replace,
+        _ => Receiving::Take,
+    }
+}
+
+/// A track of a person that was unsubscribed because another one of that person is received:
+/// it is subscribed again when that one goes.
+struct Refused {
+    sid: TrackSid,
+    subscribe: Box<dyn Fn() + Send + Sync>,
 }
 
 struct Received {
@@ -1044,6 +1088,7 @@ pub(super) struct State {
     own: Option<Own>,
     plays: u64,
     received: HashMap<AccountId, Received>,
+    refused: HashMap<AccountId, Refused>,
     gates: Gates,
     volume: f32,
     muted: HashSet<AccountId>,
@@ -1056,6 +1101,10 @@ pub(super) struct State {
     guards: Vec<bool>,
     #[cfg(feature = "test-support")]
     published_muted: Vec<bool>,
+    #[cfg(feature = "test-support")]
+    hold: Option<Option<(RemoteAudioTrack, RemoteTrackPublication, String)>>,
+    #[cfg(feature = "test-support")]
+    dropped: Vec<TrackSid>,
 }
 
 impl State {
@@ -1065,6 +1114,7 @@ impl State {
             own: None,
             plays: 0,
             received: HashMap::new(),
+            refused: HashMap::new(),
             gates: Gates::default(),
             volume: 1.0,
             muted: HashSet::new(),
@@ -1077,12 +1127,31 @@ impl State {
             guards: Vec::new(),
             #[cfg(feature = "test-support")]
             published_muted: Vec::new(),
+            #[cfg(feature = "test-support")]
+            hold: None,
+            #[cfg(feature = "test-support")]
+            dropped: Vec::new(),
         }
     }
 
-    /// A received soundboard track was unsubscribed or unpublished.
+    /// A received soundboard track was unsubscribed or unpublished: a track of the same person
+    /// that was refused for it is subscribed again.
     pub(super) fn drop_received(&mut self, sid: &TrackSid) {
+        #[cfg(feature = "test-support")]
+        self.dropped.push(sid.clone());
+        let gone: Vec<AccountId> = self
+            .received
+            .iter()
+            .filter(|(_, received)| received.sid == *sid)
+            .map(|(person, _)| *person)
+            .collect();
         self.received.retain(|_, received| received.sid != *sid);
+        self.refused.retain(|_, refused| refused.sid != *sid);
+        for person in gone {
+            if let Some(refused) = self.refused.remove(&person) {
+                (refused.subscribe)();
+            }
+        }
     }
 
     /// The media connection ended: its own track and its received tracks go.
@@ -1091,6 +1160,7 @@ impl State {
             own.reset();
         }
         self.received.clear();
+        self.refused.clear();
         self.listen = None;
     }
 
@@ -1107,13 +1177,6 @@ impl State {
         {
             self.listen = None;
         }
-    }
-
-    /// A soundboard track of this person with another identifier is received already.
-    fn second_track(&self, person: AccountId, sid: &TrackSid) -> bool {
-        self.received
-            .get(&person)
-            .is_some_and(|held| held.sid != *sid)
     }
 
     fn gain_of(&self, person: AccountId, now: Instant) -> f32 {
@@ -1234,6 +1297,18 @@ async fn carry(mut stream: NativeAudioStream, source: Arc<SourceHandle>) {
     }
 }
 
+/// A participant of this person has the publication in the room now.
+fn in_room(room: Option<&Room>, person: AccountId, sid: &TrackSid) -> bool {
+    room.is_some_and(|room| {
+        room.remote_participants()
+            .iter()
+            .any(|(identity, participant)| {
+                account_of(identity.as_str()) == Some(person)
+                    && participant.track_publications().contains_key(sid)
+            })
+    })
+}
+
 /// The own publication in the map of the participant now.
 fn our_publication(room: &Room, id: &str) -> Option<LocalTrackPublication> {
     let publications = room.local_participant().track_publications();
@@ -1321,6 +1396,20 @@ impl Engine {
     pub fn soundboard_lose(&self) {
         let _ = self.commands.send(Command::Soundboard(Message::Lose));
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldSubscription));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_release_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::ReleaseSubscription));
+    }
 }
 
 impl Actor {
@@ -1373,6 +1462,14 @@ impl Actor {
                     own.lost_publication();
                 }
                 self.apply_soundboard_mute();
+            }
+            #[cfg(feature = "test-support")]
+            Message::HoldSubscription => self.soundboard.hold = Some(None),
+            #[cfg(feature = "test-support")]
+            Message::ReleaseSubscription => {
+                if let Some(Some((track, publication, identity))) = self.soundboard.hold.take() {
+                    self.soundboard_received(&track, publication, &identity);
+                }
             }
         }
         self.arm_soundboard_tick();
@@ -1734,24 +1831,61 @@ impl Actor {
             .is_none_or(|own| set_mute(own, self.room.as_ref()))
     }
 
-    /// A soundboard track of another person was subscribed. One track per person is
-    /// mixed; another one of the same person is unsubscribed.
+    /// A soundboard track of another person was subscribed. One track per person is mixed;
+    /// another one of the same person is unsubscribed. The call library can tell the
+    /// subscription of a publication after its removal: only a publication that is in the room
+    /// now is received, and a received one that is not gives its place.
     pub(super) fn soundboard_received(
         &mut self,
         track: &RemoteAudioTrack,
         publication: RemoteTrackPublication,
         identity: &str,
     ) {
+        #[cfg(feature = "test-support")]
+        if let Some(held) = &mut self.soundboard.hold
+            && held.is_none()
+        {
+            *held = Some((track.clone(), publication, identity.to_owned()));
+            return;
+        }
         let sid = publication.sid();
         let Some(person) = account_of(identity) else {
             publication.set_subscribed(false);
             return;
         };
-        if self.soundboard.second_track(person, &sid) {
-            tracing::info!(track = %sid, "a second soundboard track of a person is not received");
-            publication.set_subscribed(false);
-            return;
+        let room = self.room.as_ref();
+        let held = self
+            .soundboard
+            .received
+            .get(&person)
+            .map(|held| (&held.sid, in_room(room, person, &held.sid)));
+        match receiving(in_room(room, person, &sid), held, &sid) {
+            Receiving::Ignore => {
+                tracing::info!(track = %sid, "a soundboard track that is not in the room is not received");
+                publication.set_subscribed(false);
+                return;
+            }
+            Receiving::Refuse => {
+                tracing::info!(track = %sid, "a second soundboard track of a person is not received");
+                publication.set_subscribed(false);
+                self.soundboard.refused.insert(
+                    person,
+                    Refused {
+                        sid,
+                        subscribe: Box::new(move || publication.set_subscribed(true)),
+                    },
+                );
+                return;
+            }
+            Receiving::Replace => {
+                tracing::info!(track = %sid, "a soundboard track that left the room gives its place");
+                self.soundboard.received.remove(&person);
+            }
+            Receiving::Take => {}
         }
+        self.soundboard
+            .refused
+            .retain(|held, refused| *held != person || refused.sid != sid);
         let gain = self.soundboard.gain_of(person, Instant::now());
         let source = Arc::new(self.mixer.add(gain));
         let stream = NativeAudioStream::new(
@@ -1824,6 +1958,25 @@ impl Actor {
             .map(|(person, received)| (*person, received.gain))
             .collect();
         received.sort_by_key(|(person, _)| *person);
+        let mut received_tracks: Vec<_> = self
+            .soundboard
+            .received
+            .iter()
+            .map(|(person, received)| (*person, received.sid.clone()))
+            .collect();
+        received_tracks.sort();
+        let mut remote: Vec<_> = self.room.as_ref().map_or_else(Vec::new, |room| {
+            room.remote_participants()
+                .into_values()
+                .flat_map(|participant| participant.track_publications().into_values())
+                .filter(|publication| {
+                    publication.source() == TrackSource::Unknown
+                        && publication.kind() == livekit::prelude::TrackKind::Audio
+                })
+                .map(|publication| (publication.sid(), publication.is_subscribed()))
+                .collect()
+        });
+        remote.sort();
         SoundboardCheck {
             own,
             soundboard,
@@ -1840,6 +1993,15 @@ impl Actor {
             publications: sids,
             connected,
             attempts: held.map_or(0, |own| own.attempt),
+            received_tracks,
+            remote,
+            held_subscription: self
+                .soundboard
+                .hold
+                .as_ref()
+                .and_then(|held| held.as_ref())
+                .map(|(_, publication, _)| publication.sid()),
+            dropped: self.soundboard.dropped.clone(),
         }
     }
 }

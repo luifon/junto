@@ -511,17 +511,49 @@ fn the_gain_is_the_volume_and_nothing_while_the_person_is_muted_or_the_gate_is_c
     assert_eq!(state.gain_of(ann, now), 0.0);
 }
 
-#[tokio::test]
-async fn one_soundboard_track_per_person_is_received() {
-    let (ann, ben) = (AccountId::generate(), AccountId::generate());
-    let (first, second) = (
-        TrackSid::try_from("TR_first".to_owned()).unwrap(),
-        TrackSid::try_from("TR_second".to_owned()).unwrap(),
+#[test]
+fn one_soundboard_track_per_person_is_received_and_only_one_in_the_room() {
+    let (first, second) = (sid("TR_first"), sid("TR_second"));
+    assert_eq!(receiving(true, None, &first), Receiving::Take);
+    assert_eq!(
+        receiving(true, Some((&first, true)), &first),
+        Receiving::Take,
+        "the same track again"
     );
+    assert_eq!(
+        receiving(true, Some((&first, true)), &second),
+        Receiving::Refuse
+    );
+    assert_eq!(
+        receiving(true, Some((&first, false)), &second),
+        Receiving::Replace
+    );
+    for held in [None, Some((&first, true)), Some((&first, false))] {
+        assert_eq!(
+            receiving(false, held, &second),
+            Receiving::Ignore,
+            "{held:?}"
+        );
+    }
+}
+
+fn refused(sid: TrackSid, subscribed: &Arc<AtomicUsize>) -> Refused {
+    let subscribed = subscribed.clone();
+    Refused {
+        sid,
+        subscribe: Box::new(move || {
+            subscribed.fetch_add(1, Ordering::SeqCst);
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_track_is_subscribed_again_when_the_received_one_of_its_person_goes() {
+    let (ann, ben) = (AccountId::generate(), AccountId::generate());
+    let (first, second, third) = (sid("TR_first"), sid("TR_second"), sid("TR_third"));
     let (commands, _taken) = mpsc::unbounded_channel();
     let mut state = State::new(commands.downgrade());
     let mixer = Mixer::shared();
-    assert!(!state.second_track(ann, &first));
     state.received.insert(
         ann,
         Received {
@@ -531,15 +563,27 @@ async fn one_soundboard_track_per_person_is_received() {
             gain: 0.0,
         },
     );
-    assert!(state.second_track(ann, &second));
-    assert!(!state.second_track(ann, &first), "the same track again");
-    assert!(!state.second_track(ben, &second));
-    // Another track does not take the place of the received one.
-    state.drop_received(&second);
+    let (of_ann, of_ben) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    state.refused.insert(ann, refused(second.clone(), &of_ann));
+    state.refused.insert(ben, refused(third.clone(), &of_ben));
+    state.drop_received(&sid("TR_other"));
     assert!(state.received.contains_key(&ann));
+    assert_eq!(of_ann.load(Ordering::SeqCst), 0);
     state.drop_received(&first);
     assert!(state.received.is_empty());
     assert!(mixer.queues().is_empty(), "the track left the mix");
+    assert_eq!(of_ann.load(Ordering::SeqCst), 1);
+    assert!(!state.refused.contains_key(&ann));
+    state.drop_received(&third);
+    assert!(
+        state.refused.is_empty(),
+        "a refused track that went is forgotten"
+    );
+    assert_eq!(of_ben.load(Ordering::SeqCst), 0);
+    state.refused.insert(ann, refused(second, &of_ann));
+    state.end_connection();
+    assert!(state.refused.is_empty());
+    assert_eq!(of_ann.load(Ordering::SeqCst), 1);
 }
 
 #[test]
