@@ -418,6 +418,24 @@ fn list_requests(proxy: &crate::support::FaultProxy) -> usize {
     proxy.seen("/api/v1/server/sounds").len()
 }
 
+/// Clicks the middle of a control as [`Window::click`] does, and returns once the window has
+/// handled the press, without waiting for the answers of the requests that the press started:
+/// under load these answers and the work after them can take longer than a short play.
+#[track_caller]
+fn click_without_waiting(window: &mut Window, selector: &'static str) {
+    window.settle();
+    let middle = window
+        .cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"))
+        .center();
+    let refused = gpui::refused_presses();
+    window.press_down_at(middle, gpui::MouseButton::Left);
+    window.release_at(middle, gpui::MouseButton::Left);
+    assert_eq!(gpui::refused_presses(), refused, "the press on {selector}");
+    window.settle();
+}
+
 fn open_panel(window: &mut Window) {
     window.click("own-soundboard");
     window.until("the soundboard panel is open", |window| {
@@ -989,12 +1007,11 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
     }
 
     let own_id = own_account(&mut scene.window);
-    let bell = add_user_sound(&mut scene.window, "Bell", Some("🔔"), 2_500);
+    let bell = add_user_sound(&mut scene.window, "Bell", Some("🔔"), 6_000);
     open_panel(&mut scene.window);
-    scene.window.click(user_key(&bell));
+    click_without_waiting(&mut scene.window, user_key(&bell));
     let own_badge = crate::harness::selector(format!("call-tile-sound:{own_id}"));
     let own_row = crate::harness::selector(format!("occupant-sound:{own_id}"));
-    scene.window.press("escape");
     scene
         .window
         .until("the own tile and row show the sound", |window| {
@@ -1004,6 +1021,7 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
                     .and_then(|occupant| occupant.sound)
                     .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
         });
+    scene.window.press("escape");
     scene
         .window
         .until("the own mark ends with the play", |window| {
@@ -1040,6 +1058,9 @@ fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
         .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
         .unwrap();
     let window = &mut scene.window;
+    window.until("the other person hears the microphone", |_| {
+        heard(&scene.caller.sound, WINDOW_TONE_HZ) > HEARD_DBFS
+    });
     window.click("app-settings");
     window.click_in_settings("settings-section-soundboard");
     let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
