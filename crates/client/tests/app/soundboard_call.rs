@@ -667,10 +667,11 @@ fn a_resize_with_the_panel_closed_asks_for_no_frame_and_the_panel_opens_at_its_h
     detached.settle();
     detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(480.0), gpui::px(320.0))));
     detached.park();
-    let asked = detached
-        .cx
-        .update(|window, cx| window.simulate_next_frame(cx));
-    assert_eq!(asked, 0, "the frames asked for after the resize");
+    assert_eq!(
+        detached.frame(),
+        0,
+        "the windows that asked for a frame after the resize"
+    );
     detached.park();
     // The panel is drawn at the press, before any other work of the window.
     detached.press_as_drawn("own-soundboard");
