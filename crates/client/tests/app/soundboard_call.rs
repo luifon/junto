@@ -537,21 +537,28 @@ fn a_call_in_which_nobody_uses_the_soundboard_makes_none_of_its_parts(cx: &mut T
     );
 }
 
+/// How long a seeded play lasts: no pause of a loaded machine lets it end during a test, so
+/// its drawn progress grows with the time that passed.
+const PLAY: Duration = Duration::from_secs(120);
+
 /// A play of `sound` of this device that started now, as the answer of the server gives it.
-fn play_now(window: &mut Window, call: &ActiveCall, sound: &UserSound) {
+/// Returns when it started.
+fn play_now(window: &mut Window, call: &ActiveCall, sound: &UserSound) -> Instant {
     let (identity, id) = (call.identity.clone(), sound.id);
+    let started = Instant::now();
     window.state.update(&mut window.cx, |state, cx| {
         let mut known = state.known_soundboard().clone();
         known.play = Some(OwnPlay {
             key: SoundKey::User(id),
             play_id: SoundPlayId::generate(),
             identity,
-            started: Instant::now(),
-            duration: Duration::from_secs(4),
+            started,
+            duration: PLAY,
             seen: false,
         });
         state.show_soundboard_fixture(known, cx);
     });
+    started
 }
 
 /// The tick of the progress of a play, as the timer of the state gives it.
@@ -571,15 +578,33 @@ fn progress_width(window: &mut Window, sound: &UserSound) -> Option<gpui::Pixels
         .map(|bounds| bounds.size.width)
 }
 
-/// The progress of the play in the open panel of `window` is wider after the clock moved
-/// 100 ms and the state gave a tick, with no other change of the state.
+/// The progress of the play that started at `started` in the open panel of `window` is
+/// drawn again only at a tick of the state, and wider then. The clock of the test stays
+/// still, so no timer of the application, such as the clock of the call, draws the window;
+/// the wait lets real time pass until a drawing would be two pixels wider.
 #[track_caller]
-fn grows_at_a_tick(window: &mut Window, sound: &UserSound) {
+fn grows_at_a_tick(window: &mut Window, sound: &UserSound, started: Instant) {
+    window.hold_clock();
     window.until("the progress is drawn", |window| {
         window.shows(sound_key(sound)) && progress_width(window, sound).is_some()
     });
     let early = progress_width(window, sound).unwrap();
-    window.pass(Duration::from_millis(100));
+    let drawn_by = started.elapsed();
+    let width = window
+        .cx
+        .debug_bounds(sound_key(sound))
+        .map(|bounds| f32::from(bounds.size.width))
+        .unwrap();
+    let wider = drawn_by + PLAY.mul_f32(2.0 / width);
+    assert!(wider < PLAY / 2, "the play is not long enough");
+    window.until("two pixels of the play passed", |_| {
+        started.elapsed() >= wider
+    });
+    assert_eq!(
+        progress_width(window, sound).unwrap(),
+        early,
+        "the progress is drawn again without a tick"
+    );
     tick(window);
     let later = progress_width(window, sound).unwrap();
     assert!(later > early, "the progress {early:?} became {later:?}");
@@ -598,13 +623,13 @@ fn the_progress_of_a_play_grows_at_each_tick_of_the_open_panel(cx: &mut TestAppC
         ..
     } = scene(cx);
     show(&mut window, &call);
-    play_now(&mut window, &call, &sound);
+    let started = play_now(&mut window, &call, &sound);
     tick(&mut window);
     window.settle();
     assert_eq!(made(&mut window), [false; 3], "a tick before any opening");
     assert!(!window.shows("soundboard-panel"));
     window.click("own-soundboard");
-    grows_at_a_tick(&mut window, &sound);
+    grows_at_a_tick(&mut window, &sound, started);
     window.press("escape");
     window.until("the panel is closed", |window| {
         !window.shows("soundboard-panel")
@@ -613,8 +638,8 @@ fn the_progress_of_a_play_grows_at_each_tick_of_the_open_panel(cx: &mut TestAppC
     window.until("the panel lists the sound", |window| {
         window.shows(sound_key(&sound))
     });
-    play_now(&mut window, &call, &sound);
-    grows_at_a_tick(&mut window, &sound);
+    let started = play_now(&mut window, &call, &sound);
+    grows_at_a_tick(&mut window, &sound, started);
 }
 
 /// In the call window, the progress of a play that started in the main window grows at each
@@ -631,9 +656,9 @@ fn the_progress_of_a_play_from_the_main_window_grows_in_the_call_window(cx: &mut
     show(&mut window, &call);
     window.click("detach-call");
     let mut detached = window.call_window();
-    play_now(&mut window, &call, &sound);
+    let started = play_now(&mut window, &call, &sound);
     detached.click("own-soundboard");
-    grows_at_a_tick(&mut detached, &sound);
+    grows_at_a_tick(&mut detached, &sound, started);
 }
 
 /// With the panel closed, a change of the size of the call window asks for no frame from the
