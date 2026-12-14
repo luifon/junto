@@ -1093,15 +1093,45 @@ fn pitched(millis: u32, hz: f32) -> Vec<u8> {
 /// The pitch of a sound that the person listens to in the settings.
 const LISTENED_HZ: f32 = 1_000.0;
 
+/// The most that the microphone of the window, as the other person hears it, may lose in a
+/// slice of [`SLICE`] during Listen against its level before Listen.
+const LISTEN_ALLOWED_DROP_DB: f32 = 6.0;
+
+/// A slice of what the other person hears, measured one [`SLICE_STEP`] after the one before.
+const SLICE: Duration = Duration::from_millis(200);
+const SLICE_STEP: Duration = Duration::from_millis(50);
+
+/// The level of the tone `hz` in each slice of the last `last` that `sound` played.
+fn slice_levels(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    last: Duration,
+    hz: f32,
+) -> Vec<f32> {
+    let (played, rate) = sound.played(last);
+    let per_second = rate as f32;
+    let length = (SLICE.as_secs_f32() * per_second) as usize;
+    let step = (SLICE_STEP.as_secs_f32() * per_second) as usize;
+    (0..)
+        .map(|index| index * step)
+        .take_while(|start| step > 0 && start + length <= played.len())
+        .map(|start| {
+            junto_media::audio::synthetic::tone_level(&played[start..start + length], rate, hz)
+        })
+        .collect()
+}
+
 /// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
 /// the call of this device, and sends nothing: the other person hears nothing of it, and
-/// the server lists no sound of the person.
+/// the server lists no sound of the person. The other person hears the microphone during
+/// Listen as before it. The processing of a voice is off, so that the level of the steady
+/// tone of the microphone does not change by itself.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, true);
+    super::turn_processing_off(&mut scene.window);
     let member_id = own_account(&mut scene.window);
     let sound = UserSoundboard::new(data_dir(&mut scene.window))
         .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
@@ -1115,6 +1145,8 @@ fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
     let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
     window.until("the sound is listed", |window| window.shows(listen));
     assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
+    let before = heard(&scene.caller.sound, WINDOW_TONE_HZ);
+    let clicked = std::time::Instant::now();
     window.click(listen);
     window.until("the own playout plays the sound", |window| {
         heard(&window.sound, LISTENED_HZ) > -40.0
@@ -1134,7 +1166,19 @@ fn listen_during_a_call_reaches_the_own_playout_and_nothing_reaches_the_call(
             .world
             .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
     }
-    assert!(heard(&scene.caller.sound, WINDOW_TONE_HZ) > HEARD_DBFS);
+    let observed = clicked.elapsed().min(Duration::from_secs(11));
+    let levels = slice_levels(&scene.caller.sound, observed, WINDOW_TONE_HZ);
+    assert!(
+        levels.len() as f32 >= observed.as_secs_f32() / SLICE_STEP.as_secs_f32() - 5.0,
+        "the other person played too little of the last {observed:?}: {} slices",
+        levels.len()
+    );
+    let quietest = levels.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(
+        quietest >= before - LISTEN_ALLOWED_DROP_DB,
+        "the other person heard the microphone at {before:.1} dBFS before Listen, and at \
+         {quietest:.1} dBFS in its quietest slice of {SLICE:?} since the click: {levels:?}"
+    );
     window.press("escape");
     scene.leave();
 }
