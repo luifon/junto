@@ -902,7 +902,11 @@ async fn a_holder_who_loses_the_soundboard_loses_its_track_and_stays_in_the_call
                 })
         })
         .await;
-        assert!(holder.saw_source("published", "unknown"));
+        until(
+            "the holder reports the track of the soundboard published",
+            async || holder.saw_source("published", "unknown"),
+        )
+        .await;
         assert!(!holder.client.saw("publish_refused"));
 
         server

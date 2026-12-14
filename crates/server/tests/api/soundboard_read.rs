@@ -4,7 +4,9 @@
 //! soundboard: nobody is removed and no permission changes.
 //!
 //! The tests disturb the reads of the person rules of the server: the table becomes a view
-//! whose extra row calls a function, which logs each read and refuses it on demand.
+//! whose extra row calls a function, which logs each read and refuses it on demand: every
+//! read (`fails`), or the read of a number and the reads after it in one transaction (`3`
+//! refuses from the third read on).
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -19,24 +21,31 @@ use serde_json::{Value, json};
 use crate::calls_support::{Scene, Seat};
 use crate::support::{Member, TestServer};
 
-const DISTURBANCE: [&str; 5] = [
+const DISTURBANCE: [&str; 6] = [
     "alter table server_person_overrides rename to server_person_overrides_kept",
     "create table permission_read_mode (mode text not null)",
     "insert into permission_read_mode values ('none')",
     "create table permission_read_log (
          id bigserial primary key, pid integer not null, began text not null,
          alone boolean not null)",
+    "create sequence permission_read_refusals",
     "create function permission_read_seen() returns uuid language plpgsql volatile as $$
      declare
          chosen text;
          statement text := statement_timestamp()::text;
+         nth integer;
      begin
          if current_setting('junto_test.read', true) is not distinct from statement then
              return null;
          end if;
          perform set_config('junto_test.read', statement, false);
+         nth := coalesce(nullif(current_setting('junto_test.nth', true), '')::integer, 0) + 1;
+         perform set_config('junto_test.nth', nth::text, true);
          select mode into chosen from permission_read_mode;
-         if chosen = 'fails' then
+         if chosen = 'fails' or (chosen ~ '^[0-9]+$' and nth >= chosen::integer) then
+             if current_setting('transaction_read_only') = 'off' then
+                 perform nextval('permission_read_refusals');
+             end if;
              raise exception 'refused read';
          end if;
          if current_setting('transaction_read_only') = 'off' then
@@ -61,6 +70,17 @@ async fn disturb(server: &TestServer) {
     for statement in DISTURBANCE.into_iter().chain([VIEW]) {
         sqlx::query(statement).execute(&server.db).await.unwrap();
     }
+}
+
+/// How many reads the function refused in a transaction that can write, as the room check
+/// runs: the sequence keeps its count when the transaction of the refused read rolls back.
+async fn refusals(server: &TestServer) -> i64 {
+    sqlx::query_scalar(
+        "select case when is_called then last_value else 0 end from permission_read_refusals",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
 }
 
 async fn set_mode(server: &TestServer, mode: &str) {
@@ -262,12 +282,17 @@ async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
         ]);
         disturb(server).await;
         set_mode(server, "fails").await;
-        for _ in 0..3 {
+        for failed in 1..=3 {
             server.clock.advance(time::Duration::seconds(2));
+            let refused = refusals(server).await;
             let (orders, outcome, _) = one_check(server, &names).await;
             assert_eq!(orders, no_orders(), "{holder}");
             assert_eq!(outcome, NOTHING, "{holder}");
             unchanged(server, &[&first, &second], &before).await;
+            assert!(refusals(server).await > refused, "{holder}");
+            assert!(server.state.calls.is_failing(&first.room), "{holder}");
+            let failing = u32::from(failed >= server.state.config.limits.calls.failing_after);
+            assert_eq!(server.state.calls.failing_rooms(), failing, "{holder}");
         }
         let tracks = server
             .fake()
@@ -282,7 +307,153 @@ async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
         assert_eq!(orders, no_orders(), "{holder}");
         assert_eq!(outcome, NOTHING, "{holder}");
         unchanged(server, &[&first, &second], &before).await;
+        assert!(!server.state.calls.is_failing(&first.room), "{holder}");
     }
+}
+
+/// The record of every call and of its members, as text.
+async fn record(server: &TestServer) -> (String, String) {
+    sqlx::query_as(
+        "select coalesce((select string_agg(m::text, ';' order by m.call_id, m.account_id)
+                          from call_members m), ''),
+                coalesce((select string_agg(c::text, ';' order by c.id) from calls c), '')",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+/// The reads of the person rules of the server in a room check, for each member of a call of
+/// a channel who is in the room: `still_allowed` and `allowed_publishing` each load the
+/// access of the member. A member who is not in the room is read once, by `still_allowed`.
+const READS_PER_MEMBER: usize = 2;
+
+/// Three room checks whose read of the permissions of the second member fails, at the read
+/// `refused` of the check: each reaches the refused read, orders nothing and leaves the
+/// record as it was; the room fails.
+async fn three_checks_failing_at_the_second_member(
+    server: &TestServer,
+    names: &HashMap<String, String>,
+    room: &str,
+    refused: usize,
+) {
+    set_mode(server, &refused.to_string()).await;
+    let kept = record(server).await;
+    for _ in 0..3 {
+        let before = refusals(server).await;
+        let (orders, outcome, _) = one_check(server, names).await;
+        assert_eq!(orders, no_orders());
+        assert_eq!(outcome, NOTHING);
+        assert_eq!(refusals(server).await, before + 1);
+        assert!(server.state.calls.is_failing(room));
+        assert_eq!(record(server).await, kept);
+    }
+    assert_eq!(server.state.calls.failing_rooms(), 1);
+    set_mode(server, "none").await;
+}
+
+/// A room check whose first read of the second member fails, after the check wrote the start
+/// of the absence of the first member, who left the room, writes nothing and orders nothing,
+/// over three failed checks; the holder, the second member, keeps `unknown` and its track.
+/// The first check that succeeds orders nothing and writes the absence.
+#[tokio::test]
+async fn a_read_that_fails_after_a_write_for_an_earlier_member_leaves_the_call_as_it_was() {
+    let scene = Scene::start().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server
+        .grant_server(&scene.owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    let first = server.enter_call(ben, scene.voice.id).await;
+    server.clock.advance(time::Duration::seconds(1));
+    let second = server.enter_call(ann, scene.voice.id).await;
+    server.check().await;
+    assert_eq!(granted(server, &second), Some(WITH_SOUNDBOARD.to_vec()));
+    assert!(server.fake().publish(
+        &second.room,
+        &second.identity,
+        TrackKind::Audio,
+        TrackSource::Unknown
+    ));
+    let names = HashMap::from([
+        (first.identity.clone(), "ben".to_owned()),
+        (second.identity.clone(), "ann".to_owned()),
+    ]);
+    disturb(server).await;
+    assert_eq!(one_check(server, &names).await.0, no_orders());
+    let log = read_log(server).await;
+    assert_eq!(log.len(), 2 * READS_PER_MEMBER, "{log:#?}");
+
+    server.fake().leave(&first.room, &first.identity);
+    let absent = "select absent_since is not null from call_members where account_id = $1";
+    let absent = async || -> bool {
+        sqlx::query_scalar(absent)
+            .bind(ben.account_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap()
+    };
+    three_checks_failing_at_the_second_member(server, &names, &first.room, 2).await;
+    assert!(!absent().await);
+    assert_eq!(granted(server, &second), Some(WITH_SOUNDBOARD.to_vec()));
+    let tracks = server
+        .fake()
+        .participants(&second.room)
+        .into_iter()
+        .find(|participant| participant.identity == second.identity)
+        .map(|participant| participant.tracks.len());
+    assert_eq!(tracks, Some(1));
+
+    let (orders, outcome, _) = one_check(server, &names).await;
+    assert_eq!(orders, no_orders());
+    assert_eq!(outcome, NOTHING);
+    assert!(absent().await);
+    assert!(!server.state.calls.is_failing(&first.room));
+    assert_eq!(server.count("call_members").await, 2);
+}
+
+/// A room check whose first read of the second member fails, after the check staged the update
+/// that gives `unknown` to the first member, a holder who just joined, and the write of its
+/// connection, sends no update and writes nothing, over three failed checks. The first check
+/// that succeeds sends that update.
+#[tokio::test]
+async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order() {
+    let scene = Scene::start().await;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server
+        .grant_server(&scene.owner, ann, &[ServerPermission::UseSoundboard])
+        .await;
+    let first = server.connect(server.join_call(ann, scene.voice.id).await);
+    server.clock.advance(time::Duration::seconds(1));
+    let second = server.connect(server.join_call(ben, scene.voice.id).await);
+    let names = HashMap::from([
+        (first.identity.clone(), "ann".to_owned()),
+        (second.identity.clone(), "ben".to_owned()),
+    ]);
+    disturb(server).await;
+    let refused = READS_PER_MEMBER + 1;
+    three_checks_failing_at_the_second_member(server, &names, &first.room, refused).await;
+    for seat in [&first, &second] {
+        assert_eq!(granted(server, seat), Some(OPEN.to_vec()));
+    }
+    let connected = "select count(*) from call_members where connected_at is not null";
+    let connected = async || -> i64 {
+        sqlx::query_scalar(connected)
+            .fetch_one(&server.db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(connected().await, 0);
+
+    let (orders, _, _) = one_check(server, &names).await;
+    assert_eq!(
+        orders,
+        Orders {
+            removals: BTreeSet::new(),
+            updates: BTreeSet::from([("ann".to_owned(), WITH_SOUNDBOARD.to_vec())]),
+        }
+    );
+    assert_eq!(connected().await, 2);
+    assert_eq!(read_log(server).await.len(), 2 * READS_PER_MEMBER);
 }
 
 /// A holder who joins and whose first room checks fail stays in the call with the permission
