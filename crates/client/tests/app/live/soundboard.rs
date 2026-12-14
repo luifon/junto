@@ -8,9 +8,12 @@ use crate::support::TestServer;
 use junto_client_core::live::LiveView;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{AccountId, ServerRoleId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
-use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKind, encode};
+use junto_client_core::protocol::soundboard::{
+    PlaySound, PlayingSound, ServerSound, SoundKind, encode,
+};
 use junto_client_core::sound_cache::SoundCache;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 
@@ -733,6 +736,55 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
+/// Uses the five plays of the limit of the server in a window of the limit of their own, at once
+/// and through the API of the device of the window, after the window of the earlier plays has
+/// ended. Each play lasts 1 ms.
+fn use_the_play_limit(scene: &mut Scene) {
+    let Scene {
+        world,
+        admin,
+        caller,
+        window,
+        target,
+        ..
+    } = scene;
+    let api = window
+        .state
+        .read_with(&window.cx, |state, _| state.server(admin.handle.id()))
+        .unwrap()
+        .api();
+    let call_id = caller
+        .handle
+        .live()
+        .view()
+        .model
+        .and_then(|model| model.call_at(&target.place).map(|call| call.id))
+        .unwrap();
+    let play = PlaySound {
+        call_id,
+        kind: SoundKind::User,
+        sound_id: None,
+        emoji: None,
+        duration_ms: Some(1),
+    };
+    let left = (0..11)
+        .find_map(|_| match world.run(api.play_sound(&play)) {
+            Ok(_) => None,
+            Err(error) => {
+                assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
+                error.retry_after()
+            }
+        })
+        .unwrap();
+    let refused = std::time::Instant::now();
+    window.until("the window of the limit has ended", |_| {
+        refused.elapsed() > left + Duration::from_secs(1)
+    });
+    for _ in 0..5 {
+        world.run(api.play_sound(&play)).unwrap();
+    }
+}
+
 /// Test 5: a play that the server refuses, here by its limit of five plays in ten seconds,
 /// states the reason in the panel and moves no control.
 #[gpui::test]
@@ -774,7 +826,12 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
             .map(|name| window.cx.debug_bounds(name))
             .collect()
     };
+    window.until("the last play ended", |window| {
+        !window.shows("soundboard-stop")
+    });
     let placed = bounds(window);
+    use_the_play_limit(&mut scene);
+    let window = &mut scene.window;
     window.click(user_key(&sounds[1]));
     window.until("the refusal is stated", |window| {
         window.shows("soundboard-refused")
