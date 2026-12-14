@@ -1092,9 +1092,10 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
                 .and_then(|occupant| occupant.sound)
                 .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
     };
-    scene
-        .window
-        .until("the own tile and row show the sound", &own_mark);
+    scene.window.until(
+        "the open panel and the own tile and row show the sound",
+        |window| window.shows("soundboard-panel") && own_mark(window),
+    );
     until_listed(
         &scene.world,
         &mut scene.window,
@@ -1104,7 +1105,10 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
         "the own sound plays",
         |sound| sound.is_some_and(|sound| sound.emoji.as_deref() == Some("🔔")),
     );
-    let play = listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id);
+    let Some(play) = listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id)
+    else {
+        panic!("the server lists no play just after it listed the own sound");
+    };
     scene.window.press("escape");
     scene.window.until("the panel is closed", |window| {
         !window.shows("soundboard-panel")
@@ -1115,7 +1119,7 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
     );
     assert_eq!(
         listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id),
-        play,
+        Some(play),
         "the play ended before the check after Escape"
     );
     until_listed(
