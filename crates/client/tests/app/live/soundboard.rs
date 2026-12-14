@@ -526,7 +526,7 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, true);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 4_000);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 10_000);
     let member_id = own_account(&mut scene.window);
     let applause = add_user_sound(&mut scene.window, "Applause", Some("👏"), 4_000);
     open_panel(&mut scene.window);
