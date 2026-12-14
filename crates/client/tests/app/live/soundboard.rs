@@ -522,6 +522,10 @@ fn the_soundboard_lists_both_parts_and_fetches_the_server_sounds_into_the_cache(
     scene.leave();
 }
 
+/// The length of Fanfare in test 3. The server starts its play no earlier than its click, and
+/// ends it by itself no earlier than this after the click.
+const FANFARE_MS: u32 = 10_000;
+
 /// Test 3: a click sends the play, the button shows its progress and Stop, Stop ends it, and
 /// a second click replaces the first.
 #[gpui::test]
@@ -530,7 +534,13 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, true);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 10_000);
+    let fanfare = add_server_sound(
+        &scene.world,
+        &scene.admin,
+        "Fanfare",
+        Some("🎺"),
+        FANFARE_MS,
+    );
     let member_id = own_account(&mut scene.window);
     let applause = add_user_sound(&mut scene.window, "Applause", Some("👏"), 4_000);
     open_panel(&mut scene.window);
@@ -538,6 +548,7 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
         window.shows(server_key(&fanfare))
     });
 
+    let pressed = std::time::Instant::now();
     click_without_waiting(&mut scene.window, server_key(&fanfare));
     until_listed(
         &scene.world,
@@ -552,6 +563,8 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
             })
         },
     );
+    let fanfare_play =
+        listed_sound(&scene.caller, &scene.target, member_id).map(|sound| sound.play_id);
     scene
         .window
         .until("the button shows progress and Stop", |window| {
@@ -570,6 +583,11 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
         width(window).is_some_and(|later| later > early)
     });
 
+    assert_eq!(
+        listed_sound(&scene.caller, &scene.target, member_id).map(|sound| sound.play_id),
+        fanfare_play,
+        "Fanfare no longer plays before the second click"
+    );
     click_without_waiting(&mut scene.window, user_key(&applause));
     until_listed(
         &scene.world,
@@ -583,6 +601,12 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
                 sound.kind == SoundKind::User && sound.emoji.as_deref() == Some("👏")
             })
         },
+    );
+    let replaced = pressed.elapsed();
+    assert!(
+        replaced < Duration::from_millis(u64::from(FANFARE_MS)),
+        "the server lists the sound of the person {replaced:?} after the click on Fanfare, \
+         when Fanfare could have ended by itself"
     );
     scene
         .window
