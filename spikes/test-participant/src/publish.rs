@@ -49,6 +49,7 @@ struct Session {
     _camera: Option<Published>,
     screen: Vec<Published>,
     second_screen: Vec<Published>,
+    soundboard: Option<Published>,
 }
 
 /// The files that replace the tones, and the signal that starts them.
@@ -59,13 +60,13 @@ struct Files {
 
 impl Files {
     /// Also reads the lines of standard input: `play` starts the files, `second-screen` is
-    /// sent to `second`.
-    fn load(args: &PublishArgs, second: UnboundedSender<()>) -> Result<Self> {
+    /// sent to `second`, `soundboard` to `soundboard`.
+    fn load(args: &PublishArgs, second: UnboundedSender<()>, soundboard: UnboundedSender<()>) -> Result<Self> {
         if args.screen_audio_file.is_some() && !args.screen {
             return Err(anyhow!("--screen-audio-file needs --screen"));
         }
         let (start, play) = watch::channel(!args.play_on_stdin);
-        if args.play_on_stdin || args.second_screen {
+        if args.play_on_stdin || args.second_screen || args.soundboard_hz.is_some() {
             std::thread::spawn(move || {
                 for line in std::io::stdin().lines() {
                     match line {
@@ -74,6 +75,9 @@ impl Files {
                         }
                         Ok(line) if line.trim() == "second-screen" => {
                             let _ = second.send(());
+                        }
+                        Ok(line) if line.trim() == "soundboard" => {
+                            let _ = soundboard.send(());
                         }
                         Ok(_) => {}
                         Err(_) => break,
@@ -93,7 +97,8 @@ impl Files {
 pub async fn run(args: PublishArgs) -> Result<()> {
     let started = Instant::now();
     let (second_screen, mut second_asked) = mpsc::unbounded_channel();
-    let files = Files::load(&args, second_screen)?;
+    let (soundboard, mut soundboard_asked) = mpsc::unbounded_channel();
+    let files = Files::load(&args, second_screen, soundboard)?;
     let mut timeline: Vec<(f64, Action)> = Vec::new();
     if args.screen && args.screen_after > 0.0 {
         timeline.push((args.screen_after, Action::StartScreen));
@@ -116,7 +121,8 @@ pub async fn run(args: PublishArgs) -> Result<()> {
     timeline.push((86_400.0 * 365.0, Action::Leave));
     for (at, action) in timeline {
         loop {
-            match wait_until(started + Duration::from_secs_f64(at), &mut session, &mut second_asked).await {
+            let deadline = started + Duration::from_secs_f64(at);
+            match wait_until(deadline, &mut session, &mut second_asked, &mut soundboard_asked).await {
                 Wake::Due => break,
                 Wake::Ended => return leave(session).await,
                 Wake::SecondScreen if args.second_screen && !second => {
@@ -125,6 +131,17 @@ pub async fn run(args: PublishArgs) -> Result<()> {
                     session.second_screen = publish_second_screen(&session.room, &args).await?;
                 }
                 Wake::SecondScreen => {}
+                Wake::Soundboard => {
+                    if let Some(hz) = args.soundboard_hz {
+                        emit("action", json!({ "action": "PublishSoundboard", "t": started.elapsed().as_secs_f64() }));
+                        match publish_soundboard(&session.room, &args, hz).await {
+                            Ok(track) => session.soundboard = Some(track),
+                            Err(error) => {
+                                emit("publish_refused", json!({ "source": "unknown", "error": error.to_string() }))
+                            }
+                        }
+                    }
+                }
             }
         }
         emit("action", json!({ "action": format!("{action:?}"), "t": started.elapsed().as_secs_f64() }));
@@ -167,14 +184,22 @@ enum Wake {
     Ended,
     /// Standard input asked for the second screen share.
     SecondScreen,
+    /// Standard input asked for the track of the soundboard.
+    Soundboard,
 }
 
-async fn wait_until(deadline: Instant, session: &mut Session, second: &mut UnboundedReceiver<()>) -> Wake {
+async fn wait_until(
+    deadline: Instant,
+    session: &mut Session,
+    second: &mut UnboundedReceiver<()>,
+    soundboard: &mut UnboundedReceiver<()>,
+) -> Wake {
     loop {
         tokio::select! {
             _ = sleep_until(deadline) => return Wake::Due,
             _ = tokio::signal::ctrl_c() => return Wake::Ended,
             Some(()) = second.recv() => return Wake::SecondScreen,
+            Some(()) = soundboard.recv() => return Wake::Soundboard,
             event = session.events.recv() => match event {
                 Some(RoomEvent::Disconnected { reason }) => {
                     emit("disconnected", json!({ "reason": format!("{reason:?}") }));
@@ -191,8 +216,8 @@ async fn wait_until(deadline: Instant, session: &mut Session, second: &mut Unbou
 
 async fn leave(session: Session) -> Result<()> {
     let identity = session.room.local_participant().identity().to_string();
-    let Session { room, mic, _camera, screen, second_screen, .. } = session;
-    drop((mic, _camera, screen, second_screen));
+    let Session { room, mic, _camera, screen, second_screen, soundboard, .. } = session;
+    drop((mic, _camera, screen, second_screen, soundboard));
     room.close().await?;
     emit("left", json!({ "identity": identity }));
     Ok(())
@@ -241,7 +266,7 @@ async fn join(args: &PublishArgs, files: &Files, sharing: bool, second: bool, mu
 
     let screen = if sharing { publish_screen(&room, args, files).await? } else { Vec::new() };
     let second_screen = if second { publish_second_screen(&room, args).await? } else { Vec::new() };
-    Ok(Session { room, events, mic, _camera: camera, screen, second_screen })
+    Ok(Session { room, events, mic, _camera: camera, screen, second_screen, soundboard: None })
 }
 
 async fn publish_screen(room: &Room, args: &PublishArgs, files: &Files) -> Result<Vec<Published>> {
@@ -297,6 +322,14 @@ async fn publish_second_screen(room: &Room, args: &PublishArgs) -> Result<Vec<Pu
         tracks.push(publish_tone(room, "share-sound/1", spec, None, options).await?);
     }
     Ok(tracks)
+}
+
+/// The track of the soundboard: audio of the source unknown, as the client publishes it
+/// (ADR 0524).
+async fn publish_soundboard(room: &Room, args: &PublishArgs, hz: f64) -> Result<Published> {
+    let options = TrackPublishOptions { source: TrackSource::Unknown, ..Default::default() };
+    let spec = ToneSpec { hz, level: args.level, marker: None };
+    publish_tone(room, "soundboard", spec, None, options).await
 }
 
 fn marker(args: &PublishArgs) -> Option<Marker> {

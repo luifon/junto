@@ -110,6 +110,12 @@ pub struct PublishArgs {
     #[arg(long)]
     pub second_screen_audio_hz: Option<f64>,
 
+    /// Publish an audio track of the source unknown, named `soundboard`, with a tone of this
+    /// frequency in Hz, when the line `soundboard` arrives on standard input. A publish that
+    /// fails is reported as `publish_refused`.
+    #[arg(long)]
+    pub soundboard_hz: Option<f64>,
+
     /// Text drawn on the video patterns. Defaults to the identity.
     #[arg(long)]
     pub label: Option<String>,
