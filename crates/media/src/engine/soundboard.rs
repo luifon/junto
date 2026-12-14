@@ -178,6 +178,8 @@ pub struct SoundboardCheck {
     pub held_subscription: Option<TrackSid>,
     /// Each identifier of a received track that was unsubscribed or unpublished, in order.
     pub dropped: Vec<TrackSid>,
+    /// For each listen that ended, the time from its start to its end as the actor took them.
+    pub listened: Vec<Duration>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -1148,6 +1150,10 @@ pub(super) struct State {
     dropped: Vec<TrackSid>,
     #[cfg(feature = "test-support")]
     step: Option<Duration>,
+    #[cfg(feature = "test-support")]
+    listen_started: Option<Instant>,
+    #[cfg(feature = "test-support")]
+    listened: Vec<Duration>,
 }
 
 impl State {
@@ -1176,6 +1182,10 @@ impl State {
             dropped: Vec::new(),
             #[cfg(feature = "test-support")]
             step: None,
+            #[cfg(feature = "test-support")]
+            listen_started: None,
+            #[cfg(feature = "test-support")]
+            listened: Vec::new(),
         }
     }
 
@@ -1221,6 +1231,10 @@ impl State {
             .is_some_and(|listening| listening.play.number == number)
         {
             self.listen = None;
+            #[cfg(feature = "test-support")]
+            if let Some(started) = self.listen_started.take() {
+                self.listened.push(started.elapsed());
+            }
         }
     }
 
@@ -1567,6 +1581,10 @@ impl Actor {
             Soundboard::Listen(samples) => {
                 if self.joined() {
                     let board = &mut self.soundboard;
+                    #[cfg(feature = "test-support")]
+                    {
+                        board.listen_started = Some(Instant::now());
+                    }
                     board.plays += 1;
                     board.listen = Some(start_listen(
                         board.plays,
@@ -2068,6 +2086,7 @@ impl Actor {
                 .and_then(|held| held.as_ref())
                 .map(|(_, publication, _)| publication.sid()),
             dropped: self.soundboard.dropped.clone(),
+            listened: self.soundboard.listened.clone(),
         }
     }
 }

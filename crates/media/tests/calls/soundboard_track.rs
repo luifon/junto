@@ -25,6 +25,8 @@ use crate::scene::{
 };
 
 const SOUND_HZ: f32 = 1_000.0;
+/// The tone of a later play, which no earlier play holds.
+const LATER_HZ: f32 = 1_500.0;
 /// The bound of a step that no gate, sound length or deadline decides: a publication, a
 /// subscription, the mute state after a stop.
 const STEP: Duration = Duration::from_secs(15);
@@ -103,10 +105,14 @@ fn token(room: &str, identity: &str) -> CallToken {
 
 /// A sound of the soundboard: a tone, `millis` long.
 fn sound(millis: usize) -> Arc<[i16]> {
+    tone(SOUND_HZ, millis)
+}
+
+fn tone(hz: f32, millis: usize) -> Arc<[i16]> {
     (0..millis * 48)
         .map(|index| {
             let time = index as f32 / 48_000.0;
-            (8_000.0 * (std::f32::consts::TAU * SOUND_HZ * time).sin()) as i16
+            (8_000.0 * (std::f32::consts::TAU * hz * time).sin()) as i16
         })
         .collect()
 }
@@ -1030,14 +1036,21 @@ async fn a_listen_is_heard_on_the_device_and_ends() {
             level > HEARD_DBFS
         })
         .await;
-        // The length, the silence of 150 ms after it and the start of the task of the listen.
-        let margin = Duration::from_millis(500);
-        ann.until_check_within(
-            (length + margin).saturating_sub(listened.elapsed()),
-            "the listen ended",
-            |check| !check.listening,
-        )
-        .await;
+        ann.until_check("the listen ended", |check| !check.listening)
+            .await;
+        assert!(listened.elapsed() >= length);
+        // The actor takes the start and the end of the listen. The task gives 415 frames of
+        // 10 ms, the first at its start: the sound and 150 ms of silence, less one frame. The
+        // start of the task and the dispatch of its end take at most 200 ms.
+        let check = ann.check().await;
+        let given = length + Duration::from_millis(140);
+        let [took] = check.listened[..] else {
+            panic!("one listen ended: {check:?}");
+        };
+        assert!(
+            took >= given && took < given + Duration::from_millis(200),
+            "the listen took {took:?}"
+        );
     })
     .await;
 }
@@ -1096,10 +1109,7 @@ async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
         );
         assert_eq!(after.player, running, "no other order: {after:?}");
 
-        ben.until_check("Ben receives the soundboard track again", |check| {
-            check.received.len() == 1
-        })
-        .await;
+        received_by(&ben, &ann, &after.soundboard[0].0).await;
         let (_, opened) = ben.announce(&ann);
         ben.until_level_within(
             SHORT,
@@ -1122,11 +1132,13 @@ async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
         assert_eq!(check.soundboard[0].1, old_track, "{check:?}");
 
         let (_, opened) = ben.announce(&ann);
-        ann.engine
-            .soundboard(Soundboard::Play(sound(8_000), tokio::time::Instant::now()));
+        ann.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
         ben.until_level_within(
             SHORT,
-            SOUND_HZ,
+            LATER_HZ,
             "Ben hears a play after the new connection",
             |level| level > HEARD_DBFS,
         )
