@@ -867,17 +867,27 @@ fn use_the_play_limit(scene: &mut Scene, own: &mut Vec<SoundPlayId>) -> Result<(
     };
     let deadline = std::time::Instant::now() + PATIENCE;
     let left = loop {
-        let answer = world.run(api.play_sound(&play));
-        if let Ok(played) = &answer {
-            own.push(played.play_id);
-        }
+        let refusal = match world.run(api.play_sound(&play)) {
+            Ok(played) => {
+                own.push(played.play_id);
+                None
+            }
+            Err(error) => {
+                assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
+                Some(error)
+            }
+        };
         if std::time::Instant::now() >= deadline {
+            let answer = if refusal.is_some() {
+                "refused"
+            } else {
+                "accepted"
+            };
             return Err(format!(
-                "the server refused no probe by its limit within {PATIENCE:?}"
+                "the probe of the limit was {answer} more than {PATIENCE:?} after it started"
             ));
         }
-        if let Err(error) = answer {
-            assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
+        if let Some(error) = refusal {
             break error
                 .retry_after()
                 .unwrap_or_else(|| panic!("a refusal without its wait: {error:?}"));
