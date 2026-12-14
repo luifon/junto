@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 
@@ -34,47 +35,247 @@ fn sound(hz: f32, peak: f32, millis: usize) -> Arc<[i16]> {
         .collect()
 }
 
-/// The own track without a room: its source, and a stream that reads every frame that the
-/// source gives the encoder.
-struct Bench {
-    own: Own,
-    mixer: Arc<Mixer>,
-    readback: NativeAudioStream,
-    commands: mpsc::UnboundedSender<Command>,
+/// A sound whose every sample is `value`: each frame of it names its play.
+fn constant(value: i16, millis: usize) -> Arc<[i16]> {
+    vec![value; millis * SAMPLE_RATE as usize / 1000].into()
+}
+
+/// What a test source was given, in order: the first sample of each frame, and each clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Frame(i16),
+    Clear,
+}
+
+/// A capture that waits, after the frame reached the source, until the test opens it.
+struct Gate {
+    reached: tokio::sync::Notify,
+    open: tokio::sync::Semaphore,
+}
+
+impl Gate {
+    async fn reached_within(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.reached.notified())
+            .await
+            .is_ok()
+    }
+
+    fn open(&self) {
+        self.open.add_permits(1);
+    }
+}
+
+/// A clear that holds the thread of the player until the test opens it.
+#[derive(Default)]
+struct Latch {
+    reached: tokio::sync::Notify,
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Latch {
+    fn hold(&self) {
+        self.reached.notify_one();
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct Record {
+    heard: Mutex<Vec<Heard>>,
+    hold: Mutex<Option<Arc<Gate>>>,
+    hold_clear: Mutex<Option<Arc<Latch>>>,
+    never: AtomicBool,
+}
+
+/// A source of a test: it records what it is given, takes a frame every 10 ms, and can hold a
+/// capture or a clear, or never complete a capture. Over a native source it gives that source
+/// each frame first.
+#[derive(Clone)]
+struct Probe {
+    native: Option<NativeAudioSource>,
+    record: Arc<Record>,
+}
+
+impl Probe {
+    fn new() -> Self {
+        Self {
+            native: None,
+            record: Arc::default(),
+        }
+    }
+
+    fn over(native: NativeAudioSource) -> Self {
+        Self {
+            native: Some(native),
+            record: Arc::default(),
+        }
+    }
+
+    fn heard(&self) -> Vec<Heard> {
+        self.record.heard.lock().unwrap().clone()
+    }
+
+    fn hold_next(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            reached: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        *self.record.hold.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    fn hold_next_clear(&self) -> Arc<Latch> {
+        let latch = Arc::new(Latch::default());
+        *self.record.hold_clear.lock().unwrap() = Some(latch.clone());
+        latch
+    }
+
+    fn never_complete(&self) {
+        self.record.never.store(true, Ordering::SeqCst);
+    }
+
+    async fn until(&self, what: &str, holds: impl Fn(&[Heard]) -> bool) {
+        let started = Instant::now();
+        while !holds(&self.heard()) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{what}: {:?}",
+                self.heard()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+impl Sink for Probe {
+    async fn give(&self, frame: &[i16; FRAME_SAMPLES]) -> bool {
+        if self.record.never.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        match &self.native {
+            Some(native) => {
+                if !native.give(frame).await {
+                    return false;
+                }
+            }
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+        let gate = self.record.hold.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            let _ = gate.open.acquire().await;
+        }
+        self.record
+            .heard
+            .lock()
+            .unwrap()
+            .push(Heard::Frame(frame[0]));
+        true
+    }
+
+    fn clear(&self) {
+        let latch = self.record.hold_clear.lock().unwrap().take();
+        if let Some(latch) = latch {
+            latch.hold();
+        }
+        if let Some(native) = &self.native {
+            native.clear_buffer();
+        }
+        self.record.heard.lock().unwrap().push(Heard::Clear);
+    }
+}
+
+/// The own track of a test, published, on a source of a test, with its player.
+struct Probed {
+    own: Own<Probe>,
     told: mpsc::UnboundedReceiver<Command>,
-    _track: LocalAudioTrack,
+    _commands: mpsc::UnboundedSender<Command>,
+    mixer: Arc<Mixer>,
+}
+
+impl Probed {
+    fn new(probe: &Probe, native: NativeAudioSource) -> Self {
+        let track = LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(native));
+        let (commands, told) = mpsc::unbounded_channel();
+        let mut own = Own::new(&tokio::runtime::Handle::current(), commands.downgrade());
+        let id = track.rtc_track().id();
+        own.track = Track::Published {
+            track,
+            source: probe.clone(),
+            id,
+        };
+        Self {
+            own,
+            told,
+            _commands: commands,
+            mixer: Mixer::shared(),
+        }
+    }
+
+    fn of(probe: &Probe) -> Self {
+        Self::new(
+            probe,
+            NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS),
+        )
+    }
+
+    /// Plays a sound asked for now, as the actor does: returns the number of its order.
+    fn play(&mut self, samples: Arc<[i16]>) -> u64 {
+        let now = Instant::now();
+        assert!(self.own.play_asked(Pending::new(samples, now), now));
+        assert!(self.own.start(self.mixer.add(1.0), now));
+        self.own.number
+    }
+
+    /// The number of the next end of a play that the player tells.
+    async fn played(&mut self) -> u64 {
+        let told = tokio::time::timeout(Duration::from_secs(5), self.told.recv())
+            .await
+            .unwrap();
+        let Some(Command::Soundboard(Message::Played(number))) = told else {
+            panic!("no end of a play was told");
+        };
+        number
+    }
+}
+
+/// The own track without a room: its player, its source, and a stream that reads every frame
+/// that the source gives the encoder.
+struct Bench {
+    probed: Probed,
+    probe: Probe,
+    readback: NativeAudioStream,
 }
 
 impl Bench {
     fn new() -> Self {
-        let source = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
-        let track =
-            LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
-        let readback = NativeAudioStream::new(track.rtc_track(), SAMPLE_RATE as i32, 1);
-        let (commands, told) = mpsc::unbounded_channel();
+        let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+        let reader =
+            LocalAudioTrack::create_audio_track("readback", RtcAudioSource::Native(native.clone()));
+        let readback = NativeAudioStream::new(reader.rtc_track(), SAMPLE_RATE as i32, 1);
+        let probe = Probe::over(native.clone());
         Self {
-            own: Own {
-                track: Track::Published,
-                source: Some(source),
-                ..Own::default()
-            },
-            mixer: Mixer::shared(),
+            probed: Probed::new(&probe, native),
+            probe,
             readback,
-            commands,
-            told,
-            _track: track,
         }
     }
 
-    fn play(&mut self, number: u64, samples: Arc<[i16]>) -> bool {
-        self.own.pending = Some(Pending::new(samples, Instant::now()));
-        let ear = self.mixer.add(1.0);
-        self.own.start(
-            number,
-            ear,
-            &tokio::runtime::Handle::current(),
-            self.commands.downgrade(),
-        )
+    fn own(&mut self) -> &mut Own<Probe> {
+        &mut self.probed.own
+    }
+
+    fn play(&mut self, samples: Arc<[i16]>) -> u64 {
+        self.probed.play(samples)
     }
 
     /// The next `millis` of what the source gives the encoder.
@@ -97,15 +298,24 @@ impl Bench {
         while let Some(Some(_)) = self.readback.next().now_or_never() {}
     }
 
-    /// The ears in the mix become `count`: the work of a play that ended can hold its ear
-    /// for the frame that it gives.
+    /// The player has emptied the source `count` times.
+    async fn cleared(&self, count: usize) {
+        self.probe
+            .until("the clear", |heard| {
+                heard.iter().filter(|heard| **heard == Heard::Clear).count() >= count
+            })
+            .await;
+    }
+
+    /// The ears in the mix become `count`.
     async fn ears_until(&self, count: usize) {
+        let mixer = &self.probed.mixer;
         let started = Instant::now();
-        while self.mixer.queues().len() != count {
+        while mixer.queues().len() != count {
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "{} ears",
-                self.mixer.queues().len()
+                mixer.queues().len()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -114,7 +324,7 @@ impl Bench {
     /// The next 10 ms of the mix of this device, on its left channel.
     fn mixed(&self) -> Vec<f32> {
         let mut block = [0i16; BLOCK_SAMPLES];
-        self.mixer.mix(&mut block);
+        self.probed.mixer.mix(&mut block);
         block
             .iter()
             .step_by(2)
@@ -316,47 +526,27 @@ fn the_soundboard_track_is_muted_before_its_publication() {
 }
 
 #[test]
-fn a_lost_publication_is_published_again_only_while_the_connection_holds() {
-    use Connection::{Connected, Connecting, Reconnecting};
-    assert!(publication_lost(Track::Published, Connected, false));
-    assert!(!publication_lost(Track::Published, Connected, true));
-    // The call library publishes every track again before it is connected again.
-    assert!(!publication_lost(Track::Published, Reconnecting, false));
-    assert!(!publication_lost(Track::Published, Connecting, false));
-    for track in [Track::None, Track::Waiting, Track::Publishing] {
-        assert!(!publication_lost(track, Connected, false), "{track:?}");
-    }
-}
-
-#[test]
 fn the_mute_state_is_applied_again_until_the_publication_is_back_for_at_most_ten_seconds() {
     let since = Instant::now();
-    assert!(mute_again(Track::Published, false, since, since));
+    let until = since + MUTE_LIMIT;
+    assert!(mute_again(true, false, until, since));
     assert!(mute_again(
-        Track::Published,
+        true,
         false,
-        since,
+        until,
         since + Duration::from_millis(9_900)
     ));
-    assert!(!mute_again(
-        Track::Published,
-        false,
-        since,
-        since + MUTE_LIMIT
-    ));
-    assert!(!mute_again(Track::Published, true, since, since));
-    for track in [Track::None, Track::Waiting, Track::Publishing] {
-        assert!(!mute_again(track, false, since, since), "{track:?}");
-    }
+    assert!(!mute_again(true, false, until, until));
+    assert!(!mute_again(true, true, until, since));
+    assert!(!mute_again(false, false, until, since), "no publication");
 }
 
-#[test]
-fn a_waiting_play_is_dropped_after_its_length_and_the_margin() {
+#[tokio::test]
+async fn a_waiting_play_is_dropped_after_its_length_and_the_margin() {
     let asked = Instant::now();
-    let mut own = Own {
-        pending: Some(Pending::new(sound(1_000.0, 1_000.0, 2_000), asked)),
-        ..Own::default()
-    };
+    let (commands, _told) = mpsc::unbounded_channel();
+    let mut own: Own<Probe> = Own::new(&tokio::runtime::Handle::current(), commands.downgrade());
+    own.pending = Some(Pending::new(sound(1_000.0, 1_000.0, 2_000), asked));
     own.drop_spent(asked + Duration::from_millis(2_900));
     assert!(own.pending.is_some());
     own.drop_spent(asked + Duration::from_millis(3_100));
@@ -366,25 +556,27 @@ fn a_waiting_play_is_dropped_after_its_length_and_the_margin() {
 #[test]
 fn the_wait_for_a_publication_ends_after_thirty_seconds_or_when_nothing_waits() {
     let since = Instant::now();
+    let until = since + WAIT_LIMIT;
     let later = since + Duration::from_secs(29);
-    assert!(wait_goes_on(later, since, true, false));
-    assert!(wait_goes_on(later, since, false, true));
-    assert!(!wait_goes_on(later, since, false, false));
-    assert!(!wait_goes_on(since + WAIT_LIMIT, since, true, true));
+    assert!(wait_goes_on(later, Some(until), true, false));
+    assert!(wait_goes_on(later, Some(until), false, true));
+    assert!(!wait_goes_on(later, Some(until), false, false));
+    assert!(!wait_goes_on(until, Some(until), true, true));
+    assert!(wait_goes_on(since, None, true, false), "no wait before");
 }
 
 #[tokio::test]
 async fn a_stop_drops_a_waiting_play() {
-    let mut own = Own {
-        track: Track::Waiting,
-        pending: Some(Pending::new(sound(1_000.0, 1_000.0, 100), Instant::now())),
-        ..Own::default()
-    };
-    own.stop(&tokio::runtime::Handle::current());
+    let (commands, _told) = mpsc::unbounded_channel();
+    let mut own: Own<Probe> = Own::new(&tokio::runtime::Handle::current(), commands.downgrade());
+    let until = Instant::now() + WAIT_LIMIT;
+    own.track = Track::Waiting { until };
+    own.pending = Some(Pending::new(sound(1_000.0, 1_000.0, 100), Instant::now()));
+    own.stop();
     assert!(own.pending.is_none());
     assert!(!wait_goes_on(
         Instant::now(),
-        Instant::now(),
+        Some(until),
         own.prepared,
         false
     ));
@@ -393,14 +585,15 @@ async fn a_stop_drops_a_waiting_play() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_play_replaces_the_running_one_in_the_track_and_in_the_ear() {
     let mut bench = Bench::new();
-    assert!(bench.play(1, sound(1_000.0, 12_000.0, 3_000)));
-    assert!(!bench.own.muted);
+    bench.play(sound(1_000.0, 12_000.0, 3_000));
+    assert!(!bench.own().muted());
     let sent = bench.sent(300).await;
     assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
 
-    bench.drain();
-    assert!(bench.play(2, sound(3_000.0, 12_000.0, 3_000)));
+    bench.play(sound(3_000.0, 12_000.0, 3_000));
     // What the source held of the first play went with the clear.
+    bench.cleared(1).await;
+    bench.drain();
     bench.sent(20).await;
     let sent = bench.sent(400).await;
     bench.ears_until(1).await;
@@ -416,19 +609,20 @@ async fn a_new_play_replaces_the_running_one_in_the_track_and_in_the_ear() {
     }
     assert!(tone_level(&ear[960..], SAMPLE_RATE, 3_000.0) > -20.0);
     assert!(tone_level(&ear, SAMPLE_RATE, 1_000.0) < -55.0);
-    assert!(!bench.own.muted);
+    assert!(!bench.own().muted());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_empties_the_source_and_mutes() {
     let mut bench = Bench::new();
-    bench.play(1, sound(1_000.0, 12_000.0, 3_000));
+    bench.play(sound(1_000.0, 12_000.0, 3_000));
     let sent = bench.sent(200).await;
     assert!(tone_level(&sent[4_800..], SAMPLE_RATE, 1_000.0) > -20.0);
+    bench.own().stop();
+    assert!(bench.own().muted());
+    assert!(bench.own().play.is_none() && bench.own().pending.is_none());
+    bench.cleared(1).await;
     bench.drain();
-    bench.own.stop(&tokio::runtime::Handle::current());
-    assert!(bench.own.muted);
-    assert!(bench.own.play.is_none() && bench.own.pending.is_none());
     bench.sent(20).await;
     let sent = bench.sent(300).await;
     bench.ears_until(0).await;
@@ -441,7 +635,7 @@ async fn a_stop_empties_the_source_and_mutes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_play_ends_with_silence_and_then_mutes_the_track() {
     let mut bench = Bench::new();
-    bench.play(4, sound(1_000.0, 12_000.0, 25));
+    let number = bench.play(sound(1_000.0, 12_000.0, 25));
     let sent = bench.sent(300).await;
     let first = sent
         .iter()
@@ -449,13 +643,9 @@ async fn a_play_ends_with_silence_and_then_mutes_the_track() {
         .unwrap_or(sent.len());
     let last = sent.iter().rposition(|sample| *sample != 0.0).unwrap_or(0);
     assert!(last > first && last - first < 1_300, "{first} {last}");
-    let told = tokio::time::timeout(Duration::from_secs(5), bench.told.recv())
-        .await
-        .unwrap();
-    let Some(Command::Soundboard(Message::Played(number))) = told else {
-        panic!("no end of the play was told");
-    };
-    assert_eq!(number, 4);
+    assert_eq!(bench.probed.played().await, number);
+    assert!(bench.own().played(number));
+    assert!(bench.own().muted());
 }
 
 /// A tone at the capture input: `frames` frames of mono samples at 48 kHz.
@@ -499,7 +689,7 @@ async fn the_microphone_frames_are_those_of_the_frame_queue_with_and_without_a_s
         for playing in [false, true] {
             let mut bench = Bench::new();
             if playing {
-                bench.play(1, sound(1_000.0, 20_000.0, 2_000));
+                bench.play(sound(1_000.0, 20_000.0, 2_000));
             }
             let link = Arc::new(CaptureLink::default());
             link.set_open(open);
@@ -571,8 +761,8 @@ fn peak(samples: &[f32]) -> f32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clip_of_one_frame_reaches_the_own_ear() {
     let mut bench = Bench::new();
-    assert!(bench.play(1, sound(1_000.0, 12_000.0, 10)));
-    let mixed = mix_for(&bench.mixer, 500).await;
+    bench.play(sound(1_000.0, 12_000.0, 10));
+    let mixed = mix_for(&bench.probed.mixer, 500).await;
     assert!(peak(&mixed) > 0.2, "{}", peak(&mixed));
 }
 
@@ -617,29 +807,109 @@ async fn a_listen_leaves_the_mix_at_its_end() {
     assert!(mixer.queues().is_empty(), "the ear left the mix");
 }
 
-/// The new play waits for the end of the work of the old one before it clears the source, so
-/// no frame of the old sound reaches the track after the replacement.
+/// The player empties the source at the start of the new play, after the last frame of the
+/// old one, so no frame of the old sound reaches the track after the replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_replacement_the_source_holds_no_frame_of_the_old_sound() {
     let mut bench = Bench::new();
-    for round in 0..5u64 {
+    for round in 0..5usize {
         let (old, new) = if round % 2 == 0 {
             (1_000.0, 3_000.0)
         } else {
             (3_000.0, 1_000.0)
         };
         if round == 0 {
-            bench.play(1, sound(old, 12_000.0, 3_000));
+            bench.play(sound(old, 12_000.0, 3_000));
         }
         bench.sent(150).await;
+        bench.play(sound(new, 12_000.0, 3_000));
+        bench.cleared(round + 1).await;
         bench.drain();
-        assert!(bench.play(round + 2, sound(new, 12_000.0, 3_000)));
         bench.sent(20).await;
         let sent = bench.sent(300).await;
         let level = tone_level(&sent, SAMPLE_RATE, old);
         assert!(level < -55.0, "round {round}: {level}");
         assert!(tone_level(&sent, SAMPLE_RATE, new) > -20.0);
     }
+}
+
+/// The call library starts a full new connection and takes the own publication out to
+/// publish it again while the engine still holds the connection as connected.
+#[test]
+fn a_new_connection_of_the_room_is_no_lost_publication_and_no_first_publication() {
+    use Connection::{Connected, Connecting, Reconnecting};
+    let (old, new) = (sid("TR_old"), sid("TR_new"));
+    let restarting = connection_now(Connected, Some(ConnectionState::Reconnecting));
+    assert_eq!(next_step(restarting, true, false, true), Step::Wait);
+    // A restart over the first or the second read of the room, or between them.
+    assert!(!lost(
+        &old,
+        ConnectionState::Reconnecting,
+        false,
+        ConnectionState::Connected,
+        &new,
+        Connected
+    ));
+    assert!(!lost(
+        &old,
+        ConnectionState::Connected,
+        false,
+        ConnectionState::Reconnecting,
+        &old,
+        Connected
+    ));
+    assert!(!lost(
+        &old,
+        ConnectionState::Connected,
+        false,
+        ConnectionState::Connected,
+        &new,
+        Connected
+    ));
+    assert_eq!(
+        connection_now(Connected, Some(ConnectionState::Disconnected)),
+        Reconnecting
+    );
+    assert_eq!(connection_now(Connected, None), Reconnecting);
+    assert_eq!(
+        connection_now(Reconnecting, Some(ConnectionState::Connected)),
+        Reconnecting
+    );
+    assert_eq!(
+        connection_now(Connecting, Some(ConnectionState::Connected)),
+        Connecting
+    );
+    let held = connection_now(Connected, Some(ConnectionState::Connected));
+    assert!(lost(
+        &old,
+        ConnectionState::Connected,
+        false,
+        ConnectionState::Connected,
+        &old,
+        held
+    ));
+    assert_eq!(next_step(held, true, false, true), Step::Publish);
+}
+
+#[test]
+fn a_lost_publication_is_published_again_only_while_the_connection_holds() {
+    use Connection::{Connected, Connecting, Reconnecting};
+    let sid = sid("TR_own");
+    let read = |present: bool, engine: Connection| {
+        lost(
+            &sid,
+            ConnectionState::Connected,
+            present,
+            ConnectionState::Connected,
+            &sid,
+            engine,
+        )
+    };
+    assert!(read(false, Connected));
+    assert!(!read(true, Connected));
+    // The call library publishes every track again before it is connected again.
+    assert!(!read(false, Reconnecting));
+    assert!(!read(false, Connecting));
 }
 
 #[test]
@@ -712,49 +982,6 @@ fn sid(text: &str) -> TrackSid {
     TrackSid::try_from(text.to_owned()).unwrap()
 }
 
-/// The call library starts a full new connection and takes the own publication out to
-/// publish it again while the engine still holds the connection as connected.
-#[test]
-fn a_new_connection_of_the_room_is_no_lost_publication_and_no_first_publication() {
-    use Connection::{Connected, Connecting, Reconnecting};
-    let restarting = connection_now(Connected, Some(ConnectionState::Reconnecting));
-    assert!(!publication_lost(Track::Published, restarting, false));
-    assert_eq!(next_step(restarting, true, false, true), Step::Wait);
-    assert_eq!(
-        connection_now(Connected, Some(ConnectionState::Disconnected)),
-        Reconnecting
-    );
-    assert_eq!(connection_now(Connected, None), Reconnecting);
-    assert_eq!(
-        connection_now(Reconnecting, Some(ConnectionState::Connected)),
-        Reconnecting
-    );
-    assert_eq!(
-        connection_now(Connecting, Some(ConnectionState::Connected)),
-        Connecting
-    );
-    let held = connection_now(Connected, Some(ConnectionState::Connected));
-    assert!(publication_lost(Track::Published, held, false));
-    assert_eq!(next_step(held, true, false, true), Step::Publish);
-}
-
-#[test]
-fn after_a_publication_every_other_soundboard_publication_is_withdrawn() {
-    let new = sid("TR_new");
-    let publications = [
-        (sid("TR_microphone"), "microphone".to_owned()),
-        (sid("TR_old"), TRACK_NAME.to_owned()),
-        (new.clone(), TRACK_NAME.to_owned()),
-        (sid("TR_other"), TRACK_NAME.to_owned()),
-    ];
-    assert_eq!(
-        strays(publications.clone(), &new),
-        [sid("TR_old"), sid("TR_other")]
-    );
-    assert!(strays(publications[..1].to_vec(), &new).is_empty());
-    assert!(strays([(new.clone(), TRACK_NAME.to_owned())], &new).is_empty());
-}
-
 #[test]
 fn a_mute_is_settled_only_on_the_track_that_was_muted_and_is_in_the_map_now() {
     let (first, second) = (sid("TR_first"), sid("TR_second"));
@@ -775,57 +1002,32 @@ fn a_mute_is_settled_only_on_the_track_that_was_muted_and_is_in_the_map_now() {
     assert!(!mute_settled(&detached, Some(&detached), true));
 }
 
-/// A point at which a task of a play holds its thread, inside a poll, until the test opens it.
-#[derive(Default)]
-pub(super) struct Hook {
-    reached: tokio::sync::Notify,
-    open: Mutex<bool>,
-    opened: std::sync::Condvar,
+/// The level of a tone in the frame of 10 ms where it is loudest: the window of a level over
+/// a longer span hides a frame at its edge.
+fn loudest_frame(samples: &[f32], hz: f32) -> f32 {
+    samples
+        .as_chunks::<FRAME_SAMPLES>()
+        .0
+        .iter()
+        .map(|frame| tone_level(frame, SAMPLE_RATE, hz))
+        .fold(-200.0, f32::max)
 }
 
-impl Hook {
-    pub(super) fn hold(&self) {
-        self.reached.notify_one();
-        let mut open = self.open.lock().unwrap();
-        while !*open {
-            open = self.opened.wait(open).unwrap();
-        }
-    }
-
-    fn open(&self) {
-        *self.open.lock().unwrap() = true;
-        self.opened.notify_all();
-    }
-
-    async fn reached_within(&self, limit: Duration) -> bool {
-        tokio::time::timeout(limit, self.reached.notified())
-            .await
-            .is_ok()
-    }
-}
-
-/// Commands in a row with no wait between them, while the task of the first play is in a
-/// poll: from the clear of the newest play on, the source and the ear give nothing of an
-/// earlier sound. The task of the first play goes on once the newest play has emptied the
-/// source, or after half a second when the newest play waits for it.
+/// Commands in a row with no wait between them, while a capture of the first play waits:
+/// from the clear of the newest play on, the source and the ear give nothing of an earlier
+/// sound.
 async fn after_commands_in_a_row(between: impl FnOnce(&mut Bench)) {
     let mut bench = Bench::new();
-    let (in_poll, cleared) = (Arc::new(Hook::default()), Arc::new(Hook::default()));
-    bench.own.in_poll = Some(in_poll.clone());
-    assert!(bench.play(1, sound(1_000.0, 12_000.0, 400)));
-    assert!(in_poll.reached_within(Duration::from_secs(5)).await);
+    let held = bench.probe.hold_next();
+    bench.play(sound(1_000.0, 12_000.0, 400));
+    assert!(held.reached_within(Duration::from_secs(5)).await);
     between(&mut bench);
-    bench.own.cleared = Some(cleared.clone());
-    assert!(bench.play(3, sound(3_000.0, 12_000.0, 6_000)));
-    if !cleared.reached_within(Duration::from_millis(500)).await {
-        in_poll.open();
-        assert!(cleared.reached_within(Duration::from_secs(5)).await);
-    }
+    bench.play(sound(3_000.0, 12_000.0, 6_000));
+    // While the capture waits the source sends what it was given before the newest play.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     bench.drain();
-    in_poll.open();
-    let mut sent = bench.sent(150).await;
-    cleared.open();
-    sent.extend(bench.sent(1_000).await);
+    held.open();
+    let sent = bench.sent(1_150).await;
     for old in [1_000.0, 2_000.0] {
         let level = loudest_frame(&sent, old);
         assert!(level < -40.0, "{old} Hz after the newest clear: {level}");
@@ -843,50 +1045,43 @@ async fn after_commands_in_a_row(between: impl FnOnce(&mut Bench)) {
     assert!(tone_level(&ear[960..], SAMPLE_RATE, 3_000.0) > -20.0);
 }
 
-/// The level of a tone in the frame of 10 ms where it is loudest: the window of a level over
-/// a longer span hides a frame at its edge.
-fn loudest_frame(samples: &[f32], hz: f32) -> f32 {
-    samples
-        .as_chunks::<FRAME_SAMPLES>()
-        .0
-        .iter()
-        .map(|frame| tone_level(frame, SAMPLE_RATE, hz))
-        .fold(-200.0, f32::max)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn play_play_play_leaves_nothing_of_the_earlier_sounds() {
     after_commands_in_a_row(|bench| {
-        assert!(bench.play(2, sound(2_000.0, 12_000.0, 6_000)));
+        bench.play(sound(2_000.0, 12_000.0, 6_000));
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn play_stop_play_leaves_nothing_of_the_earlier_sound() {
-    after_commands_in_a_row(|bench| bench.own.stop(&tokio::runtime::Handle::current())).await;
+    after_commands_in_a_row(|bench| bench.own().stop()).await;
 }
 
-/// The task of a play is held after its clear until past the deadline of the play: no frame
-/// reaches the source or the ear, and the end of the play is told, so the track is muted.
+/// The player is held in the clear of a new play until past the deadline of that play: no
+/// frame reaches the source or the ear, and the end of the play is told, so the track is
+/// muted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_play_whose_task_waits_past_its_deadline_gives_no_frame() {
     let mut bench = Bench::new();
-    let cleared = Arc::new(Hook::default());
-    bench.own.cleared = Some(cleared.clone());
+    bench.play(sound(1_000.0, 12_000.0, 3_000));
+    bench
+        .probe
+        .until("a frame of the first play", |heard| !heard.is_empty())
+        .await;
+    let latch = bench.probe.hold_next_clear();
     let pending = Pending::new(sound(1_000.0, 12_000.0, 10), Instant::now());
     let latest = pending.latest;
-    bench.own.pending = Some(pending);
-    assert!(bench.own.start(
-        6,
-        bench.mixer.add(1.0),
-        &tokio::runtime::Handle::current(),
-        bench.commands.downgrade(),
-    ));
-    assert!(cleared.reached_within(Duration::from_secs(5)).await);
+    let probed = &mut bench.probed;
+    assert!(probed.own.play_asked(pending, Instant::now()));
+    assert!(probed.own.start(probed.mixer.add(1.0), Instant::now()));
+    let number = probed.own.number;
+    tokio::time::timeout(Duration::from_secs(5), latch.reached.notified())
+        .await
+        .unwrap();
     tokio::time::sleep_until(latest + Duration::from_millis(20)).await;
     bench.drain();
-    cleared.open();
+    latch.open();
     let sent = bench.sent(300).await;
     assert!(
         sent.iter().all(|sample| *sample == 0.0),
@@ -900,28 +1095,22 @@ async fn a_play_whose_task_waits_past_its_deadline_gives_no_frame() {
         ear.iter().all(|sample| *sample == 0.0),
         "a frame reached the ear"
     );
-    let told = tokio::time::timeout(Duration::from_secs(5), bench.told.recv())
-        .await
-        .unwrap();
-    let Some(Command::Soundboard(Message::Played(number))) = told else {
-        panic!("the dropped play was not told");
-    };
-    assert_eq!(number, 6);
+    assert_eq!(bench.probed.played().await, number);
 }
 
 #[test]
 fn a_publication_started_in_the_wait_for_it_ends_with_the_wait() {
     let since = Instant::now();
-    assert_eq!(publish_limit(since, None), PUBLISH_LIMIT);
-    assert_eq!(
-        publish_limit(since + Duration::from_secs(5), Some(since)),
-        PUBLISH_LIMIT
-    );
+    let until = since + WAIT_LIMIT;
+    assert_eq!(publish_until(since, None), since + PUBLISH_LIMIT);
+    let early = since + Duration::from_secs(5);
+    assert_eq!(publish_until(early, Some(until)), early + PUBLISH_LIMIT);
     let late = since + Duration::from_millis(29_500);
-    assert_eq!(late + publish_limit(late, Some(since)), since + WAIT_LIMIT);
+    assert_eq!(publish_until(late, Some(until)), until);
     assert_eq!(
-        publish_limit(since + Duration::from_secs(31), Some(since)),
-        Duration::ZERO
+        publish_until(since + Duration::from_secs(31), Some(until)),
+        until,
+        "an end that has passed stays"
     );
 }
 
@@ -942,4 +1131,291 @@ async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound
         panic!("another message");
     };
     assert_eq!(started.elapsed(), LONGEST_SOUND + GATE_MARGIN);
+}
+
+/// Fact 4: a newer order takes effect only after the capture in flight, and its clear sits
+/// between the last frame of the earlier play and the first of the newer one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clear_of_a_newer_order_follows_the_last_frame_of_the_earlier_play() {
+    for stop in [false, true] {
+        let probe = Probe::new();
+        let mut probed = Probed::of(&probe);
+        let held = probe.hold_next();
+        probed.play(constant(1_000, 2_000));
+        assert!(held.reached_within(Duration::from_secs(5)).await);
+        let newer = if stop {
+            probed.own.stop();
+            None
+        } else {
+            Some(probed.play(constant(2_000, 50)))
+        };
+        held.open();
+        let heard = match newer {
+            Some(number) => {
+                assert_eq!(probed.played().await, number);
+                probe.heard()
+            }
+            None => {
+                probe.until("the clear", |heard| heard.len() >= 2).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                probe.heard()
+            }
+        };
+        assert_eq!(heard[..2], [Heard::Frame(1_000), Heard::Clear], "{heard:?}");
+        let after = &heard[2..];
+        if stop {
+            assert!(after.is_empty(), "a frame after the stop: {after:?}");
+        } else {
+            assert!(after.contains(&Heard::Frame(2_000)), "{after:?}");
+            assert!(
+                after
+                    .iter()
+                    .all(|heard| matches!(heard, Heard::Frame(2_000 | 0))),
+                "{after:?}"
+            );
+        }
+    }
+}
+
+/// Fact 5: a play that passed its deadline is still the newest command: the running play
+/// ends as at a stop, and nothing of either sound follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_play_past_its_deadline_ends_the_running_play_as_a_stop() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.play(constant(1_000, 5_000));
+    probe
+        .until("a frame of the running play", |heard| !heard.is_empty())
+        .await;
+    let now = Instant::now();
+    let asked = now.checked_sub(Duration::from_secs(10)).unwrap();
+    let own = &mut probed.own;
+    assert!(!own.play_asked(Pending::new(constant(2_000, 100), asked), now));
+    assert!(own.play.is_none() && own.pending.is_none());
+    assert!(own.muted());
+    assert!(matches!(own.orders.borrow().job, Job::Stop));
+    probe
+        .until("the clear", |heard| heard.contains(&Heard::Clear))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let heard = probe.heard();
+    let clear = heard.iter().position(|heard| *heard == Heard::Clear);
+    assert_eq!(clear, Some(heard.len() - 1), "{heard:?}");
+    assert!(!heard.contains(&Heard::Frame(2_000)));
+}
+
+/// Fact 6: the end of a publication is a time, decided once; past it the publication is not
+/// made, and a publication without an answer ends there.
+#[tokio::test(start_paused = true)]
+async fn a_publication_ends_at_its_time_and_is_not_made_after_it() {
+    let now = Instant::now();
+    assert_eq!(
+        publish_until(now, Some(now + Duration::from_secs(3))),
+        now + Duration::from_secs(3),
+        "a wait that ends sooner than ten seconds"
+    );
+    assert_eq!(
+        publish_until(now, Some(now + Duration::from_secs(25))),
+        now + PUBLISH_LIMIT,
+        "a wait that ends later"
+    );
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    let late = publish_by(now, || {
+        made.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<(), String>(()) }
+    })
+    .await;
+    assert!(late.is_err());
+    assert_eq!(made.load(Ordering::SeqCst), 0, "the publication was made");
+    let until = now + Duration::from_secs(2);
+    let slow = publish_by(until, || async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok::<(), String>(())
+    })
+    .await;
+    assert!(slow.is_err());
+    assert_eq!(Instant::now(), until);
+}
+
+/// Fact 7: a capture that never completes ends its play within the capture limit, and the
+/// player takes the next play; a play whose end is not told is ended by the tick.
+#[tokio::test(start_paused = true)]
+async fn a_capture_that_never_completes_ends_its_play_within_the_capture_limit() {
+    let stalled = Probe::new();
+    stalled.never_complete();
+    let mut probed = Probed::of(&stalled);
+    let started = Instant::now();
+    let number = probed.play(constant(1_000, 5_000));
+    assert_eq!(probed.played().await, number);
+    assert!(
+        started.elapsed() <= CAPTURE_LIMIT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(probed.own.played(number));
+
+    let sounding = Probe::new();
+    if let Track::Published { source, .. } = &mut probed.own.track {
+        *source = sounding.clone();
+    }
+    let number = probed.play(constant(2_000, 50));
+    assert_eq!(probed.played().await, number);
+    assert!(sounding.heard().contains(&Heard::Frame(2_000)));
+    assert!(probed.own.played(number));
+
+    let pending = Pending::new(constant(3_000, 50), Instant::now());
+    let deadline = pending.latest;
+    stalled.never_complete();
+    if let Track::Published { source, .. } = &mut probed.own.track {
+        *source = stalled.clone();
+    }
+    let own = &mut probed.own;
+    assert!(own.play_asked(pending, Instant::now()));
+    assert!(own.start(probed.mixer.add(1.0), Instant::now()));
+    assert!(!own.overdue(deadline));
+    assert!(!own.overdue(deadline + WAIT));
+    assert!(own.overdue(deadline + WAIT + Duration::from_millis(1)));
+    own.stop();
+    assert!(own.muted() && own.play.is_none());
+    assert!(matches!(own.orders.borrow().job, Job::Stop));
+}
+
+/// Fact 8: a burst of plays keeps one order in the inbox of the player and one tick: the
+/// player plays the last one only, and tells one end.
+#[tokio::test]
+async fn a_thousand_plays_in_a_row_leave_one_order_one_end_and_one_tick() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let mut ticks = 0;
+    for index in 1..=1_000i16 {
+        probed.play(constant(index, 30));
+        if probed.own.arm() {
+            ticks += 1;
+        }
+    }
+    assert_eq!(ticks, 1, "one tick at a time");
+    let last = probed.own.number;
+    assert_eq!(probed.played().await, last);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(probed.told.try_recv().is_err(), "a second end was told");
+    assert!(probed.own.played(last));
+    let heard = probe.heard();
+    assert!(heard.contains(&Heard::Frame(1_000)), "{heard:?}");
+    assert!(
+        heard
+            .iter()
+            .all(|heard| matches!(heard, Heard::Frame(1_000 | 0))),
+        "{heard:?}"
+    );
+    probed.own.tick_armed = false;
+    assert!(!probed.own.arm(), "nothing is open after the end");
+}
+
+/// Fact 2: the engine makes the player at its first prepare or play only, and keeps it, with
+/// its track reset, across the end of a connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_is_made_by_a_prepare_or_a_play_only_and_outlives_a_connection() {
+    let (commands, _told) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    assert!(state.own.is_none());
+    state.end_connection();
+    assert!(state.own.is_none());
+    let own = state.own_or_new(&tokio::runtime::Handle::current());
+    own.prepared = true;
+    assert_eq!(own.number, 0);
+    state.end_connection();
+    let own = state.own.as_ref().unwrap();
+    assert_eq!(own.number, 1, "the same player got one stop");
+    assert!(!own.prepared);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(own.orders.receiver_count(), 1, "the player runs");
+
+    let person = AccountId::generate();
+    let play = SoundPlayId::generate();
+    for made in [
+        Soundboard::Prepare,
+        Soundboard::Play(constant(1, 10), Instant::now()),
+    ] {
+        let engine = unjoined_engine();
+        for command in [
+            Soundboard::Stop,
+            Soundboard::Listen(constant(1, 10)),
+            Soundboard::Volume(0.5),
+            Soundboard::MutePerson(person, true),
+            Soundboard::Announce {
+                person,
+                play,
+                length: Duration::from_millis(100),
+            },
+            Soundboard::Ended { person, play },
+        ] {
+            engine.soundboard(command);
+        }
+        assert_eq!(engine.soundboard_check().await.unwrap().player, None);
+        engine.soundboard(made);
+        assert!(engine.soundboard_check().await.unwrap().player.is_some());
+        engine.close().await;
+    }
+}
+
+/// Fact 1: the own publication is found by its track object, under any identifier, and no
+/// other publication named as the own track is taken for it.
+#[test]
+fn the_own_publication_is_the_one_of_the_own_track_object() {
+    let entry = |text: &str, name: &str, track: Option<&str>| {
+        ((sid(text), name.to_owned()), track.map(str::to_owned))
+    };
+    let publications = vec![
+        entry("TR_microphone", "microphone", Some("microphone-track")),
+        entry("TR_other", TRACK_NAME, Some("another-track")),
+        entry("TR_detached", TRACK_NAME, None),
+        entry("TR_new", TRACK_NAME, Some("own-track")),
+    ];
+    // The call library published the own track object again under a new identifier.
+    assert_eq!(
+        ours(publications.clone(), "own-track"),
+        Some((sid("TR_new"), TRACK_NAME.to_owned()))
+    );
+    assert_eq!(ours(publications[..3].to_vec(), "own-track"), None);
+}
+
+/// Fact 3: the loss is read from the identifier of the track, the room, the map, the room and
+/// the identifier: only an absent publication between two connected reads and two equal
+/// identifiers, with the connection of the engine held, is lost.
+#[test]
+fn a_publication_is_lost_only_when_the_bracketed_read_finds_it_absent() {
+    let (old, new) = (sid("TR_old"), sid("TR_new"));
+    let states = [
+        ConnectionState::Connected,
+        ConnectionState::Reconnecting,
+        ConnectionState::Disconnected,
+    ];
+    for before in states {
+        for after in states {
+            for present in [false, true] {
+                for sid_after in [&old, &new] {
+                    let found = lost(
+                        &old,
+                        before,
+                        present,
+                        after,
+                        sid_after,
+                        Connection::Connected,
+                    );
+                    let expected = !present
+                        && before == ConnectionState::Connected
+                        && after == ConnectionState::Connected
+                        && *sid_after == old;
+                    assert_eq!(
+                        found, expected,
+                        "{before:?} {present} {after:?} {sid_after}"
+                    );
+                }
+            }
+        }
+    }
+    for engine in [Connection::Connecting, Connection::Reconnecting] {
+        let held = ConnectionState::Connected;
+        assert!(!lost(&old, held, false, held, &old, engine));
+    }
 }

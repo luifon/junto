@@ -655,39 +655,6 @@ async fn the_track_is_muted_at_the_end_of_a_sound() {
     .await;
 }
 
-/// The call library can hold a soundboard publication from before the own one: after the
-/// answer to the own publication only the own one stays, and a play unmutes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
-async fn a_second_soundboard_publication_is_withdrawn_after_the_own_one() {
-    limited(async {
-        let _media = media_server_shared().await;
-        let (ann, _ben) = two(Controls::default()).await;
-        ann.engine.soundboard_stray();
-        ann.until_check("a second soundboard publication is there", |check| {
-            soundboard_tracks(check).len() == 1
-        })
-        .await;
-        ann.engine.soundboard(Soundboard::Prepare);
-        ann.until_check("the answer to the own publication", |check| {
-            !check.published_muted.is_empty()
-        })
-        .await;
-        ann.until_check("one soundboard publication stays", |check| {
-            soundboard_tracks(check).len() == 1
-        })
-        .await;
-        ann.engine
-            .soundboard(Soundboard::Play(sound(5_000), tokio::time::Instant::now()));
-        ann.until_check("the one that stays is the own one, unmuted", |check| {
-            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
-        })
-        .await;
-        ann.engine.soundboard(Soundboard::Stop);
-    })
-    .await;
-}
-
 /// A listen through the engine plays to this device and ends: the engine drops it at the end
 /// that its task tells.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
