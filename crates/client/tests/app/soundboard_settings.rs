@@ -690,10 +690,10 @@ fn open_volume(window: &mut Window) {
     });
 }
 
-/// A drag of many moves while the first write of the volume waits on the queue: at most one
-/// more write is queued, and the file ends at the last volume of the drag, before its release.
+/// A drag of many moves while the first write of the volume waits on the queue: no other
+/// write is queued, and that write takes the last volume of the drag, before its release.
 #[gpui::test]
-fn a_drag_while_a_write_waits_queues_at_most_one_more_and_ends_at_its_last_volume(
+fn a_drag_while_the_first_write_waits_queues_no_other_and_ends_at_its_last_volume(
     cx: &mut TestAppContext,
 ) {
     let (_directory, mut window) = named(cx, "Luca");
@@ -711,33 +711,40 @@ fn a_drag_while_a_write_waits_queues_at_most_one_more_and_ends_at_its_last_volum
     assert_eq!(stored_volume(&mut window), 100, "the write is held");
     drop(hold);
     window.run_tasks();
-    let taken = writes(&seen);
-    assert!(
-        (1..=2).contains(&taken.len()),
-        "the writes of a drag of {shown:?}: {taken:?}"
+    assert_eq!(
+        writes(&seen),
+        vec![last],
+        "the writes of a drag of {shown:?}"
     );
-    assert_eq!(taken.last(), Some(&last));
     assert_eq!(stored_volume(&mut window), last);
     window.release_at(pressed, gpui::MouseButton::Left);
     window.run_tasks();
     assert_eq!(stored_volume(&mut window), shown_volume(&mut window));
 }
 
-/// Stored 100, a change to 30 whose write waits on the queue, and a change back to 100: the
-/// file holds 100.
+/// Stored 100, a change to 30 whose write waits on the queue, and a change back to 100: that
+/// one write takes 100, and the file is made with 100.
 #[gpui::test]
 fn a_volume_changed_back_to_the_stored_one_while_a_write_waits_is_written(cx: &mut TestAppContext) {
     let (_directory, mut window) = named(cx, "Luca");
     open_volume(&mut window);
+    let file = data_dir(&mut window)
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    assert!(!file.exists());
     assert_eq!(stored_volume(&mut window), 100);
+    let seen = record_writes(&mut window);
     window.tab_to("soundboard-volume-slider");
     let hold = hold_writes(&mut window);
     window.press(&["left"; 70].join(" "));
     assert_eq!(shown_volume(&mut window), 30);
     window.press(&["right"; 70].join(" "));
     assert_eq!(shown_volume(&mut window), 100);
+    assert!(writes(&seen).is_empty(), "the write is held");
     drop(hold);
     window.run_tasks();
+    assert_eq!(writes(&seen), vec![100]);
+    assert!(file.exists());
     assert_eq!(stored_volume(&mut window), 100);
 }
 
