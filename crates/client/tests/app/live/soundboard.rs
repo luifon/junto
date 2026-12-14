@@ -115,30 +115,34 @@ fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<
     })
 }
 
-/// Each play that the server lists for a person, in its order, from the states that the
-/// administrator reads from the start of the record on. A read gives only the newest state
-/// ([`LiveWatch::changed`]), so a play is recorded when a state that lists it is read: a test
-/// that starts the next play only after the record holds the last one loses no play while
-/// the administrator reads the server within the length of a play, [`LISTED_PLAY_MS`].
-///
-/// [`LiveWatch::changed`]: junto_client_core::live::LiveWatch::changed
+/// Each play that the server lists for a person, in its order, from the notices of the
+/// administrator's event stream from the start of the record on: every event that announces
+/// the person with a play records it, so a play whose start and end arrive close together is
+/// recorded too. A notice that the stream skipped steps (a reload, or a reader too slow)
+/// records the state read then and is counted: only there can a play be missed.
 struct ListedPlays {
     seen: std::sync::Arc<std::sync::Mutex<Vec<SoundPlayId>>>,
+    gaps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ListedPlays {
     fn record(caller: &Caller, target: &CallTarget, account: AccountId) -> Self {
+        use junto_client_core::live::Notice;
+        use junto_client_core::protocol::events::Event;
+        use std::sync::atomic::Ordering;
+
         let live = caller.handle.live();
-        let mut watch = live.watch();
+        let mut notices = live.notices();
         let target = *target;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gaps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let note = {
             let seen = seen.clone();
-            move |view: &LiveView| {
-                if let Some(sound) = sound_in(view, &target, account) {
+            move |sound: Option<&PlayingSound>| {
+                if let Some(sound) = sound {
                     let mut seen = seen.lock().unwrap();
                     if !seen.contains(&sound.play_id) {
                         seen.push(sound.play_id);
@@ -146,37 +150,73 @@ impl ListedPlays {
                 }
             }
         };
-        note(&live.view());
-        let stopped = stop.clone();
+        note(sound_in(&live.view(), &target, account).as_ref());
+        let (stopped, skipped) = (stop.clone(), gaps.clone());
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
                 .unwrap();
             runtime.block_on(async move {
-                while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Ok(Some(view)) =
-                        tokio::time::timeout(Duration::from_millis(20), watch.changed()).await
-                    {
-                        note(&view);
+                while !stopped.load(Ordering::SeqCst) {
+                    let Ok(next) =
+                        tokio::time::timeout(Duration::from_millis(20), notices.next()).await
+                    else {
+                        continue;
+                    };
+                    match next {
+                        Some(Ok(Notice::Event { event, .. })) => match &*event {
+                            Event::CallParticipantJoined {
+                                place, participant, ..
+                            }
+                            | Event::CallParticipantUpdated {
+                                place, participant, ..
+                            } if *place == target.place && participant.account_id == account => {
+                                note(participant.sound.as_ref());
+                            }
+                            _ => {}
+                        },
+                        Some(Ok(Notice::Reloaded { .. }) | Err(_)) => {
+                            skipped.fetch_add(1, Ordering::SeqCst);
+                            note(sound_in(&live.view(), &target, account).as_ref());
+                        }
+                        Some(Ok(_)) => {}
+                        None => return,
                     }
                 }
             });
         });
         Self {
             seen,
+            gaps,
             stop,
             reader: Some(reader),
         }
     }
 
+    fn plays(&self) -> Vec<SoundPlayId> {
+        self.seen.lock().unwrap().clone()
+    }
+
     /// Waits until the record holds `count` plays, and returns them.
     #[track_caller]
     fn until_count(&self, window: &mut Window, count: usize) -> Vec<SoundPlayId> {
-        window.until("the server lists each play", |_| {
-            self.seen.lock().unwrap().len() >= count
-        });
-        self.seen.lock().unwrap().clone()
+        let deadline = std::time::Instant::now() + PATIENCE;
+        loop {
+            window.run_tasks();
+            let plays = self.plays();
+            if plays.len() >= count {
+                return plays;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "after {PATIENCE:?} the server lists {} of {count} plays: {plays:?}; the event \
+                 stream of the administrator skipped steps {} times",
+                plays.len(),
+                self.gaps.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -785,27 +825,19 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// The length of each sound of the refusal test. A play that the record of the administrator
-/// does not read within it can end unread (see [`ListedPlays`]).
+/// The length of each sound of the refusal test.
 const LISTED_PLAY_MS: u32 = 10_000;
 
-/// The window of the limit of plays of the server: five plays in ten seconds.
-const PLAY_LIMIT_WINDOW: Duration = Duration::from_secs(10);
-
-/// The latest time after the first play of a window of the limit at which the test presses
-/// the sixth play: its press and its request then have the rest of the window, 7 seconds, to
-/// reach the server.
-const PRESS_MARGIN: Duration = Duration::from_secs(3);
-
-/// The setups of a window of the limit after which a press still later than
-/// [`PRESS_MARGIN`] fails the test as a setup failure.
+/// The setups of a window of the limit after which a setup that was not valid fails the test
+/// as a setup failure.
 const LIMIT_SETUPS: usize = 3;
 
 /// Sends plays of 1 ms through the API of the device of the window until the server refuses
 /// one by its limit, however many windows of the limit they span, and waits until that window
-/// has ended. Then uses the five plays of the limit in a window of their own, and returns the
-/// time just before the first of them: the server starts that window no earlier.
-fn use_the_play_limit(scene: &mut Scene) -> std::time::Instant {
+/// has ended. Then uses the five plays of the limit in a window of their own. Adds each play
+/// that the server accepted to `own`. A probe that has no answer within [`PATIENCE`] makes
+/// the setup not valid.
+fn use_the_play_limit(scene: &mut Scene, own: &mut Vec<SoundPlayId>) -> Result<(), String> {
     let Scene {
         world,
         admin,
@@ -835,28 +867,59 @@ fn use_the_play_limit(scene: &mut Scene) -> std::time::Instant {
     };
     let deadline = std::time::Instant::now() + PATIENCE;
     let left = loop {
-        match world.run(api.play_sound(&play)) {
-            Ok(_) => assert!(
-                std::time::Instant::now() < deadline,
-                "after {PATIENCE:?} the server still refuses no play by its limit"
-            ),
-            Err(error) => {
-                assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
-                break error
-                    .retry_after()
-                    .unwrap_or_else(|| panic!("a refusal without its wait: {error:?}"));
-            }
+        let answer = world.run(api.play_sound(&play));
+        if let Ok(played) = &answer {
+            own.push(played.play_id);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the server refused no probe by its limit within {PATIENCE:?}"
+            ));
+        }
+        if let Err(error) = answer {
+            assert_eq!(error.code(), Some(ErrorCode::RateLimited), "{error:?}");
+            break error
+                .retry_after()
+                .unwrap_or_else(|| panic!("a refusal without its wait: {error:?}"));
         }
     };
     let refused = std::time::Instant::now();
     window.until("the window of the limit has ended", |_| {
         refused.elapsed() > left + Duration::from_secs(1)
     });
-    let opened = std::time::Instant::now();
     for _ in 0..5 {
-        world.run(api.play_sound(&play)).unwrap();
+        own.push(world.run(api.play_sound(&play)).unwrap().play_id);
     }
-    opened
+    Ok(())
+}
+
+/// Waits until the window states the refusal of the sixth play, or the server lists a play
+/// that is not in `own`: a sixth play that reached the server after the window of the limit,
+/// which makes the setup not valid.
+#[track_caller]
+fn sixth_play(
+    window: &mut Window,
+    listed: &ListedPlays,
+    own: &[SoundPlayId],
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        window.settle();
+        if window.shows("soundboard-refused") {
+            return Ok(());
+        }
+        if let Some(accepted) = listed.plays().into_iter().find(|play| !own.contains(play)) {
+            return Err(format!(
+                "the server accepted the sixth play {accepted:?}: its request reached the \
+                 server after the window of the limit"
+            ));
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "after {PATIENCE:?} the window states no refusal and the server lists no sixth play"
+        );
+        window.pass(Duration::from_millis(20));
+    }
 }
 
 /// Test 5: a play that the server refuses, here by its limit of five plays in ten seconds,
@@ -904,32 +967,26 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
         !window.shows("soundboard-stop")
     });
     let placed = bounds(window);
-    let mut setups = 0;
-    let opened = loop {
-        let opened = use_the_play_limit(&mut scene);
-        if opened.elapsed() <= PRESS_MARGIN {
-            break opened;
-        }
-        setups += 1;
+    let mut own = listed.plays();
+    for setup in 1.. {
+        let valid = use_the_play_limit(&mut scene, &mut own).and_then(|()| {
+            click_without_waiting(&mut scene.window, user_key(&sounds[1]));
+            sixth_play(&mut scene.window, &listed, &own)
+        });
+        let Err(reason) = valid else {
+            break;
+        };
+        eprintln!("setup repeat: setup {setup} of {LIMIT_SETUPS} was not valid: {reason}");
         assert!(
-            setups < LIMIT_SETUPS,
-            "setup failure: in each of {LIMIT_SETUPS} windows of the limit the sixth play \
-             would be pressed more than {PRESS_MARGIN:?} after the first play, the last at \
-             {:?}",
-            opened.elapsed()
+            setup < LIMIT_SETUPS,
+            "setup failure: none of {LIMIT_SETUPS} setups was valid, the last: {reason}"
         );
-    };
+        scene.window.until("the accepted play ended", |window| {
+            !window.shows("soundboard-stop")
+        });
+        own = listed.plays();
+    }
     let window = &mut scene.window;
-    click_without_waiting(window, user_key(&sounds[1]));
-    let pressed = opened.elapsed();
-    assert!(
-        pressed < PLAY_LIMIT_WINDOW,
-        "setup failure: the press of the sixth play ended {pressed:?} after the first play of \
-         the window of the limit"
-    );
-    window.until("the refusal is stated", |window| {
-        window.shows("soundboard-refused")
-    });
     assert!(
         crate::admin_pages::drawn_text(window)
             .iter()
