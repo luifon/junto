@@ -36,6 +36,8 @@ const GATE: Duration = Duration::from_secs(11);
 /// The bound of a step that a gate, the length of a sound or a deadline decides. A test runs
 /// at most three such steps after one announce and checks that they ended inside the gate.
 const SHORT: Duration = Duration::from_secs(3);
+/// The bound of the publication again after a full new connection of the call library.
+const REPUBLISH: Duration = Duration::from_secs(5);
 /// A sound that outlasts every step of the longest test.
 const LONG: Duration = Duration::from_secs(160);
 
@@ -175,11 +177,16 @@ impl App {
         let started = tokio::time::Instant::now();
         loop {
             let level = self.hears(hz);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < patience || !holds(level),
+                "{what} held only after {elapsed:?}, past {patience:?}"
+            );
             if holds(level) {
                 return level;
             }
             assert!(
-                started.elapsed() < patience,
+                elapsed < patience,
                 "after {patience:?} this did not hold: {what}; {hz} Hz is at {level} dBFS; {:?}",
                 self.check().await
             );
@@ -201,11 +208,16 @@ impl App {
         let started = tokio::time::Instant::now();
         loop {
             let check = self.check().await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < patience || !holds(&check),
+                "{what} held only after {elapsed:?}, past {patience:?}: {check:?}"
+            );
             if holds(&check) {
                 return;
             }
             assert!(
-                started.elapsed() < patience,
+                elapsed < patience,
                 "after {patience:?} this did not hold: {what}; {check:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -364,8 +376,10 @@ async fn the_microphone_track_carries_nothing_of_a_sound() {
             check.received == [(ann.account, 0.0)]
         })
         .await;
-        ann.until_level(SOUND_HZ, "Ann hears her sound", |level| level > HEARD_DBFS)
-            .await;
+        ann.until_level_within(SHORT, SOUND_HZ, "Ann hears her sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
         ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(3))
             .await;
         assert!(played.elapsed() < length, "the sound ended");
@@ -391,6 +405,9 @@ async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
         })
         .await;
         ann.engine.soundboard(Soundboard::Prepare);
+        // The actor starts an attempt while it handles the prepare, before this check.
+        let check = ann.check().await;
+        assert_eq!(check.attempts, 1, "a second publication attempt: {check:?}");
         ben.until_check("Ben receives it", |check| {
             check.received == [(ann.account, 0.0)]
         })
@@ -884,21 +901,30 @@ async fn a_listen_is_heard_on_the_device_and_ends() {
     limited(async {
         let _media = media_server_shared().await;
         let (ann, _ben) = two(Controls::default()).await;
-        ann.engine.soundboard(Soundboard::Listen(sound(4_000)));
+        let length = Duration::from_secs(4);
+        let listened = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Listen(sound(length.as_millis() as usize)));
         assert!(ann.check().await.listening, "the listen started");
         ann.until_level_within(SHORT, SOUND_HZ, "Ann hears her listen", |level| {
             level > HEARD_DBFS
         })
         .await;
-        ann.until_check("the listen ended", |check| !check.listening)
-            .await;
+        // The length, the silence of 150 ms after it and the start of the task of the listen.
+        let margin = Duration::from_millis(500);
+        ann.until_check_within(
+            (length + margin).saturating_sub(listened.elapsed()),
+            "the listen ended",
+            |check| !check.listening,
+        )
+        .await;
     })
     .await;
 }
 
 /// A full new connection of the call library publishes the own track object again under a
-/// new identifier: one soundboard publication stays, muted; a play that runs across the new
-/// connection ends with the track muted, and a play after it is heard.
+/// new identifier: one soundboard publication stays; a play that runs across the new
+/// connection goes on and is heard on the new publication, and a play after it is heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
@@ -921,16 +947,19 @@ async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
         .await;
 
         let played = tokio::time::Instant::now();
+        let length = Duration::from_secs(30);
         ann.engine
-            .soundboard(Soundboard::Play(sound(6_000), played));
+            .soundboard(Soundboard::Play(sound(length.as_millis() as usize), played));
         ann.until_check_within(SHORT, "the play runs, unmuted", |check| {
             check.playing
                 && soundboard_tracks(check)
                     == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
         })
         .await;
+        let running = ann.check().await.player;
         ann.engine.simulate_full_reconnect();
-        ann.until_check(
+        ann.until_check_within(
+            REPUBLISH,
             "one soundboard publication under a new identifier",
             |check| check.soundboard.len() == 1 && check.soundboard[0].0 != old_sid,
         )
@@ -941,22 +970,37 @@ async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
             "the same track object: {after:?}"
         );
         assert_eq!(after.track, old_track, "{after:?}");
-        // The deadline of the play is seven seconds after it was asked for; the tick mutes at
-        // most two ticks after it.
-        ann.until_check_within(
-            Duration::from_millis(7_200).saturating_sub(played.elapsed()),
-            "the play across the new connection ended with the track muted",
-            |check| !check.playing && soundboard_tracks(check) == [&muted_track()],
-        )
-        .await;
-        let check = ann.check().await;
-        assert_eq!(check.soundboard.len(), 1, "{check:?}");
-        assert_eq!(check.soundboard[0].1, old_track, "{check:?}");
+        assert!(
+            after.playing,
+            "the play ran across the new connection: {after:?}"
+        );
+        assert_eq!(after.player, running, "no other order: {after:?}");
 
         ben.until_check("Ben receives the soundboard track again", |check| {
             check.received.len() == 1
         })
         .await;
+        let (_, opened) = ben.announce(&ann);
+        ben.until_level_within(
+            SHORT,
+            SOUND_HZ,
+            "Ben hears the running play after the new identifier",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the running play after the new connection");
+        let check = ann.check().await;
+        assert!(check.playing && check.player == running, "{check:?}");
+        assert!(played.elapsed() < length, "the sound ended");
+        ann.engine.soundboard(Soundboard::Stop);
+        ann.until_check("the track is muted after the stop", |check| {
+            !check.playing && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+        let check = ann.check().await;
+        assert_eq!(check.soundboard.len(), 1, "{check:?}");
+        assert_eq!(check.soundboard[0].1, old_track, "{check:?}");
+
         let (_, opened) = ben.announce(&ann);
         ann.engine
             .soundboard(Soundboard::Play(sound(8_000), tokio::time::Instant::now()));
