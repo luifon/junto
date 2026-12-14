@@ -18,12 +18,17 @@ use crate::text;
 #[cfg(feature = "test-support")]
 type BeforeWrite = Arc<dyn Fn(u8) + Send + Sync>;
 
-/// The volume that the next write of the Soundboard volume takes, shared with that write.
+/// The volume that the next write of the Soundboard volume takes, shared with that write,
+/// and the outcome of the newest write of the volume that finished.
 #[derive(Default)]
 struct VolumeSlot {
     percent: u8,
     /// A write of the volume waits on the ordered background queue and has not started.
     waiting: bool,
+    /// How many writes of the volume finished.
+    finished: u64,
+    /// Why the newest finished write of the volume failed.
+    refused: Option<String>,
 }
 
 fn slot(volume: &Mutex<VolumeSlot>) -> MutexGuard<'_, VolumeSlot> {
@@ -43,7 +48,14 @@ pub(super) struct Listening {
     fail_writes: usize,
     #[cfg(test)]
     queued: usize,
+    /// The results of the writes of the volume, kept with the number of their write until a
+    /// test shows them in an order of its own.
+    #[cfg(test)]
+    deferred: Option<Vec<(usize, Deferred)>>,
 }
+
+#[cfg(test)]
+type Deferred = Box<dyn FnOnce(&mut super::AppState, &mut Context<super::AppState>)>;
 
 impl Listening {
     pub(super) fn load(client: &Client) -> Self {
@@ -132,11 +144,12 @@ impl super::AppState {
             }
         }
         let taken = listening.volume.clone();
-        let newer = listening.volume.clone();
         #[cfg(feature = "test-support")]
         let before = listening.before_write.clone();
         #[cfg(test)]
         let fails = listening.take_failure();
+        #[cfg(test)]
+        let number = listening.queued;
         let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
         Self::queue_write(
             cx,
@@ -150,25 +163,51 @@ impl super::AppState {
                 if let Some(before) = before {
                     before(percent);
                 }
+                let write = || store.update(|stored| stored.set_volume(i64::from(percent)));
                 #[cfg(test)]
-                if fails {
-                    return Err(tests::refused());
+                let written = if fails {
+                    Err(tests::refused())
+                } else {
+                    write()
+                };
+                #[cfg(not(test))]
+                let written = write();
+                let refused = written.err().map(|error| error.to_string());
+                let finished = {
+                    let mut outcome = slot(&taken);
+                    outcome.finished += 1;
+                    outcome.refused.clone_from(&refused);
+                    outcome.finished
+                };
+                if let Some(error) = refused {
+                    tracing::warn!(%error, finished, "the soundboard volume was not written");
                 }
-                store.update(|stored| stored.set_volume(i64::from(percent)))
             },
-            move |this, written, cx| {
-                let failed = &mut this.soundboard_listening.failed;
-                match written {
-                    Ok(_) => *failed = None,
-                    // A newer write that waits tells its own result.
-                    Err(_) if slot(&newer).waiting => {}
-                    Err(error) => {
-                        *failed = Some(text::flow_error(&FlowError::Storage(error.to_string())));
-                    }
+            move |this, (), cx| {
+                #[cfg(test)]
+                if let Some(deferred) = &mut this.soundboard_listening.deferred {
+                    deferred.push((number, Box::new(Self::show_volume_written)));
+                    return;
                 }
-                cx.notify();
+                this.show_volume_written(cx);
             },
         );
+    }
+
+    /// Shows the outcome of the newest finished write of the volume, whichever write this
+    /// result is of: no error while a newer write waits.
+    fn show_volume_written(&mut self, cx: &mut Context<Self>) {
+        let listening = &mut self.soundboard_listening;
+        let refused = {
+            let outcome = slot(&listening.volume);
+            if outcome.waiting {
+                None
+            } else {
+                outcome.refused.clone()
+            }
+        };
+        listening.failed = refused.map(|error| text::flow_error(&FlowError::Storage(error)));
+        cx.notify();
     }
 }
 
@@ -373,5 +412,66 @@ mod tests {
         assert_eq!(queued(&state, cx), 1);
         assert!(error(&state, cx).is_some());
         assert_eq!(store.load().unwrap().volume_percent, 100);
+    }
+
+    /// Keeps the results of the next writes of the volume from the window.
+    fn defer_results(state: &Entity<AppState>, cx: &mut TestAppContext) {
+        state.update(cx, |state, _| {
+            state.soundboard_listening.deferred = Some(Vec::new());
+        });
+    }
+
+    /// Shows the kept results of the writes of the volume, the newest write first.
+    fn show_results_newest_first(state: &Entity<AppState>, count: usize, cx: &mut TestAppContext) {
+        state.update(cx, |state, cx| {
+            let mut deferred = state.soundboard_listening.deferred.take().unwrap();
+            assert_eq!(deferred.len(), count);
+            deferred.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+            for (_, show) in deferred {
+                show(state, cx);
+            }
+        });
+    }
+
+    /// Two writes of the volume, of 30 and then of 40, each run on its own; `fail` names the
+    /// one that fails. Their results reach the window in the order 40, then 30.
+    fn two_writes_shown_newest_first(fail: u8, cx: &mut TestAppContext) -> (Option<String>, u8) {
+        let (_directory, state, store) = open(cx);
+        let seen = record(&state, cx);
+        defer_results(&state, cx);
+        state.update(cx, |state, _| {
+            state.soundboard_listening.fail_writes = usize::from(fail == 30);
+        });
+        set(&state, 30, cx);
+        step_until_written(&seen, 1, cx);
+        state.update(cx, |state, _| {
+            state.soundboard_listening.fail_writes = usize::from(fail == 40);
+        });
+        set(&state, 40, cx);
+        finish(cx);
+        assert_eq!(taken(&seen), vec![30, 40]);
+        state.read_with(cx, |state, _| {
+            assert_eq!(super::slot(&state.soundboard_listening.volume).finished, 2);
+        });
+        show_results_newest_first(&state, 2, cx);
+        (error(&state, cx), store.load().unwrap().volume_percent)
+    }
+
+    /// The write of 30 fails, the newer write of 40 succeeds, and the result of 30 reaches the
+    /// window last: no error.
+    #[gpui::test]
+    fn a_late_result_of_an_older_failed_write_shows_no_error(cx: &mut TestAppContext) {
+        let (error, stored) = two_writes_shown_newest_first(30, cx);
+        assert_eq!(error, None);
+        assert_eq!(stored, 40);
+    }
+
+    /// The write of 30 succeeds, the newer write of 40 fails, and the result of 30 reaches the
+    /// window last: the error stays.
+    #[gpui::test]
+    fn a_late_result_of_an_older_successful_write_keeps_the_error(cx: &mut TestAppContext) {
+        let (error, stored) = two_writes_shown_newest_first(40, cx);
+        assert!(error.is_some());
+        assert_eq!(stored, 30);
     }
 }
