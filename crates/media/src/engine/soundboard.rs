@@ -863,6 +863,12 @@ impl<S: Sink> Own<S> {
     fn played(&mut self, number: u64) -> bool {
         if self.play.as_ref().is_some_and(|play| play.number == number) {
             self.play = None;
+            self.orders.send_if_modified(|order| {
+                if order.number == number {
+                    order.job = Job::Stop;
+                }
+                false
+            });
             true
         } else {
             false
@@ -933,6 +939,42 @@ impl<S: Sink> Own<S> {
         self.prepared = false;
     }
 
+    /// Starts a publication attempt that ends at `until`, read at `now`: returns its number and
+    /// its track.
+    fn attempt_by(
+        &mut self,
+        until: Instant,
+        now: Instant,
+        make: impl FnOnce() -> (S, LocalAudioTrack),
+    ) -> Option<(u64, LocalAudioTrack)> {
+        if now >= until {
+            self.end_wait();
+            return None;
+        }
+        let (source, track) = self.object(make);
+        self.attempt += 1;
+        self.track = Track::Publishing {
+            attempt: self.attempt,
+            track: track.clone(),
+            source,
+        };
+        self.prepared = false;
+        Some((self.attempt, track))
+    }
+
+    /// The current attempt was answered: its track is the own publication, and every prepare
+    /// that waited, also one that came during the attempt, is satisfied.
+    fn answered(&mut self) {
+        self.prepared = false;
+        if let Track::Publishing { track, source, .. } =
+            std::mem::replace(&mut self.track, Track::None)
+        {
+            let id = track.rtc_track().id();
+            self.track = Track::Published { track, source, id };
+        }
+        self.keep();
+    }
+
     /// The first answered publication of a connection keeps its object.
     fn keep(&mut self) {
         if self.kept.is_some() {
@@ -974,6 +1016,21 @@ impl<S: Sink> Own<S> {
         }
         self.tick_armed = true;
         Some(due.map_or_else(|| later(now, WAIT), |due| later(due, WAIT).max(now)))
+    }
+
+    /// Applies the mute state again with `set` while it is not settled, until its end.
+    fn retry_mute(&mut self, now: Instant, set: impl FnOnce(&Self) -> bool) {
+        let Some(until) = self.mute_until else {
+            return;
+        };
+        if now >= until {
+            self.mute_until = None;
+            return;
+        }
+        let settled = set(self);
+        if !mute_again(self.published(), settled, until, now) {
+            self.mute_until = None;
+        }
     }
 
     fn ticked(&mut self, at: Instant) {
@@ -1550,20 +1607,6 @@ impl Actor {
         let Some(room) = &self.room else {
             return;
         };
-        let (source, track) = own.object(|| {
-            let source = own_source();
-            let track = own_track(&source);
-            (Arc::new(source), track)
-        });
-        let options = TrackPublishOptions {
-            source: TrackSource::Unknown,
-            audio_encoding: Some(AudioEncoding {
-                max_bitrate: BITRATE,
-            }),
-            dtx: false,
-            red: false,
-            ..TrackPublishOptions::default()
-        };
         let participant = room.local_participant();
         #[cfg(feature = "test-support")]
         {
@@ -1578,14 +1621,23 @@ impl Actor {
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
-        own.attempt += 1;
-        let attempt = own.attempt;
-        own.track = Track::Publishing {
-            attempt,
-            track: track.clone(),
-            source,
+        let made = own.attempt_by(until, Instant::now(), || {
+            let source = own_source();
+            let track = own_track(&source);
+            (Arc::new(source), track)
+        });
+        let Some((attempt, track)) = made else {
+            return;
         };
-        own.prepared = false;
+        let options = TrackPublishOptions {
+            source: TrackSource::Unknown,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: BITRATE,
+            }),
+            dtx: false,
+            red: false,
+            ..TrackPublishOptions::default()
+        };
         let commands = self.soundboard.commands.clone();
         self.runtime.spawn(async move {
             let result = publish_by(until, || {
@@ -1614,13 +1666,7 @@ impl Actor {
                 let Some(own) = &mut self.soundboard.own else {
                     return;
                 };
-                if let Track::Publishing { track, source, .. } =
-                    std::mem::replace(&mut own.track, Track::None)
-                {
-                    let id = track.rtc_track().id();
-                    own.track = Track::Published { track, source, id };
-                }
-                own.keep();
+                own.answered();
                 if !self.start_soundboard_play() {
                     self.apply_soundboard_mute();
                 }
@@ -1675,15 +1721,9 @@ impl Actor {
     }
 
     fn retry_soundboard_mute(&mut self) {
-        let settled = self.set_soundboard_mute();
-        let Some(own) = &mut self.soundboard.own else {
-            return;
-        };
-        let Some(until) = own.mute_until else {
-            return;
-        };
-        if !mute_again(own.published(), settled, until, Instant::now()) {
-            own.mute_until = None;
+        let room = self.room.as_ref();
+        if let Some(own) = &mut self.soundboard.own {
+            own.retry_mute(Instant::now(), |own| set_mute(own, room));
         }
     }
 

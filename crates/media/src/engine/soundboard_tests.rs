@@ -1751,3 +1751,101 @@ async fn the_tick_of_the_actor_ends_a_play_whose_end_never_comes() {
     assert!(ear.upgrade().is_none(), "the ear was dropped");
     engine.close().await;
 }
+
+#[tokio::test]
+async fn no_mute_state_is_given_after_the_end_of_its_retries() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let now = Instant::now();
+    let until = now + MUTE_LIMIT;
+    probed.own.mute_until = Some(until);
+    let mut given = 0;
+    probed.own.retry_mute(now, |_| {
+        given += 1;
+        false
+    });
+    assert_eq!(given, 1);
+    assert_eq!(probed.own.mute_until, Some(until));
+    probed.own.retry_mute(until, |_| {
+        given += 1;
+        false
+    });
+    assert_eq!(given, 1, "a mute state was given after the end");
+    assert_eq!(probed.own.mute_until, None);
+}
+
+#[tokio::test]
+async fn a_prepare_during_an_attempt_is_answered_by_its_success() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let own = &mut probed.own;
+    let Track::Published { track, source, .. } = std::mem::replace(&mut own.track, Track::None)
+    else {
+        panic!("published");
+    };
+    own.prepared = true;
+    own.attempt += 1;
+    own.track = Track::Publishing {
+        attempt: own.attempt,
+        track,
+        source,
+    };
+    own.prepared = false;
+    own.prepared = true;
+    own.answered();
+    assert!(own.published());
+    own.lost_publication();
+    let asked = Instant::now();
+    assert!(own.play_asked(Pending::new(constant(1_000, 10), asked), asked));
+    let until = asked + WAIT_LIMIT;
+    let expired = asked + GATE_MARGIN + Duration::from_millis(100);
+    own.drop_spent(expired);
+    assert!(
+        !wait_goes_on(expired, Some(until), own.prepared, own.pending.is_some()),
+        "a new publication for a prepare that was answered"
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_read_at_the_end_of_its_wait_makes_no_source_and_no_track() {
+    let (commands, _told) = mpsc::unbounded_channel();
+    let mut own: Own<Probe> = Own::new(&tokio::runtime::Handle::current(), commands.downgrade());
+    let until = Instant::now() + WAIT_LIMIT;
+    own.track = Track::Waiting { until };
+    own.prepared = true;
+    let made = own.attempt_by(until, until, || panic!("a source was made"));
+    assert!(made.is_none());
+    assert_eq!(own.attempt, 0);
+    assert!(matches!(own.track, Track::None));
+    let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    own.prepared = true;
+    let before = until - Duration::from_millis(1);
+    let made = own.attempt_by(until, before, || {
+        let track = own_track(&native);
+        (Probe::over(native.clone()), track)
+    });
+    assert_eq!(made.map(|(attempt, _)| attempt), Some(1));
+    assert!(matches!(own.track, Track::Publishing { attempt: 1, .. }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_end_of_a_play_only_its_owner_holds_the_clip() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let clip = constant(1_000, 30);
+    let number = probed.play(clip.clone());
+    assert_eq!(probed.played().await, number);
+    assert!(probed.own.played(number));
+    let started = Instant::now();
+    while Arc::strong_count(&clip) != 1 {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{} holders of the clip",
+            Arc::strong_count(&clip)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let heard = probe.heard();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(probe.heard(), heard, "the player acted after the end");
+}
