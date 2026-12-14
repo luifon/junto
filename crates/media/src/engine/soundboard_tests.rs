@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 
@@ -103,6 +103,8 @@ struct Record {
     hold_completion: Mutex<Option<Arc<Gate>>>,
     /// The completion of a capture is outstanding: the source refuses every capture.
     slot: Mutex<Option<Arc<Gate>>>,
+    /// The captures that were started.
+    started: AtomicUsize,
 }
 
 /// A source of a test: it records what it is given, takes a frame every 10 ms, and can hold a
@@ -185,6 +187,7 @@ impl Probe {
 
 impl Sink for Probe {
     fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static {
+        self.record.started.fetch_add(1, Ordering::SeqCst);
         let probe = self.clone();
         async move { probe.take(&frame).await }
     }
@@ -1277,7 +1280,7 @@ async fn a_publication_ends_at_its_time_and_is_not_made_after_it() {
         now + PUBLISH_LIMIT,
         "a wait that ends later"
     );
-    let made = std::sync::atomic::AtomicUsize::new(0);
+    let made = AtomicUsize::new(0);
     let late = publish_by(now, || {
         made.fetch_add(1, Ordering::SeqCst);
         async { Ok::<(), String>(()) }
@@ -1848,4 +1851,28 @@ async fn after_the_end_of_a_play_only_its_owner_holds_the_clip() {
     let heard = probe.heard();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(probe.heard(), heard, "the player acted after the end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_capture_starts_at_the_deadline_of_its_play() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let clip = constant(1_000, 10);
+    let now = Instant::now();
+    let asked = now - (sound_length(clip.len()) + GATE_MARGIN);
+    let pending = Pending::new(clip, asked);
+    assert_eq!(pending.latest, now);
+    assert!(probed.own.play_asked(pending, now));
+    assert!(probed.own.start(probed.mixer.add(1.0), now, |_| {}));
+    let number = probed.own.number;
+    assert_eq!(probed.played().await, number);
+    assert_eq!(probe.record.started.load(Ordering::SeqCst), 0);
+    assert!(
+        !probe
+            .heard()
+            .iter()
+            .any(|heard| matches!(heard, Heard::Frame(_))),
+        "{:?}",
+        probe.heard()
+    );
 }

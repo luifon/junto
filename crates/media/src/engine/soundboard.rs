@@ -604,7 +604,7 @@ async fn play<S: Sink>(
     outstanding: &mut Option<Outstanding<S>>,
 ) -> Ending {
     for frame in with_tail(samples) {
-        if Instant::now() > deadline {
+        if Instant::now() >= deadline {
             return cut(source, given);
         }
         if let Some(ending) = newer(orders) {
@@ -623,7 +623,7 @@ async fn play<S: Sink>(
                 return ending;
             }
             let now = Instant::now();
-            if now > deadline {
+            if now >= deadline {
                 return cut(source, given);
             }
             if given.is_none() {
