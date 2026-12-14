@@ -534,7 +534,7 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
         window.shows(server_key(&fanfare))
     });
 
-    scene.window.click(server_key(&fanfare));
+    click_without_waiting(&mut scene.window, server_key(&fanfare));
     until_listed(
         &scene.world,
         &mut scene.window,
@@ -566,7 +566,7 @@ fn a_click_plays_a_sound_with_progress_and_stop_and_a_second_click_replaces_it(
         width(window).is_some_and(|later| later > early)
     });
 
-    scene.window.click(user_key(&applause));
+    click_without_waiting(&mut scene.window, user_key(&applause));
     until_listed(
         &scene.world,
         &mut scene.window,
@@ -1506,12 +1506,12 @@ fn stop_ends_the_sound_that_the_others_hear_before_its_end(cx: &mut TestAppConte
         window.shows(user_key(&long))
     });
     let started = std::time::Instant::now();
-    scene.window.click(user_key(&long));
+    click_without_waiting(&mut scene.window, user_key(&long));
     let caller_sound = &scene.caller.sound;
     scene.window.until("the other person hears the sound", |_| {
         heard(caller_sound, PLAYED_HZ) > HEARD_DBFS
     });
-    scene.window.click("soundboard-stop");
+    click_without_waiting(&mut scene.window, "soundboard-stop");
     scene
         .window
         .until("the other person hears the sound no more", |_| {
