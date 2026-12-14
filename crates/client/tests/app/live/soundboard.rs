@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::support::TestServer;
-use junto_client::state::soundboard::HandledNotices;
+use junto_client::state::soundboard::{FetchEnds, HandledNotices, SoundList};
 use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
@@ -1911,11 +1911,47 @@ fn a_fetch_stopped_by_a_denying_state_before_its_notice_leaves_no_sound_ready(
     scene.leave();
 }
 
-/// Fix round 2 of the S2a rewrite, item 1 (b): the cache itself ends the fetch that deleted
-/// the file of a listed sound with `stopped`, before any notice: a newer list of the server
-/// started meanwhile, as the read of the administration page starts one. The panel shows no
-/// sound of the earlier list as ready, after the stop and while the list is read again after
-/// a revoke and a grant.
+/// The ends of the running fetches of the server of the scene that the window has handled.
+fn fetch_ends(window: &mut Window, admin: &Admin) -> FetchEnds {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_fetch_ends_for_test(admin.handle.id())
+    })
+}
+
+/// The part of the panel for the sounds of the server, in the view that the window drew last,
+/// without settling it.
+fn drawn_server_list(window: &mut Window) -> Option<SoundList> {
+    window.shell.read_with(&window.cx, |shell, _| {
+        shell
+            .drawn()
+            .and_then(|view| view.call.as_ref())
+            .and_then(|call| call.soundboard.as_ref())
+            .map(|board| board.server.clone())
+    })
+}
+
+/// Takes a newer list turn of the server of the scene, as a newer fetch takes it: on a
+/// blocking thread, which may wait for the lock of the data directory, within the step.
+#[track_caller]
+fn take_newer_turn(scene: &mut Scene, step: Step) {
+    let cache = SoundCache::new(data_dir(&mut scene.window));
+    let server_id = scene.admin.handle.id();
+    step.run(
+        &scene.world,
+        "a newer list turn of the server",
+        async move { tokio::task::spawn_blocking(move || cache.list_turn(server_id)).await },
+    )
+    .unwrap()
+    .unwrap();
+}
+
+/// Fix round 2 of the S2a rewrite, item 1 (b), and review finding 2 of its round 2: the cache
+/// itself ends the fetch that deleted the file of a listed sound with `stopped`, before any
+/// notice, because a newer list turn of the server started meanwhile. The administration page
+/// reads the list without a turn of the cache: the turn that the test takes stands for a newer
+/// fetch. The panel shows no sound of the earlier list as ready, and, as the state lets the
+/// person use the soundboard and the panel is open, the window reads the list once more. A read
+/// that the cache stops again reads nothing further: the panel waits until it opens again.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext) {
@@ -1923,27 +1959,42 @@ fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext)
     let (gong, bell, step) = deleting_fetch(&mut scene);
     let cache = SoundCache::new(data_dir(&mut scene.window));
     let server_id = scene.admin.handle.id();
-    cache.list_turn(server_id).unwrap();
-    let answered_files = |proxy: &crate::support::FaultProxy| {
-        proxy
-            .all()
-            .iter()
-            .filter(|seen| seen.path.ends_with("/file") && seen.answer.is_some())
-            .count()
-    };
-    let files = answered_files(scene.proxy());
+    take_newer_turn(&mut scene, step);
+    let ended = fetch_ends(&mut scene.window, &scene.admin);
+    let lists = list_requests(scene.proxy());
+    step.check("the held file request waits until the newer turn is taken");
     scene.proxy().release_requests();
+    scene.proxy().hold_request("GET", "/server/sounds");
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        step,
+        "the window handled the end of the stopped fetch",
+        |window| fetch_ends(window, admin).stopped == ended.stopped + 1,
+    );
     let proxy = scene.proxy.as_ref().unwrap();
     within(
         &mut scene.window,
         step,
-        "the server answered the held file",
-        |_| answered_files(proxy) > files,
+        "the list is read once more and waits at the proxy",
+        |_| list_requests(proxy) == lists + 1,
     );
-    settled(&mut scene.window, step);
+    settle_in(&mut scene.window, step);
     assert!(
         cache.samples(server_id, &bell).unwrap().is_none(),
         "the stopped fetch wrote the file"
+    );
+    assert_eq!(
+        fetch_ends(&mut scene.window, &scene.admin),
+        FetchEnds {
+            stopped: ended.stopped + 1,
+            ..ended
+        }
+    );
+    assert_eq!(
+        drawn_server_list(&mut scene.window),
+        Some(SoundList::Reading),
+        "after the cache stopped the fetch the panel does not wait for the list read once more"
     );
     assert!(
         !ready_in(&mut scene.window, step, &gong),
@@ -1951,36 +2002,35 @@ fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext)
          ready"
     );
 
-    let step = Step::begin();
-    scene.change_role_in(ServerPermission::UseSoundboard, false, step);
-    within(
-        &mut scene.window,
-        step,
-        "the panel states the reason",
-        |window| on_screen(window, "soundboard-reason"),
-    );
-    scene.proxy().hold_request("GET", "/server/sounds");
-    let lists = list_requests(scene.proxy());
-    scene.change_role_in(ServerPermission::UseSoundboard, true, step);
-    let proxy = scene.proxy.as_ref().unwrap();
-    within(
-        &mut scene.window,
-        step,
-        "the list that the grant reads waits at the proxy",
-        |_| list_requests(proxy) == lists + 1,
-    );
-    settle_in(&mut scene.window, step);
-    assert!(
-        !ready_in(&mut scene.window, step, &gong)
-            && on_screen(&mut scene.window, "soundboard-reading"),
-        "while the list is read again the panel shows the sound whose file the stopped fetch \
-         deleted as ready"
-    );
+    take_newer_turn(&mut scene, step);
+    let ended = fetch_ends(&mut scene.window, &scene.admin);
+    step.check("the held list request waits until the newer turn is taken");
     scene.proxy().release_requests();
+    let admin = &scene.admin;
     within(
         &mut scene.window,
         step,
-        "the list read again lists the other sound, ready",
+        "the window handled the end of the read once more, stopped too",
+        |window| fetch_ends(window, admin).stopped == ended.stopped + 1,
+    );
+    settled(&mut scene.window, step);
+    assert_eq!(
+        list_requests(scene.proxy()),
+        lists + 1,
+        "after a second stopped fetch the list was read again"
+    );
+    assert_eq!(
+        drawn_server_list(&mut scene.window),
+        Some(SoundList::Reading)
+    );
+
+    let step = Step::begin();
+    scene.window.press("escape");
+    open_panel_in(&mut scene.window, step);
+    within(
+        &mut scene.window,
+        step,
+        "the panel that opens again reads the list and the other sound is ready",
         |window| {
             on_screen(window, server_key(&bell))
                 && !on_screen(window, server_key(&gong))
@@ -2033,6 +2083,73 @@ fn a_failed_read_after_a_stopped_fetch_shows_the_failure_and_not_the_earlier_lis
             && !on_screen(&mut scene.window, server_key(&gong))
             && !on_screen(&mut scene.window, server_key(&bell)),
         "after the refused read the panel shows the list of before the stopped fetch"
+    );
+    scene.window.press("escape");
+    scene.leave();
+}
+
+/// Review finding 1 of round 2 of the S2a rewrite: a fetch runs for the list that the panel
+/// read, and deleted the file of a listed sound, when a notice of a changed sound starts a new
+/// fetch, whose list request waits at the proxy. The new fetch stops the running one, and the
+/// window draws the panel again in that update: with no other change of the state, the drawn
+/// panel waits for the list and shows no sound of the earlier list as ready.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_sound_notice_that_replaces_a_running_fetch_draws_no_sound_of_the_earlier_list_as_ready(
+    cx: &mut TestAppContext,
+) {
+    use junto_client_core::protocol::events::Event;
+
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let (gong, bell, step) = deleting_fetch(&mut scene);
+    assert!(
+        ready_in(&mut scene.window, step, &gong),
+        "while the first fetch runs the panel draws the list that it read"
+    );
+    scene.proxy().hold_request("GET", "/server/sounds");
+    let lists = list_requests(scene.proxy());
+    let server_id = scene.admin.handle.id();
+    // The notice comes alone: no change of the state of the server comes with it, which would
+    // make the window draw again by itself.
+    let changed = Event::ServerSoundChanged {
+        sound: bell.clone(),
+    };
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.soundboard_notice_for_test(server_id, changed, cx)
+        });
+    step.check("the window handles the notice");
+    let proxy = scene.proxy.as_ref().unwrap();
+    within(
+        &mut scene.window,
+        step,
+        "the list request of the new fetch waits at the proxy",
+        |_| list_requests(proxy) == lists + 1,
+    );
+    settle_in(&mut scene.window, step);
+    let gong_ready = ready_in(&mut scene.window, step, &gong);
+    let bell_ready = ready_in(&mut scene.window, step, &bell);
+    assert!(
+        !gong_ready
+            && !bell_ready
+            && drawn_server_list(&mut scene.window) == Some(SoundList::Reading),
+        "after a new fetch replaced the running one the drawn panel shows a sound of the \
+         earlier list as ready (Gong: {gong_ready}, Bell: {bell_ready})"
+    );
+    step.check("the panel is drawn before the held requests are released");
+    scene.proxy().release_requests();
+    let cache = SoundCache::new(data_dir(&mut scene.window));
+    within(
+        &mut scene.window,
+        step,
+        "the new list lists the other sound, ready",
+        |window| {
+            on_screen(window, server_key(&bell))
+                && !on_screen(window, server_key(&gong))
+                && cache.samples(server_id, &bell).unwrap().is_some()
+        },
     );
     scene.window.press("escape");
     scene.leave();

@@ -1,7 +1,9 @@
 //! The soundboard of the call of this device (ADR 0524): the sounds of the person, the sounds
 //! of the server of the call, the play of this device and the reason of a refused play.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, WeakEntity};
@@ -90,7 +92,81 @@ struct Refresh {
     number: u64,
     server_id: ServerId,
     identity: String,
+    /// The fetch reads the list once more after a fetch that ended `stopped`.
+    again: bool,
     work: tokio::task::AbortHandle,
+}
+
+/// The fetches of the server sounds that the window started and whose work has not ended, by
+/// their number. The cache orders the list turns as the runtime runs them, so a fetch takes its
+/// turn only after every fetch that the window started before it ended: a fetch started
+/// earlier never takes a turn after one started later (ADR 0524).
+#[derive(Clone)]
+struct FetchOrder {
+    running: Arc<tokio::sync::watch::Sender<BTreeSet<u64>>>,
+    #[cfg(test)]
+    hook: Arc<std::sync::Mutex<Option<tests::Hook>>>,
+}
+
+impl Default for FetchOrder {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(tokio::sync::watch::channel(BTreeSet::new()).0),
+            #[cfg(test)]
+            hook: Arc::default(),
+        }
+    }
+}
+
+impl FetchOrder {
+    /// The fetch of this number starts: it runs until its ticket is dropped.
+    fn ticket(&self, number: u64) -> FetchTicket {
+        self.running.send_modify(|running| {
+            running.insert(number);
+        });
+        FetchTicket {
+            order: self.clone(),
+            number,
+        }
+    }
+}
+
+/// The place of one fetch in the order of the window. Its drop, also when the task of the fetch
+/// is aborted, ends the fetch in the order.
+struct FetchTicket {
+    order: FetchOrder,
+    number: u64,
+}
+
+impl FetchTicket {
+    /// Waits until every fetch that the window started before this one ended.
+    async fn turn(&self) {
+        let earlier = |running: &BTreeSet<u64>| running.range(..self.number).next().is_some();
+        let mut running = self.order.running.subscribe();
+        #[cfg(test)]
+        if earlier(&running.borrow()) {
+            tests::reached(&self.order, tests::Stage::Waits, self.number);
+        }
+        let _ = running.wait_for(|running| !earlier(running)).await;
+    }
+}
+
+impl Drop for FetchTicket {
+    fn drop(&mut self) {
+        self.order.running.send_modify(|running| {
+            running.remove(&self.number);
+        });
+    }
+}
+
+/// The work of one fetch, after every fetch that the window started before it ended.
+async fn in_start_order<F: Future>(ticket: FetchTicket, work: impl FnOnce() -> F) -> F::Output {
+    ticket.turn().await;
+    #[cfg(test)]
+    tests::reached(&ticket.order, tests::Stage::Turn, ticket.number);
+    let output = work().await;
+    drop(ticket);
+    output
 }
 
 /// The work of the soundboard: the fetch of the server sounds, and the call that the last
@@ -99,6 +175,7 @@ struct Refresh {
 pub(super) struct SoundboardWork {
     refreshes: u64,
     refresh: Option<Refresh>,
+    order: FetchOrder,
     /// The identity of the call of this device when the state was last reconciled.
     call: Option<String>,
     /// The server of the call on which the panel was opened in this call.
@@ -111,6 +188,18 @@ pub(super) struct SoundboardWork {
     pub(super) unsupported: HashSet<ServerId>,
     #[cfg(feature = "test-support")]
     handled: HashMap<ServerId, HandledNotices>,
+    #[cfg(feature = "test-support")]
+    ended: HashMap<ServerId, FetchEnds>,
+}
+
+/// A window test: the ends of the running fetch of the sounds of a server that the window has
+/// handled, by their result.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchEnds {
+    pub read: usize,
+    pub stopped: usize,
+    pub failed: usize,
 }
 
 /// A window test: the notices of a server that can change its list of sounds or the
@@ -647,8 +736,11 @@ impl super::AppState {
         true
     }
 
+    /// Starts a fetch, which can stop the running one and put away the list that the panel
+    /// read: the window draws again.
     fn fetch_server_sounds(&mut self, cx: &mut Context<Self>) {
         self.fetch_server_sounds_in(cx.weak_entity(), &cx.to_async());
+        cx.notify();
     }
 
     fn fetch_server_sounds_in(&mut self, this: WeakEntity<Self>, app: &AsyncApp) {
@@ -688,18 +780,22 @@ impl super::AppState {
                 .model
                 .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
         };
+        self.soundboard.refreshes += 1;
+        let number = self.soundboard.refreshes;
+        let ticket = self.soundboard.order.ticket(number);
         let work = self
             .client
             .runtime()
             .handle()
-            .spawn(async move { cache.refresh_while(&api, server_id, &allowed).await });
+            .spawn(in_start_order(ticket, move || async move {
+                cache.refresh_while(&api, server_id, &allowed).await
+            }));
         self.stop_server_refresh();
-        self.soundboard.refreshes += 1;
-        let number = self.soundboard.refreshes;
         self.soundboard.refresh = Some(Refresh {
             number,
             server_id,
             identity,
+            again: false,
             work: work.abort_handle(),
         });
         if !matches!(
@@ -722,10 +818,19 @@ impl super::AppState {
                 {
                     return;
                 }
-                this.soundboard.refresh = None;
+                let again = this
+                    .soundboard
+                    .refresh
+                    .take()
+                    .is_some_and(|refresh| refresh.again);
+                #[cfg(feature = "test-support")]
+                this.count_fetch_end(server_id, &result);
                 let failure = match result {
                     Ok(Ok((_, fetched))) if fetched.stopped => {
                         this.stopped_list(server_id);
+                        if !again {
+                            this.read_again_after_stop(server_id, cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -767,6 +872,23 @@ impl super::AppState {
             });
         })
         .detach();
+    }
+
+    /// The running fetch of the server ended `stopped` while the window still ran it, as when
+    /// a newer list of the server started outside this fetch. While the state lets the person
+    /// use the soundboard and the panel shows the list of the server, the list is read once
+    /// more; a read that ends `stopped` again reads nothing further (ADR 0524).
+    fn read_again_after_stop(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
+        if !self.holds_use_soundboard(server_id)
+            || !panel_open(&self.known, self.soundboard.opened, server_id)
+            || self.soundboard.reads.waits(server_id)
+        {
+            return;
+        }
+        self.fetch_server_sounds(cx);
+        if let Some(refresh) = self.soundboard.refresh.as_mut() {
+            refresh.again = true;
+        }
     }
 
     /// A press on a sound in the call of this device: playing a sound is not available until
@@ -814,6 +936,50 @@ impl super::AppState {
             ListNotice::Sounds => handled.sounds += 1,
             ListNotice::Other => {}
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn count_fetch_end(
+        &mut self,
+        server_id: ServerId,
+        result: &Result<
+            Result<(Vec<ServerSound>, junto_client_core::sound_cache::Fetched), CacheError>,
+            tokio::task::JoinError,
+        >,
+    ) {
+        let ended = self.soundboard.ended.entry(server_id).or_default();
+        match result {
+            Ok(Ok((_, fetched))) if fetched.stopped => ended.stopped += 1,
+            Ok(Ok(_)) => ended.read += 1,
+            Ok(Err(_)) | Err(_) => ended.failed += 1,
+        }
+    }
+
+    /// A window test: the ends of the running fetches of this server that the window handled.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_fetch_ends_for_test(&self, server_id: ServerId) -> FetchEnds {
+        self.soundboard
+            .ended
+            .get(&server_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A window test: the window handles a notice of this event of the server, as a notice that
+    /// the event stream told.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_notice_for_test(
+        &mut self,
+        server_id: ServerId,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = Notice::Event {
+            id: 0,
+            at: time::OffsetDateTime::now_utc(),
+            event: Arc::new(event),
+        };
+        self.soundboard_noticed(server_id, Some(&notice), cx);
     }
 
     /// A window test: the notices of this server that the soundboard has handled.
@@ -1106,6 +1272,140 @@ mod tests {
         steps.changed(true, Some(true));
         steps.changed(true, Some(true));
         assert_eq!(steps.started, 1);
+    }
+
+    /// Where a fetch is in [`in_start_order`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Stage {
+        /// It waits for a fetch that the window started before it.
+        Waits,
+        /// It is about to take its list turn.
+        Turn,
+        /// It took its list turn.
+        Taken,
+    }
+
+    /// A test: called at each stage of each fetch of an order, on the thread of the fetch.
+    pub(super) type Hook = Arc<dyn Fn(Stage, u64) + Send + Sync>;
+
+    pub(super) fn reached(order: &FetchOrder, stage: Stage, number: u64) {
+        let hook = order
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(stage, number);
+        }
+    }
+
+    /// Review finding 2 of round 2 of the S2a rewrite: the older of two fetches stalls inside
+    /// its first poll, just before its list turn, and the window aborts it and starts a newer
+    /// one. The older takes its turn when it goes on, before its task ends; the newer takes its
+    /// turn after that, so that the cache lets it change the files of the server and its list
+    /// is the one shown.
+    #[test]
+    fn a_fetch_started_later_takes_its_list_turn_after_an_older_one_that_stalled() {
+        use junto_client_core::address::ServerAddress;
+        use junto_client_core::book::{ConnectionMode, ServerBook, ServerEntry};
+        use junto_client_core::paths::DataDir;
+        use junto_client_core::protocol::server::ServerInfo;
+        use std::sync::mpsc;
+
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::open(directory.path().join("junto")).unwrap();
+        let info = ServerInfo {
+            server_id: ServerId::generate(),
+            name: "Sounds".to_owned(),
+            logo_path: None,
+            api_versions: vec![1],
+            capabilities: Default::default(),
+        };
+        let server_id = ServerBook::new(data_dir.clone())
+            .add(ServerEntry::new(
+                ServerAddress::parse("sounds.example.test").unwrap(),
+                &info,
+                ConnectionMode::Always,
+            ))
+            .unwrap()
+            .server_id;
+        let cache = SoundCache::new(data_dir);
+        let order = FetchOrder::default();
+        let (tell, told) = mpsc::channel::<(Stage, u64)>();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = std::sync::Mutex::new(resumed);
+        let hook_tell = tell.clone();
+        let hook: Hook = Arc::new(move |stage, number| {
+            let _ = hook_tell.send((stage, number));
+            if (stage, number) == (Stage::Turn, 1) {
+                let _ = resumed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(PATIENCE);
+            }
+        });
+        *order.hook.lock().unwrap() = Some(hook);
+        // The work of a fetch as the cache does it: it takes its list turn, waits for its list,
+        // and then changes the files of the server only while its turn is the newest.
+        let fetch = |list: tokio::sync::oneshot::Receiver<()>| {
+            let cache = cache.clone();
+            let tell = tell.clone();
+            move |number: u64| async move {
+                let turn = cache.list_turn(server_id).unwrap();
+                let _ = tell.send((Stage::Taken, number));
+                let _ = list.await;
+                cache.keep_only(turn, &[]).unwrap()
+            }
+        };
+        let mut seen = Vec::new();
+        let mut next = |stages: &mpsc::Receiver<(Stage, u64)>| {
+            let stage = stages.recv_timeout(PATIENCE).unwrap();
+            seen.push(stage);
+            stage
+        };
+
+        let (_older_list, older_listed) = tokio::sync::oneshot::channel();
+        let older_work = fetch(older_listed);
+        let older = runtime.spawn(in_start_order(order.ticket(1), move || older_work(1)));
+        assert_eq!(next(&told), (Stage::Turn, 1));
+        older.abort();
+        let (newer_list, newer_listed) = tokio::sync::oneshot::channel();
+        let newer_work = fetch(newer_listed);
+        let newer = runtime.spawn(in_start_order(order.ticket(2), move || newer_work(2)));
+        // The newer either waits for the older or has taken its turn.
+        loop {
+            match next(&told) {
+                (Stage::Waits | Stage::Taken, 2) => break,
+                (Stage::Turn, 2) => {}
+                other => panic!("unexpected stage {other:?}"),
+            }
+        }
+        resume.send(()).unwrap();
+        let ended = runtime.block_on(async { tokio::time::timeout(PATIENCE, older).await });
+        assert!(ended.unwrap().unwrap_err().is_cancelled());
+        newer_list.send(()).unwrap();
+        let may_change = runtime
+            .block_on(async { tokio::time::timeout(PATIENCE, newer).await })
+            .unwrap()
+            .unwrap();
+        seen.extend(told.try_iter());
+        let taken: Vec<u64> = seen
+            .iter()
+            .filter(|(stage, _)| *stage == Stage::Taken)
+            .map(|(_, number)| *number)
+            .collect();
+        assert!(
+            may_change,
+            "the fetch started later was superseded by the one started before it (the fetches \
+             in the order of their list turns: {taken:?})"
+        );
+        assert_eq!(taken, [1, 2]);
     }
 
     #[test]
