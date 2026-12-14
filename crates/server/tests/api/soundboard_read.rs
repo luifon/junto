@@ -216,10 +216,17 @@ fn granted(server: &TestServer, seat: &Seat) -> Option<Vec<&'static str>> {
 }
 
 /// The call of `seats` holds what it held before: every participant is in the room with the
-/// permission that it had, and every member is still in the record.
-async fn unchanged(server: &TestServer, seats: &[&Seat], before: &[Option<Vec<&'static str>>]) {
+/// permission that it had, every member is still in the record, and the rows that a room check
+/// can write are the rows of `kept`.
+async fn unchanged(
+    server: &TestServer,
+    seats: &[&Seat],
+    before: &[Option<Vec<&'static str>>],
+    kept: &Rows,
+) {
     let now: Vec<_> = seats.iter().map(|seat| granted(server, seat)).collect();
     assert_eq!(now, before);
+    assert_eq!(&record(server).await, kept);
     for seat in seats {
         assert!(
             server
@@ -283,13 +290,14 @@ async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
         ]);
         disturb(server).await;
         set_mode(server, "fails").await;
+        let kept = record(server).await;
         for failed in 1..=3 {
             server.clock.advance(time::Duration::seconds(2));
             let refused = refusals(server).await;
             let (orders, outcome, _) = one_check(server, &names).await;
             assert_eq!(orders, no_orders(), "{holder}");
             assert_eq!(outcome, NOTHING, "{holder}");
-            unchanged(server, &[&first, &second], &before).await;
+            unchanged(server, &[&first, &second], &before, &kept).await;
             assert!(refusals(server).await > refused, "{holder}");
             assert!(server.state.calls.is_failing(&first.room), "{holder}");
             let failing = u32::from(failed >= server.state.config.limits.calls.failing_after);
@@ -307,21 +315,35 @@ async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
         let (orders, outcome, _) = one_check(server, &names).await;
         assert_eq!(orders, no_orders(), "{holder}");
         assert_eq!(outcome, NOTHING, "{holder}");
-        unchanged(server, &[&first, &second], &before).await;
+        unchanged(server, &[&first, &second], &before, &kept).await;
         assert!(!server.state.calls.is_failing(&first.room), "{holder}");
     }
 }
 
-/// The record of every call and of its members, as text.
-async fn record(server: &TestServer) -> (String, String) {
-    sqlx::query_as(
-        "select coalesce((select string_agg(m::text, ';' order by m.call_id, m.account_id)
-                          from call_members m), ''),
-                coalesce((select string_agg(c::text, ';' order by c.id) from calls c), '')",
-    )
-    .fetch_one(&server.db)
-    .await
-    .unwrap()
+/// The tables that a room check writes: the calls and their members, and, at the first
+/// observation of a member, the notes of the call and the events with their receivers.
+const WRITTEN: [&str; 5] = [
+    "calls",
+    "call_members",
+    "call_notes",
+    "events",
+    "event_receivers",
+];
+
+/// The rows of each table of [`WRITTEN`], as text.
+type Rows = BTreeMap<&'static str, Vec<String>>;
+
+async fn record(server: &TestServer) -> Rows {
+    let mut rows = Rows::new();
+    for table in WRITTEN {
+        let query = format!("select written::text from {table} written order by 1");
+        let found = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+        rows.insert(table, found);
+    }
+    rows
 }
 
 /// The reads of the person rules of the server in a room check, for each member of a call of
@@ -414,8 +436,9 @@ async fn a_read_that_fails_after_a_write_for_an_earlier_member_leaves_the_call_a
 
 /// A room check whose first read of the second member fails, after the check staged the update
 /// that gives `unknown` to the first member, a holder who just joined, and the write of its
-/// connection, sends no update and writes nothing, over three failed checks. The first check
-/// that succeeds sends that update.
+/// connection, sends no update and writes nothing, over three failed checks: no note of the
+/// call and no event. The first check that succeeds sends that update and writes the notes and
+/// the events of the first observation of both members, as a server without the soundboard.
 #[tokio::test]
 async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order() {
     let scene = Scene::start().await;
@@ -444,6 +467,8 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
             .unwrap()
     };
     assert_eq!(connected().await, 0);
+    let position = last_position(server).await;
+    assert_eq!(notes_and_events(server, position).await, (vec![], vec![]));
 
     let (orders, _, _) = one_check(server, &names).await;
     assert_eq!(
@@ -455,6 +480,52 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
     );
     assert_eq!(connected().await, 2);
     assert_eq!(read_log(server).await.len(), 2 * READS_PER_MEMBER);
+    let (ann, ben) = (ann.account_id, ben.account_id);
+    assert_eq!(
+        notes_and_events(server, position).await,
+        (
+            vec![
+                format!("call_started {ann}"),
+                format!("person_joined {ben}")
+            ],
+            vec![
+                "message_changed - 0".to_owned(),
+                "call_started - 0".to_owned(),
+                format!("call_participant_joined {ann} 0"),
+                "message_changed - 0".to_owned(),
+                format!("call_participant_joined {ben} 0"),
+            ]
+        )
+    );
+}
+
+async fn last_position(server: &TestServer) -> i64 {
+    sqlx::query_scalar("select coalesce(max(position), 0) from events")
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+/// Every note of a call, by its kind and its account, and every event after `position`, by
+/// its kind, the account of its participant and the number of its receivers, in their order.
+async fn notes_and_events(server: &TestServer, position: i64) -> (Vec<String>, Vec<String>) {
+    let notes = sqlx::query_scalar(
+        "select kind || ' ' || coalesce(account_id::text, '-') from call_notes
+         order by occurred_at, kind, account_id",
+    )
+    .fetch_all(&server.db)
+    .await
+    .unwrap();
+    let events = sqlx::query_scalar(
+        "select kind || ' ' || coalesce(payload->'participant'->>'account_id', '-') || ' '
+                || (select count(*) from event_receivers where event_id = events.id)
+         from events where position > $1 order by position, ordinal",
+    )
+    .bind(position)
+    .fetch_all(&server.db)
+    .await
+    .unwrap();
+    (notes, events)
 }
 
 /// A holder who joins and whose first room checks fail stays in the call with the permission
@@ -476,6 +547,7 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
         (seat.identity.clone(), "ann".to_owned()),
         (other.identity.clone(), "ben".to_owned()),
     ]);
+    let kept = record(server).await;
     for _ in 0..3 {
         let (orders, outcome, _) = one_check(server, &names).await;
         assert_eq!(orders, no_orders());
@@ -484,6 +556,7 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
             server,
             &[&seat, &other],
             &[Some(OPEN.to_vec()), Some(OPEN.to_vec())],
+            &kept,
         )
         .await;
     }
@@ -551,8 +624,7 @@ async fn statements(server: &TestServer) -> BTreeMap<String, i64> {
 }
 
 /// The counts of [`statements`] once the work that a check started has ended: every
-/// transaction that began has ended, and the counts stay the same for 200 ms. A commit that
-/// can write wakes the event stream, whose read runs after the check has returned.
+/// transaction that began has ended, and the counts stay the same for 200 ms.
 async fn settled(server: &TestServer) -> BTreeMap<String, i64> {
     let started = Instant::now();
     let mut last = statements(server).await;
@@ -578,12 +650,49 @@ async fn settled(server: &TestServer) -> BTreeMap<String, i64> {
     }
 }
 
+/// The read of the event watcher of the server (`events::watcher::advance`), which runs after
+/// each commit that can write and on a timer of its own, so a sample can hold any number of
+/// them. Each is the one read of `events` of a read-only transaction, which can also read the
+/// receivers of notifications.
+const WATCHER_READ: &str = "from events where (position, ordinal) > ($1, $3)";
+const WATCHER_RECEIVERS: &str = "from notification_receivers where event_id=any($1)";
+const WATCHER_BEGIN: &str = "begin isolation level serializable read only";
+
+/// The counts of `added` without the work of the event watcher: its reads, and for each of its
+/// reads of `events` one read-only `begin` and one `commit`. Every other statement keeps its
+/// count, also a read-only transaction that is not the watcher's.
+fn without_the_watcher(added: BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    let rounds: i64 = added
+        .iter()
+        .filter(|(query, _)| query.contains(WATCHER_READ))
+        .map(|(_, calls)| calls)
+        .sum();
+    added
+        .into_iter()
+        .filter(|(query, _)| !query.contains(WATCHER_READ) && !query.contains(WATCHER_RECEIVERS))
+        .map(|(query, calls)| {
+            let lowered = query.to_lowercase();
+            let watcher = if lowered == WATCHER_BEGIN || lowered == "commit" {
+                rounds
+            } else {
+                0
+            };
+            assert!(
+                calls >= watcher,
+                "{query}: {calls} for {rounds} reads of the watcher"
+            );
+            (query, calls - watcher)
+        })
+        .filter(|(_, calls)| *calls > 0)
+        .collect()
+}
+
 /// The statements of one room check on every connection of the database, by their text and
-/// number, with the work that it started. Nothing else uses the database meanwhile.
+/// number, with the work that it started, without the work of the event watcher.
 async fn statements_of_a_check(server: &TestServer) -> BTreeMap<String, i64> {
     let before = settled(server).await;
     assert_eq!(server.check().await, NOTHING);
-    settled(server)
+    let added = settled(server)
         .await
         .into_iter()
         .filter_map(|(query, calls)| {
@@ -591,21 +700,30 @@ async fn statements_of_a_check(server: &TestServer) -> BTreeMap<String, i64> {
             assert!(added >= 0, "the statement statistics lost {query}");
             (added > 0).then_some((query, added))
         })
-        .collect()
+        .collect();
+    without_the_watcher(added)
 }
 
 /// The cost rule of the soundboard (ADR 0524): a room check of a call whose two members hold
 /// `use_soundboard`, by a role and by a person rule, makes the same statements, each the same
 /// number of times, on every connection of the database, as the check of the same call
 /// before they held it. A statement of its own, also one in a transaction of its own or on
-/// another connection, would add to the counts.
+/// another connection, would add to the counts. One server process uses the database while
+/// the counts are taken, and the reads of its event watcher are left out by their text, so the
+/// comparison does not depend on when the watcher reads.
 #[tokio::test]
 async fn a_room_check_with_holders_makes_the_statements_of_one_without_holders() {
-    let scene = Scene::start().await;
-    let (first, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
+    let Scene {
+        server: first,
+        owner,
+        ann,
+        ben,
+        voice,
+        ..
+    } = Scene::start().await;
     let seats = [
-        first.enter_call(ann, scene.voice.id).await,
-        first.enter_call(ben, scene.voice.id).await,
+        first.enter_call(&ann, voice.id).await,
+        first.enter_call(&ben, voice.id).await,
     ];
     let name: String = sqlx::query_scalar("select current_database()")
         .fetch_one(&first.db)
@@ -622,25 +740,28 @@ async fn a_room_check_with_holders_makes_the_statements_of_one_without_holders()
     }
     // The connections of a new process on the database are opened with the counts on.
     let server = &first.restart().await;
+    drop(first);
     let evictions = server.statement_evictions().await;
     for _ in 0..2 {
         server.check().await;
     }
     let without = statements_of_a_check(server).await;
-    assert_eq!(statements_of_a_check(server).await, without);
+    for _ in 0..2 {
+        assert_eq!(statements_of_a_check(server).await, without);
+    }
     assert!(
         without.contains_key("select allow,deny from server_person_overrides where account_id=$1")
     );
 
     server
-        .grant_server(owner, ann, &[ServerPermission::UseSoundboard])
+        .grant_server(&owner, &ann, &[ServerPermission::UseSoundboard])
         .await;
-    server_rule(server, ben, SOUNDBOARD_BIT, 0).await;
+    server_rule(server, &ben, SOUNDBOARD_BIT, 0).await;
     server.check().await;
     for seat in &seats {
         assert_eq!(granted(server, seat), Some(WITH_SOUNDBOARD.to_vec()));
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         assert_eq!(statements_of_a_check(server).await, without);
     }
     server.require_no_statement_eviction(evictions).await;
