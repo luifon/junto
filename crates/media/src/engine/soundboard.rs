@@ -751,8 +751,9 @@ impl<S: Sink> Own<S> {
                 .is_some_and(|pending| now <= pending.latest)
     }
 
-    /// Gives the waiting play to the player.
-    fn start(&mut self, ear: SourceHandle, now: Instant) -> bool {
+    /// Gives the waiting play to the player; `unmute` applies the mute state of the running
+    /// play before the player can read the order.
+    fn start(&mut self, ear: SourceHandle, now: Instant, unmute: impl FnOnce(&Self)) -> bool {
         if !self.can_start(now) {
             return false;
         }
@@ -763,15 +764,17 @@ impl<S: Sink> Own<S> {
         };
         let source = source.clone();
         let ear = Arc::new(ear);
-        let number = self.order(Job::Play {
-            samples,
-            source,
-            ear: Arc::downgrade(&ear),
+        let weak = Arc::downgrade(&ear);
+        self.play = Some(Running {
+            number: self.number + 1,
+            ear,
             deadline: latest,
         });
-        self.play = Some(Running {
-            number,
-            ear,
+        unmute(self);
+        self.order(Job::Play {
+            samples,
+            source,
+            ear: weak,
             deadline: latest,
         });
         true
@@ -1104,6 +1107,39 @@ fn our_publication(room: &Room, id: &str) -> Option<LocalTrackPublication> {
         }),
         id,
     )
+}
+
+/// Gives the own track the intended mute state. Returns whether nothing is left to apply. On
+/// the own publication the state is confirmed; while it is out of the map the track object
+/// takes it, so that a publication of the call library carries it.
+fn set_mute<S: Sink>(own: &Own<S>, room: Option<&Room>) -> bool {
+    let Some(room) = room else {
+        return true;
+    };
+    let Track::Published { track, id, .. } = &own.track else {
+        return true;
+    };
+    let muted = own.muted();
+    let Some(publication) = our_publication(room, id) else {
+        if track.is_muted() != muted {
+            if muted {
+                track.mute();
+            } else {
+                track.unmute();
+            }
+        }
+        return false;
+    };
+    let before = Seen::of(&publication);
+    if publication.is_muted() != muted || own.mute_until.is_some() {
+        if muted {
+            publication.mute();
+        } else {
+            publication.unmute();
+        }
+    }
+    let after = our_publication(room, id).map(|publication| Seen::of(&publication));
+    mute_settled(&before, after.as_ref(), muted)
 }
 
 impl Engine {
@@ -1506,8 +1542,12 @@ impl Actor {
             own.drop_spent(now);
             return false;
         }
-        let started = own.start(self.mixer.add(board.volume), now);
-        self.apply_soundboard_mute();
+        let room = self.room.as_ref();
+        let mut settled = true;
+        let started = own.start(self.mixer.add(board.volume), now, |own| {
+            settled = set_mute(own, room);
+        });
+        self.settle_soundboard_mute(settled);
         started
     }
 
@@ -1515,6 +1555,10 @@ impl Actor {
     /// library publishes the track again, the tick applies it again.
     fn apply_soundboard_mute(&mut self) {
         let settled = self.set_soundboard_mute();
+        self.settle_soundboard_mute(settled);
+    }
+
+    fn settle_soundboard_mute(&mut self, settled: bool) {
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
@@ -1538,37 +1582,11 @@ impl Actor {
         }
     }
 
-    /// Returns whether nothing is left to apply. On the own publication the state is confirmed;
-    /// while it is out of the map the track object takes it, so that a publication of the call
-    /// library carries it.
     fn set_soundboard_mute(&self) -> bool {
-        let (Some(own), Some(room)) = (&self.soundboard.own, &self.room) else {
-            return true;
-        };
-        let Track::Published { track, id, .. } = &own.track else {
-            return true;
-        };
-        let muted = own.muted();
-        let Some(publication) = our_publication(room, id) else {
-            if track.is_muted() != muted {
-                if muted {
-                    track.mute();
-                } else {
-                    track.unmute();
-                }
-            }
-            return false;
-        };
-        let before = Seen::of(&publication);
-        if publication.is_muted() != muted || own.mute_until.is_some() {
-            if muted {
-                publication.mute();
-            } else {
-                publication.unmute();
-            }
-        }
-        let after = our_publication(room, id).map(|publication| Seen::of(&publication));
-        mute_settled(&before, after.as_ref(), muted)
+        self.soundboard
+            .own
+            .as_ref()
+            .is_none_or(|own| set_mute(own, self.room.as_ref()))
     }
 
     /// A soundboard track of another person was subscribed. One track per person is

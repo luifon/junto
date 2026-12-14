@@ -45,6 +45,8 @@ fn constant(value: i16, millis: usize) -> Arc<[i16]> {
 enum Heard {
     Frame(i16),
     Clear,
+    /// The mute state of a running play was applied.
+    Unmute,
 }
 
 /// A capture that waits, after the frame reached the source, until the test opens it.
@@ -232,7 +234,7 @@ impl Probed {
     fn play(&mut self, samples: Arc<[i16]>) -> u64 {
         let now = Instant::now();
         assert!(self.own.play_asked(Pending::new(samples, now), now));
-        assert!(self.own.start(self.mixer.add(1.0), now));
+        assert!(self.own.start(self.mixer.add(1.0), now, |_| {}));
         self.own.number
     }
 
@@ -1074,7 +1076,11 @@ async fn a_play_whose_task_waits_past_its_deadline_gives_no_frame() {
     let latest = pending.latest;
     let probed = &mut bench.probed;
     assert!(probed.own.play_asked(pending, Instant::now()));
-    assert!(probed.own.start(probed.mixer.add(1.0), Instant::now()));
+    assert!(
+        probed
+            .own
+            .start(probed.mixer.add(1.0), Instant::now(), |_| {})
+    );
     let number = probed.own.number;
     tokio::time::timeout(Duration::from_secs(5), latch.reached.notified())
         .await
@@ -1271,7 +1277,7 @@ async fn a_capture_that_never_completes_ends_its_play_within_the_capture_limit()
     }
     let own = &mut probed.own;
     assert!(own.play_asked(pending, Instant::now()));
-    assert!(own.start(probed.mixer.add(1.0), Instant::now()));
+    assert!(own.start(probed.mixer.add(1.0), Instant::now(), |_| {}));
     assert!(!own.overdue(deadline));
     assert!(!own.overdue(deadline + WAIT));
     assert!(own.overdue(deadline + WAIT + Duration::from_millis(1)));
@@ -1547,4 +1553,35 @@ async fn before_the_first_answer_every_attempt_has_a_track_object_of_its_own() {
         own.kept.as_ref().map(|kept| kept.id.as_str()),
         Some(id.as_str())
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_track_is_unmuted_before_the_first_frame_of_a_play_after_a_muted_end() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let number = probed.play(constant(1_000, 10));
+    assert_eq!(probed.played().await, number);
+    assert!(probed.own.played(number));
+    assert!(probed.own.muted());
+    let now = Instant::now();
+    assert!(
+        probed
+            .own
+            .play_asked(Pending::new(constant(2_000, 10), now), now)
+    );
+    let record = probe.record.clone();
+    assert!(probed.own.start(probed.mixer.add(1.0), now, |own| {
+        assert!(!own.muted());
+        std::thread::sleep(Duration::from_millis(50));
+        record.heard.lock().unwrap().push(Heard::Unmute);
+    }));
+    probe
+        .until("a frame of the second play", |heard| {
+            heard.contains(&Heard::Frame(2_000))
+        })
+        .await;
+    let heard = probe.heard();
+    let unmute = heard.iter().position(|heard| *heard == Heard::Unmute);
+    let first = heard.iter().position(|heard| *heard == Heard::Frame(2_000));
+    assert!(unmute < first, "{heard:?}");
 }
