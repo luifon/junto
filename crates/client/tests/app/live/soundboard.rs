@@ -1056,21 +1056,53 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
     }
 
     let own_id = own_account(&mut scene.window);
-    let bell = add_user_sound(&mut scene.window, "Bell", Some("🔔"), 6_000);
+    let bell = add_user_sound(&mut scene.window, "Bell", Some("🔔"), 10_000);
     open_panel(&mut scene.window);
     click_without_waiting(&mut scene.window, user_key(&bell));
     let own_badge = crate::harness::selector(format!("call-tile-sound:{own_id}"));
     let own_row = crate::harness::selector(format!("occupant-sound:{own_id}"));
+    let own_mark = |window: &mut Window| {
+        window.shows(own_badge)
+            && window.shows(own_row)
+            && own(window)
+                .and_then(|occupant| occupant.sound)
+                .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
+    };
     scene
         .window
-        .until("the own tile and row show the sound", |window| {
-            window.shows(own_badge)
-                && window.shows(own_row)
-                && own(window)
-                    .and_then(|occupant| occupant.sound)
-                    .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
-        });
+        .until("the own tile and row show the sound", &own_mark);
+    until_listed(
+        &scene.world,
+        &mut scene.window,
+        &scene.caller,
+        &scene.target,
+        own_id,
+        "the own sound plays",
+        |sound| sound.is_some_and(|sound| sound.emoji.as_deref() == Some("🔔")),
+    );
+    let play = listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id);
     scene.window.press("escape");
+    scene.window.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    assert!(
+        own_mark(&mut scene.window),
+        "the own tile and row show no sound after Escape"
+    );
+    assert_eq!(
+        listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id),
+        play,
+        "the play ended before the check after Escape"
+    );
+    until_listed(
+        &scene.world,
+        &mut scene.window,
+        &scene.caller,
+        &scene.target,
+        own_id,
+        "the own play ends",
+        |sound| sound.is_none(),
+    );
     scene
         .window
         .until("the own mark ends with the play", |window| {
