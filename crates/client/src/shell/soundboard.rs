@@ -46,8 +46,11 @@ pub(crate) struct SoundboardUi {
     panel: Option<Panel>,
     /// The highest panel and its highest list for the room above the button in the window,
     /// from the last drawing of the button.
-    heights: Option<Rc<Cell<Option<(Pixels, Pixels)>>>>,
+    heights: Option<Heights>,
 }
+
+/// The highest panel and its highest list, as the button measured them last.
+type Heights = Rc<Cell<Option<(Pixels, Pixels)>>>;
 
 impl SoundboardUi {
     /// True once the panel was drawn open.
