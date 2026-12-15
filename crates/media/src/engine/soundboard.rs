@@ -122,12 +122,16 @@ pub(super) enum Message {
     /// its ear is the answer.
     #[cfg(feature = "test-support")]
     Unended(Instant, oneshot::Sender<Weak<SourceHandle>>),
-    /// Holds the next subscribed soundboard track before the engine takes it.
+    /// Holds subscribed soundboard tracks before the engine takes them: every one, or the next
+    /// one while none is held.
     #[cfg(feature = "test-support")]
-    HoldSubscription,
-    /// The engine takes the held subscription now.
+    HoldSubscription {
+        every: bool,
+    },
+    /// The engine takes the held subscription of an identifier now, or every held one in its
+    /// order and ends the hold.
     #[cfg(feature = "test-support")]
-    ReleaseSubscription,
+    ReleaseSubscription(Option<TrackSid>),
     /// A prepare whose wait ends after the first duration, and a publication step that holds
     /// the actor for the second one between its reads of the map and its read of the time.
     #[cfg(feature = "test-support")]
@@ -175,8 +179,8 @@ pub struct SoundboardCheck {
     /// Every audio publication of source Unknown of the other people: its identifier, and
     /// whether this device subscribes to it.
     pub remote: Vec<(TrackSid, bool)>,
-    /// The identifier of the subscription that the engine holds before it takes it.
-    pub held_subscription: Option<TrackSid>,
+    /// The identifiers of the subscriptions that the engine holds before it takes them.
+    pub held_subscriptions: Vec<TrackSid>,
     /// For each listen that ended, the time from its start to its end as the actor took them.
     pub listened: Vec<Duration>,
 }
@@ -1169,6 +1173,12 @@ impl<S: Sink> Own<S> {
     }
 }
 
+#[cfg(feature = "test-support")]
+struct Hold {
+    every: bool,
+    held: Vec<(RemoteTrackPublication, String)>,
+}
+
 pub(super) struct State {
     commands: mpsc::WeakUnboundedSender<Command>,
     own: Option<Own>,
@@ -1188,7 +1198,7 @@ pub(super) struct State {
     #[cfg(feature = "test-support")]
     published_muted: Vec<bool>,
     #[cfg(feature = "test-support")]
-    hold: Option<Option<(RemoteAudioTrack, RemoteTrackPublication, String)>>,
+    hold: Option<Hold>,
     #[cfg(feature = "test-support")]
     step: Option<Duration>,
     #[cfg(feature = "test-support")]
@@ -1544,7 +1554,18 @@ impl Engine {
     pub fn soundboard_hold_subscription(&self) {
         let _ = self
             .commands
-            .send(Command::Soundboard(Message::HoldSubscription));
+            .send(Command::Soundboard(Message::HoldSubscription {
+                every: false,
+            }));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_every_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldSubscription {
+                every: true,
+            }));
     }
 
     #[cfg(feature = "test-support")]
@@ -1558,7 +1579,14 @@ impl Engine {
     pub fn soundboard_release_subscription(&self) {
         let _ = self
             .commands
-            .send(Command::Soundboard(Message::ReleaseSubscription));
+            .send(Command::Soundboard(Message::ReleaseSubscription(None)));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_release_subscription_of(&self, sid: TrackSid) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::ReleaseSubscription(Some(sid))));
     }
 }
 
@@ -1624,11 +1652,27 @@ impl Actor {
                 self.publish_soundboard();
             }
             #[cfg(feature = "test-support")]
-            Message::HoldSubscription => self.soundboard.hold = Some(None),
+            Message::HoldSubscription { every } => {
+                self.soundboard.hold = Some(Hold {
+                    every,
+                    held: Vec::new(),
+                });
+            }
             #[cfg(feature = "test-support")]
-            Message::ReleaseSubscription => {
-                if let Some(Some((track, publication, identity))) = self.soundboard.hold.take() {
-                    self.soundboard_received(&track, publication, &identity);
+            Message::ReleaseSubscription(sid) => {
+                let released = match (sid, &mut self.soundboard.hold) {
+                    (None, hold) => hold.take().map_or_else(Vec::new, |hold| hold.held),
+                    (Some(sid), Some(hold)) => {
+                        let (released, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut hold.held)
+                            .into_iter()
+                            .partition(|(publication, _)| publication.sid() == sid);
+                        hold.held = kept;
+                        released
+                    }
+                    (Some(_), None) => Vec::new(),
+                };
+                for (publication, identity) in released {
+                    self.soundboard_take(publication, &identity);
                 }
             }
         }
@@ -2011,15 +2055,18 @@ impl Actor {
         publication: RemoteTrackPublication,
         identity: &str,
     ) {
+        let _ = track;
         #[cfg(feature = "test-support")]
-        if let Some(held) = &mut self.soundboard.hold
-            && held.is_none()
+        if let Some(hold) = &mut self.soundboard.hold
+            && (hold.every || hold.held.is_empty())
         {
-            *held = Some((track.clone(), publication, identity.to_owned()));
+            hold.held.push((publication, identity.to_owned()));
             return;
         }
-        #[cfg(not(feature = "test-support"))]
-        let _ = track;
+        self.soundboard_take(publication, identity);
+    }
+
+    fn soundboard_take(&mut self, publication: RemoteTrackPublication, identity: &str) {
         let Some(person) = account_of(identity) else {
             publication.set_subscribed(false);
             return;
@@ -2166,12 +2213,13 @@ impl Actor {
             attempts: held.map_or(0, |own| own.attempt),
             received_tracks,
             remote,
-            held_subscription: self
+            held_subscriptions: self
                 .soundboard
                 .hold
-                .as_ref()
-                .and_then(|held| held.as_ref())
-                .map(|(_, publication, _)| publication.sid()),
+                .iter()
+                .flat_map(|hold| &hold.held)
+                .map(|(publication, _)| publication.sid())
+                .collect(),
             listened: self.soundboard.listened.clone(),
         }
     }
