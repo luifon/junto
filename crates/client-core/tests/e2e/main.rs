@@ -21,6 +21,7 @@ mod remaining;
 mod requests;
 mod roles;
 mod soundboard;
+mod soundboard_live;
 mod stream;
 mod support;
 mod threads;
