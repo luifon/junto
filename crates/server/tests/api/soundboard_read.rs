@@ -763,26 +763,36 @@ async fn settled(server: &TestServer) -> BTreeMap<String, i64> {
     }
 }
 
-/// The read of the event watcher of the server (`events::watcher::advance`), which runs after
+/// The read of a page of `events` by the event watcher of the server
+/// (`events::watcher::advance`), by its whole text as `pg_stat_statements` keeps it, with its
+/// constants numbered after its parameters and its spaces made single. The watcher reads after
 /// each commit that can write and on a timer of its own, so a sample can hold any number of
-/// them. Each is the one read of `events` of a read-only transaction, which can also read the
-/// receivers of notifications.
-const WATCHER_READ: &str = "from events where (position, ordinal) > ($1, $3)";
-const WATCHER_RECEIVERS: &str = "from notification_receivers where event_id=any($1)";
+/// its rounds. Each round is one read-only transaction with this one statement: the watcher
+/// also reads the receivers of the notifications of a page, but the checks of the samples
+/// write no event, so each of its pages there is empty.
+const WATCHER_PAGE: &str = "select id, position, ordinal, class, kind, audience_account_id as \
+    addressed_to, revalidates_account_id as revalidates, audience->>$4 as audience_kind, \
+    audience->>$5 as low, audience->>$6 as high from events where (position, ordinal) > ($1, $3) \
+    order by position, ordinal limit $2";
 const WATCHER_BEGIN: &str = "begin isolation level serializable read only";
 
-/// The counts of `added` without the work of the event watcher: its reads, and for each of its
-/// reads of `events` one read-only `begin` and one `commit`. Every other statement keeps its
-/// count, also a read-only transaction that is not the watcher's.
+fn spaced(query: &str) -> String {
+    query.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The counts of `added` without the work of the event watcher: its reads of a page, by their
+/// whole text, and for each of them one read-only `begin` and one `commit`. Every other
+/// statement keeps its count, also one that shares a part of its text with the watcher's, and
+/// a read-only transaction that is not the watcher's.
 fn without_the_watcher(added: BTreeMap<String, i64>) -> BTreeMap<String, i64> {
     let rounds: i64 = added
         .iter()
-        .filter(|(query, _)| query.contains(WATCHER_READ))
+        .filter(|(query, _)| spaced(query) == WATCHER_PAGE)
         .map(|(_, calls)| calls)
         .sum();
     added
         .into_iter()
-        .filter(|(query, _)| !query.contains(WATCHER_READ) && !query.contains(WATCHER_RECEIVERS))
+        .filter(|(query, _)| spaced(query) != WATCHER_PAGE)
         .map(|(query, calls)| {
             let lowered = query.to_lowercase();
             let watcher = if lowered == WATCHER_BEGIN || lowered == "commit" {
@@ -798,6 +808,24 @@ fn without_the_watcher(added: BTreeMap<String, i64>) -> BTreeMap<String, i64> {
         })
         .filter(|(_, calls)| *calls > 0)
         .collect()
+}
+
+/// Waits until the event watcher of `server` has read a page of `events`. Its first round
+/// after a start reads the state of the log instead, by another statement; every later round
+/// reads a page.
+async fn watcher_ready(server: &TestServer) {
+    let started = Instant::now();
+    loop {
+        let counted = statements(server).await;
+        if counted.keys().any(|query| spaced(query) == WATCHER_PAGE) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the event watcher read no page: {counted:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The statements of one room check on every connection of the database, by their text and
@@ -822,8 +850,9 @@ async fn statements_of_a_check(server: &TestServer) -> BTreeMap<String, i64> {
 /// number of times, on every connection of the database, as the check of the same call
 /// before they held it. A statement of its own, also one in a transaction of its own or on
 /// another connection, would add to the counts. One server process uses the database while
-/// the counts are taken, and the reads of its event watcher are left out by their text, so the
-/// comparison does not depend on when the watcher reads.
+/// the counts are taken, its event watcher has ended its first round after the start, and the
+/// statements of the watcher are left out by their whole text, so the comparison does not
+/// depend on when the watcher reads.
 #[tokio::test]
 async fn a_room_check_with_holders_makes_the_statements_of_one_without_holders() {
     let Scene {
@@ -854,6 +883,7 @@ async fn a_room_check_with_holders_makes_the_statements_of_one_without_holders()
     // The connections of a new process on the database are opened with the counts on.
     let server = &first.restart().await;
     drop(first);
+    watcher_ready(server).await;
     let evictions = server.statement_evictions().await;
     for _ in 0..2 {
         server.check().await;
