@@ -742,15 +742,27 @@ async fn the_answer_of_a_play_names_no_position() {
     let reply = play(server, ann, user(5_000)).await;
     let receipt: Option<junto_protocol::events::Cursor> =
         serde_json::from_str(reply.header("junto-event-cursor").unwrap()).unwrap();
-    assert!(receipt.is_some());
     let answer: SoundPlayed = reply.ok(StatusCode::OK);
     assert_eq!(answer.cursor, None);
+    let told = server.traffic(ben, &mut to_ben).await;
+    let started = told
+        .iter()
+        .find_map(|(position, event)| match event {
+            Event::CallSoundStarted { sound, .. } if sound.play_id == answer.play_id => {
+                Some(*position)
+            }
+            _ => None,
+        })
+        .expect("the start of the play was told");
+    let change = junto_server::events::log::change_of(started);
+    assert_eq!(receipt, Some(to_ben.change_cursor(change)));
     assert_eq!(
         stored_play(server, ann.account_id).await,
         Some(answer.play_id)
     );
     stop(server, ann, answer.play_id).await;
-    let events = server.call_events(ben, &mut to_ben).await;
+    let mut events: Vec<Event> = told.into_iter().map(|(_, event)| event).collect();
+    events.extend(server.call_events(ben, &mut to_ben).await);
     assert_eq!(announced(&events, ann.account_id), []);
 }
 

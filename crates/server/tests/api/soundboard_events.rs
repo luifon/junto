@@ -51,7 +51,10 @@ impl Board {
         let server = &self.scene.server;
         TestServer::reply(
             reqwest::Client::new()
-                .post(format!("{}/api/v1/server/sounds?name={name}", server.base))
+                .post(format!(
+                    "{}/api/v1/server/sounds?name={name}&emoji=%F0%9F%8E%BA",
+                    server.base
+                ))
                 .bearer_auth(&self.scene.owner.token)
                 .header("content-type", soundboard::MEDIA_TYPE)
                 .body(tone(4_800)),
@@ -158,7 +161,7 @@ async fn a_play_announces_its_start_with_the_sound_and_its_length() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
-    let bell = board.sound("Bell").await;
+    let trumpet = board.sound("Trumpet").await;
     server.enter_call(ann, scene.voice.id).await;
     server.enter_call(ben, scene.voice.id).await;
     let call_id = call_id(server, ann).await;
@@ -184,7 +187,7 @@ async fn a_play_announces_its_start_with_the_sound_and_its_length() {
     let server_play = played(
         server,
         ann,
-        json!({ "kind": "server", "sound_id": bell.id }),
+        json!({ "kind": "server", "sound_id": trumpet.id }),
     )
     .await;
     assert_eq!(
@@ -196,13 +199,12 @@ async fn a_play_announces_its_start_with_the_sound_and_its_length() {
             sound: PlayingSound {
                 play_id: server_play,
                 kind: SoundKind::Server,
-                sound_id: Some(bell.id),
-                emoji: bell.emoji.clone(),
+                sound_id: Some(trumpet.id),
+                emoji: Some("🎺".to_owned()),
             },
-            duration_ms: bell.duration_ms,
+            duration_ms: 100,
         }]
     );
-    assert_eq!(bell.duration_ms, 100);
 }
 
 #[tokio::test]
@@ -214,7 +216,8 @@ async fn a_second_play_announces_its_start_and_no_end_of_the_first() {
     server.enter_call(ben, scene.voice.id).await;
     let mut to_ben = server.full_stream(ben).await;
 
-    let first = played(server, ann, user(5_000)).await;
+    let first = played(server, ann, user(1_000)).await;
+    let first_answered = Instant::now();
     let second = played(server, ann, user(5_000)).await;
     assert_ne!(first, second);
     let told = sounds_told(server, ben, &mut to_ben).await;
@@ -229,6 +232,11 @@ async fn a_second_play_announces_its_start_and_no_end_of_the_first() {
     stop(server, ann, first).await;
     assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
     assert_eq!(stored_play(server, ann.account_id).await, Some(second));
+
+    let past_the_first_end = Wait::from_millis(1_250 + 750);
+    tokio::time::sleep(past_the_first_end.saturating_sub(first_answered.elapsed())).await;
+    assert_eq!(stored_play(server, ann.account_id).await, Some(second));
+    assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
 }
 
 #[tokio::test]
@@ -253,7 +261,6 @@ async fn a_stop_announces_one_end_and_a_second_stop_nothing() {
     assert_eq!(stored_play(server, ann.account_id).await, None);
 }
 
-/// The timer ends a play at its length and the margin after it, and announces one end.
 #[tokio::test]
 async fn the_timer_ends_a_short_play_after_its_margin_and_announces_one_end() {
     let board = Board::open().await;
@@ -264,13 +271,13 @@ async fn the_timer_ends_a_short_play_after_its_margin_and_announces_one_end() {
     let call_id = call_id(server, ann).await;
     let mut to_ben = server.full_stream(ben).await;
 
-    let asked = Instant::now();
     let play_id = played(server, ann, user(1)).await;
+    let answered = Instant::now();
     let told = until_ended(&mut to_ben, play_id).await;
     assert!(
-        asked.elapsed() >= Wait::from_millis(251),
+        answered.elapsed() >= Wait::from_millis(251),
         "{:?}",
-        asked.elapsed()
+        answered.elapsed()
     );
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(
@@ -286,23 +293,46 @@ async fn the_timer_ends_a_short_play_after_its_margin_and_announces_one_end() {
 }
 
 /// A play request ends the plays of its call whose time has passed, with their events, before
-/// it starts its own; a play of another call stays.
+/// it starts its own; a play of the call whose time has not passed and a play of another call
+/// stay.
 #[tokio::test]
 async fn a_play_ends_the_plays_of_its_call_whose_time_has_passed() {
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
     let garden = server.voice(owner, scene.workspace_id, "garden").await;
+    let cid = server.join(owner, "Cid").await;
     server.enter_call(ann, scene.voice.id).await;
     server.enter_call(ben, scene.voice.id).await;
+    server.enter_call(&cid, scene.voice.id).await;
     server.enter_call(owner, garden.id).await;
     let lounge_call = call_id(server, ann).await;
     let garden_call = call_id(server, owner).await;
-    let (stale, elsewhere) = (SoundPlayId::generate(), SoundPlayId::generate());
+    let (stale, elsewhere, running) = (
+        SoundPlayId::generate(),
+        SoundPlayId::generate(),
+        SoundPlayId::generate(),
+    );
     let now = server.clock.now();
-    for (call, account_id, play_id) in [
-        (lounge_call, ben.account_id, stale),
-        (garden_call, owner.account_id, elsewhere),
+    for (call, account_id, play_id, ends_at) in [
+        (
+            lounge_call,
+            ben.account_id,
+            stale,
+            now - Duration::seconds(1),
+        ),
+        (
+            garden_call,
+            owner.account_id,
+            elsewhere,
+            now - Duration::seconds(1),
+        ),
+        (
+            lounge_call,
+            cid.account_id,
+            running,
+            now + Duration::seconds(5),
+        ),
     ] {
         sqlx::query(
             "insert into call_sound_plays
@@ -313,7 +343,7 @@ async fn a_play_ends_the_plays_of_its_call_whose_time_has_passed() {
         .bind(account_id)
         .bind(play_id)
         .bind(now - Duration::seconds(3))
-        .bind(now - Duration::seconds(1))
+        .bind(ends_at)
         .execute(&server.db)
         .await
         .unwrap();
@@ -333,6 +363,7 @@ async fn a_play_ends_the_plays_of_its_call_whose_time_has_passed() {
             if *account_id == ann.account_id && sound.play_id == fresh)
     );
     assert_eq!(stored_play(server, ben.account_id).await, None);
+    assert_eq!(stored_play(server, cid.account_id).await, Some(running));
     assert_eq!(stored_play(server, owner.account_id).await, Some(elsewhere));
     let to_the_other_call = sounds_told(server, owner, &mut to_owner).await;
     assert!(
@@ -572,8 +603,6 @@ async fn the_events_of_a_play_reach_the_audience_of_a_participant_update() {
     assert_eq!(reached, [ben.account_id, cid.account_id]);
 }
 
-/// In a call that hides who is inside (ADR 0517), the events of a play reach the people
-/// inside and no viewer outside.
 #[tokio::test]
 async fn the_events_of_a_play_in_a_hidden_call_reach_only_the_people_inside() {
     let board = Board::open().await;
@@ -710,7 +739,8 @@ async fn a_play_dropped_while_its_commit_runs_still_ends_by_its_timer() {
 }
 
 /// A transaction of a play that runs again, after two commits that met a serialization
-/// failure, keeps one timer for its play, which ends it once.
+/// failure, keeps one timer for its play: one statement of the timer tries to end the play
+/// (a trigger of the test counts the statements that end one play), and one end is told.
 #[tokio::test]
 async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
     let board = Board::open().await;
@@ -730,6 +760,16 @@ async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
          end $$",
         "create constraint trigger lose_play_commit after insert or update on call_sound_plays
          deferrable initially deferred for each row execute function lose_play_commit()",
+        "create sequence play_end_statements",
+        "create function count_play_end() returns trigger language plpgsql as $$
+         begin
+             if position('and play_id = ' in current_query()) > 0 then
+                 perform nextval('play_end_statements');
+             end if;
+             return null;
+         end $$",
+        "create trigger count_play_end before delete on call_sound_plays
+         for each statement execute function count_play_end()",
     ] {
         sqlx::query(statement).execute(&server.db).await.unwrap();
     }
@@ -747,25 +787,47 @@ async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
     );
     tokio::time::sleep(Wait::from_millis(500)).await;
     assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
+    let end_statements: i64 = sqlx::query_scalar(
+        "select case when is_called then last_value else 0 end from play_end_statements",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(end_statements, 1, "the play had more than one timer");
 }
 
-/// Refuses the deletion of a play the first `refused` times, and counts every try.
+/// The tries of an end that the test keeps the time of.
+const TIMED_TRIES: i64 = 5;
+
+/// Refuses the deletion of a play the first `refused` times and counts every try. The time of
+/// each of the first tries is kept in the sequence `play_end_at_<try>`, which the rollback of
+/// a refused try does not undo.
 async fn refuse_ends(server: &TestServer, refused: i64) {
-    for statement in [
-        "create sequence play_end_tries".to_owned(),
-        format!(
-            "create function refuse_play_end() returns trigger language plpgsql as $$
-             begin
-                 if nextval('play_end_tries') <= {refused} then
-                     raise exception 'refused end';
-                 end if;
-                 return old;
-             end $$"
-        ),
+    let mut statements = vec!["create sequence play_end_tries".to_owned()];
+    for at in 1..=TIMED_TRIES {
+        statements.push(format!("create sequence play_end_at_{at}"));
+    }
+    statements.push(format!(
+        "create function refuse_play_end() returns trigger language plpgsql as $$
+         declare
+             attempt bigint := nextval('play_end_tries');
+         begin
+             if attempt <= {TIMED_TRIES} then
+                 perform setval(format('play_end_at_%s', attempt)::regclass,
+                     (extract(epoch from clock_timestamp()) * 1000000)::bigint);
+             end if;
+             if attempt <= {refused} then
+                 raise exception 'refused end';
+             end if;
+             return old;
+         end $$"
+    ));
+    statements.push(
         "create trigger refuse_play_end before delete on call_sound_plays
          for each row execute function refuse_play_end()"
             .to_owned(),
-    ] {
+    );
+    for statement in statements {
         sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&server.db)
             .await
@@ -780,6 +842,35 @@ async fn end_tries(server: &TestServer) -> i64 {
         .unwrap()
 }
 
+/// The time between each try of an end and the next, of the first `tries`.
+async fn end_intervals(server: &TestServer, tries: i64) -> Vec<Wait> {
+    let mut times = Vec::new();
+    for at in 1..=tries {
+        let micros: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select last_value from play_end_at_{at}"
+        )))
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+        times.push(micros);
+    }
+    times
+        .windows(2)
+        .map(|pair| Wait::from_micros(u64::try_from(pair[1] - pair[0]).unwrap()))
+        .collect()
+}
+
+/// Each try after a failed one comes one second later. It also waits again until the stored
+/// end of the play, which the clock of the test, standing still, keeps 251 ms ahead.
+fn one_second_apart(intervals: &[Wait]) {
+    for interval in intervals {
+        assert!(
+            (Wait::from_millis(1_251)..Wait::from_secs(2)).contains(interval),
+            "{intervals:?}"
+        );
+    }
+}
+
 /// An end that fails is tried again one second later.
 #[tokio::test]
 async fn an_end_that_fails_twice_ends_the_play_at_the_third_try() {
@@ -791,25 +882,61 @@ async fn an_end_that_fails_twice_ends_the_play_at_the_third_try() {
     let mut to_ben = server.full_stream(ben).await;
     refuse_ends(server, 2).await;
 
-    let asked = Instant::now();
     let play_id = played(server, ann, user(1)).await;
+    let answered = Instant::now();
     let told = until_ended(&mut to_ben, play_id).await;
     assert!(
-        asked.elapsed() >= Wait::from_millis(2_251),
+        answered.elapsed() >= Wait::from_millis(2_251),
         "{:?}",
-        asked.elapsed()
+        answered.elapsed()
     );
     assert_eq!(
         told.iter().map(Event::name).collect::<Vec<_>>(),
         ["call_sound_started", "call_sound_ended"]
     );
     assert_eq!(end_tries(server).await, 3);
+    let intervals = end_intervals(server, 3).await;
+    assert_eq!(intervals.len(), 2);
+    one_second_apart(&intervals);
 }
 
-/// An end that fails four times leaves the play stored, without an end, until a later play
-/// in the call ends it.
+/// What the server logs while a test holds it: the server of a test runs on the thread of
+/// the test, which holds this as its default subscriber.
+#[derive(Clone, Default)]
+struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    fn count(&self, text: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .matches(text)
+            .count()
+    }
+}
+
+/// An end that fails four times, one second apart, is logged once as a warning and leaves
+/// the play stored, without an end, until a later play in the call ends it.
 #[tokio::test]
 async fn an_end_is_tried_three_more_times_and_the_next_play_ends_it() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
     let board = Board::open().await;
     let scene = &board.scene;
     let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
@@ -830,6 +957,8 @@ async fn an_end_is_tried_three_more_times_and_the_next_play_ends_it() {
     }
     tokio::time::sleep(Wait::from_millis(1_500)).await;
     assert_eq!(end_tries(server).await, 4);
+    one_second_apart(&end_intervals(server, 4).await);
+    assert_eq!(logged.count("the end of a sound of a soundboard failed"), 1);
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     assert_eq!(
         sounds_told(server, ben, &mut to_ben)

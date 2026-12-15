@@ -68,7 +68,6 @@ pub async fn start(
     Ok(())
 }
 
-/// Announces the play that [`start`] stored.
 pub async fn announce_start(
     connection: &mut PgConnection,
     now: OffsetDateTime,
