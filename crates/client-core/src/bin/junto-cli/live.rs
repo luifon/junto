@@ -1435,4 +1435,49 @@ mod tests {
         let taken = Event::ServerLogoChanged { logo: None };
         assert_eq!(event_details(&taken), "logo=none");
     }
+
+    #[test]
+    fn the_details_of_a_play_name_the_person_the_play_and_the_duration() {
+        use junto_client_core::protocol::ids::{AccountId, CallId, SoundPlayId};
+        use junto_client_core::protocol::soundboard::{PlayingSound, SoundKind};
+        let (call_id, account_id, play_id) = (
+            CallId::generate(),
+            AccountId::generate(),
+            SoundPlayId::generate(),
+        );
+        let channel_id = ChannelId::generate();
+        let place = CallPlace::Channel {
+            workspace_id: WorkspaceId::generate(),
+            channel_id,
+        };
+        let started = Event::CallSoundStarted {
+            call_id,
+            place,
+            account_id,
+            sound: PlayingSound {
+                play_id,
+                kind: SoundKind::User,
+                sound_id: None,
+                emoji: None,
+            },
+            duration_ms: 1_200,
+        };
+        assert_eq!(
+            event_details(&started),
+            format!(
+                "call={call_id} channel={channel_id} account={account_id} play={play_id} \
+                 duration_ms=1200"
+            )
+        );
+        let ended = Event::CallSoundEnded {
+            call_id,
+            place,
+            account_id,
+            play_id,
+        };
+        assert_eq!(
+            event_details(&ended),
+            format!("call={call_id} channel={channel_id} account={account_id} play={play_id}")
+        );
+    }
 }

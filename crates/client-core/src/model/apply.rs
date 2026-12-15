@@ -1452,3 +1452,71 @@ fn block_for_meeting(participant: &mut CallParticipant, presenter: junto_protoco
         });
     }
 }
+
+#[cfg(test)]
+mod play_tests {
+    use junto_protocol::call::{Call, ChannelCall};
+    use junto_protocol::ids::{AccountId, SoundId, SoundPlayId};
+    use junto_protocol::soundboard::{PlayingSound, SoundKind};
+
+    use super::super::tests::{participant, scene, time};
+    use super::*;
+
+    /// The events of a play change no state: the app follows a play by the events alone
+    /// (ADR 0524).
+    #[test]
+    fn the_events_of_a_play_leave_the_state_as_it_was_and_ask_for_nothing() {
+        let mut scene = scene();
+        let call_id = CallId::generate();
+        let player = AccountId::generate();
+        let place = scene.place(scene.daily);
+        scene.snapshot.workspaces[0].calls = vec![ChannelCall {
+            workspace_id: scene.workspace_id,
+            channel_id: scene.daily,
+            in_use: true,
+            call: Some(Call {
+                id: call_id,
+                place,
+                started_at: Some(time()),
+                lock: None,
+                meeting: None,
+                hides_occupants: false,
+                participants: vec![participant(player)],
+                recording: None,
+            }),
+        }];
+        let mut model = scene.model();
+        let before = model.clone();
+        let play_id = SoundPlayId::generate();
+        let events = [
+            Event::CallSoundStarted {
+                call_id,
+                place,
+                account_id: player,
+                sound: PlayingSound {
+                    play_id,
+                    kind: SoundKind::Server,
+                    sound_id: Some(SoundId::generate()),
+                    emoji: Some("🔔".to_owned()),
+                },
+                duration_ms: 800,
+            },
+            Event::CallSoundEnded {
+                call_id,
+                place,
+                account_id: player,
+                play_id,
+            },
+            Event::CallSoundEnded {
+                call_id: CallId::generate(),
+                place: scene.place(scene.hidden),
+                account_id: AccountId::generate(),
+                play_id: SoundPlayId::generate(),
+            },
+        ];
+        for event in &events {
+            assert_eq!(model.apply(event), Follow::default(), "{event:?}");
+            assert_eq!(model, before, "{event:?}");
+        }
+    }
+}
