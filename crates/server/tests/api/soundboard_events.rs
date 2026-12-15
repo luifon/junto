@@ -480,7 +480,7 @@ async fn the_events_of_a_play_reach_the_audience_of_a_participant_update() {
 
     let mut reached = Vec::new();
     for (member, stream) in &mut streams {
-        let told = server.call_events(*member, stream).await;
+        let told = server.call_events(member, stream).await;
         let has = |name: &str| {
             told.iter().any(|event| {
                 event.name() == name
