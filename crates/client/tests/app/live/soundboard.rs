@@ -1155,16 +1155,22 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
     click_without_waiting(&mut scene.window, user_key(&bell));
     let own_badge = crate::harness::selector(format!("call-tile-sound:{own_id}"));
     let own_row = crate::harness::selector(format!("occupant-sound:{own_id}"));
-    let own_mark = |window: &mut Window| {
-        window.shows(own_badge)
-            && window.shows(own_row)
-            && own(window)
-                .and_then(|occupant| occupant.sound)
-                .is_some_and(|mark| mark.emoji.as_deref() == Some("🔔"))
+    let bell_mark = |frame: &OwnPlayFrame| {
+        frame.badge
+            && frame.row
+            && frame
+                .mark
+                .as_ref()
+                .is_some_and(|emoji| emoji.as_deref() == Some("🔔"))
     };
-    scene.window.until(
-        "the open panel and the own tile and row show the sound",
-        |window| window.shows("soundboard-panel") && own_mark(window),
+    scene.window.until_read(
+        "one frame shows the open panel and the own tile and row with the sound",
+        |window| own_play_frame(window, own_badge, own_row),
+        |frame| {
+            frame
+                .as_ref()
+                .is_some_and(|frame| frame.panel && bell_mark(frame))
+        },
     );
     until_listed(
         &scene.world,
@@ -1180,12 +1186,14 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
         panic!("the server lists no play just after it listed the own sound");
     };
     scene.window.press("escape");
-    scene.window.until("the panel is closed", |window| {
-        !window.shows("soundboard-panel")
-    });
+    let closed = scene.window.until_read(
+        "one frame shows the panel closed",
+        |window| own_play_frame(window, own_badge, own_row),
+        |frame| frame.as_ref().is_some_and(|frame| !frame.panel),
+    );
     assert!(
-        own_mark(&mut scene.window),
-        "the own tile and row show no sound after Escape"
+        closed.as_ref().is_some_and(bell_mark),
+        "the frame with the panel closed shows no own sound: {closed:?}"
     );
     assert_eq!(
         listed_sound(&scene.caller, &scene.target, own_id).map(|sound| sound.play_id),
@@ -1207,6 +1215,63 @@ fn the_other_people_see_the_sound_on_the_tile_and_the_row_of_the_player(cx: &mut
             !window.shows(own_badge) && !window.shows(own_row)
         });
     scene.leave();
+}
+
+/// What one frame of the window shows of the panel and of the own play.
+#[derive(Debug)]
+struct OwnPlayFrame {
+    panel: bool,
+    badge: bool,
+    row: bool,
+    /// The emoji of the mark of the own row in the view of the frame: `Some(None)` for a
+    /// sound without an emoji.
+    mark: Option<Option<String>>,
+}
+
+/// Reads every fact of [`OwnPlayFrame`] from the frame that the window drew last, after
+/// one settling: a read of a bound can end with a drawing of a window that changed, so the
+/// count of the drawings of the shell before and after the reads tells that they read one
+/// frame. `None` when the window drew between them.
+fn own_play_frame(
+    window: &mut Window,
+    badge: &'static str,
+    row: &'static str,
+) -> Option<OwnPlayFrame> {
+    window.settle();
+    let draws = |window: &mut Window| {
+        window
+            .shell
+            .read_with(&window.cx, |shell, _| shell.draws().0)
+    };
+    let before = draws(window);
+    let view = window
+        .shell
+        .read_with(&window.cx, |shell, _| shell.drawn().cloned())?;
+    let frame = OwnPlayFrame {
+        panel: window.cx.debug_bounds("soundboard-panel").is_some(),
+        badge: window.cx.debug_bounds(badge).is_some(),
+        row: window.cx.debug_bounds(row).is_some(),
+        mark: view
+            .workspace()
+            .and_then(|workspace| {
+                workspace
+                    .sections
+                    .iter()
+                    .flat_map(|section| section.rows.iter())
+                    .find(|row| row.kind == ChannelKind::Voice && row.name == ROOM)
+                    .cloned()
+            })
+            .and_then(|row| row.voice)
+            .and_then(|voice| {
+                voice
+                    .occupants
+                    .into_iter()
+                    .find(|occupant| occupant.is_self)
+            })
+            .and_then(|occupant| occupant.sound)
+            .map(|sound| sound.emoji),
+    };
+    (draws(window) == before).then_some(frame)
 }
 
 /// A sound of `millis` milliseconds at `hz`, apart from the tones of the microphones.
