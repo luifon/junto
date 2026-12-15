@@ -692,7 +692,7 @@ pub async fn play_sound(
                 proof::limit(&app.calls.sound_plays, access.account_id, now)?;
                 counted = true;
             }
-            plays::end_expired(connection, now, call.id).await?;
+            plays::end_expired(connection, app.now(), call.id).await?;
             let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
             let ends_at = now + lasts;
             plays::start(connection, now, call.id, access.account_id, &sound, ends_at).await?;

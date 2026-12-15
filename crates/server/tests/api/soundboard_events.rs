@@ -356,6 +356,74 @@ async fn a_play_ends_the_plays_of_its_call_whose_time_has_passed() {
     assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
 }
 
+/// The sweep compares the end of a play with the time at the sweep: a play that ends while
+/// the play request waits for the lock of its call is ended by that request.
+#[tokio::test]
+async fn the_sweep_ends_a_play_whose_time_passed_while_the_request_waited() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server.enter_call(ann, scene.voice.id).await;
+    server.enter_call(ben, scene.voice.id).await;
+    let call_id = call_id(server, ann).await;
+    let stale = SoundPlayId::generate();
+    let now = server.clock.now();
+    sqlx::query(
+        "insert into call_sound_plays (call_id, account_id, play_id, kind, started_at, ends_at)
+         values ($1, $2, $3, 'user', $4, $5)",
+    )
+    .bind(call_id)
+    .bind(ben.account_id)
+    .bind(stale)
+    .bind(now)
+    .bind(now + Duration::seconds(1))
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let mut to_ben = server.full_stream(ben).await;
+
+    let mut lock = server.db.begin().await.unwrap();
+    sqlx::query("select id from calls where id = $1 for update")
+        .bind(call_id)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let held = async {
+        let started = Instant::now();
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                 where datname = current_database() and wait_event_type = 'Lock'
+                   and query like 'update calls set revision%'",
+            )
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+            if waiting == 1 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Wait::from_secs(10),
+                "the play request did not wait for the lock of its call"
+            );
+            tokio::time::sleep(Wait::from_millis(20)).await;
+        }
+        server.clock.advance(Duration::seconds(2));
+        lock.rollback().await.unwrap();
+    };
+    let (fresh, ()) = tokio::join!(played(server, ann, user(5_000)), held);
+
+    let told = sounds_told(server, ben, &mut to_ben).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(
+        told[0],
+        ended(call_id, board.place(), ben.account_id, stale)
+    );
+    assert!(matches!(&told[1], Event::CallSoundStarted { sound, .. } if sound.play_id == fresh));
+    assert_eq!(stored_play(server, ben.account_id).await, None);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(fresh));
+}
+
 #[tokio::test]
 async fn a_person_who_leaves_while_playing_loses_the_play_without_an_end() {
     let board = Board::open().await;
