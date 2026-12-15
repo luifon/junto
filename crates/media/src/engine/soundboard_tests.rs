@@ -614,22 +614,33 @@ fn the_receive_plan_follows_the_room_and_not_the_event() {
 #[test]
 fn the_newest_track_of_a_person_is_the_played_one() {
     let (first, second) = (sid("TR_first"), sid("TR_second"));
-    let rank = |joined: i64, identity: &str, arrival: u64| (joined, identity.to_owned(), arrival);
+    let rank =
+        |joined: i64, identity: &str, arrival: Arrival| (joined, identity.to_owned(), arrival);
     for (what, of_first, of_second) in [
         (
             "a later join time wins over a later arrival",
-            rank(2, "ann:0", 1),
-            rank(1, "ann:f", 2),
+            rank(2, "ann:0", Arrival::Told(1)),
+            rank(1, "ann:f", Arrival::Told(2)),
         ),
         (
             "with equal join times the greater identity wins",
-            rank(1, "ann:f", 1),
-            rank(1, "ann:0", 2),
+            rank(1, "ann:f", Arrival::Told(1)),
+            rank(1, "ann:0", Arrival::Told(2)),
         ),
         (
             "within one seat the later arrival wins",
-            rank(1, "ann:0", 2),
-            rank(1, "ann:0", 1),
+            rank(1, "ann:0", Arrival::Told(2)),
+            rank(1, "ann:0", Arrival::Told(1)),
+        ),
+        (
+            "within one seat a track whose event is to come wins over a numbered one",
+            rank(1, "ann:0", Arrival::Seen),
+            rank(1, "ann:0", Arrival::Told(2)),
+        ),
+        (
+            "a later join time wins over a track whose event is to come",
+            rank(2, "ann:0", Arrival::Told(1)),
+            rank(1, "ann:f", Arrival::Seen),
         ),
     ] {
         assert_eq!(
@@ -643,9 +654,179 @@ fn the_newest_track_of_a_person_is_the_played_one() {
             "{what}, in the other order"
         );
     }
-    let only = rank(1, "ann:0", 1);
+    let seen = rank(1, "ann:0", Arrival::Seen);
+    for pairs in [
+        [(&first, &seen), (&second, &seen)],
+        [(&second, &seen), (&first, &seen)],
+    ] {
+        assert_eq!(
+            played(pairs),
+            Some(&second),
+            "of two tracks whose events are to come the greater identifier"
+        );
+    }
+    let only = rank(1, "ann:0", Arrival::Told(1));
     assert_eq!(played([(&second, &only)]), Some(&second));
     assert_eq!(played([]), None);
+}
+
+#[test]
+fn a_track_is_numbered_by_its_own_subscription_event() {
+    let (event, other) = (sid("TR_event"), sid("TR_other"));
+    let built = |sids: &[&TrackSid]| Plan {
+        drop: Vec::new(),
+        build: sids.iter().map(|sid| (*sid).clone()).collect(),
+    };
+    let renewed = Plan {
+        drop: vec![event.clone()],
+        build: vec![event.clone()],
+    };
+    let dropped = |arrival: Arrival| HashMap::from([(event.clone(), arrival)]);
+    let none = HashMap::new();
+    let only = |sid: &TrackSid, arrival: Arrival| HashMap::from([(sid.clone(), arrival)]);
+    assert_eq!(
+        arrivals(&renewed, Some(&event), &dropped(Arrival::Told(2)), 7),
+        (only(&event, Arrival::Told(2)), 7),
+        "the event of a numbered track keeps its number"
+    );
+    assert_eq!(
+        arrivals(&renewed, Some(&event), &dropped(Arrival::Seen), 7),
+        (only(&event, Arrival::Told(8)), 8),
+        "the event of a track received before it numbers it"
+    );
+    assert_eq!(
+        arrivals(&built(&[&event]), Some(&event), &none, 7),
+        (only(&event, Arrival::Told(8)), 8),
+        "the event of a track that is not received numbers it"
+    );
+    assert_eq!(
+        arrivals(&built(&[&event, &other]), Some(&event), &none, 7),
+        (
+            HashMap::from([
+                (event.clone(), Arrival::Told(8)),
+                (other.clone(), Arrival::Seen)
+            ]),
+            8
+        ),
+        "another track of the room waits for its own event"
+    );
+    assert_eq!(
+        arrivals(&built(&[&event, &other]), None, &none, 7),
+        (
+            HashMap::from([
+                (event.clone(), Arrival::Seen),
+                (other.clone(), Arrival::Seen)
+            ]),
+            7
+        ),
+        "an announce numbers no track"
+    );
+    assert_eq!(
+        arrivals(&Plan::default(), Some(&event), &none, 7),
+        (HashMap::new(), 7),
+        "an event of a track that the room does not hold"
+    );
+}
+
+/// The tracks of one seat that this device receives, by the rule of the engine: each settle
+/// takes the plan of the room and the event, and the arrivals of the plan.
+#[derive(Default)]
+struct Seat {
+    held: HashMap<TrackSid, Arrival>,
+    counter: u64,
+}
+
+impl Seat {
+    fn settle(&mut self, room: &[TrackSid], event: Option<&TrackSid>) -> Plan {
+        let held: Vec<TrackSid> = self.held.keys().cloned().collect();
+        let plan = receive_plan(room, &held, event);
+        let mut dropped = HashMap::new();
+        for sid in &plan.drop {
+            if let Some(arrival) = self.held.remove(sid) {
+                dropped.insert(sid.clone(), arrival);
+            }
+        }
+        let (given, counter) = arrivals(&plan, event, &dropped, self.counter);
+        self.counter = counter;
+        self.held.extend(given);
+        plan
+    }
+
+    fn played(&self) -> Option<TrackSid> {
+        let ranks: Vec<(TrackSid, Rank)> = self
+            .held
+            .iter()
+            .map(|(sid, arrival)| (sid.clone(), (1, "ann:0".to_owned(), *arrival)))
+            .collect();
+        played(ranks.iter().map(|(sid, rank)| (sid, rank))).cloned()
+    }
+}
+
+#[test]
+fn the_track_whose_subscription_is_handled_last_is_the_played_one() {
+    let (a, b) = (sid("TR_a"), sid("TR_b"));
+    let room = [a.clone(), b.clone()];
+    for (step, first, second) in [(1, &b, &a), (2, &a, &b)] {
+        let mut seat = Seat::default();
+        seat.settle(&room, Some(first));
+        assert_eq!(
+            seat.played().as_ref(),
+            Some(second),
+            "step {step}: at the event of {first} the track whose event is to come plays"
+        );
+        seat.settle(&room, Some(second));
+        assert_eq!(
+            seat.played().as_ref(),
+            Some(second),
+            "step {step}: the track whose event came last plays"
+        );
+        assert_eq!(
+            seat.settle(&room, None),
+            Plan::default(),
+            "step {step}: an announce after both events"
+        );
+    }
+
+    let mut seat = Seat::default();
+    seat.settle(&room, None);
+    assert_eq!(
+        seat.held,
+        HashMap::from([(a.clone(), Arrival::Seen), (b.clone(), Arrival::Seen)]),
+        "step 3: an announce before both events"
+    );
+    assert_eq!(
+        seat.played(),
+        Some(b.clone()),
+        "step 3: the greater identifier"
+    );
+    seat.settle(&room, Some(&b));
+    assert_eq!(
+        seat.played(),
+        Some(a.clone()),
+        "step 3: at the event of TR_b the track whose event is to come plays"
+    );
+    seat.settle(&room, Some(&a));
+    assert_eq!(
+        seat.played(),
+        Some(a.clone()),
+        "step 3: the track whose event came last plays"
+    );
+
+    let mut seat = Seat::default();
+    seat.settle(&room, Some(&b));
+    seat.settle(&room, Some(&a));
+    assert_eq!(
+        seat.held,
+        HashMap::from([(a.clone(), Arrival::Told(2)), (b.clone(), Arrival::Told(1))]),
+        "step 4: both numbered"
+    );
+    seat.settle(&room, Some(&b));
+    assert_eq!(
+        seat.held,
+        HashMap::from([(a.clone(), Arrival::Told(2)), (b.clone(), Arrival::Told(1))]),
+        "step 4: a second event of TR_b keeps its number"
+    );
+    assert_eq!(seat.played(), Some(a), "step 4");
 }
 
 fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
@@ -690,15 +871,15 @@ async fn one_track_of_a_person_has_its_gain_and_the_others_none() {
     let (older, newer, other) = (sid("TR_older"), sid("TR_newer"), sid("TR_other"));
     state.received.insert(
         older.clone(),
-        received(ann, (5, "ann:0".to_owned(), 1), &mixer),
+        received(ann, (5, "ann:0".to_owned(), Arrival::Told(1)), &mixer),
     );
     state.received.insert(
         newer.clone(),
-        received(ann, (7, "ann:f".to_owned(), 2), &mixer),
+        received(ann, (7, "ann:f".to_owned(), Arrival::Told(2)), &mixer),
     );
     state.received.insert(
         other.clone(),
-        received(ben, (6, "ben:0".to_owned(), 3), &mixer),
+        received(ben, (6, "ben:0".to_owned(), Arrival::Told(3)), &mixer),
     );
     state.sync_gains();
     let gains = |state: &State| {
@@ -737,7 +918,7 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
         first.clone(),
         Received {
             person: ann,
-            rank: (1, "ann:0".to_owned(), 1),
+            rank: (1, "ann:0".to_owned(), Arrival::Told(1)),
             source,
             task,
             gain: 0.0,

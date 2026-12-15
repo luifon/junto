@@ -470,9 +470,17 @@ impl Gates {
 }
 
 /// The rank of a received track among those of its person: the join time of its participant,
-/// the identity of that participant, and the number of its arrival at this device. The track
-/// of the greatest rank is played.
-type Rank = (i64, String, u64);
+/// the identity of that participant, and its arrival at this device. The track of the greatest
+/// rank is played.
+type Rank = (i64, String, Arrival);
+
+/// A track is numbered when the engine handles its own subscription event. A track received
+/// before that event ranks above every numbered one: its event is still to come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Arrival {
+    Told(u64),
+    Seen,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Plan {
@@ -498,6 +506,30 @@ fn receive_plan(current: &[TrackSid], held: &[TrackSid], event: Option<&TrackSid
     build.sort();
     build.dedup();
     Plan { drop, build }
+}
+
+/// The arrival of each track that a plan builds, from the arrivals of the dropped receivers
+/// and the counter, and the counter after them.
+fn arrivals(
+    plan: &Plan,
+    event: Option<&TrackSid>,
+    dropped: &HashMap<TrackSid, Arrival>,
+    counter: u64,
+) -> (HashMap<TrackSid, Arrival>, u64) {
+    let mut counter = counter;
+    let mut given = HashMap::new();
+    for sid in &plan.build {
+        let arrival = if event != Some(sid) {
+            Arrival::Seen
+        } else if let Some(Arrival::Told(number)) = dropped.get(sid) {
+            Arrival::Told(*number)
+        } else {
+            counter += 1;
+            Arrival::Told(counter)
+        };
+        given.insert(sid.clone(), arrival);
+    }
+    (given, counter)
 }
 
 /// The played track of a person: the one of the greatest rank.
@@ -1996,8 +2028,8 @@ impl Actor {
     }
 
     /// Makes the received tracks of a person those that the room holds now, each from the
-    /// track object that the room holds. A track that is received anew keeps its number of
-    /// arrival.
+    /// track object that the room holds. The track of the event is numbered by it, or keeps
+    /// its number.
     fn soundboard_settle(&mut self, person: AccountId, event: Option<&TrackSid>) {
         let current = current_tracks(self.room.as_ref(), person);
         let board = &mut self.soundboard;
@@ -2012,20 +2044,21 @@ impl Actor {
         if plan == Plan::default() {
             return;
         }
-        let mut arrivals = HashMap::new();
-        for sid in plan.drop {
-            if let Some(received) = board.received.remove(&sid) {
-                arrivals.insert(sid, received.rank.2);
+        let mut dropped = HashMap::new();
+        for sid in &plan.drop {
+            if let Some(received) = board.received.remove(sid) {
+                dropped.insert(sid.clone(), received.rank.2);
             }
         }
+        let (given, counter) = arrivals(&plan, event, &dropped, board.arrivals);
+        board.arrivals = counter;
         for sid in plan.build {
-            let Some(current) = current.iter().find(|track| track.sid == sid) else {
+            let (Some(current), Some(arrival)) = (
+                current.iter().find(|track| track.sid == sid),
+                given.get(&sid).copied(),
+            ) else {
                 continue;
             };
-            let arrival = arrivals.remove(&sid).unwrap_or_else(|| {
-                board.arrivals += 1;
-                board.arrivals
-            });
             let source = Arc::new(self.mixer.add(0.0));
             let stream = NativeAudioStream::new(
                 current.track.rtc_track(),
