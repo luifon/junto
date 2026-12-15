@@ -567,6 +567,80 @@ async fn a_play_whose_commit_answer_is_lost_still_ends_by_its_timer() {
     assert_eq!(stored_play(direct, ann.account_id).await, None);
 }
 
+/// A play request that is dropped while PostgreSQL still runs its COMMIT: a deferred trigger
+/// of the test holds the COMMIT for three seconds and the client gives up after one. The
+/// timer waits until the COMMIT has applied, then ends the play at its time.
+#[tokio::test]
+async fn a_play_dropped_while_its_commit_runs_still_ends_by_its_timer() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    server.enter_call(ann, scene.voice.id).await;
+    server.enter_call(ben, scene.voice.id).await;
+    let call_id = call_id(server, ann).await;
+    let mut to_ben = server.full_stream(ben).await;
+    for statement in [
+        "create function hold_play_commit() returns trigger language plpgsql as $$
+         begin
+             perform pg_sleep(3);
+             return new;
+         end $$",
+        "create constraint trigger hold_play_commit after insert on call_sound_plays
+         deferrable initially deferred for each row execute function hold_play_commit()",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+
+    let impatient = reqwest::Client::builder()
+        .timeout(Wait::from_secs(1))
+        .build()
+        .unwrap();
+    let mut body = user(400);
+    body["call_id"] = json!(call_id);
+    let sent = impatient
+        .post(format!("{}/api/v1/call/sound", server.base))
+        .bearer_auth(&ann.token)
+        .json(&body)
+        .send()
+        .await;
+    assert!(sent.is_err_and(|error| error.is_timeout()));
+    let committing: i64 = sqlx::query_scalar(
+        "select count(*) from pg_stat_activity
+         where datname = current_database() and wait_event = 'PgSleep'
+           and lower(query) like 'commit%'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(committing, 1);
+    assert_eq!(stored_play(server, ann.account_id).await, None);
+
+    let reading = async {
+        loop {
+            if let (_, Event::CallSoundStarted { sound, .. }) = to_ben.event().await {
+                return sound.play_id;
+            }
+        }
+    };
+    let play_id = tokio::time::timeout(Wait::from_secs(10), reading)
+        .await
+        .expect("the start of the play was told");
+    let told = until_ended(&mut to_ben, play_id).await;
+    assert_eq!(
+        told,
+        [ended(call_id, board.place(), ann.account_id, play_id)]
+    );
+    assert_eq!(stored_play(server, ann.account_id).await, None);
+    tokio::time::sleep(Wait::from_millis(500)).await;
+    assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
+    for statement in [
+        "drop trigger hold_play_commit on call_sound_plays",
+        "drop function hold_play_commit()",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+}
+
 /// A transaction of a play that runs again, after two commits that met a serialization
 /// failure, keeps one timer for its play, which ends it once.
 #[tokio::test]

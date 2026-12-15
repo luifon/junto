@@ -663,8 +663,8 @@ pub async fn play_sound(
     proof::limit(&app.calls.sound_requests, bearer.0, now)?;
     let play_id = SoundPlayId::generate();
     let mut counted = false;
-    let (attempts_running, attempts_over) = tokio::sync::oneshot::channel::<()>();
-    let mut timer = Some(attempts_over);
+    let (storing, stored_in) = tokio::sync::watch::channel(None);
+    let mut timer = Some(stored_in);
     let started = async {
         transact!(app, |connection| {
             let access = Access::open(connection, &bearer, now).await?;
@@ -696,8 +696,9 @@ pub async fn play_sound(
             let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
             let ends_at = now + lasts;
             plays::start(connection, now, call.id, access.account_id, &sound, ends_at).await?;
-            if let Some(attempts_over) = timer.take() {
-                tokio::spawn(end_play_after(app.downgrade(), attempts_over, play_id));
+            storing.send_replace(Some(plays::transaction_id(connection).await?));
+            if let Some(stored_in) = timer.take() {
+                tokio::spawn(end_play_after(app.downgrade(), stored_in, play_id));
             }
             plays::announce_start(
                 connection,
@@ -712,7 +713,7 @@ pub async fn play_sound(
         })
     }
     .await;
-    drop(attempts_running);
+    drop(storing);
     started?;
     Ok(Json(SoundPlayed {
         play_id,
@@ -720,25 +721,41 @@ pub async fn play_sound(
     }))
 }
 
-/// How many more times the timer of a play tries an end that failed, and the wait before each.
 const END_RETRIES: u32 = 3;
 const END_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const STATUS_CHECKS: u32 = 60;
+const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Ends a play at its stored end, unless something ended it before. It starts when the play
 /// request has stored the play in a transaction attempt, and waits until the request has no
-/// attempt running; a play that was not stored then is not ended or announced. A failed end
-/// is tried again. The start of the server ends every play that this did not end, and the
-/// next play in the call ends one whose time has passed.
+/// attempt running. It then asks PostgreSQL whether the transaction of the last attempt that
+/// stored the play committed: a COMMIT that still runs, because the request was dropped while
+/// it ran, is asked about again each second, for at most a minute; a transaction that did not
+/// commit stored no play, which is not ended or announced. A failed end is tried again. The
+/// start of the server ends every play that this did not end, and the next play in the call
+/// ends one whose time has passed.
 async fn end_play_after(
     app: WeakState,
-    attempts_over: tokio::sync::oneshot::Receiver<()>,
+    mut stored_in: tokio::sync::watch::Receiver<Option<i64>>,
     play_id: SoundPlayId,
 ) {
-    let _ = attempts_over.await;
-    let mut failures = 0;
+    while stored_in.changed().await.is_ok() {}
+    let Some(transaction) = *stored_in.borrow() else {
+        return;
+    };
+    let (mut failures, mut checks) = (0, 0);
     loop {
-        let error = match end_when_due(&app, play_id).await {
-            Ok(()) => return,
+        let error = match end_when_due(&app, transaction, play_id).await {
+            Ok(Ending::Done) => return,
+            Ok(Ending::Running) if checks == STATUS_CHECKS => {
+                tracing::warn!("the transaction of a play of a soundboard did not end in time");
+                return;
+            }
+            Ok(Ending::Running) => {
+                checks += 1;
+                tokio::time::sleep(STATUS_WAIT).await;
+                continue;
+            }
             Err(error) => error,
         };
         if failures == END_RETRIES {
@@ -750,27 +767,44 @@ async fn end_play_after(
     }
 }
 
-async fn end_when_due(app: &WeakState, play_id: SoundPlayId) -> ApiResult<()> {
+enum Ending {
+    Done,
+    Running,
+}
+
+async fn end_when_due(
+    app: &WeakState,
+    transaction: i64,
+    play_id: SoundPlayId,
+) -> ApiResult<Ending> {
     let Some(state) = app.upgrade() else {
-        return Ok(());
+        return Ok(Ending::Done);
     };
+    let status = read!(state.background(), |connection| {
+        plays::transaction_status(connection, transaction).await
+    })?;
+    match status {
+        plays::Outcome::Committed => {}
+        plays::Outcome::Running => return Ok(Ending::Running),
+        plays::Outcome::NotCommitted => return Ok(Ending::Done),
+    }
     let stored = read!(state.background(), |connection| {
         plays::stored_end(connection, play_id).await
     })?;
     let Some((call_id, account_id, ends_at)) = stored else {
-        return Ok(());
+        return Ok(Ending::Done);
     };
     let wait = std::time::Duration::try_from(ends_at - state.now()).unwrap_or_default();
     drop(state);
     tokio::time::sleep(wait).await;
     let Some(state) = app.upgrade() else {
-        return Ok(());
+        return Ok(Ending::Done);
     };
     let now = state.now();
     transact!(state.background(), |connection| {
         plays::end(connection, now, call_id, account_id, play_id).await
     })?;
-    Ok(())
+    Ok(Ending::Done)
 }
 
 /// Stops a sound that the caller plays, and announces its end with `call_sound_ended`. A play

@@ -154,6 +154,42 @@ async fn announce_ends(
     Ok(())
 }
 
+/// The identifier of the transaction of `connection`, which the timer of a play gives to
+/// [`transaction_status`].
+pub async fn transaction_id(connection: &mut PgConnection) -> ApiResult<i64> {
+    Ok(
+        sqlx::query_scalar("select pg_current_xact_id()::text::bigint")
+            .fetch_one(connection)
+            .await?,
+    )
+}
+
+/// What became of a transaction that stored a play.
+pub enum Outcome {
+    Committed,
+    Running,
+    /// It rolled back, or PostgreSQL no longer knows it.
+    NotCommitted,
+}
+
+/// What became of the transaction `transaction_id`. PostgreSQL answers `in progress` until
+/// the transaction has left the list of running transactions, so a transaction that it
+/// answers `committed` for is seen by every snapshot taken after the answer.
+pub async fn transaction_status(
+    connection: &mut PgConnection,
+    transaction_id: i64,
+) -> ApiResult<Outcome> {
+    let status: Option<String> = sqlx::query_scalar("select pg_xact_status($1::text::xid8)")
+        .bind(transaction_id)
+        .fetch_one(connection)
+        .await?;
+    Ok(match status.as_deref() {
+        Some("committed") => Outcome::Committed,
+        Some("in progress") => Outcome::Running,
+        _ => Outcome::NotCommitted,
+    })
+}
+
 /// The stored play `play_id`: its call, its account and its end.
 pub async fn stored_end(
     connection: &mut PgConnection,
