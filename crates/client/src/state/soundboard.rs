@@ -97,10 +97,11 @@ struct Refresh {
     work: tokio::task::AbortHandle,
 }
 
-/// The fetches of the server sounds that the window started and whose work has not ended, by
-/// their number. The cache orders the list turns as the runtime runs them, so a fetch takes its
-/// turn only after every fetch that the window started before it ended: a fetch started
-/// earlier never takes a turn after one started later (ADR 0524).
+/// The fetches of the server sounds that the window started and whose ticket was not dropped,
+/// by their number: the drop of a ticket, also in a task that was aborted, ends its fetch. The
+/// cache orders the list turns as the runtime runs them, so a fetch takes its turn only after
+/// every fetch that the window started before it ended: a fetch started earlier never takes a
+/// turn after one started later (ADR 0524).
 #[derive(Clone)]
 struct FetchOrder {
     running: Arc<tokio::sync::watch::Sender<BTreeSet<u64>>>,
@@ -119,7 +120,6 @@ impl Default for FetchOrder {
 }
 
 impl FetchOrder {
-    /// The fetch of this number starts: it runs until its ticket is dropped.
     fn ticket(&self, number: u64) -> FetchTicket {
         self.running.send_modify(|running| {
             running.insert(number);
@@ -131,15 +131,12 @@ impl FetchOrder {
     }
 }
 
-/// The place of one fetch in the order of the window. Its drop, also when the task of the fetch
-/// is aborted, ends the fetch in the order.
 struct FetchTicket {
     order: FetchOrder,
     number: u64,
 }
 
 impl FetchTicket {
-    /// Waits until every fetch that the window started before this one ended.
     async fn turn(&self) {
         let earlier = |running: &BTreeSet<u64>| running.range(..self.number).next().is_some();
         let mut running = self.order.running.subscribe();
@@ -159,7 +156,6 @@ impl Drop for FetchTicket {
     }
 }
 
-/// The work of one fetch, after every fetch that the window started before it ended.
 async fn in_start_order<F: Future>(ticket: FetchTicket, work: impl FnOnce() -> F) -> F::Output {
     ticket.turn().await;
     #[cfg(test)]
