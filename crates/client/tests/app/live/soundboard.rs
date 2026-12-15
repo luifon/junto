@@ -198,6 +198,11 @@ impl ListedPlays {
         self.seen.lock().unwrap().clone()
     }
 
+    /// How often the event stream skipped steps since the start of the record.
+    fn gaps(&self) -> usize {
+        self.gaps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Waits until the record holds `count` plays, and returns them.
     #[track_caller]
     fn until_count(&self, window: &mut Window, count: usize) -> Vec<SoundPlayId> {
@@ -213,7 +218,7 @@ impl ListedPlays {
                 "after {PATIENCE:?} the server lists {} of {count} plays: {plays:?}; the event \
                  stream of the administrator skipped steps {} times",
                 plays.len(),
-                self.gaps.load(std::sync::atomic::Ordering::SeqCst)
+                self.gaps()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -828,8 +833,7 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
 /// The length of each sound of the refusal test.
 const LISTED_PLAY_MS: u32 = 10_000;
 
-/// The setups of a window of the limit after which a setup that was not valid fails the test
-/// as a setup failure.
+/// The setups after which a setup that was not valid fails the test as a setup failure.
 const LIMIT_SETUPS: usize = 3;
 
 /// Sends plays of 1 ms through the API of the device of the window until the server refuses
@@ -1336,14 +1340,22 @@ fn slice_levels(
         .collect()
 }
 
+/// The length of the sound that the person listens to in the settings.
+const LISTENED_MS: u32 = 4_000;
+
+/// The time after the end of Listen in the own playout in which a sound that reached the
+/// call would still arrive at the other person.
+const LISTEN_MARGIN: Duration = Duration::from_secs(1);
+
 /// Listen in the settings during the call of `scene`: checks that the own playout plays the
 /// sound, that the other person hears nothing of it and that the server lists no sound of the
-/// person. Returns the level of the microphone that the other person heard just before the
-/// click, and its level in each slice from before the click to the end of the observation.
+/// person, from before the click until [`LISTEN_MARGIN`] after the own playout played the
+/// whole sound. Returns the level of the microphone that the other person heard just before
+/// the click, and its level in each slice of the same time.
 fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
     let member_id = own_account(&mut scene.window);
     let sound = UserSoundboard::new(data_dir(&mut scene.window))
-        .add(&pitched(4_000, LISTENED_HZ), "Chime", None)
+        .add(&pitched(LISTENED_MS, LISTENED_HZ), "Chime", None)
         .unwrap();
     let window = &mut scene.window;
     window.until("the other person hears the microphone", |_| {
@@ -1353,6 +1365,35 @@ fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
     window.click_in_settings("settings-section-soundboard");
     let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
     window.until("the sound is listed", |window| window.shows(listen));
+    let mut setup = 0;
+    loop {
+        setup += 1;
+        match listen_once(scene, member_id, listen) {
+            Ok(measured) => {
+                scene.window.press("escape");
+                return measured;
+            }
+            Err(reason) => {
+                eprintln!("setup repeat: Listen {setup} of {LIMIT_SETUPS} was not valid: {reason}");
+                assert!(
+                    setup < LIMIT_SETUPS,
+                    "setup failure: none of {LIMIT_SETUPS} Listens was valid, the last: {reason}"
+                );
+            }
+        }
+    }
+}
+
+/// One click on Listen of [`listen_in_the_settings`]. `Err` when the event stream of the
+/// administrator skipped steps during the observation, so that a play of the person could
+/// be missing from the record.
+fn listen_once(
+    scene: &mut Scene,
+    member_id: AccountId,
+    listen: &'static str,
+) -> Result<(f32, Vec<f32>), String> {
+    let listed = ListedPlays::record(&scene.caller, &scene.target, member_id);
+    let window = &mut scene.window;
     assert!(heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS);
     scene.caller.sound.record_played();
     let observed = std::time::Instant::now();
@@ -1370,27 +1411,41 @@ fn listen_in_the_settings(scene: &mut Scene) -> (f32, Vec<f32>) {
         "the other person hears the microphone at {before:.1} dBFS just before Listen"
     );
     window.click(listen);
+    let clicked = std::time::Instant::now();
     window.until("the own playout plays the sound", |window| {
         heard(&window.sound, LISTENED_HZ) > -40.0
     });
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
-        window.run_tasks();
-        assert!(
-            heard(&scene.caller.sound, LISTENED_HZ) < ABSENT_DBFS,
-            "the other person hears the listened sound"
-        );
-        assert!(
-            listed_sound(&scene.caller, &scene.target, member_id).is_none(),
-            "the server lists a sound of the person"
-        );
-        scene
-            .world
-            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    window.until("the own playout played the whole sound", |window| {
+        clicked.elapsed() >= Duration::from_millis(u64::from(LISTENED_MS))
+            && heard(&window.sound, LISTENED_HZ) < ABSENT_DBFS
+    });
+    let ended = std::time::Instant::now();
+    window.until("the margin after the sound passed", |_| {
+        ended.elapsed() >= LISTEN_MARGIN
+    });
+    let passed = observed.elapsed();
+    let leaked = slice_levels(&scene.caller.sound, passed, LISTENED_HZ);
+    let loudest = leaked.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        loudest < ABSENT_DBFS,
+        "the other person hears the listened sound at {loudest:.1} dBFS in its loudest slice \
+         of {SLICE:?} since before the click: {leaked:?}"
+    );
+    let plays = listed.plays();
+    assert!(
+        plays.is_empty(),
+        "the server lists plays of the person during Listen: {plays:?}"
+    );
+    let skipped = listed.gaps();
+    if skipped > 0 {
+        return Err(format!(
+            "the event stream of the administrator skipped steps {skipped} times during Listen"
+        ));
     }
-    let levels = slice_levels(&scene.caller.sound, observed.elapsed(), WINDOW_TONE_HZ);
-    window.press("escape");
-    (before, levels)
+    Ok((
+        before,
+        slice_levels(&scene.caller.sound, passed, WINDOW_TONE_HZ),
+    ))
 }
 
 /// Step 7b, test 6: Listen in the settings during a call plays the sound in the playout of
