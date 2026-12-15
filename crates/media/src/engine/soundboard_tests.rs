@@ -633,12 +633,12 @@ fn the_newest_track_of_a_person_is_the_played_one() {
             rank(1, "ann:0", Arrival::Told(1)),
         ),
         (
-            "within one seat a track whose event is to come wins over a numbered one",
-            rank(1, "ann:0", Arrival::Seen),
+            "within one seat a numbered track wins over a track without a number",
             rank(1, "ann:0", Arrival::Told(2)),
+            rank(1, "ann:0", Arrival::Seen),
         ),
         (
-            "a later join time wins over a track whose event is to come",
+            "a later join time wins over a track without a number",
             rank(2, "ann:0", Arrival::Told(1)),
             rank(1, "ann:f", Arrival::Seen),
         ),
@@ -662,7 +662,7 @@ fn the_newest_track_of_a_person_is_the_played_one() {
         assert_eq!(
             played(pairs),
             Some(&second),
-            "of two tracks whose events are to come the greater identifier"
+            "of two tracks without a number the greater identifier"
         );
     }
     let only = rank(1, "ann:0", Arrival::Told(1));
@@ -752,6 +752,11 @@ impl Seat {
         plan
     }
 
+    /// An unsubscribe or unpublish event of a track, as `drop_received` handles it.
+    fn drop(&mut self, sid: &TrackSid) {
+        self.held.remove(sid);
+    }
+
     fn played(&self) -> Option<TrackSid> {
         let ranks: Vec<(TrackSid, Rank)> = self
             .held
@@ -762,71 +767,179 @@ impl Seat {
     }
 }
 
+/// The event of a stale track, its end while the room still holds it, then the current event.
+fn a_stale_track_numbered_and_dropped_before_the_current_event(
+    old: &TrackSid,
+    new: &TrackSid,
+    room: &[TrackSid],
+) {
+    let order = format!("stale {old}, current {new}");
+    let mut seat = Seat::default();
+    seat.settle(room, Some(old));
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(old),
+        "step 1, {order}: the numbered track plays at its event"
+    );
+    seat.drop(old);
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 1, {order}: the drop"
+    );
+    seat.settle(room, Some(new));
+    assert_eq!(
+        seat.held,
+        HashMap::from([
+            (new.clone(), Arrival::Told(2)),
+            (old.clone(), Arrival::Seen)
+        ]),
+        "step 1, {order}: the stale track is received again without a number"
+    );
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 1, {order}: at the event of the current track"
+    );
+    assert_eq!(seat.settle(room, None), Plan::default(), "step 1, {order}");
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 1, {order}: after an announce"
+    );
+}
+
+/// A stale track in the room whose event never comes.
+fn a_stale_track_without_an_event(old: &TrackSid, new: &TrackSid, room: &[TrackSid]) {
+    let order = format!("stale {old}, current {new}");
+    let mut seat = Seat::default();
+    seat.settle(room, Some(new));
+    assert_eq!(
+        seat.held,
+        HashMap::from([
+            (new.clone(), Arrival::Told(1)),
+            (old.clone(), Arrival::Seen)
+        ]),
+        "step 2, {order}"
+    );
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 2, {order}: the stale track has no event"
+    );
+    assert_eq!(seat.settle(room, None), Plan::default(), "step 2, {order}");
+}
+
+/// A stale track whose event never comes, and an announce before the current event.
+fn a_stale_track_without_an_event_after_an_announce(
+    old: &TrackSid,
+    new: &TrackSid,
+    room: &[TrackSid],
+) {
+    let order = format!("stale {old}, current {new}");
+    let mut seat = Seat::default();
+    seat.settle(room, None);
+    assert_eq!(
+        seat.held,
+        HashMap::from([(old.clone(), Arrival::Seen), (new.clone(), Arrival::Seen)]),
+        "step 3, {order}: an announce before any event"
+    );
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(old.max(new)),
+        "step 3, {order}: the greater identifier"
+    );
+    seat.settle(room, Some(new));
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 3, {order}: at the event of the current track"
+    );
+}
+
+/// The end of the stale track after both events while the room still holds it, then an
+/// announce.
+fn a_stale_track_dropped_after_both_events(old: &TrackSid, new: &TrackSid, room: &[TrackSid]) {
+    let order = format!("stale {old}, current {new}");
+    let mut seat = Seat::default();
+    seat.settle(room, Some(old));
+    seat.settle(room, Some(new));
+    assert_eq!(seat.played().as_ref(), Some(new), "step 4, {order}");
+    seat.drop(old);
+    assert_eq!(
+        seat.settle(room, None),
+        Plan {
+            drop: Vec::new(),
+            build: vec![old.clone()]
+        },
+        "step 4, {order}: an announce receives the dropped track again"
+    );
+    assert_eq!(seat.held.get(old), Some(&Arrival::Seen), "step 4, {order}");
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 4, {order}: after the drop of the stale track and an announce"
+    );
+}
+
+/// The stale event after the current one, then its end and an announce.
+fn the_stale_event_last_with_its_end(old: &TrackSid, new: &TrackSid, room: &[TrackSid]) {
+    let order = format!("stale {old}, current {new}");
+    let mut seat = Seat::default();
+    seat.settle(room, Some(new));
+    seat.settle(room, Some(old));
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(old),
+        "step 5, {order}: the stale event last"
+    );
+    seat.drop(old);
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 5, {order}: the drop"
+    );
+    seat.settle(room, None);
+    assert_eq!(seat.held.get(old), Some(&Arrival::Seen), "step 5, {order}");
+    assert_eq!(
+        seat.played().as_ref(),
+        Some(new),
+        "step 5, {order}: after the drop of the stale track and an announce"
+    );
+}
+
 #[test]
 fn the_track_whose_subscription_is_handled_last_is_the_played_one() {
     let (a, b) = (sid("TR_a"), sid("TR_b"));
     let room = [a.clone(), b.clone()];
-    for (step, first, second) in [(1, &b, &a), (2, &a, &b)] {
-        let mut seat = Seat::default();
-        seat.settle(&room, Some(first));
-        assert_eq!(
-            seat.played().as_ref(),
-            Some(second),
-            "step {step}: at the event of {first} the track whose event is to come plays"
-        );
-        seat.settle(&room, Some(second));
-        assert_eq!(
-            seat.played().as_ref(),
-            Some(second),
-            "step {step}: the track whose event came last plays"
-        );
-        assert_eq!(
-            seat.settle(&room, None),
-            Plan::default(),
-            "step {step}: an announce after both events"
-        );
+    let steps: [fn(&TrackSid, &TrackSid, &[TrackSid]); 5] = [
+        a_stale_track_numbered_and_dropped_before_the_current_event,
+        a_stale_track_without_an_event,
+        a_stale_track_without_an_event_after_an_announce,
+        a_stale_track_dropped_after_both_events,
+        the_stale_event_last_with_its_end,
+    ];
+    for step in steps {
+        for (old, new) in [(&a, &b), (&b, &a)] {
+            step(old, new, &room);
+        }
     }
 
     let mut seat = Seat::default();
-    seat.settle(&room, None);
-    assert_eq!(
-        seat.held,
-        HashMap::from([(a.clone(), Arrival::Seen), (b.clone(), Arrival::Seen)]),
-        "step 3: an announce before both events"
-    );
-    assert_eq!(
-        seat.played(),
-        Some(b.clone()),
-        "step 3: the greater identifier"
-    );
-    seat.settle(&room, Some(&b));
-    assert_eq!(
-        seat.played(),
-        Some(a.clone()),
-        "step 3: at the event of TR_b the track whose event is to come plays"
-    );
-    seat.settle(&room, Some(&a));
-    assert_eq!(
-        seat.played(),
-        Some(a.clone()),
-        "step 3: the track whose event came last plays"
-    );
-
-    let mut seat = Seat::default();
     seat.settle(&room, Some(&b));
     seat.settle(&room, Some(&a));
     assert_eq!(
         seat.held,
         HashMap::from([(a.clone(), Arrival::Told(2)), (b.clone(), Arrival::Told(1))]),
-        "step 4: both numbered"
+        "step 6: both numbered"
     );
     seat.settle(&room, Some(&b));
     assert_eq!(
         seat.held,
         HashMap::from([(a.clone(), Arrival::Told(2)), (b.clone(), Arrival::Told(1))]),
-        "step 4: a second event of TR_b keeps its number"
+        "step 6: a second event of TR_b keeps its number"
     );
-    assert_eq!(seat.played(), Some(a), "step 4");
+    assert_eq!(seat.played(), Some(a), "step 6");
 }
 
 fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {

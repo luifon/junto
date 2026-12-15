@@ -478,12 +478,13 @@ impl Gates {
 /// rank is played.
 type Rank = (i64, String, Arrival);
 
-/// A track is numbered when the engine handles its own subscription event. A track received
-/// before that event ranks above every numbered one: its event is still to come.
+/// A track is numbered when the engine handles its own subscription event. A track without a
+/// number ranks below every numbered one: its event can be still to come, can be older than an
+/// end event of the track, or can never come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Arrival {
-    Told(u64),
     Seen,
+    Told(u64),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
