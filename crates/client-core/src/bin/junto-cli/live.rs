@@ -1008,6 +1008,23 @@ fn event_details(event: &Event) -> String {
             format!("sound={}", sound.id)
         }
         Event::ServerSoundRemoved { sound_id } => format!("sound={sound_id}"),
+        Event::CallSoundStarted {
+            call_id,
+            place,
+            account_id,
+            sound,
+            duration_ms,
+        } => format!(
+            "{} account={account_id} play={} duration_ms={duration_ms}",
+            at(call_id, place),
+            sound.play_id
+        ),
+        Event::CallSoundEnded {
+            call_id,
+            place,
+            account_id,
+            play_id,
+        } => format!("{} account={account_id} play={play_id}", at(call_id, place)),
         Event::ServerLogoChanged { logo } => match logo {
             Some(logo) => format!("logo={}", shown(&logo.hash)),
             None => "logo=none".to_owned(),

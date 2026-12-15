@@ -143,6 +143,8 @@ impl Class {
             | Event::CallEnded { .. }
             | Event::CallParticipantJoined { .. }
             | Event::CallParticipantUpdated { .. }
+            | Event::CallSoundStarted { .. }
+            | Event::CallSoundEnded { .. }
             | Event::CallParticipantLeft { .. }
             | Event::CallLockChanged { .. }
             | Event::CallMeetingStarted { .. }
@@ -790,6 +792,8 @@ impl Audience {
             }
             Event::CallParticipantJoined { call_id, place, .. }
             | Event::CallParticipantUpdated { call_id, place, .. }
+            | Event::CallSoundStarted { call_id, place, .. }
+            | Event::CallSoundEnded { call_id, place, .. }
             | Event::CallParticipantLeft { call_id, place, .. }
             | Event::CallLockChanged { call_id, place, .. }
             | Event::CallMeetingStarted { call_id, place, .. }
@@ -2322,4 +2326,65 @@ fn afk_setting_changes_reach_workspace_members_in_background() {
         Audience::fixed_by(&event),
         Some(Audience::Workspace { workspace_id })
     );
+}
+
+#[cfg(test)]
+#[test]
+fn the_events_of_a_play_have_the_class_and_the_audience_of_a_participant_update() {
+    use junto_protocol::soundboard::{PlayingSound, SoundKind};
+    let call_id = CallId::generate();
+    let account_id = AccountId::generate();
+    let play_id = junto_protocol::ids::SoundPlayId::generate();
+    for place in [
+        CallPlace::Channel {
+            workspace_id: WorkspaceId::generate(),
+            channel_id: ChannelId::generate(),
+        },
+        CallPlace::direct(account_id, AccountId::generate()),
+    ] {
+        let updated = Event::CallParticipantUpdated {
+            call_id,
+            place,
+            participant: junto_protocol::call::CallParticipant {
+                avatar: None,
+                account_id,
+                identity: "seat".to_owned(),
+                joined_at: time::OffsetDateTime::UNIX_EPOCH,
+                muted: false,
+                deafened: false,
+                microphone_block: None,
+                sound_block: None,
+                hand_raised: false,
+                watching: None,
+                screen_share: None,
+                screen_shares: Vec::new(),
+                sound: None,
+            },
+        };
+        let started = Event::CallSoundStarted {
+            call_id,
+            place,
+            account_id,
+            sound: PlayingSound {
+                play_id,
+                kind: SoundKind::User,
+                sound_id: None,
+                emoji: None,
+            },
+            duration_ms: 500,
+        };
+        let ended = Event::CallSoundEnded {
+            call_id,
+            place,
+            account_id,
+            play_id,
+        };
+        let audience = Audience::fixed_by(&updated);
+        assert!(audience.is_some());
+        for event in [started, ended] {
+            assert_eq!(Class::of(&event), Class::of(&updated));
+            assert_eq!(Audience::fixed_by(&event), audience);
+            assert_eq!(of_the_inside(&event), None);
+        }
+    }
 }

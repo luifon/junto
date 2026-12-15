@@ -1145,7 +1145,9 @@ impl ServerModel {
             | Event::RetentionChanged { .. }
             | Event::ServerSoundAdded { .. }
             | Event::ServerSoundChanged { .. }
-            | Event::ServerSoundRemoved { .. } => {}
+            | Event::ServerSoundRemoved { .. }
+            | Event::CallSoundStarted { .. }
+            | Event::CallSoundEnded { .. } => {}
         }
         Follow::default()
     }

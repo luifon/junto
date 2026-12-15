@@ -597,6 +597,75 @@
       ],
       "type": "object"
     },
+    "call_sound_ended": {
+      "description": "A play of a sound of a soundboard ended: it was stopped or its time ran out.",
+      "properties": {
+        "account_id": {
+          "$ref": "#/components/schemas/AccountId"
+        },
+        "call_id": {
+          "$ref": "#/components/schemas/CallId"
+        },
+        "place": {
+          "$ref": "#/components/schemas/CallPlace"
+        },
+        "play_id": {
+          "$ref": "#/components/schemas/SoundPlayId"
+        },
+        "type": {
+          "enum": [
+            "call_sound_ended"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "place",
+        "account_id",
+        "play_id",
+        "type"
+      ],
+      "type": "object"
+    },
+    "call_sound_started": {
+      "description": "A person in a call started to play a sound of a soundboard (ADR 0524). It replaces a\nplay of the same person that runs; that play gets no `call_sound_ended`.",
+      "properties": {
+        "account_id": {
+          "$ref": "#/components/schemas/AccountId"
+        },
+        "call_id": {
+          "$ref": "#/components/schemas/CallId"
+        },
+        "duration_ms": {
+          "description": "The length of the sound, without the margin after its end.",
+          "format": "int32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "place": {
+          "$ref": "#/components/schemas/CallPlace"
+        },
+        "sound": {
+          "$ref": "#/components/schemas/PlayingSound"
+        },
+        "type": {
+          "enum": [
+            "call_sound_started"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "place",
+        "account_id",
+        "sound",
+        "duration_ms",
+        "type"
+      ],
+      "type": "object"
+    },
     "call_started": {
       "description": "The first person is in the room of a call: the voice channel is in use, or the\ndirect-message call has begun.",
       "properties": {
@@ -5663,6 +5732,75 @@
             },
             "required": [
               "sound_id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A person in a call started to play a sound of a soundboard (ADR 0524). It replaces a\nplay of the same person that runs; that play gets no `call_sound_ended`.",
+            "properties": {
+              "account_id": {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              "call_id": {
+                "$ref": "#/components/schemas/CallId"
+              },
+              "duration_ms": {
+                "description": "The length of the sound, without the margin after its end.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "place": {
+                "$ref": "#/components/schemas/CallPlace"
+              },
+              "sound": {
+                "$ref": "#/components/schemas/PlayingSound"
+              },
+              "type": {
+                "enum": [
+                  "call_sound_started"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "call_id",
+              "place",
+              "account_id",
+              "sound",
+              "duration_ms",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A play of a sound of a soundboard ended: it was stopped or its time ran out.",
+            "properties": {
+              "account_id": {
+                "$ref": "#/components/schemas/AccountId"
+              },
+              "call_id": {
+                "$ref": "#/components/schemas/CallId"
+              },
+              "place": {
+                "$ref": "#/components/schemas/CallPlace"
+              },
+              "play_id": {
+                "$ref": "#/components/schemas/SoundPlayId"
+              },
+              "type": {
+                "enum": [
+                  "call_sound_ended"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "call_id",
+              "place",
+              "account_id",
+              "play_id",
               "type"
             ],
             "type": "object"

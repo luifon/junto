@@ -292,7 +292,7 @@ impl CloseCode {
 /// document of each revision, and the generator of the documents refuses a changed document
 /// under a revision that has a digest. A server states it in `hello`, so that a client of an
 /// older build knows that the server sends what the client does not read.
-pub const EVENT_REVISION: u32 = 27;
+pub const EVENT_REVISION: u32 = 28;
 
 /// One change of the state of a server. New events are added; the fields of an existing event
 /// are not changed or removed within one API version (ADR 0206).
@@ -816,6 +816,23 @@ pub enum Event {
     ServerSoundRemoved {
         sound_id: crate::ids::SoundId,
     },
+    /// A person in a call started to play a sound of a soundboard (ADR 0524). It replaces a
+    /// play of the same person that runs; that play gets no `call_sound_ended`.
+    CallSoundStarted {
+        call_id: CallId,
+        place: CallPlace,
+        account_id: AccountId,
+        sound: crate::soundboard::PlayingSound,
+        /// The length of the sound, without the margin after its end.
+        duration_ms: u32,
+    },
+    /// A play of a sound of a soundboard ended: it was stopped or its time ran out.
+    CallSoundEnded {
+        call_id: CallId,
+        place: CallPlace,
+        account_id: AccountId,
+        play_id: crate::ids::SoundPlayId,
+    },
 }
 
 impl Event {
@@ -921,6 +938,8 @@ impl Event {
         "server_sound_added",
         "server_sound_changed",
         "server_sound_removed",
+        "call_sound_started",
+        "call_sound_ended",
     ];
 
     pub const fn name(&self) -> &'static str {
@@ -1026,6 +1045,8 @@ impl Event {
             Self::ServerSoundAdded { .. } => "server_sound_added",
             Self::ServerSoundChanged { .. } => "server_sound_changed",
             Self::ServerSoundRemoved { .. } => "server_sound_removed",
+            Self::CallSoundStarted { .. } => "call_sound_started",
+            Self::CallSoundEnded { .. } => "call_sound_ended",
         }
     }
 }
@@ -1748,6 +1769,24 @@ mod tests {
             Event::ServerSoundRemoved {
                 sound_id: crate::ids::SoundId::generate(),
             },
+            Event::CallSoundStarted {
+                call_id,
+                place,
+                account_id,
+                sound: crate::soundboard::PlayingSound {
+                    play_id: crate::ids::SoundPlayId::generate(),
+                    kind: crate::soundboard::SoundKind::Server,
+                    sound_id: Some(crate::ids::SoundId::generate()),
+                    emoji: Some("🎺".to_owned()),
+                },
+                duration_ms: 1_000,
+            },
+            Event::CallSoundEnded {
+                call_id,
+                place,
+                account_id,
+                play_id: crate::ids::SoundPlayId::generate(),
+            },
         ]
     }
 
@@ -2005,5 +2044,101 @@ mod tests {
         };
         let json = serde_json::to_value(&departed).unwrap();
         assert_eq!(json["departure"], "deleted");
+    }
+
+    #[test]
+    fn the_events_of_a_play_round_trip_with_their_names_and_every_field() {
+        assert_eq!(EVENT_REVISION, 28);
+        let call_id = CallId::generate();
+        let account_id = AccountId::generate();
+        let workspace_id = WorkspaceId::generate();
+        let channel_id = ChannelId::generate();
+        let place = CallPlace::Channel {
+            workspace_id,
+            channel_id,
+        };
+        let server_play = crate::ids::SoundPlayId::generate();
+        let sound_id = crate::ids::SoundId::generate();
+        let user_play = crate::ids::SoundPlayId::generate();
+        let cases = [
+            (
+                Event::CallSoundStarted {
+                    call_id,
+                    place,
+                    account_id,
+                    sound: crate::soundboard::PlayingSound {
+                        play_id: server_play,
+                        kind: crate::soundboard::SoundKind::Server,
+                        sound_id: Some(sound_id),
+                        emoji: Some("🎺".to_owned()),
+                    },
+                    duration_ms: 1_500,
+                },
+                serde_json::json!({
+                    "type": "call_sound_started",
+                    "call_id": call_id,
+                    "place": { "kind": "channel", "workspace_id": workspace_id, "channel_id": channel_id },
+                    "account_id": account_id,
+                    "sound": { "play_id": server_play, "kind": "server", "sound_id": sound_id, "emoji": "🎺" },
+                    "duration_ms": 1_500,
+                }),
+            ),
+            (
+                Event::CallSoundStarted {
+                    call_id,
+                    place,
+                    account_id,
+                    sound: crate::soundboard::PlayingSound {
+                        play_id: user_play,
+                        kind: crate::soundboard::SoundKind::User,
+                        sound_id: None,
+                        emoji: None,
+                    },
+                    duration_ms: 1,
+                },
+                serde_json::json!({
+                    "type": "call_sound_started",
+                    "call_id": call_id,
+                    "place": { "kind": "channel", "workspace_id": workspace_id, "channel_id": channel_id },
+                    "account_id": account_id,
+                    "sound": { "play_id": user_play, "kind": "user" },
+                    "duration_ms": 1,
+                }),
+            ),
+            (
+                Event::CallSoundEnded {
+                    call_id,
+                    place,
+                    account_id,
+                    play_id: server_play,
+                },
+                serde_json::json!({
+                    "type": "call_sound_ended",
+                    "call_id": call_id,
+                    "place": { "kind": "channel", "workspace_id": workspace_id, "channel_id": channel_id },
+                    "account_id": account_id,
+                    "play_id": server_play,
+                }),
+            ),
+        ];
+        for (event, wire) in cases {
+            assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Event>(wire.clone()).unwrap(),
+                event
+            );
+            assert_eq!(wire["type"], event.name());
+            assert!(Event::NAMES.contains(&event.name()));
+            let text = format!(
+                r#"{{"type":"change","position":8,"events":[{{"id":7,"at":"2027-01-15T08:00:00Z","event":{wire}}}]}}"#
+            );
+            let Received::Change { events, .. } = decode(&text).unwrap() else {
+                panic!("not a change: {text}");
+            };
+            assert!(
+                matches!(&events[..], [ReadEvent::Known { event: read, .. }] if read.event == event),
+                "{events:?}"
+            );
+        }
     }
 }
