@@ -132,6 +132,10 @@ pub(super) enum Message {
     /// order and ends the hold.
     #[cfg(feature = "test-support")]
     ReleaseSubscription(Option<TrackSid>),
+    /// The engine drops a received soundboard track of this identifier as at its unsubscribe
+    /// or unpublish event, and leaves the room as it is.
+    #[cfg(feature = "test-support")]
+    DropReceived(TrackSid),
     /// A prepare whose wait ends after the first duration, and a publication step that holds
     /// the actor for the second one between its reads of the map and its read of the time.
     #[cfg(feature = "test-support")]
@@ -176,6 +180,9 @@ pub struct SoundboardCheck {
     pub attempts: u64,
     /// For each received soundboard track, by its identifier: the person and the identifier.
     pub received_tracks: Vec<(AccountId, TrackSid)>,
+    /// For each received soundboard track, by its identifier: its number of arrival, or none
+    /// while the engine has handled no subscription event of it since it was received.
+    pub arrivals: Vec<Option<u64>>,
     /// Every audio publication of source Unknown of the other people: its identifier, and
     /// whether this device subscribes to it.
     pub remote: Vec<(TrackSid, bool)>,
@@ -1589,6 +1596,23 @@ impl Engine {
             .commands
             .send(Command::Soundboard(Message::ReleaseSubscription(Some(sid))));
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_drop_received(&self, sid: TrackSid) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::DropReceived(sid)));
+    }
+}
+
+/// Takes the first held entry that matches out of the hold, and leaves the others held.
+#[cfg(feature = "test-support")]
+fn release_first<T>(held: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Vec<T> {
+    held.iter()
+        .position(matches)
+        .map(|index| held.remove(index))
+        .into_iter()
+        .collect()
 }
 
 impl Actor {
@@ -1664,11 +1688,7 @@ impl Actor {
                 let released = match (sid, &mut self.soundboard.hold) {
                     (None, hold) => hold.take().map_or_else(Vec::new, |hold| hold.held),
                     (Some(sid), Some(hold)) => {
-                        let (released, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut hold.held)
-                            .into_iter()
-                            .partition(|(publication, _)| publication.sid() == sid);
-                        hold.held = kept;
-                        released
+                        release_first(&mut hold.held, |(publication, _)| publication.sid() == sid)
                     }
                     (Some(_), None) => Vec::new(),
                 };
@@ -1676,6 +1696,8 @@ impl Actor {
                     self.soundboard_take(publication, &identity);
                 }
             }
+            #[cfg(feature = "test-support")]
+            Message::DropReceived(sid) => self.soundboard.drop_received(&sid),
         }
         self.arm_soundboard_tick();
     }
@@ -2184,6 +2206,13 @@ impl Actor {
             .iter()
             .map(|(sid, received)| (received.person, (*sid).clone()))
             .collect();
+        let arrivals = by_sid
+            .iter()
+            .map(|(_, received)| match received.rank.2 {
+                Arrival::Seen => None,
+                Arrival::Told(number) => Some(number),
+            })
+            .collect();
         let mut remote: Vec<_> = self.room.as_ref().map_or_else(Vec::new, |room| {
             room.remote_participants()
                 .into_values()
@@ -2213,6 +2242,7 @@ impl Actor {
             connected,
             attempts: held.map_or(0, |own| own.attempt),
             received_tracks,
+            arrivals,
             remote,
             held_subscriptions: self
                 .soundboard

@@ -942,6 +942,18 @@ fn the_track_whose_subscription_is_handled_last_is_the_played_one() {
     assert_eq!(seat.played(), Some(a), "step 6");
 }
 
+#[test]
+fn a_release_by_identifier_takes_the_first_held_entry_only() {
+    let mut held = vec![("TR_a", 1), ("TR_b", 2), ("TR_a", 3)];
+    assert_eq!(
+        release_first(&mut held, |(sid, _)| *sid == "TR_a"),
+        [("TR_a", 1)]
+    );
+    assert_eq!(held, [("TR_b", 2), ("TR_a", 3)]);
+    assert_eq!(release_first(&mut held, |(sid, _)| *sid == "TR_c"), []);
+    assert_eq!(held, [("TR_b", 2), ("TR_a", 3)]);
+}
+
 fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
     Received {
         person,
