@@ -115,11 +115,13 @@ fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<
     })
 }
 
-/// Each play that the server lists for a person, in its order, from the notices of the
-/// administrator's event stream from the start of the record on: every event that announces
-/// the person with a play records it, so a play whose start and end arrive close together is
-/// recorded too. A notice that the stream skipped steps (a reload, or a reader too slow)
-/// records the state read then and is counted: only there can a play be missed.
+/// Each play that the server lists for a person, from the notices of the administrator's
+/// event stream from the start of the record on: every event that announces the person with
+/// a play records it, so a play whose start and end arrive close together is recorded too. A
+/// notice that the stream skipped steps (a reload, or a reader too slow) records the state
+/// read then and is counted: only there can a play be missed. The record is a set: a state
+/// read after a skip can hold a newer play than notices that the reader still takes after
+/// it, so no check uses the order of the record.
 struct ListedPlays {
     seen: std::sync::Arc<std::sync::Mutex<Vec<SoundPlayId>>>,
     gaps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -203,24 +205,49 @@ impl ListedPlays {
         self.gaps.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Waits until the record holds `count` plays, and returns them.
+    /// Clicks `selector` and returns the one play that the record gained for the click: the
+    /// first new play within [`PATIENCE`], then no other within [`CLICK_HOLD`]. `Err`, a
+    /// setup that is not valid, when the stream skipped steps during the click. Fails when
+    /// the record gained no play or more than one without a skip.
     #[track_caller]
-    fn until_count(&self, window: &mut Window, count: usize) -> Vec<SoundPlayId> {
+    fn click(&self, window: &mut Window, selector: &'static str) -> Result<SoundPlayId, String> {
+        let known = self.plays();
+        let gaps = self.gaps();
+        let new = || -> Vec<SoundPlayId> {
+            self.plays()
+                .into_iter()
+                .filter(|play| !known.contains(play))
+                .collect()
+        };
+        window.click(selector);
         let deadline = std::time::Instant::now() + PATIENCE;
-        loop {
+        let mut listed = None;
+        while std::time::Instant::now() < deadline {
             window.run_tasks();
-            let plays = self.plays();
-            if plays.len() >= count {
-                return plays;
+            if listed.is_none() && !new().is_empty() {
+                listed = Some(std::time::Instant::now());
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "after {PATIENCE:?} the server lists {} of {count} plays: {plays:?}; the event \
-                 stream of the administrator skipped steps {} times",
-                plays.len(),
-                self.gaps()
-            );
-            std::thread::sleep(Duration::from_millis(20));
+            match listed {
+                Some(at) if at.elapsed() >= CLICK_HOLD => break,
+                None if self.gaps() != gaps => break,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let plays = new();
+        let skipped = self.gaps() - gaps;
+        if skipped > 0 {
+            return Err(format!(
+                "the event stream of the administrator skipped steps {skipped} times during \
+                 the click on {selector}, which gained the plays {plays:?}"
+            ));
+        }
+        match plays[..] {
+            [play] => Ok(play),
+            [] => panic!("after {PATIENCE:?} the server lists no play of the click on {selector}"),
+            _ => panic!(
+                "the click on {selector} started {} plays: {plays:?}",
+                plays.len()
+            ),
         }
     }
 }
@@ -836,6 +863,13 @@ const LISTED_PLAY_MS: u32 = 10_000;
 /// The setups after which a setup that was not valid fails the test as a setup failure.
 const LIMIT_SETUPS: usize = 3;
 
+/// How long a click is watched after the first play that it started, for another one.
+const CLICK_HOLD: Duration = Duration::from_secs(2);
+
+/// The wait after a click before it is repeated: the window of the limit of plays in which
+/// the click fell has ended by then.
+const LIMIT_WINDOW: Duration = Duration::from_secs(11);
+
 /// Sends plays of 1 ms through the API of the device of the window until the server refuses
 /// one by its limit, however many windows of the limit they span, and waits until that window
 /// has ended. Then uses the five plays of the limit in a window of their own. Adds each play
@@ -952,12 +986,28 @@ fn a_refused_play_states_the_reason_of_the_server_and_moves_no_control(cx: &mut 
         sounds.iter().all(|sound| window.shows(user_key(sound)))
     });
     let listed = ListedPlays::record(&scene.caller, &scene.target, member_id);
-    for turn in 0..5 {
-        scene.window.click(user_key(&sounds[turn % 2]));
-        assert_eq!(
-            listed.until_count(&mut scene.window, turn + 1).len(),
-            turn + 1
-        );
+    for turn in 1..=5 {
+        let sound = user_key(&sounds[(turn - 1) % 2]);
+        for setup in 1.. {
+            let Err(reason) = listed.click(&mut scene.window, sound) else {
+                break;
+            };
+            eprintln!(
+                "setup repeat: click {turn}, setup {setup} of {LIMIT_SETUPS} was not valid: \
+                 {reason}"
+            );
+            assert!(
+                setup < LIMIT_SETUPS,
+                "setup failure: none of {LIMIT_SETUPS} setups of click {turn} was valid, the \
+                 last: {reason}"
+            );
+            let since = std::time::Instant::now();
+            scene
+                .window
+                .until("a new window of the limit of plays", |_| {
+                    since.elapsed() > LIMIT_WINDOW
+                });
+        }
     }
     let window = &mut scene.window;
     let names: Vec<&'static str> = sounds
