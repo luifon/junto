@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use junto_protocol::ServerPermission;
 use junto_protocol::call::CallJoin;
+use junto_protocol::ids::{AccountId, ChannelId};
 use junto_server::calls::admission::Outcome;
 use junto_server::media::{Publishing, TrackKind, TrackSource};
 use reqwest::StatusCode;
@@ -321,11 +322,17 @@ async fn a_failed_read_of_the_permissions_leaves_the_call_as_it_was() {
 }
 
 /// The tables that a room check writes: the calls and their members, and, at the first
-/// observation of a member, the notes of the call and the events with their receivers.
-const WRITTEN: [&str; 5] = [
+/// observation of a member, the notes of the call, their lines in the history of the channel
+/// with the head of the history and the readers of the lines of the call, and the events with
+/// their receivers.
+const WRITTEN: [&str; 9] = [
     "calls",
     "call_members",
     "call_notes",
+    "messages",
+    "message_places",
+    "call_message_privacy",
+    "call_message_members",
     "events",
     "event_receivers",
 ];
@@ -469,6 +476,12 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
     assert_eq!(connected().await, 0);
     let position = last_position(server).await;
     assert_eq!(notes_and_events(server, position).await, (vec![], vec![]));
+    let channel = scene.voice.id;
+    let head = history_head(server, channel).await;
+    assert_eq!(
+        lines_after(server, channel, head).await,
+        Vec::<String>::new()
+    );
 
     let (orders, _, _) = one_check(server, &names).await;
     assert_eq!(
@@ -497,6 +510,18 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
             ]
         )
     );
+    assert_eq!(
+        lines_after(server, channel, head).await,
+        [
+            format!("{} call_started {ann} true", head + 1),
+            format!("{} person_joined {ben} true", head + 2),
+        ]
+    );
+    assert_eq!(history_head(server, channel).await, head + 2);
+    assert_eq!(
+        readers_of_lines(server, channel).await,
+        [shown_to(&[ann, ben])]
+    );
 }
 
 async fn last_position(server: &TestServer) -> i64 {
@@ -504,6 +529,61 @@ async fn last_position(server: &TestServer) -> i64 {
         .fetch_one(&server.db)
         .await
         .unwrap()
+}
+
+/// The head of the history of `channel`: the position of its last line, 0 before the first.
+async fn history_head(server: &TestServer, channel: ChannelId) -> i64 {
+    sqlx::query_scalar(
+        "select coalesce((select head from message_places where channel_id = $1), 0)",
+    )
+    .bind(channel)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
+/// Each line of the history of `channel` after the position `after`, in its order: its
+/// position, the kind and the account of the note of a call that has its identifier, and
+/// whether the line shows that note of that call, at its time, to everyone who reads the
+/// channel. A line without a note is `-`.
+async fn lines_after(server: &TestServer, channel: ChannelId, after: i64) -> Vec<String> {
+    sqlx::query_scalar(
+        "select line.position || ' ' || coalesce(note.kind || ' '
+                || coalesce(note.account_id::text, '-') || ' '
+                || (line.system->>'action' = note.kind
+                    and line.system->>'actor_id' is not distinct from note.account_id::text
+                    and line.call_id = note.call_id and line.created_at = note.occurred_at
+                    and line.readers is null)::text, '-')
+         from messages line
+         join message_places place on place.id = line.place_id
+         left join call_notes note on note.id = line.id
+         where place.channel_id = $1 and line.position > $2
+         order by line.position",
+    )
+    .bind(channel)
+    .bind(after)
+    .fetch_all(&server.db)
+    .await
+    .unwrap()
+}
+
+/// Whether the lines of each call of `channel` are hidden, and who may read them then.
+async fn readers_of_lines(server: &TestServer, channel: ChannelId) -> Vec<String> {
+    sqlx::query_scalar(
+        "select hidden::text || ' ' || readers::text from call_message_privacy
+         where channel_id = $1 order by call_id",
+    )
+    .bind(channel)
+    .fetch_all(&server.db)
+    .await
+    .unwrap()
+}
+
+/// The privacy of the lines of a call that hides nobody, inside which are `accounts`.
+fn shown_to(accounts: &[AccountId]) -> String {
+    let mut accounts: Vec<_> = accounts.iter().map(ToString::to_string).collect();
+    accounts.sort();
+    format!("false {{{}}}", accounts.join(","))
 }
 
 /// Every note of a call, by its kind and its account, and every event after `position`, by
@@ -561,6 +641,20 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
         .await;
     }
 
+    let channel = scene.voice.id;
+    let position = last_position(server).await;
+    let head = history_head(server, channel).await;
+    let (ann, ben) = (ann.account_id, ben.account_id);
+    let started = format!("call_started {ben}");
+    assert_eq!(
+        notes_and_events(server, position).await,
+        (vec![started.clone()], vec![])
+    );
+    assert_eq!(
+        lines_after(server, channel, head).await,
+        Vec::<String>::new()
+    );
+
     set_mode(server, "none").await;
     let (orders, _, _) = one_check(server, &names).await;
     assert_eq!(
@@ -571,6 +665,25 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
         }
     );
     assert_eq!(granted(server, &seat), Some(WITH_SOUNDBOARD.to_vec()));
+    assert_eq!(
+        notes_and_events(server, position).await,
+        (
+            vec![started, format!("person_joined {ann}")],
+            vec![
+                "message_changed - 0".to_owned(),
+                format!("call_participant_joined {ann} 0"),
+            ]
+        )
+    );
+    assert_eq!(
+        lines_after(server, channel, head).await,
+        [format!("{} person_joined {ann} true", head + 1)]
+    );
+    assert_eq!(history_head(server, channel).await, head + 1);
+    assert_eq!(
+        readers_of_lines(server, channel).await,
+        [shown_to(&[ann, ben])]
+    );
 }
 
 /// A room check of a call with holders decides `use_soundboard` without a statement of its
