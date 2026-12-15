@@ -494,6 +494,8 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
     assert_eq!(connected().await, 2);
     assert_eq!(read_log(server).await.len(), 2 * READS_PER_MEMBER);
     let (ann, ben) = (ann.account_id, ben.account_id);
+    let call = first.join.call.id;
+    assert_eq!(second.join.call.id, call);
     assert_eq!(
         notes_and_events(server, position).await,
         (
@@ -502,11 +504,11 @@ async fn a_read_that_fails_after_an_order_for_an_earlier_member_sends_no_order()
                 format!("person_joined {ben}")
             ],
             vec![
-                "message_changed - 0".to_owned(),
-                "call_started - 0".to_owned(),
-                format!("call_participant_joined {ann} 0"),
-                "message_changed - 0".to_owned(),
-                format!("call_participant_joined {ben} 0"),
+                "message_changed - - 0".to_owned(),
+                format!("call_started {call} - 0"),
+                format!("call_participant_joined {call} {ann} 0"),
+                "message_changed - - 0".to_owned(),
+                format!("call_participant_joined {call} {ben} 0"),
             ]
         )
     );
@@ -545,7 +547,7 @@ async fn history_head(server: &TestServer, channel: ChannelId) -> i64 {
 /// Each line of the history of `channel` after the position `after`, in its order: its
 /// position, the kind and the account of the note of a call that has its identifier, and
 /// whether the line shows that note of that call, at its time, to everyone who reads the
-/// channel. A line without a note is `-`.
+/// channel, in the history of the channel and not in a thread. A line without a note is `-`.
 async fn lines_after(server: &TestServer, channel: ChannelId, after: i64) -> Vec<String> {
     sqlx::query_scalar(
         "select line.position || ' ' || coalesce(note.kind || ' '
@@ -553,7 +555,7 @@ async fn lines_after(server: &TestServer, channel: ChannelId, after: i64) -> Vec
                 || (line.system->>'action' = note.kind
                     and line.system->>'actor_id' is not distinct from note.account_id::text
                     and line.call_id = note.call_id and line.created_at = note.occurred_at
-                    and line.readers is null)::text, '-')
+                    and line.readers is null and line.thread_root is null)::text, '-')
          from messages line
          join message_places place on place.id = line.place_id
          left join call_notes note on note.id = line.id
@@ -587,7 +589,8 @@ fn shown_to(accounts: &[AccountId]) -> String {
 }
 
 /// Every note of a call, by its kind and its account, and every event after `position`, by
-/// its kind, the account of its participant and the number of its receivers, in their order.
+/// its kind, its call, the account of its participant and the number of its receivers, in
+/// their order.
 async fn notes_and_events(server: &TestServer, position: i64) -> (Vec<String>, Vec<String>) {
     let notes = sqlx::query_scalar(
         "select kind || ' ' || coalesce(account_id::text, '-') from call_notes
@@ -597,7 +600,8 @@ async fn notes_and_events(server: &TestServer, position: i64) -> (Vec<String>, V
     .await
     .unwrap();
     let events = sqlx::query_scalar(
-        "select kind || ' ' || coalesce(payload->'participant'->>'account_id', '-') || ' '
+        "select kind || ' ' || coalesce(payload->>'call_id', '-') || ' '
+                || coalesce(payload->'participant'->>'account_id', '-') || ' '
                 || (select count(*) from event_receivers where event_id = events.id)
          from events where position > $1 order by position, ordinal",
     )
@@ -645,6 +649,8 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
     let position = last_position(server).await;
     let head = history_head(server, channel).await;
     let (ann, ben) = (ann.account_id, ben.account_id);
+    let call = other.join.call.id;
+    assert_eq!(seat.join.call.id, call);
     let started = format!("call_started {ben}");
     assert_eq!(
         notes_and_events(server, position).await,
@@ -670,8 +676,8 @@ async fn a_holder_who_joins_while_the_checks_fail_gets_unknown_at_the_first_good
         (
             vec![started, format!("person_joined {ann}")],
             vec![
-                "message_changed - 0".to_owned(),
-                format!("call_participant_joined {ann} 0"),
+                "message_changed - - 0".to_owned(),
+                format!("call_participant_joined {call} {ann} 0"),
             ]
         )
     );
