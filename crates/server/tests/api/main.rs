@@ -77,6 +77,7 @@ mod server_logo;
 mod setup_real;
 mod setup_tool;
 mod soundboard;
+mod soundboard_events;
 mod soundboard_grant;
 mod soundboard_play;
 mod soundboard_read;

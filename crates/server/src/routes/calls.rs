@@ -16,7 +16,7 @@ use junto_protocol::call::{
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::{Cursor, Event};
 use junto_protocol::ids::{
-    AccountId, CallId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId, SoundPlayId,
+    AccountId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId, SoundPlayId,
 };
 use junto_protocol::soundboard::{
     LONGEST_SECONDS, PlaySound, PlayingSound, SoundKind, SoundPlayed,
@@ -636,12 +636,16 @@ async fn requested_sound(
 /// names; that the microphone of the account may be sent there (no block of a moderator or of
 /// meeting mode, and the permission to speak in the channel); the sound; and at most 5 play
 /// requests of the account in 10 seconds. A person who reported the microphone muted, or whose
-/// device has no microphone, may play. The play is stored apart from the participant: no read,
-/// snapshot or event of the call shows it, and `CallParticipant.sound` stays absent. The
-/// answer has no `cursor`, and its event receipt is ordinarily null. The play lasts until it
-/// is stopped, its time ends, the account leaves the call or plays another sound. The client
-/// sends the sound on its own track only after this answer. A play is not audited, as the
-/// other changes of the caller's own state in a call are not.
+/// device has no microphone, may play. The play is stored apart from the participant: no read
+/// or snapshot of the call shows it, and `CallParticipant.sound` stays absent. The event
+/// `call_sound_started` announces it to the people who are told of the participants of the
+/// call, and `call_sound_ended` its end when it is stopped or its time ends; a play that
+/// replaces another, and the end of a play when the account leaves the call or the server
+/// starts, are not announced as an end. The play request also ends, with their events, the
+/// plays of the call whose time has passed. The answer has no `cursor`. The play lasts until
+/// it is stopped, its time ends, the account leaves the call or plays another sound. The
+/// client sends the sound on its own track only after this answer. A play is not audited, as
+/// the other changes of the caller's own state in a call are not.
 #[utoipa::path(
     post,
     path = "/api/v1/call/sound",
@@ -659,6 +663,8 @@ pub async fn play_sound(
     proof::limit(&app.calls.sound_requests, bearer.0, now)?;
     let play_id = SoundPlayId::generate();
     let mut counted = false;
+    let (attempts_running, attempts_over) = tokio::sync::oneshot::channel::<()>();
+    let mut timer = Some(attempts_over);
     let started = async {
         transact!(app, |connection| {
             let access = Access::open(connection, &bearer, now).await?;
@@ -686,58 +692,89 @@ pub async fn play_sound(
                 proof::limit(&app.calls.sound_plays, access.account_id, now)?;
                 counted = true;
             }
+            plays::end_expired(connection, now, call.id).await?;
             let lasts = time::Duration::milliseconds(i64::from(duration_ms)) + plays::END_MARGIN;
             let ends_at = now + lasts;
             plays::start(connection, now, call.id, access.account_id, &sound, ends_at).await?;
-            Ok((call.id, access.account_id, ends_at))
+            if let Some(attempts_over) = timer.take() {
+                tokio::spawn(end_play_after(app.downgrade(), attempts_over, play_id));
+            }
+            plays::announce_start(
+                connection,
+                now,
+                &call,
+                access.account_id,
+                &sound,
+                duration_ms,
+            )
+            .await?;
+            Ok(())
         })
     }
     .await;
-    let (call_id, account_id, ends_at) = started?;
-    tokio::spawn(end_play_after(
-        app.downgrade(),
-        ends_at,
-        call_id,
-        account_id,
-        play_id,
-    ));
+    drop(attempts_running);
+    started?;
     Ok(Json(SoundPlayed {
         play_id,
         cursor: None,
     }))
 }
 
-/// Ends a play at its stored end, unless something ended it before. The start of the server
-/// ends every play that this did not end.
+/// How many more times the timer of a play tries an end that failed, and the wait before each.
+const END_RETRIES: u32 = 3;
+const END_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends a play at its stored end, unless something ended it before. It starts when the play
+/// request has stored the play in a transaction attempt, and waits until the request has no
+/// attempt running; a play that was not stored then is not ended or announced. A failed end
+/// is tried again. The start of the server ends every play that this did not end, and the
+/// next play in the call ends one whose time has passed.
 async fn end_play_after(
     app: WeakState,
-    ends_at: OffsetDateTime,
-    call_id: CallId,
-    account_id: AccountId,
+    attempts_over: tokio::sync::oneshot::Receiver<()>,
     play_id: SoundPlayId,
 ) {
-    let wait = app
-        .upgrade()
-        .map(|app| std::time::Duration::try_from(ends_at - app.now()).unwrap_or_default());
-    let Some(wait) = wait else {
-        return;
-    };
-    tokio::time::sleep(wait).await;
-    let Some(app) = app.upgrade() else {
-        return;
-    };
-    let ending = async {
-        transact!(app.background(), |connection| {
-            plays::end(connection, call_id, account_id, Some(play_id)).await
-        })
-    };
-    let ended: ApiResult<bool> = ending.await;
-    if let Err(error) = ended {
-        tracing::warn!(code = ?error.code(), "the end of a sound of a soundboard failed");
+    let _ = attempts_over.await;
+    let mut failures = 0;
+    loop {
+        let error = match end_when_due(&app, play_id).await {
+            Ok(()) => return,
+            Err(error) => error,
+        };
+        if failures == END_RETRIES {
+            tracing::warn!(code = ?error.code(), "the end of a sound of a soundboard failed");
+            return;
+        }
+        failures += 1;
+        tokio::time::sleep(END_RETRY_WAIT).await;
     }
 }
 
-/// Stops a sound that the caller plays. A play that has ended already changes nothing.
+async fn end_when_due(app: &WeakState, play_id: SoundPlayId) -> ApiResult<()> {
+    let Some(state) = app.upgrade() else {
+        return Ok(());
+    };
+    let stored = read!(state.background(), |connection| {
+        plays::stored_end(connection, play_id).await
+    })?;
+    let Some((call_id, account_id, ends_at)) = stored else {
+        return Ok(());
+    };
+    let wait = std::time::Duration::try_from(ends_at - state.now()).unwrap_or_default();
+    drop(state);
+    tokio::time::sleep(wait).await;
+    let Some(state) = app.upgrade() else {
+        return Ok(());
+    };
+    let now = state.now();
+    transact!(state.background(), |connection| {
+        plays::end(connection, now, call_id, account_id, play_id).await
+    })?;
+    Ok(())
+}
+
+/// Stops a sound that the caller plays, and announces its end with `call_sound_ended`. A play
+/// that has ended or was replaced already changes nothing and announces nothing.
 #[utoipa::path(
     delete,
     path = "/api/v1/call/sound/{play_id}",
@@ -757,7 +794,7 @@ pub async fn stop_sound(
         let access = Access::open(connection, &bearer, now).await?;
         access.require(Request::OwnAccount)?;
         let (call, _) = own(connection, &access).await?;
-        plays::end(connection, call.id, access.account_id, Some(play_id)).await?;
+        plays::end(connection, now, call.id, access.account_id, play_id).await?;
         Ok(())
     })?;
     Ok(StatusCode::NO_CONTENT)

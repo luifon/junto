@@ -727,8 +727,8 @@ async fn the_timer_ends_a_play_at_its_stored_end() {
     }
 }
 
-/// A play writes no event, so its answer names no position and its receipt is `null`
-/// (ADR 0214).
+/// The answer of a play names no position; its receipt is the position of the change that
+/// announces the play (ADR 0214).
 #[tokio::test]
 async fn the_answer_of_a_play_names_no_position() {
     let board = Board::open().await;
@@ -740,7 +740,9 @@ async fn the_answer_of_a_play_names_no_position() {
     let mut to_ben = server.full_stream(ben).await;
 
     let reply = play(server, ann, user(5_000)).await;
-    assert_eq!(reply.header("junto-event-cursor"), Some("null"));
+    let receipt: Option<junto_protocol::events::Cursor> =
+        serde_json::from_str(reply.header("junto-event-cursor").unwrap()).unwrap();
+    assert!(receipt.is_some());
     let answer: SoundPlayed = reply.ok(StatusCode::OK);
     assert_eq!(answer.cursor, None);
     assert_eq!(
