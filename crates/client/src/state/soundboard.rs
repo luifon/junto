@@ -965,6 +965,12 @@ impl super::AppState {
             .unwrap_or_default()
     }
 
+    /// A window test: the fetches of the server sounds that the window started.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_fetches_started_for_test(&self) -> u64 {
+        self.soundboard.refreshes
+    }
+
     /// A window test: the window handles a notice of this event of the server, as a notice that
     /// the event stream told.
     #[cfg(feature = "test-support")]

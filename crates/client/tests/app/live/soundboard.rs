@@ -1898,6 +1898,13 @@ fn fetch_ends(window: &mut Window, admin: &Admin) -> FetchEnds {
     })
 }
 
+/// The fetches of the server sounds that the window started.
+fn fetches_started(window: &mut Window) -> u64 {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_fetches_started_for_test()
+    })
+}
+
 /// The part of the panel for the sounds of the server, in the view that the window drew last,
 /// without settling it.
 fn drawn_server_list(window: &mut Window) -> Option<SoundList> {
@@ -1910,19 +1917,21 @@ fn drawn_server_list(window: &mut Window) -> Option<SoundList> {
     })
 }
 
-/// Takes a newer list turn of the server of the scene, as a newer fetch takes it: on a
-/// blocking thread, which may wait for the lock of the data directory, within the step.
+/// Takes a newer list turn of the server of the scene, as a newer fetch takes it, within the
+/// step. The turn may wait for the lock of the data directory, so it is taken on a thread that
+/// the runtime of the test does not own: the shutdown of that runtime waits for its blocking
+/// threads, and a turn that never ends would hold the test after the step failed.
 #[track_caller]
 fn take_newer_turn(scene: &mut Scene, step: Step) {
     let cache = SoundCache::new(data_dir(&mut scene.window));
     let server_id = scene.admin.handle.id();
-    step.run(
-        &scene.world,
-        "a newer list turn of the server",
-        async move { tokio::task::spawn_blocking(move || cache.list_turn(server_id)).await },
-    )
-    .unwrap()
-    .unwrap();
+    let (taken, turn) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = taken.send(cache.list_turn(server_id));
+    });
+    step.run(&scene.world, "a newer list turn of the server", turn)
+        .unwrap()
+        .unwrap();
 }
 
 /// Fix round 2 of the S2a rewrite, item 1 (b), and review finding 2 of its round 2: the cache
@@ -1984,6 +1993,7 @@ fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext)
 
     take_newer_turn(&mut scene, step);
     let ended = fetch_ends(&mut scene.window, &scene.admin);
+    let started = fetches_started(&mut scene.window);
     step.check("the held list request waits until the newer turn is taken");
     scene.proxy().release_requests();
     let admin = &scene.admin;
@@ -1994,6 +2004,11 @@ fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext)
         |window| fetch_ends(window, admin).stopped == ended.stopped + 1,
     );
     settled(&mut scene.window, step);
+    assert_eq!(
+        fetches_started(&mut scene.window),
+        started,
+        "after a second stopped fetch a fetch of the list started"
+    );
     assert_eq!(
         list_requests(scene.proxy()),
         lists + 1,
