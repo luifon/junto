@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -46,8 +46,13 @@ const TAIL_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
 /// A received frame holds no sound when no sample is above this in absolute value.
 const QUIET_SAMPLE: u16 = 16;
-/// The most of a received sound that waits for its announce: 500 ms.
+/// The most of a received sound that waits for its grant: 50 frames, and none received more
+/// than 500 ms before.
 const HOLD_FRAMES: usize = 50;
+const HOLD_TIME: Duration = Duration::from_millis(500);
+/// A run of this many quiet frames received on a track is a play boundary: no grant reaches
+/// across it (80 ms).
+const BOUNDARY_FRAMES: usize = 8;
 /// The longest sound of the protocol: no announce keeps a gate or its timer longer.
 const LONGEST_SOUND: Duration =
     Duration::from_secs(junto_client_core::protocol::soundboard::LONGEST_SECONDS as u64);
@@ -195,6 +200,9 @@ pub struct SoundboardCheck {
     pub held_subscriptions: Vec<TrackSid>,
     /// For each listen that ended, the time from its start to its end as the actor took them.
     pub listened: Vec<Duration>,
+    /// For each received soundboard track, by its identifier: the length in frames of each
+    /// run of quiet frames that its task received and that a frame that is not quiet ended.
+    pub quiet_runs: Vec<Vec<usize>>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -425,7 +433,18 @@ impl Pending {
 /// it closes. The newest play stays after its end for the life of the engine, so that a late
 /// or repeated announce of it or of an older play changes nothing.
 #[derive(Debug, Default)]
-struct Gates(HashMap<AccountId, (SoundPlayId, Option<Instant>)>);
+struct Gates(HashMap<AccountId, Gate>);
+
+/// An open gate: its play, whether its end event was taken, and its close.
+type Open = (SoundPlayId, bool, Instant);
+
+#[derive(Debug, Clone, Copy)]
+struct Gate {
+    play: SoundPlayId,
+    until: Option<Instant>,
+    /// The end event of the play was taken while the gate was open.
+    ended: bool,
+}
 
 impl Gates {
     /// Returns whether the gate took the play.
@@ -436,7 +455,7 @@ impl Gates {
         length: Duration,
         now: Instant,
     ) -> bool {
-        if self.0.get(&person).is_some_and(|(held, _)| *held >= play) {
+        if self.0.get(&person).is_some_and(|gate| gate.play >= play) {
             return false;
         }
         let Some(until) = now
@@ -445,27 +464,42 @@ impl Gates {
         else {
             return false;
         };
-        self.0.insert(person, (play, Some(until)));
+        self.0.insert(
+            person,
+            Gate {
+                play,
+                until: Some(until),
+                ended: false,
+            },
+        );
         true
     }
 
     /// The end of the open play closes its gate within the margin, so that the held end of
     /// the sound is heard. Returns whether the close time changed.
     fn ended(&mut self, person: AccountId, play: SoundPlayId, now: Instant) -> bool {
-        if let Some((held, Some(until))) = self.0.get_mut(&person)
-            && *held == play
+        if let Some(gate) = self.0.get_mut(&person)
+            && gate.play == play
+            && let Some(until) = gate.until
         {
-            *until = (*until).min(later(now, GATE_MARGIN));
-            return true;
+            gate.ended = true;
+            let close = until.min(later(now, GATE_MARGIN));
+            gate.until = Some(close);
+            return close != until;
         }
         false
     }
 
     fn open(&self, person: AccountId, now: Instant) -> bool {
-        self.0
-            .get(&person)
-            .and_then(|(_, until)| *until)
-            .is_some_and(|until| now < until)
+        self.grant(person, now).is_some()
+    }
+
+    fn grant(&self, person: AccountId, now: Instant) -> Option<Open> {
+        self.0.get(&person).and_then(|gate| {
+            gate.until
+                .filter(|until| now < *until)
+                .map(|until| (gate.play, gate.ended, until))
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -473,7 +507,7 @@ impl Gates {
         let mut unclosed: Vec<AccountId> = self
             .0
             .iter()
-            .filter(|(_, (_, until))| until.is_some())
+            .filter(|(_, gate)| gate.until.is_some())
             .map(|(person, _)| *person)
             .collect();
         unclosed.sort();
@@ -481,9 +515,9 @@ impl Gates {
     }
 
     fn expire(&mut self, now: Instant) {
-        for (_, until) in self.0.values_mut() {
-            if until.is_some_and(|until| now >= until) {
-                *until = None;
+        for gate in self.0.values_mut() {
+            if gate.until.is_some_and(|until| now >= until) {
+                gate.until = None;
             }
         }
     }
@@ -569,9 +603,114 @@ struct Received {
     task: JoinHandle<()>,
     /// The gain that the source was given last.
     gain: f32,
-    /// The track is the played one of its person and the gate of that person is open: its
-    /// task gives the source the held frames.
-    passes: Arc<AtomicBool>,
+    grant: Granting,
+}
+
+/// What a received track may pass, as its task reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Closed,
+    /// The track is the played one of its person, the gate of that person is open, and the
+    /// end event of its play was not taken.
+    Running,
+    /// The same after the end event of the play was taken.
+    Ending,
+}
+
+/// The value that the engine sets and the task of a received track reads at each frame, in
+/// one atomic: the number of the grant (raised at each change to passing and at each new play
+/// of the person), the phase, and the close of the gate in milliseconds from `base`, from
+/// which the task takes the phase as closed before the engine handles the close.
+#[derive(Debug)]
+struct Grant {
+    base: Instant,
+    value: AtomicU64,
+    /// The quiet runs that the task received, each ended by a frame that is not quiet.
+    #[cfg(feature = "test-support")]
+    runs: std::sync::Mutex<Vec<usize>>,
+}
+
+/// The close in the value of a grant that the task does not read: none, or one past it.
+const NO_CLOSE: u64 = (1 << 30) - 1;
+
+impl Grant {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            value: AtomicU64::new(NO_CLOSE << 34),
+            #[cfg(feature = "test-support")]
+            runs: std::sync::Mutex::default(),
+        }
+    }
+
+    fn set(&self, number: u32, phase: Phase, until: Option<Instant>) {
+        let close = until.map_or(NO_CLOSE, |until| {
+            let after = until.saturating_duration_since(self.base);
+            let millis = after
+                .as_millis()
+                .saturating_add(u128::from(after.subsec_nanos() % 1_000_000 != 0));
+            u64::try_from(millis).map_or(NO_CLOSE, |millis| millis.min(NO_CLOSE))
+        });
+        let phase = match phase {
+            Phase::Closed => 0,
+            Phase::Running => 1,
+            Phase::Ending => 2,
+        };
+        self.value.store(
+            close << 34 | phase << 32 | u64::from(number),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The number and the phase at `now`.
+    fn get(&self, now: Instant) -> (u32, Phase) {
+        let value = self.value.load(Ordering::Relaxed);
+        let number = (value & u64::from(u32::MAX)) as u32;
+        let close = value >> 34;
+        let closed = close < NO_CLOSE
+            && now.saturating_duration_since(self.base).as_millis() >= u128::from(close);
+        let phase = match (value >> 32) & 3 {
+            _ if closed => Phase::Closed,
+            1 => Phase::Running,
+            2 => Phase::Ending,
+            _ => Phase::Closed,
+        };
+        (number, phase)
+    }
+}
+
+/// The side of the engine of the grant of a received track: the shared value, its number, and
+/// the play of the grant that it holds.
+#[derive(Debug)]
+struct Granting {
+    shared: Arc<Grant>,
+    number: u32,
+    play: Option<SoundPlayId>,
+}
+
+impl Granting {
+    fn new(base: Instant) -> Self {
+        Self {
+            shared: Arc::new(Grant::new(base)),
+            number: 0,
+            play: None,
+        }
+    }
+
+    /// Sets the grant from the open gate of the person of a played track, or none.
+    fn set(&mut self, open: Option<Open>) {
+        let Some((play, ended, until)) = open else {
+            self.play = None;
+            self.shared.set(self.number, Phase::Closed, None);
+            return;
+        };
+        if self.play != Some(play) {
+            self.number = self.number.wrapping_add(1);
+            self.play = Some(play);
+        }
+        let phase = if ended { Phase::Ending } else { Phase::Running };
+        self.shared.set(self.number, phase, Some(until));
+    }
 }
 
 impl Drop for Received {
@@ -1316,7 +1455,7 @@ impl State {
             .collect();
         people.sort();
         people.dedup();
-        let playing: Vec<(TrackSid, f32, bool)> = people
+        let playing: Vec<(TrackSid, f32, Option<Open>)> = people
             .into_iter()
             .filter_map(|person| {
                 let of_person = self
@@ -1328,14 +1467,14 @@ impl State {
                     (
                         sid.clone(),
                         self.gain_of(person, now),
-                        self.gates.open(person, now),
+                        self.gates.grant(person, now),
                     )
                 })
             })
             .collect();
         for (sid, received) in &mut self.received {
             if !playing.iter().any(|(played, _, _)| played == sid) {
-                received.passes.store(false, Ordering::Relaxed);
+                received.grant.set(None);
                 received.source.set_gain(0.0);
                 received.gain = 0.0;
             }
@@ -1344,7 +1483,7 @@ impl State {
             if let Some(received) = self.received.get_mut(&sid) {
                 received.source.set_gain(gain);
                 received.gain = gain;
-                received.passes.store(open, Ordering::Relaxed);
+                received.grant.set(open);
             }
         }
     }
@@ -1452,53 +1591,139 @@ fn quiet(frame: &[i16]) -> bool {
         .all(|sample| sample.unsigned_abs() <= QUIET_SAMPLE)
 }
 
-/// The frames of a received soundboard track that wait until the track passes (ADR 0709). For
-/// each received frame it gives the source exactly one frame: the received one, the oldest
-/// held one, or a quiet one.
+/// A frame of a received soundboard track in the hold: when it was received, whether it is
+/// quiet, and whether a grant lets it play.
+#[derive(Debug)]
+struct Stored {
+    frame: Vec<i16>,
+    at: Instant,
+    quiet: bool,
+    granted: bool,
+}
+
+/// The frames of a received soundboard track that wait for a grant (ADR 0709). For each
+/// received frame it gives the source exactly one frame: the received one, the oldest granted
+/// one, or a quiet one. The granted frames are in front of those that wait.
 #[derive(Debug, Default)]
 struct SoundHold {
-    frames: VecDeque<Vec<i16>>,
-    passed: bool,
+    frames: VecDeque<Stored>,
+    /// The quiet frames received in a row, up to the last received frame.
+    quiet_run: usize,
+    /// The number of the grant that the hold acted on last.
+    acted: Option<u32>,
+    /// A frame that is not quiet was granted under that grant.
+    heard: bool,
+    /// That grant reached a play boundary after its end event.
+    over: bool,
 }
 
 impl SoundHold {
-    fn next(&mut self, frame: Vec<i16>, passes: bool) -> Vec<i16> {
-        if self.passed && !passes {
-            self.frames.clear();
+    fn next(&mut self, frame: Vec<i16>, number: u32, phase: Phase, now: Instant) -> Vec<i16> {
+        let quiet = quiet(&frame);
+        let run_before = self.quiet_run;
+        self.quiet_run = if quiet {
+            run_before.saturating_add(1)
+        } else {
+            0
+        };
+        let mut front = self
+            .frames
+            .iter()
+            .take_while(|stored| stored.granted)
+            .count();
+        while self
+            .frames
+            .get(front)
+            .is_some_and(|stored| now.saturating_duration_since(stored.at) > HOLD_TIME)
+        {
+            self.frames.remove(front);
         }
-        self.passed = passes;
-        if self.frames.is_empty() && (passes || quiet(&frame)) {
+        self.drop_quiet_waiting(front);
+        if phase != Phase::Closed && self.acted != Some(number) {
+            self.acted = Some(number);
+            self.over = false;
+            self.heard = false;
+            for stored in self.frames.iter_mut().skip(front) {
+                stored.granted = true;
+                self.heard |= !stored.quiet;
+            }
+            front = self.frames.len();
+        }
+        if phase == Phase::Ending && self.heard && run_before.max(self.quiet_run) >= BOUNDARY_FRAMES
+        {
+            self.over = true;
+        }
+        let granted = phase == Phase::Running || (phase == Phase::Ending && !self.over);
+        self.heard |= granted && !quiet;
+        if !granted && !quiet && run_before >= BOUNDARY_FRAMES {
+            self.frames.truncate(front);
+        }
+        if phase == Phase::Closed {
+            self.frames.drain(..front);
+            front = 0;
+        }
+        if self.frames.is_empty() && (granted || quiet) {
             return frame;
         }
-        if passes {
-            self.frames.push_back(frame);
-            return self.frames.pop_front().unwrap_or_default();
-        }
         let silence = vec![0; frame.len()];
-        self.frames.push_back(frame);
+        let stored = Stored {
+            frame,
+            at: now,
+            quiet,
+            granted,
+        };
+        if granted {
+            self.frames.insert(front, stored);
+        } else if !quiet || self.frames.len() > front {
+            self.frames.push_back(stored);
+        }
+        if self.frames.front().is_some_and(|stored| stored.granted) {
+            return self
+                .frames
+                .pop_front()
+                .map_or(silence, |stored| stored.frame);
+        }
         if self.frames.len() > HOLD_FRAMES {
             self.frames.pop_front();
-            while self.frames.front().is_some_and(|front| quiet(front)) {
-                self.frames.pop_front();
-            }
+            self.drop_quiet_waiting(0);
         }
         silence
+    }
+
+    /// The frames that wait, from `front` on, start with one that is not quiet.
+    fn drop_quiet_waiting(&mut self, front: usize) {
+        while self.frames.get(front).is_some_and(|stored| stored.quiet) {
+            self.frames.remove(front);
+        }
     }
 }
 
 /// Carries the frames of a received track into its source, which it holds weakly: the source
-/// leaves the mix when its receiver is dropped, before this task ends.
+/// leaves the mix when its receiver is dropped, before this task ends. `clock` gives the time
+/// at which a frame is received.
 async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
     mut stream: S,
     source: Weak<SourceHandle>,
-    passes: Arc<AtomicBool>,
+    grant: Arc<Grant>,
+    clock: impl Fn() -> Instant,
 ) {
     let mut hold = SoundHold::default();
     while let Some(frame) = stream.next().await {
         let Some(source) = source.upgrade() else {
             return;
         };
-        let frame = hold.next(frame.data.into_owned(), passes.load(Ordering::Relaxed));
+        let now = clock();
+        let (number, phase) = grant.get(now);
+        #[cfg(feature = "test-support")]
+        let run = hold.quiet_run;
+        let frame = hold.next(frame.data.into_owned(), number, phase, now);
+        #[cfg(feature = "test-support")]
+        if hold.quiet_run == 0
+            && run > 0
+            && let Ok(mut runs) = grant.runs.lock()
+        {
+            runs.push(run);
+        }
         source.push(&frame);
     }
 }
@@ -2203,10 +2428,13 @@ impl Actor {
                 SAMPLE_RATE as i32,
                 PLAYOUT_CHANNELS as i32,
             );
-            let passes = Arc::new(AtomicBool::new(false));
-            let task = self
-                .runtime
-                .spawn(carry(stream, Arc::downgrade(&source), passes.clone()));
+            let grant = Granting::new(Instant::now());
+            let task = self.runtime.spawn(carry(
+                stream,
+                Arc::downgrade(&source),
+                grant.shared.clone(),
+                Instant::now,
+            ));
             board.received.insert(
                 sid,
                 Received {
@@ -2215,7 +2443,7 @@ impl Actor {
                     source,
                     task,
                     gain: 0.0,
-                    passes,
+                    grant,
                 },
             );
         }
@@ -2324,6 +2552,18 @@ impl Actor {
                 .map(|(publication, _)| publication.sid())
                 .collect(),
             listened: self.soundboard.listened.clone(),
+            quiet_runs: by_sid
+                .iter()
+                .map(|(_, received)| {
+                    received
+                        .grant
+                        .shared
+                        .runs
+                        .lock()
+                        .map(|runs| runs.clone())
+                        .unwrap_or_default()
+                })
+                .collect(),
         }
     }
 }

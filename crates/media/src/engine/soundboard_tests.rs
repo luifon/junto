@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 
@@ -478,7 +478,14 @@ fn the_gate_opens_at_an_announce_and_closes_a_margin_after_its_end_or_after_its_
     // An end never moves the close later than the length and the margin.
     let short = SoundPlayId::generate();
     gates.announce(ann, short, Duration::from_millis(200), now);
-    assert!(gates.ended(ann, short, now + Duration::from_millis(500)));
+    assert!(
+        !gates.ended(ann, short, now + Duration::from_millis(500)),
+        "the close did not change"
+    );
+    assert_eq!(
+        gates.grant(ann, now).map(|(play, ended, _)| (play, ended)),
+        Some((short, true))
+    );
     assert!(gates.open(ann, now + Duration::from_millis(1_199)));
     assert!(!gates.open(ann, now + Duration::from_millis(1_200)));
 
@@ -975,7 +982,7 @@ fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
         source: Arc::new(mixer.add(0.0)),
         task: tokio::spawn(async {}),
         gain: 0.0,
-        passes: Arc::default(),
+        grant: Granting::new(Instant::now()),
     }
 }
 
@@ -1049,11 +1056,12 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
     let mut state = State::new(commands.downgrade());
     let mixer = Mixer::shared();
     let source = Arc::new(mixer.add(0.0));
-    let passes = Arc::new(AtomicBool::new(false));
+    let grant = Granting::new(Instant::now());
     let task = tokio::spawn(carry(
         futures_util::stream::pending::<AudioFrame<'static>>(),
         Arc::downgrade(&source),
-        passes.clone(),
+        grant.shared.clone(),
+        Instant::now,
     ));
     let first = sid("TR_first");
     state.received.insert(
@@ -1064,7 +1072,7 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
             source,
             task,
             gain: 0.0,
-            passes,
+            grant,
         },
     );
     tokio::task::yield_now().await;
@@ -1731,7 +1739,7 @@ async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound
     let started = Instant::now();
     state.announce(ann, SoundPlayId::generate(), Duration::from_secs(3_600));
     assert_eq!(
-        state.gates.0[&ann].1,
+        state.gates.0[&ann].until,
         Some(started + LONGEST_SOUND + GATE_MARGIN)
     );
     let Some(Command::Soundboard(Message::GateDue)) = told.recv().await else {
@@ -2551,64 +2559,151 @@ async fn an_idle_player_drops_a_capture_whose_completion_came() {
     assert!(probed.own.published());
 }
 
-/// A received frame of 10 ms, stereo, whose first sample is `value` and whose others are 0.
-fn frame_of(value: i16) -> Vec<i16> {
+/// The places of the one sample of a test frame that is not 0: the first, one in the middle
+/// and the last, so that a quiet rule that reads only some samples fails.
+const PLACES: [usize; 3] = [0, BLOCK_SAMPLES / 2 + 1, BLOCK_SAMPLES - 1];
+
+/// A received frame of 10 ms, stereo, whose only sample that is not 0 is `value`, at `place`.
+fn frame_at(value: i16, place: usize) -> Vec<i16> {
     let mut frame = vec![0; BLOCK_SAMPLES];
-    frame[0] = value;
+    frame[place] = value;
     frame
-}
-
-/// What the hold gives the source for each frame: the first sample, after the check that the
-/// frame has the length of a received one and that a frame of no sound is all zeros.
-fn given(hold: &mut SoundHold, value: i16, passes: bool) -> i16 {
-    let out = hold.next(frame_of(value), passes);
-    assert_eq!(out.len(), BLOCK_SAMPLES);
-    assert!(out[1..].iter().all(|sample| *sample == 0), "{value}");
-    out[0]
-}
-
-fn held(hold: &SoundHold) -> Vec<i16> {
-    hold.frames.iter().map(|frame| frame[0]).collect()
 }
 
 #[test]
 fn a_frame_is_quiet_when_no_sample_is_above_sixteen() {
-    for value in [0, 16, -16] {
-        assert!(quiet(&frame_of(value)), "{value}");
+    for place in PLACES {
+        for value in [0, 16, -16] {
+            assert!(quiet(&frame_at(value, place)), "{value} at {place}");
+        }
+        for value in [17, -17, i16::MAX, i16::MIN] {
+            assert!(!quiet(&frame_at(value, place)), "{value} at {place}");
+        }
     }
-    for value in [17, -17, i16::MAX, i16::MIN] {
-        assert!(!quiet(&frame_of(value)), "{value}");
+}
+
+/// A hold that receives a frame every 10 ms, each with its one sample at a place, under the
+/// grant that the test sets.
+struct Fixture {
+    hold: SoundHold,
+    now: Instant,
+    place: usize,
+    number: u32,
+    phase: Phase,
+}
+
+impl Fixture {
+    fn at(place: usize) -> Self {
+        Self {
+            hold: SoundHold::default(),
+            now: Instant::now(),
+            place,
+            number: 0,
+            phase: Phase::Closed,
+        }
+    }
+
+    fn new() -> Self {
+        Self::at(0)
+    }
+
+    /// The value that the hold gives the source for a received frame of `value`, after the
+    /// check that the given frame has the length of a received one and no other sample.
+    fn give(&mut self, value: i16) -> i16 {
+        self.now += Duration::from_millis(10);
+        let out = self.hold.next(
+            frame_at(value, self.place),
+            self.number,
+            self.phase,
+            self.now,
+        );
+        assert_eq!(out.len(), BLOCK_SAMPLES);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(index, sample)| index == self.place || *sample == 0),
+            "{value}"
+        );
+        out[self.place]
+    }
+
+    fn gives(&mut self, values: impl IntoIterator<Item = i16>) -> Vec<i16> {
+        values.into_iter().map(|value| self.give(value)).collect()
+    }
+
+    /// A new grant in this phase.
+    fn grant(&mut self, phase: Phase) {
+        self.number = self.number.wrapping_add(1);
+        self.phase = phase;
+    }
+
+    fn held(&self) -> Vec<(i16, bool)> {
+        self.hold
+            .frames
+            .iter()
+            .map(|stored| (stored.frame[self.place], stored.granted))
+            .collect()
+    }
+}
+
+fn waiting(values: &[i16]) -> Vec<(i16, bool)> {
+    values.iter().map(|value| (*value, false)).collect()
+}
+
+#[test]
+fn each_rule_of_the_hold_reads_every_sample() {
+    for place in PLACES {
+        // Closed, empty, quiet: the received frame, nothing stored.
+        let mut hold = Fixture::at(place);
+        assert_eq!(hold.give(16), 16);
+        assert_eq!(hold.give(-9), -9);
+        assert!(hold.held().is_empty());
+        // Closed, empty, not quiet: stored, a quiet frame given.
+        assert_eq!(hold.give(100), 0);
+        assert_eq!(hold.held(), waiting(&[100]));
+        // Closed, waiting: stored, a quiet frame given.
+        assert_eq!(hold.give(5), 0);
+        assert_eq!(hold.give(101), 0);
+        assert_eq!(hold.held(), waiting(&[100, 5, 101]));
+        // A grant: every waiting frame is granted, and the oldest is given.
+        hold.grant(Phase::Running);
+        assert_eq!(hold.give(3), 100);
+        assert_eq!(hold.give(102), 5);
+        assert_eq!(hold.held(), [(101, true), (3, true), (102, true)]);
+        // Closed: the granted frames leave; a quiet frame is not stored before a loud one.
+        hold.phase = Phase::Closed;
+        assert_eq!(hold.give(4), 4, "{place}");
+        assert!(hold.held().is_empty());
+        // Running, empty: the received frame, nothing stored.
+        let mut hold = Fixture::at(place);
+        hold.grant(Phase::Running);
+        assert_eq!(hold.give(200), 200);
+        assert_eq!(hold.give(0), 0);
+        assert!(hold.held().is_empty());
+    }
+}
+
+/// The changes of the grant that the engine makes: a new number with any phase that passes,
+/// the change from running to ending, and the close.
+fn next_grant(hold: &mut Fixture, roll: u64) {
+    match roll % 13 {
+        0 | 1 => hold.grant(if roll.is_multiple_of(2) {
+            Phase::Running
+        } else {
+            Phase::Ending
+        }),
+        2 if hold.phase == Phase::Running => hold.phase = Phase::Ending,
+        3 => hold.phase = Phase::Closed,
+        _ => {}
+    }
+    if hold.phase == Phase::Closed && roll % 13 == 4 {
+        hold.grant(Phase::Running);
     }
 }
 
 #[test]
-fn each_row_of_the_table_of_the_hold() {
-    // Not passing, empty, quiet: the received frame, nothing stored.
-    let mut hold = SoundHold::default();
-    assert_eq!(given(&mut hold, 16, false), 16);
-    assert_eq!(given(&mut hold, -9, false), -9);
-    assert!(held(&hold).is_empty());
-    // Not passing, empty, not quiet: stored, a quiet frame given.
-    assert_eq!(given(&mut hold, 100, false), 0);
-    assert_eq!(held(&hold), [100]);
-    // Not passing, not empty, any: stored, a quiet frame given.
-    assert_eq!(given(&mut hold, 5, false), 0);
-    assert_eq!(given(&mut hold, 101, false), 0);
-    assert_eq!(held(&hold), [100, 5, 101]);
-    // Passing, not empty, any: stored, the oldest given.
-    assert_eq!(given(&mut hold, 3, true), 100);
-    assert_eq!(given(&mut hold, 102, true), 5);
-    assert_eq!(held(&hold), [101, 3, 102]);
-    // Passing, empty, any: the received frame, nothing stored.
-    let mut hold = SoundHold::default();
-    assert_eq!(given(&mut hold, 200, true), 200);
-    assert_eq!(given(&mut hold, 0, true), 0);
-    assert!(held(&hold).is_empty());
-}
-
-#[test]
-fn one_frame_leaves_for_each_frame_that_arrives_in_any_order_of_rows() {
-    let mut hold = SoundHold::default();
+fn one_frame_leaves_for_each_frame_that_arrives_in_any_order_of_phases() {
+    let mut hold = Fixture::new();
     let mut seed = 0x2545_f491_u64;
     let mut random = move || {
         seed ^= seed << 13;
@@ -2620,14 +2715,17 @@ fn one_frame_leaves_for_each_frame_that_arrives_in_any_order_of_rows() {
     let mut last_out = 0i16;
     for _ in 0..25_000 {
         let roll = random();
-        let passes = roll % 7 < 3;
-        let value = if roll % 5 == 0 {
+        next_grant(&mut hold, roll >> 8);
+        let value = if roll % 5 < 2 {
             0
         } else {
             next_sound += 1;
             next_sound
         };
-        let out = given(&mut hold, value, passes);
+        if roll % 997 == 0 {
+            hold.now += Duration::from_millis(roll % 700);
+        }
+        let out = hold.give(value);
         if out != 0 {
             assert!(
                 out > last_out,
@@ -2635,23 +2733,26 @@ fn one_frame_leaves_for_each_frame_that_arrives_in_any_order_of_rows() {
             );
             last_out = out;
         }
-        assert!(hold.frames.len() <= HOLD_FRAMES);
+        assert!(hold.hold.frames.len() <= HOLD_FRAMES);
+        let granted = hold
+            .held()
+            .iter()
+            .take_while(|(_, granted)| *granted)
+            .count();
+        assert!(hold.held()[granted..].iter().all(|(_, granted)| !granted));
     }
 }
 
 #[test]
-fn after_the_change_to_passing_the_frames_leave_in_order_and_the_queue_keeps_its_length() {
-    let mut hold = SoundHold::default();
-    for _ in 0..5 {
-        assert_eq!(given(&mut hold, 0, false), 0);
-    }
-    for value in 100..130 {
-        assert_eq!(given(&mut hold, value, false), 0);
-    }
+fn after_a_grant_the_frames_leave_in_order_and_the_queue_keeps_its_length() {
+    let mut hold = Fixture::new();
+    assert_eq!(hold.gives([0; 5]), [0; 5]);
+    assert_eq!(hold.gives(100..130), [0; 30]);
+    hold.grant(Phase::Running);
     let out: Vec<i16> = (200..260)
         .map(|value| {
-            let out = given(&mut hold, value, true);
-            assert_eq!(hold.frames.len(), 30);
+            let out = hold.give(value);
+            assert_eq!(hold.hold.frames.len(), 30);
             out
         })
         .collect();
@@ -2661,50 +2762,255 @@ fn after_the_change_to_passing_the_frames_leave_in_order_and_the_queue_keeps_its
 
 #[test]
 fn the_fifty_first_frame_drops_the_oldest_and_then_the_quiet_frames_at_the_front() {
-    let mut hold = SoundHold::default();
-    assert_eq!(given(&mut hold, 1_000, false), 0);
-    for _ in 0..3 {
-        assert_eq!(given(&mut hold, 0, false), 0);
-    }
-    for value in 1_001..1_047 {
-        assert_eq!(given(&mut hold, value, false), 0);
-    }
-    assert_eq!(hold.frames.len(), HOLD_FRAMES);
-    assert_eq!(given(&mut hold, 2_000, false), 0);
+    let mut hold = Fixture::new();
+    assert_eq!(hold.give(1_000), 0);
+    hold.gives([0; 3]);
+    hold.gives(1_001..1_047);
+    assert_eq!(hold.hold.frames.len(), HOLD_FRAMES);
+    assert_eq!(hold.give(2_000), 0);
     let expected: Vec<i16> = (1_001..1_047).chain([2_000]).collect();
-    assert_eq!(held(&hold), expected);
+    assert_eq!(hold.held(), waiting(&expected));
     // A hold of quiet frames only empties itself.
-    let mut hold = SoundHold::default();
-    assert_eq!(given(&mut hold, 500, false), 0);
-    for _ in 0..HOLD_FRAMES {
-        assert_eq!(given(&mut hold, 0, false), 0);
-    }
-    assert!(held(&hold).is_empty());
-    assert_eq!(given(&mut hold, 7, false), 7);
+    let mut hold = Fixture::new();
+    assert_eq!(hold.give(500), 0);
+    hold.gives([0; HOLD_FRAMES]);
+    assert!(hold.held().is_empty());
+    assert_eq!(hold.give(7), 7);
+}
+
+/// F4: a frame waits at most 500 ms by the time at which it was received, also when no frame
+/// came in between.
+#[test]
+fn a_waiting_frame_received_more_than_500_ms_before_is_not_released() {
+    let mut hold = Fixture::new();
+    assert_eq!(hold.give(1_000), 0);
+    hold.now += Duration::from_millis(490);
+    hold.grant(Phase::Running);
+    assert_eq!(hold.give(2_000), 1_000, "500 ms old: released");
+
+    let mut hold = Fixture::new();
+    assert_eq!(hold.give(1_000), 0);
+    hold.now += Duration::from_millis(650);
+    hold.grant(Phase::Running);
+    assert_eq!(hold.give(2_000), 2_000, "650 ms old: gone");
+    assert!(hold.held().is_empty());
 }
 
 #[test]
-fn the_change_to_not_passing_empties_the_hold() {
-    let mut hold = SoundHold::default();
-    for value in 100..110 {
-        given(&mut hold, value, false);
-    }
-    assert_eq!(given(&mut hold, 300, true), 100);
-    assert_eq!(hold.frames.len(), 10);
-    assert_eq!(given(&mut hold, 4, false), 4);
-    assert!(held(&hold).is_empty());
-    assert_eq!(given(&mut hold, 400, false), 0);
-    assert_eq!(held(&hold), [400]);
-    assert_eq!(given(&mut hold, 401, true), 400);
+fn waiting_frames_before_a_boundary_are_not_released_with_the_burst_after_it() {
+    let mut hold = Fixture::new();
+    hold.gives(1_000..1_010);
+    hold.gives([0; BOUNDARY_FRAMES]);
+    hold.gives(2_000..2_010);
+    assert_eq!(hold.held(), waiting(&(2_000..2_010).collect::<Vec<i16>>()));
+    hold.grant(Phase::Running);
+    let out = hold.gives(3_000..3_020);
+    let expected: Vec<i16> = (2_000..2_010).chain(3_000..3_010).collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn a_pause_of_seven_quiet_frames_is_no_boundary() {
+    let mut hold = Fixture::new();
+    hold.gives(1_000..1_010);
+    hold.gives([0; BOUNDARY_FRAMES - 1]);
+    hold.gives(2_000..2_010);
+    hold.grant(Phase::Running);
+    let out = hold.gives(3_000..3_030);
+    let expected: Vec<i16> = (1_000..1_010)
+        .chain([0; BOUNDARY_FRAMES - 1])
+        .chain(2_000..2_010)
+        .chain(3_000..3_003)
+        .collect();
+    assert_eq!(out, expected);
+    // After the end event too.
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    hold.gives(1_000..1_010);
+    hold.phase = Phase::Ending;
+    hold.gives([0; BOUNDARY_FRAMES - 1]);
+    assert_eq!(hold.gives(2_000..2_010), values(2_000..2_010));
+}
+
+#[test]
+fn after_an_end_event_and_a_boundary_a_new_burst_waits_for_its_grant_and_leaves_whole() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives(100..110), values(100..110));
+    hold.phase = Phase::Ending;
+    hold.gives([0; BOUNDARY_FRAMES]);
+    assert_eq!(hold.gives(200..210), [0; 10]);
+    assert_eq!(hold.gives([0; 3]), [0; 3]);
+    hold.grant(Phase::Running);
+    let out = hold.gives(300..320);
+    let expected: Vec<i16> = (200..210).chain([0; 3]).chain(300..307).collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn a_pause_of_eight_quiet_frames_before_the_end_event_closes_nothing() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives(100..110), values(100..110));
+    hold.gives([0; BOUNDARY_FRAMES]);
+    assert_eq!(hold.gives(200..210), values(200..210));
+    hold.phase = Phase::Ending;
+    assert_eq!(hold.gives(300..310), values(300..310));
+}
+
+#[test]
+fn ending_without_a_quiet_run_passes_until_the_close() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    hold.gives(100..110);
+    hold.phase = Phase::Ending;
+    assert_eq!(hold.gives(200..300), values(200..300));
+    hold.phase = Phase::Closed;
+    assert_eq!(hold.give(300), 0);
+}
+
+#[test]
+fn ending_with_nothing_heard_passes_one_burst_and_then_closes() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Ending);
+    assert_eq!(hold.gives([0; 20]), [0; 20]);
+    assert_eq!(hold.gives(100..110), values(100..110));
+    hold.gives([0; BOUNDARY_FRAMES]);
+    assert_eq!(hold.gives(200..210), [0; 10]);
+    assert_eq!(hold.held(), waiting(&values(200..210)));
+}
+
+/// After the boundary the delayed rest of the sound leaves one frame for each received frame,
+/// and then the hold is empty: the delay is back to zero.
+#[test]
+fn after_the_boundary_the_delayed_frames_leave_in_order_and_the_hold_is_then_empty() {
+    let mut hold = Fixture::new();
+    hold.gives(100..120);
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives(200..220), values(100..120));
+    hold.phase = Phase::Ending;
+    let out = hold.gives([0; 40]);
+    let expected: Vec<i16> = (200..220).chain([0; 20]).collect();
+    assert_eq!(out, expected);
+    assert!(hold.held().is_empty());
+    assert!(hold.hold.over);
+    assert_eq!(hold.give(300), 0, "the next sound waits");
+}
+
+#[test]
+fn the_close_removes_the_granted_frames() {
+    let mut hold = Fixture::new();
+    hold.gives(100..110);
+    hold.grant(Phase::Running);
+    assert_eq!(hold.give(200), 100);
+    assert_eq!(hold.held().len(), 10);
+    hold.phase = Phase::Closed;
+    assert_eq!(hold.give(0), 0);
+    assert!(hold.held().is_empty());
+    assert_eq!(hold.give(300), 0);
+    assert_eq!(hold.held(), waiting(&[300]));
+}
+
+/// F3: a close and a new grant that both fall between two reads of the task are seen by the
+/// number: the frames that wait are released before the frames that come after.
+#[test]
+fn a_close_and_a_new_grant_between_two_reads_release_the_frames_that_wait() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    hold.gives(100..110);
+    hold.phase = Phase::Ending;
+    hold.gives([0; BOUNDARY_FRAMES]);
+    assert_eq!(hold.gives(200..210), [0; 10]);
+    // Closed and then running under a new grant, unseen.
+    hold.grant(Phase::Running);
+    let out = hold.gives(300..320);
+    let expected: Vec<i16> = (200..210).chain(300..310).collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn the_grant_number_rises_at_each_change_to_passing_and_at_each_new_play() {
+    let now = Instant::now();
+    let mut grant = Granting::new(now);
+    let until = now + Duration::from_secs(5);
+    let (first, second) = (SoundPlayId::generate(), SoundPlayId::generate());
+    assert_eq!(grant.shared.get(now), (0, Phase::Closed));
+    grant.set(Some((first, false, until)));
+    assert_eq!(grant.shared.get(now), (1, Phase::Running));
+    grant.set(Some((first, true, until)));
+    assert_eq!(grant.shared.get(now), (1, Phase::Ending));
+    grant.set(Some((second, false, until)));
+    assert_eq!(grant.shared.get(now), (2, Phase::Running));
+    grant.set(None);
+    assert_eq!(grant.shared.get(now), (2, Phase::Closed));
+    grant.set(Some((second, false, until)));
+    assert_eq!(grant.shared.get(now), (3, Phase::Running));
+}
+
+/// F5: the task reads the grant as closed from the close of the gate on, before the engine
+/// handles the close.
+#[test]
+fn the_task_reads_the_grant_as_closed_from_the_close_of_the_gate() {
+    let now = Instant::now();
+    let mut grant = Granting::new(now);
+    let until = now + Duration::from_micros(100_500);
+    grant.set(Some((SoundPlayId::generate(), true, until)));
+    assert_eq!(
+        grant.shared.get(now + Duration::from_millis(100)),
+        (1, Phase::Ending)
+    );
+    assert_eq!(
+        grant.shared.get(now + Duration::from_millis(101)),
+        (1, Phase::Closed),
+        "within a millisecond after the close"
+    );
+    let far = now + Duration::from_secs(60 * 60 * 24 * 30);
+    grant.set(Some((SoundPlayId::generate(), false, far)));
+    assert_eq!(
+        grant.shared.get(far),
+        (2, Phase::Running),
+        "beyond the value"
+    );
+}
+
+/// F5: an end that leaves the close of the gate unchanged sets no timer.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_leaves_the_close_unchanged_tells_no_close() {
+    let ann = AccountId::generate();
+    let (commands, mut told) = mpsc::unbounded_channel();
+    let mut state = State::new(commands.downgrade());
+    let count = |told: &mut mpsc::UnboundedReceiver<Command>| {
+        let mut count = 0;
+        while let Ok(command) = told.try_recv() {
+            if matches!(command, Command::Soundboard(Message::GateDue)) {
+                count += 1;
+            }
+        }
+        count
+    };
+    let short = SoundPlayId::generate();
+    state.announce(ann, short, Duration::from_millis(200));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    state.ended(ann, short);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(count(&mut told), 1, "the close of the announce only");
+    let long = SoundPlayId::generate();
+    state.announce(ann, long, Duration::from_secs(5));
+    state.ended(ann, long);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(count(&mut told), 1, "the close of the end");
 }
 
 /// The listening side of an engine without a room: its state, its mix, and what it tells
-/// itself.
+/// itself. The tasks of its received tracks take each frame as received 10 ms after the one
+/// before.
 struct Listener {
     state: State,
     mixer: Arc<Mixer>,
     told: mpsc::UnboundedReceiver<Command>,
     _commands: mpsc::UnboundedSender<Command>,
+    start: Instant,
+    fed: Arc<AtomicU64>,
 }
 
 /// A received soundboard track of a test: its task carries the frames that the test sends.
@@ -2725,6 +3031,8 @@ impl Listener {
             mixer,
             told,
             _commands: commands,
+            start: Instant::now(),
+            fed: Arc::default(),
         }
     }
 
@@ -2735,8 +3043,15 @@ impl Listener {
             read.recv().await.map(|frame| (frame, read))
         }));
         let source = Arc::new(self.mixer.add(0.0));
-        let passes = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(carry(stream, Arc::downgrade(&source), passes.clone()));
+        let grant = Granting::new(Instant::now());
+        let (start, fed) = (self.start, self.fed.clone());
+        let clock = move || start + Duration::from_millis(10 * fed.load(Ordering::SeqCst));
+        let task = tokio::spawn(carry(
+            stream,
+            Arc::downgrade(&source),
+            grant.shared.clone(),
+            clock,
+        ));
         self.state.received.insert(
             sid(name),
             Received {
@@ -2745,7 +3060,7 @@ impl Listener {
                 source,
                 task,
                 gain: 0.0,
-                passes,
+                grant,
             },
         );
         self.state.sync_gains();
@@ -2755,14 +3070,14 @@ impl Listener {
         }
     }
 
-    /// Sends a frame of 10 ms every sample of which is `value`, and waits until its task gave
-    /// the source a frame for it.
-    async fn feed(&self, fed: &Fed, value: i16) {
+    /// Sends a frame of 10 ms, and waits until its task gave the source a frame for it.
+    async fn feed_frame(&self, fed: &Fed, frame: Vec<i16>) {
         let source = &self.state.received[&fed.sid].source;
         let before = self.mixer.waiting(source);
+        self.fed.fetch_add(1, Ordering::SeqCst);
         fed.frames
             .send(AudioFrame {
-                data: vec![value; BLOCK_SAMPLES].into(),
+                data: frame.into(),
                 sample_rate: SAMPLE_RATE,
                 num_channels: PLAYOUT_CHANNELS as u32,
                 samples_per_channel: FRAME_SAMPLES as u32,
@@ -2779,17 +3094,32 @@ impl Listener {
         assert_eq!(self.mixer.waiting(source), before + 1);
     }
 
-    /// Feeds each value and mixes one frame after each: the first sample of each mix. A track
-    /// is played once three frames of it wait, so each mix holds the frame fed two before.
-    async fn step(&self, fed: &Fed, values: impl IntoIterator<Item = i16>) -> Vec<i16> {
+    /// Feeds each frame and mixes one block after each.
+    async fn step_frames(
+        &self,
+        fed: &Fed,
+        frames: impl IntoIterator<Item = Vec<i16>>,
+    ) -> Vec<Vec<i16>> {
         let mut mixed = Vec::new();
-        for value in values {
-            self.feed(fed, value).await;
+        for frame in frames {
+            self.feed_frame(fed, frame).await;
             let mut block = [0i16; BLOCK_SAMPLES];
             self.mixer.mix(&mut block);
-            mixed.push(block[0]);
+            mixed.push(block.to_vec());
         }
         mixed
+    }
+
+    /// Feeds a frame every sample of which is each value, and mixes one frame after each: the
+    /// first sample of each mix. A track is played once three frames of it wait, so each mix
+    /// holds the frame fed two before.
+    async fn step(&self, fed: &Fed, values: impl IntoIterator<Item = i16>) -> Vec<i16> {
+        let frames = values.into_iter().map(|value| vec![value; BLOCK_SAMPLES]);
+        self.step_frames(fed, frames)
+            .await
+            .into_iter()
+            .map(|block| block[0])
+            .collect()
     }
 
     fn announce(&mut self, person: AccountId) -> SoundPlayId {
@@ -2798,8 +3128,12 @@ impl Listener {
         play
     }
 
-    fn passes(&self, fed: &Fed) -> bool {
-        self.state.received[&fed.sid].passes.load(Ordering::Relaxed)
+    fn phase(&self, fed: &Fed) -> Phase {
+        self.state.received[&fed.sid]
+            .grant
+            .shared
+            .get(Instant::now())
+            .1
     }
 }
 
@@ -2816,7 +3150,7 @@ fn rank(joined: i64) -> Rank {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frames_received_up_to_500_ms_before_an_announce_are_mixed_after_it_whole_and_in_order() {
+async fn frames_received_300_ms_before_an_announce_are_mixed_after_it_whole_and_in_order() {
     let ann = AccountId::generate();
     let mut listener = Listener::new();
     let fed = listener.receive(ann, rank(1), "TR_ann");
@@ -2824,7 +3158,7 @@ async fn frames_received_up_to_500_ms_before_an_announce_are_mixed_after_it_whol
     let held = listener.step(&fed, values(1_000..1_030)).await;
     assert!(before.iter().chain(&held).all(|value| *value == 0));
     listener.announce(ann);
-    assert!(listener.passes(&fed));
+    assert_eq!(listener.phase(&fed), Phase::Running);
     let mixed = listener.step(&fed, values(2_000..2_060)).await;
     let expected: Vec<i16> = [0, 0]
         .into_iter()
@@ -2835,7 +3169,7 @@ async fn frames_received_up_to_500_ms_before_an_announce_are_mixed_after_it_whol
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frames_received_more_than_500_ms_before_an_announce_are_not_mixed() {
+async fn of_frames_received_800_ms_before_an_announce_only_the_last_500_ms_are_mixed() {
     let ann = AccountId::generate();
     let mut listener = Listener::new();
     let fed = listener.receive(ann, rank(1), "TR_ann");
@@ -2858,8 +3192,35 @@ async fn without_an_announce_only_quiet_frames_reach_the_source() {
     // The gain is forced up, so that the mix shows every frame that reached the source.
     listener.state.received[&fed.sid].source.set_gain(1.0);
     let mixed = listener.step(&fed, values(1_000..1_100)).await;
-    assert!(!listener.passes(&fed));
+    assert_eq!(listener.phase(&fed), Phase::Closed);
     assert!(mixed.iter().all(|value| *value == 0), "{mixed:?}");
+}
+
+/// F11 through the task: a frame whose one loud sample is at any place waits for the announce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_whose_one_loud_sample_is_at_any_place_waits_for_the_announce() {
+    for place in PLACES {
+        let ann = AccountId::generate();
+        let mut listener = Listener::new();
+        let fed = listener.receive(ann, rank(1), "TR_ann");
+        listener.state.received[&fed.sid].source.set_gain(1.0);
+        let frames = [1_000, 0, 0, 0, 0].map(|value| frame_at(value, place));
+        let before = listener.step_frames(&fed, frames).await;
+        assert!(
+            before.iter().flatten().all(|sample| *sample == 0),
+            "held at {place}"
+        );
+        listener.announce(ann);
+        let after = listener
+            .step_frames(&fed, [0; 5].map(|value| frame_at(value, place)))
+            .await;
+        let heard: Vec<(usize, i16)> = after
+            .iter()
+            .flat_map(|block| block.iter().copied().enumerate())
+            .filter(|(_, sample)| *sample != 0)
+            .collect();
+        assert_eq!(heard, [(place, 1_000)], "released at {place}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2889,7 +3250,7 @@ async fn the_frames_of_a_muted_person_pass_at_gain_zero() {
     let fed = listener.receive(ann, rank(1), "TR_ann");
     listener.step(&fed, values(1_000..1_020)).await;
     listener.announce(ann);
-    assert!(listener.passes(&fed));
+    assert_eq!(listener.phase(&fed), Phase::Running);
     assert_eq!(listener.state.received[&fed.sid].gain, 0.0);
     let muted = listener.step(&fed, values(2_000..2_010)).await;
     assert!(muted.iter().all(|value| *value == 0));
@@ -2908,15 +3269,15 @@ async fn a_second_track_of_the_person_is_not_released() {
     let newer = listener.receive(ann, rank(2), "TR_newer");
     listener.step(&older, values(1_000..1_020)).await;
     listener.announce(ann);
-    assert!(listener.passes(&newer));
-    assert!(!listener.passes(&older));
+    assert_eq!(listener.phase(&newer), Phase::Running);
+    assert_eq!(listener.phase(&older), Phase::Closed);
     listener.state.received[&older.sid].source.set_gain(1.0);
     let mixed = listener.step(&older, values(2_000..2_060)).await;
     assert!(mixed.iter().all(|value| *value == 0), "{mixed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_hold_is_empty_then() {
+async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_close_empties_the_hold() {
     let ann = AccountId::generate();
     let mut listener = Listener::new();
     let fed = listener.receive(ann, rank(1), "TR_ann");
@@ -2925,7 +3286,11 @@ async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_hold_is_em
     listener.step(&fed, values(2_000..2_010)).await;
     let ended = Instant::now();
     listener.state.ended(ann, play);
-    assert!(listener.passes(&fed), "the gate stays open for the margin");
+    assert_eq!(
+        listener.phase(&fed),
+        Phase::Ending,
+        "the gate stays open for the margin"
+    );
     let after_end = listener.step(&fed, values(3_000..3_010)).await;
     assert_eq!(after_end, values(1_008..1_018), "the held sound goes on");
     let told = tokio::time::timeout(Duration::from_secs(3), async {
@@ -2939,7 +3304,7 @@ async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_hold_is_em
     assert!(told.is_ok(), "the close was told");
     assert!(ended.elapsed() >= GATE_MARGIN, "{:?}", ended.elapsed());
     listener.state.gate_due();
-    assert!(!listener.passes(&fed));
+    assert_eq!(listener.phase(&fed), Phase::Closed);
     // The muted track gives zeros; they empty the queue of the mix, not the hold.
     listener.step(&fed, [0; 3]).await;
     listener.step(&fed, [5_000]).await;
@@ -2948,6 +3313,47 @@ async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_hold_is_em
     let heard: Vec<i16> = mixed.into_iter().filter(|value| *value != 0).collect();
     assert_eq!(heard[0], 5_000, "nothing held before the close: {heard:?}");
     assert_eq!(heard[1..], values(6_000..6_007));
+}
+
+/// F2: the frames of a second sound of the person, received after the end event of the first
+/// and a boundary, wait for their own announce and are then mixed whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_sound_after_an_end_event_and_eight_quiet_frames_waits_for_its_announce() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    let first = listener.announce(ann);
+    listener.step(&fed, values(1_000..1_020)).await;
+    listener.state.ended(ann, first);
+    assert_eq!(listener.phase(&fed), Phase::Ending);
+    listener.step(&fed, [0; BOUNDARY_FRAMES]).await;
+    let before = listener.step(&fed, values(2_000..2_030)).await;
+    assert!(
+        before.iter().all(|value| *value < 2_000),
+        "not before its announce: {before:?}"
+    );
+    listener.announce(ann);
+    let after = listener.step(&fed, values(3_000..3_050)).await;
+    let heard: Vec<i16> = after.into_iter().filter(|value| *value != 0).collect();
+    let expected: Vec<i16> = (2_000..2_030).chain(3_000..3_018).collect();
+    assert_eq!(heard, expected);
+}
+
+/// F1: a listener that has no announce of a sound and the announce of the next one, after a
+/// boundary, mixes only the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listener_without_the_announce_of_a_sound_mixes_only_the_announced_one_after_it() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_020)).await;
+    listener.step(&fed, [0; BOUNDARY_FRAMES]).await;
+    listener.step(&fed, values(2_000..2_020)).await;
+    listener.announce(ann);
+    let mixed = listener.step(&fed, values(3_000..3_040)).await;
+    let heard: Vec<i16> = mixed.into_iter().filter(|value| *value != 0).collect();
+    let expected: Vec<i16> = (2_000..2_020).chain(3_000..3_018).collect();
+    assert_eq!(heard, expected);
 }
 
 /// N3: while another person's sound is held, the first frame of an own play reaches the own
@@ -2960,7 +3366,7 @@ async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_i
     let ben = AccountId::generate();
     let fed = listener.receive(ben, rank(1), "TR_ben");
     listener.step(&fed, values(1_000..1_040)).await;
-    assert!(!listener.passes(&fed));
+    assert_eq!(listener.phase(&fed), Phase::Closed);
     let gate = probe.hold_next();
     probed.play(constant(1_234, 100));
     assert!(gate.reached_within(Duration::from_secs(1)).await);
