@@ -3745,13 +3745,24 @@ fn stop_with_a_held_refusal(
     window.until("Stop is gone", |window| !window.shows("soundboard-stop"));
 }
 
-/// The refused end of `play_id` reached the window, which shows Stop for that play with the
+/// The refused end of `play_id`, a play of 10 seconds that started at `started`, reached the
+/// window before the end of its time, and the window shows Stop for that play with the
 /// reason.
 #[track_caller]
-fn stop_restored(window: &mut Window, proxy: &crate::support::FaultProxy, play_id: SoundPlayId) {
+fn stop_restored(
+    window: &mut Window,
+    proxy: &crate::support::FaultProxy,
+    play_id: SoundPlayId,
+    started: std::time::Instant,
+) {
     window.until("the end of the play failed", |_| {
         ends_of(proxy, play_id) == [Some(400)]
     });
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "the refusal came {:?} after the start of the play",
+        started.elapsed()
+    );
     window.until("Stop and the reason are shown", |window| {
         window.shows("soundboard-stop") && window.shows("soundboard-refused")
     });
@@ -3777,14 +3788,16 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
     window.until("B plays", |window| {
         own_play(window).is_some_and(|play| play.play_id != first)
     });
-    let second = own_play(window).unwrap().play_id;
+    let (second, started) = own_play(window)
+        .map(|play| (play.play_id, play.started))
+        .unwrap();
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_events();
     window.until("the start events of A and B reached the window", |window| {
         own_listed(window) == Some(second)
     });
     proxy.release_requests();
-    stop_restored(window, proxy, second);
+    stop_restored(window, proxy, second, started);
     scene.leave();
 }
 
@@ -3836,7 +3849,9 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     window.until("B plays", |window| {
         window.shows("soundboard-stop") && own_play(window).is_some()
     });
-    let second = own_play(window).unwrap().play_id;
+    let (second, started) = own_play(window)
+        .map(|play| (play.play_id, play.started))
+        .unwrap();
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_answers_except(usize::MAX);
     window.until("the answer of A passed the proxy", |_| {
@@ -3848,7 +3863,7 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
         !ends_of(proxy, first).is_empty()
     });
     proxy.release_requests();
-    stop_restored(window, proxy, second);
+    stop_restored(window, proxy, second, started);
     scene.leave();
 }
 
