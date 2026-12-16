@@ -266,8 +266,9 @@ pub(super) struct SoundboardWork {
     app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
     /// The number of the newest press or stop: an answer to an older one plays nothing.
     asks: u64,
-    /// A play request waits for its answer: one is sent at a time.
-    asking: bool,
+    /// The number of the play request that waits for its answer: one is sent at a time, also
+    /// across a stop.
+    out: Option<u64>,
     /// The newest press made while a request waited, sent after its answer.
     pending: Option<SoundKey>,
     /// The call of this device whose soundboard track was prepared.
@@ -643,7 +644,7 @@ impl super::AppState {
             self.known.soundboard.server.clear();
             self.soundboard.prepared = None;
             self.soundboard.pending = None;
-            self.soundboard.asking = false;
+            self.soundboard.out = None;
             self.soundboard.asks += 1;
             self.known.soundboard.plays.clear();
             self.soundboard_call_started();
@@ -1094,7 +1095,7 @@ impl super::AppState {
             return;
         }
         self.known.soundboard.refused = None;
-        if self.soundboard.asking {
+        if self.soundboard.out.is_some() {
             self.soundboard.pending = Some(key);
             cx.notify();
             return;
@@ -1173,8 +1174,8 @@ impl super::AppState {
             return;
         };
         self.soundboard.asks += 1;
-        self.soundboard.asking = true;
         let number = self.soundboard.asks;
+        self.soundboard.out = Some(number);
         let api = server.api();
         let work = self.client.runtime().handle().spawn(async move {
             let samples = tokio::task::spawn_blocking(move || sound.samples(server_id))
@@ -1208,25 +1209,24 @@ impl super::AppState {
         answer: Result<(SoundPlayId, Arc<[i16]>), Unplayed>,
         cx: &mut Context<Self>,
     ) {
-        if number != self.soundboard.asks {
-            // A stop or a change of the call came first: the play that the server took
-            // meanwhile is ended.
+        let answered = self.soundboard.out == Some(number);
+        if answered {
+            self.soundboard.out = None;
+        }
+        // The press that waited for this answer is sent now.
+        let next = answered.then(|| self.soundboard.pending.take()).flatten();
+        // A stop, a newer press or a change of the call came first: the play that the server
+        // took meanwhile plays nothing and is ended, also when a newer request fails.
+        let stale = number != self.soundboard.asks
+            || next.is_some()
+            || self.call_identity().as_deref() != Some(identity.as_str());
+        if stale {
             if let Ok((play_id, _)) = answer {
                 self.stop_stale_play(&identity, play_id);
             }
-            return;
-        }
-        self.soundboard.asking = false;
-        if self.call_identity().as_deref() != Some(identity.as_str()) {
-            return;
-        }
-        // A newer press waits: this play plays nothing and is ended on the server, also when
-        // the request of the newer press fails.
-        if let Some(next) = self.soundboard.pending.take() {
-            if let Ok((play_id, _)) = answer {
-                self.stop_stale_play(&identity, play_id);
+            if let Some(next) = next {
+                self.send_play(next, cx);
             }
-            self.send_play(next, cx);
             cx.notify();
             return;
         }
@@ -1279,10 +1279,10 @@ impl super::AppState {
     }
 
     /// Stops the sound that this device plays: the server ends the play, and the own track
-    /// stops.
+    /// stops. A play request that is still out stays the one request out: its play is ended
+    /// when its answer comes, and a later press is sent after that answer.
     pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
         self.soundboard.asks += 1;
-        self.soundboard.asking = false;
         self.soundboard.pending = None;
         self.soundboard.end = None;
         self.soundboard.tick = None;

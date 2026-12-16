@@ -2784,3 +2784,45 @@ fn a_play_taken_while_a_newer_press_waits_is_ended_when_the_newer_request_fails(
     assert_eq!(play_requests(proxy).len(), 2);
     scene.leave();
 }
+
+/// Fix round 1 of S3b, item 2: while A plays, the request of B waits at the proxy; Stop and
+/// then a press on C. C is sent only after the answer of B, the play of B is ended, and C
+/// plays.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_press_after_stop_waits_for_the_request_that_stop_found_out(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("A", 8_000), ("B", 4_000), ("C", 700)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.click(server_key(&sounds[0]));
+    window.until("A plays", |window| window.shows("soundboard-stop"));
+    proxy.hold_request("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[1]));
+    window.until("the request of B waits", |_| {
+        play_requests(proxy).len() == 2
+    });
+    window.press_as_drawn("soundboard-stop");
+    window.press_as_drawn(server_key(&sounds[2]));
+    window.pass(Duration::from_millis(500));
+    assert_eq!(
+        play_requests(proxy).len(),
+        2,
+        "the request of C was sent while the request of B was out"
+    );
+    proxy.release();
+    window.until("C plays", |window| {
+        plays(window).last() == Some(&(48 * 700))
+    });
+    let sent: Vec<Option<SoundId>> = play_requests(proxy)
+        .iter()
+        .map(|request| request.sound_id)
+        .collect();
+    assert_eq!(sent, [sounds[0].id, sounds[1].id, sounds[2].id].map(Some));
+    let answered = answered_plays(proxy);
+    window.until("the play of B is ended on the server", |_| {
+        ends_of(proxy, answered[1]).contains(&Some(204))
+    });
+    assert_eq!(plays(window), [48 * 8_000, 48 * 700]);
+    scene.leave();
+}
