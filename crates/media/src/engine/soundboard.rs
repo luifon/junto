@@ -2,7 +2,7 @@
 //! own beside the microphone track, of source Unknown and named `soundboard`, and mixes the
 //! soundboard track of another person only while a play of that person was announced.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -43,6 +43,10 @@ const QUEUE_MS: u32 = 50;
 /// a receiver starts (three blocks) and plays out before the track is muted.
 const TAIL_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
+/// A received frame holds no sound when no sample is above this in absolute value.
+const QUIET_SAMPLE: u16 = 16;
+/// The most of a received sound that waits for its announce: 500 ms.
+const HOLD_FRAMES: usize = 50;
 /// The longest sound of the protocol: no announce keeps a gate or its timer longer.
 const LONGEST_SOUND: Duration =
     Duration::from_secs(junto_client_core::protocol::soundboard::LONGEST_SECONDS as u64);
@@ -1415,6 +1419,46 @@ fn start_listen(
     Listening {
         play: Play { number, ear },
         _task: Task(Some(task)),
+    }
+}
+
+fn quiet(frame: &[i16]) -> bool {
+    frame
+        .iter()
+        .all(|sample| sample.unsigned_abs() <= QUIET_SAMPLE)
+}
+
+/// The frames of a received soundboard track that wait until the track passes (ADR 0709). For
+/// each received frame it gives the source exactly one frame: the received one, the oldest
+/// held one, or a quiet one.
+#[derive(Debug, Default)]
+struct SoundHold {
+    frames: VecDeque<Vec<i16>>,
+    passed: bool,
+}
+
+impl SoundHold {
+    fn next(&mut self, frame: Vec<i16>, passes: bool) -> Vec<i16> {
+        if self.passed && !passes {
+            self.frames.clear();
+        }
+        self.passed = passes;
+        if self.frames.is_empty() && (passes || quiet(&frame)) {
+            return frame;
+        }
+        if passes {
+            self.frames.push_back(frame);
+            return self.frames.pop_front().unwrap_or_default();
+        }
+        let silence = vec![0; frame.len()];
+        self.frames.push_back(frame);
+        if self.frames.len() > HOLD_FRAMES {
+            self.frames.pop_front();
+            while self.frames.front().is_some_and(|front| quiet(front)) {
+                self.frames.pop_front();
+            }
+        }
+        silence
     }
 }
 

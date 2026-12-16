@@ -2532,3 +2532,150 @@ async fn an_idle_player_drops_a_capture_whose_completion_came() {
     holders_until(&probe.record, others).await;
     assert!(probed.own.published());
 }
+
+/// A received frame of 10 ms, stereo, whose first sample is `value` and whose others are 0.
+fn frame_of(value: i16) -> Vec<i16> {
+    let mut frame = vec![0; BLOCK_SAMPLES];
+    frame[0] = value;
+    frame
+}
+
+/// What the hold gives the source for each frame: the first sample, after the check that the
+/// frame has the length of a received one and that a frame of no sound is all zeros.
+fn given(hold: &mut SoundHold, value: i16, passes: bool) -> i16 {
+    let out = hold.next(frame_of(value), passes);
+    assert_eq!(out.len(), BLOCK_SAMPLES);
+    assert!(out[1..].iter().all(|sample| *sample == 0), "{value}");
+    out[0]
+}
+
+fn held(hold: &SoundHold) -> Vec<i16> {
+    hold.frames.iter().map(|frame| frame[0]).collect()
+}
+
+#[test]
+fn a_frame_is_quiet_when_no_sample_is_above_sixteen() {
+    for value in [0, 16, -16] {
+        assert!(quiet(&frame_of(value)), "{value}");
+    }
+    for value in [17, -17, i16::MAX, i16::MIN] {
+        assert!(!quiet(&frame_of(value)), "{value}");
+    }
+}
+
+#[test]
+fn each_row_of_the_table_of_the_hold() {
+    // Not passing, empty, quiet: the received frame, nothing stored.
+    let mut hold = SoundHold::default();
+    assert_eq!(given(&mut hold, 16, false), 16);
+    assert_eq!(given(&mut hold, -9, false), -9);
+    assert!(held(&hold).is_empty());
+    // Not passing, empty, not quiet: stored, a quiet frame given.
+    assert_eq!(given(&mut hold, 100, false), 0);
+    assert_eq!(held(&hold), [100]);
+    // Not passing, not empty, any: stored, a quiet frame given.
+    assert_eq!(given(&mut hold, 5, false), 0);
+    assert_eq!(given(&mut hold, 101, false), 0);
+    assert_eq!(held(&hold), [100, 5, 101]);
+    // Passing, not empty, any: stored, the oldest given.
+    assert_eq!(given(&mut hold, 3, true), 100);
+    assert_eq!(given(&mut hold, 102, true), 5);
+    assert_eq!(held(&hold), [101, 3, 102]);
+    // Passing, empty, any: the received frame, nothing stored.
+    let mut hold = SoundHold::default();
+    assert_eq!(given(&mut hold, 200, true), 200);
+    assert_eq!(given(&mut hold, 0, true), 0);
+    assert!(held(&hold).is_empty());
+}
+
+#[test]
+fn one_frame_leaves_for_each_frame_that_arrives_in_any_order_of_rows() {
+    let mut hold = SoundHold::default();
+    let mut seed = 0x2545_f491_u64;
+    let mut random = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut next_sound = 100i16;
+    let mut last_out = 0i16;
+    for _ in 0..25_000 {
+        let roll = random();
+        let passes = roll % 7 < 3;
+        let value = if roll % 5 == 0 {
+            0
+        } else {
+            next_sound += 1;
+            next_sound
+        };
+        let out = given(&mut hold, value, passes);
+        if out != 0 {
+            assert!(
+                out > last_out,
+                "{out} after {last_out}: in order, each once"
+            );
+            last_out = out;
+        }
+        assert!(hold.frames.len() <= HOLD_FRAMES);
+    }
+}
+
+#[test]
+fn after_the_change_to_passing_the_frames_leave_in_order_and_the_queue_keeps_its_length() {
+    let mut hold = SoundHold::default();
+    for _ in 0..5 {
+        assert_eq!(given(&mut hold, 0, false), 0);
+    }
+    for value in 100..130 {
+        assert_eq!(given(&mut hold, value, false), 0);
+    }
+    let out: Vec<i16> = (200..260)
+        .map(|value| {
+            let out = given(&mut hold, value, true);
+            assert_eq!(hold.frames.len(), 30);
+            out
+        })
+        .collect();
+    let expected: Vec<i16> = (100..130).chain(200..230).collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn the_fifty_first_frame_drops_the_oldest_and_then_the_quiet_frames_at_the_front() {
+    let mut hold = SoundHold::default();
+    assert_eq!(given(&mut hold, 1_000, false), 0);
+    for _ in 0..3 {
+        assert_eq!(given(&mut hold, 0, false), 0);
+    }
+    for value in 1_001..1_047 {
+        assert_eq!(given(&mut hold, value, false), 0);
+    }
+    assert_eq!(hold.frames.len(), HOLD_FRAMES);
+    assert_eq!(given(&mut hold, 2_000, false), 0);
+    let expected: Vec<i16> = (1_001..1_047).chain([2_000]).collect();
+    assert_eq!(held(&hold), expected);
+    // A hold of quiet frames only empties itself.
+    let mut hold = SoundHold::default();
+    assert_eq!(given(&mut hold, 500, false), 0);
+    for _ in 0..HOLD_FRAMES {
+        assert_eq!(given(&mut hold, 0, false), 0);
+    }
+    assert!(held(&hold).is_empty());
+    assert_eq!(given(&mut hold, 7, false), 7);
+}
+
+#[test]
+fn the_change_to_not_passing_empties_the_hold() {
+    let mut hold = SoundHold::default();
+    for value in 100..110 {
+        given(&mut hold, value, false);
+    }
+    assert_eq!(given(&mut hold, 300, true), 100);
+    assert_eq!(hold.frames.len(), 10);
+    assert_eq!(given(&mut hold, 4, false), 4);
+    assert!(held(&hold).is_empty());
+    assert_eq!(given(&mut hold, 400, false), 0);
+    assert_eq!(held(&hold), [400]);
+    assert_eq!(given(&mut hold, 401, true), 400);
+}
