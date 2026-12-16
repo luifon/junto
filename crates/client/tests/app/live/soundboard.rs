@@ -2705,3 +2705,82 @@ fn after_escape_a_later_change_of_the_server_sounds_reads_no_list(cx: &mut TestA
     scene.window.press("escape");
     scene.leave();
 }
+
+/// The play identifiers that the server gave in the answers to the play requests, in their
+/// order.
+fn answered_plays(proxy: &crate::support::FaultProxy) -> Vec<SoundPlayId> {
+    proxy
+        .seen(PLAY_PATH)
+        .into_iter()
+        .filter(|seen| seen.method == "POST")
+        .filter_map(|seen| seen.answer)
+        .filter(|(status, _)| *status == 200)
+        .map(|(_, body)| {
+            serde_json::from_slice::<junto_client_core::protocol::soundboard::SoundPlayed>(&body)
+                .unwrap()
+                .play_id
+        })
+        .collect()
+}
+
+/// The requests that ended this play, with the status of their answer once it came.
+fn ends_of(proxy: &crate::support::FaultProxy, play_id: SoundPlayId) -> Vec<Option<u16>> {
+    proxy
+        .seen(&format!("{PLAY_PATH}/{play_id}"))
+        .into_iter()
+        .filter(|seen| seen.method == "DELETE")
+        .map(|seen| seen.answer.map(|(status, _)| status))
+        .collect()
+}
+
+/// The one play that the server took, once its answer passed the proxy.
+fn the_answered_play(window: &mut Window, proxy: &crate::support::FaultProxy) -> SoundPlayId {
+    window.until("the answer passed the proxy", |_| {
+        answered_plays(proxy).len() == 1
+    });
+    answered_plays(proxy)[0]
+}
+
+/// Server sounds of the scene, of these names and lengths, ready in the open panel.
+fn ready_sounds(scene: &mut Scene, sounds: &[(&str, u32)]) -> Vec<ServerSound> {
+    let added: Vec<ServerSound> = sounds
+        .iter()
+        .map(|(name, millis)| add_server_sound(&scene.world, &scene.admin, name, None, *millis))
+        .collect();
+    open_panel(&mut scene.window);
+    for sound in &added {
+        ready(&mut scene.window, sound);
+    }
+    added
+}
+
+/// Fix round 1 of S3b, item 1: the server takes a play while a newer press waits, and the
+/// request of the newer press is refused. The play that the server took is ended on the
+/// server, nothing plays, and the refusal is stated.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_play_taken_while_a_newer_press_waits_is_ended_when_the_newer_request_fails(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("One", 4_000), ("Two", 4_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the first answer waits", |_| proxy.answers_waiting() == 1);
+    window.press_as_drawn(server_key(&sounds[1]));
+    proxy.fail(PLAY_PATH, [crate::support::Fault::Refused]);
+    proxy.release();
+    let first = the_answered_play(window, proxy);
+    window.until("the newer press is refused", |window| {
+        window.shows("soundboard-refused")
+    });
+    window.until("the first play is ended on the server", |_| {
+        ends_of(proxy, first) == [Some(204)]
+    });
+    window.pass(Duration::from_millis(300));
+    assert!(plays(window).is_empty(), "{:?}", plays(window));
+    assert_eq!(play_requests(proxy).len(), 2);
+    scene.leave();
+}

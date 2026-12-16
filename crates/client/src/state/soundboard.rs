@@ -1220,9 +1220,12 @@ impl super::AppState {
         if self.call_identity().as_deref() != Some(identity.as_str()) {
             return;
         }
-        // A newer press waits: it replaces this play on the server, and this one plays
-        // nothing.
+        // A newer press waits: this play plays nothing and is ended on the server, also when
+        // the request of the newer press fails.
         if let Some(next) = self.soundboard.pending.take() {
+            if let Ok((play_id, _)) = answer {
+                self.stop_stale_play(&identity, play_id);
+            }
             self.send_play(next, cx);
             cx.notify();
             return;
