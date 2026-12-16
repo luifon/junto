@@ -2040,7 +2040,7 @@ impl Shell {
             return;
         }
         if matches!(self.layer, Layer::QuickSwitcher) {
-            self.close_switcher(window, cx);
+            self.back_from_switcher(window, cx);
             return;
         }
         if self.close_reaction_menu(window, cx) {

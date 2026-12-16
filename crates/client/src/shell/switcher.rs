@@ -71,11 +71,45 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.layer = self.switcher.previous.take().unwrap_or(Layer::None);
+    /// Back from the switcher without a choice: the previous layer returns. The panel of the
+    /// soundboard returns, and reads its sounds again, only while it belongs to the call and
+    /// the seat of this window.
+    pub(crate) fn back_from_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.switcher.previous.take().unwrap_or(Layer::None);
+        self.layer = match previous {
+            Layer::Soundboard if !self.switcher_panel_current(cx) => Layer::None,
+            previous => previous,
+        };
         if matches!(self.layer, Layer::Soundboard) {
             self.state.update(cx, |state, cx| state.open_soundboard(cx));
         }
+        self.end_switcher(window, cx);
+    }
+
+    /// The switcher is left for a chosen place or for another layer: the previous layer
+    /// returns without opening anything, for the caller to close or replace.
+    pub(crate) fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.layer = self.switcher.previous.take().unwrap_or(Layer::None);
+        self.end_switcher(window, cx);
+    }
+
+    /// The panel of the soundboard that the switcher replaced belongs to the call and the
+    /// seat of this window now.
+    fn switcher_panel_current(&self, cx: &Context<Self>) -> bool {
+        let state = self.state.read(cx);
+        let view = if self.detached {
+            state.call_view()
+        } else {
+            state.view()
+        };
+        view.call
+            .as_ref()
+            .is_some_and(|strip| strip.soundboard.is_some())
+            && view.controls.seat.is_some()
+            && view.controls.seat == self.soundboard.seat
+    }
+
+    fn end_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.entity_id();
         self.state
             .update(cx, |state, cx| state.close_switcher(owner, cx));
@@ -174,7 +208,7 @@ impl Shell {
                 return true;
             }
             "escape" => {
-                self.close_switcher(window, cx);
+                self.back_from_switcher(window, cx);
                 cx.stop_propagation();
                 return true;
             }
@@ -281,7 +315,7 @@ impl Shell {
         Dialog::new(text::switcher::TITLE, self.layer_focus())
             .selector("quick-switcher")
             .on_close(Self::handler(cx, |shell, window, cx| {
-                shell.close_switcher(window, cx)
+                shell.back_from_switcher(window, cx)
             }))
             .child(
                 div()

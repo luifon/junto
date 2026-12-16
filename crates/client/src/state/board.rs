@@ -126,6 +126,12 @@ impl super::AppState {
         &self.known.soundboard
     }
 
+    /// A window test: the reads of the sounds of the person that the window started.
+    #[cfg(feature = "test-support")]
+    pub fn user_sound_reads_for_test(&self) -> u64 {
+        self.board_work.lists
+    }
+
     fn board(&self) -> UserSoundboard {
         UserSoundboard::new(self.client.data_dir().clone())
     }

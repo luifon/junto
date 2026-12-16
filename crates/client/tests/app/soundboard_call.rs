@@ -1327,6 +1327,102 @@ fn the_quick_switcher_over_the_panel_puts_it_away_and_its_close_opens_it_again(
     assert_eq!(fetches(&mut window), 3);
 }
 
+/// The reads that the window started: of the sounds of the server and of the sounds of the
+/// person.
+fn reads(window: &mut Window) -> (u64, u64) {
+    window.state.read_with(&window.cx, |state, _| {
+        (
+            state.soundboard_fetches_started_for_test(),
+            state.user_sound_reads_for_test(),
+        )
+    })
+}
+
+/// Opens the panel, reads it, and opens the Quick Switcher over it. Returns the reads that
+/// the window started until then.
+fn switcher_over_the_panel(window: &mut Window, call: &ActiveCall) -> (u64, u64) {
+    show(window, call);
+    open_and_read(window, call);
+    window.press(SWITCHER_KEYS);
+    window.until("the switcher replaces the panel", |window| {
+        !window.shows("soundboard-panel") && window.shows("switcher-results")
+    });
+    reads(window)
+}
+
+/// The panel stays away and the window starts no read.
+#[track_caller]
+fn nothing_read(window: &mut Window, before: (u64, u64)) {
+    window.pass(Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"), "the panel is shown");
+    assert!(
+        !window.shows("switcher-results"),
+        "the switcher is still shown"
+    );
+    assert_eq!(reads(window), before, "a read of the panel was started");
+}
+
+/// Fix round 3 of S3b, item 3: a place chosen in the Quick Switcher over the panel leaves it
+/// closed: no read of the sounds of the person and no fetch of the sounds of the server.
+#[gpui::test]
+fn a_place_chosen_in_the_switcher_over_the_panel_starts_no_read(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let before = switcher_over_the_panel(&mut window, &call);
+    window.simulate(|cx| cx.simulate_input("Daily"));
+    window.until("the switcher offers the channel", |window| {
+        window.shows("switcher-row:0")
+    });
+    window.press("enter");
+    nothing_read(&mut window, before);
+}
+
+/// Fix round 3 of S3b, item 3: another layer that replaces the Quick Switcher over the panel
+/// starts no read of the panel.
+#[gpui::test]
+fn a_layer_that_replaces_the_switcher_over_the_panel_starts_no_read(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let before = switcher_over_the_panel(&mut window, &call);
+    window.in_shell(|shell, window, cx| {
+        shell.open(junto_client::shell::Open::Settings, window, cx);
+    });
+    window.until("the settings replace the switcher", |window| {
+        window.shows("settings-dialog")
+    });
+    nothing_read(&mut window, before);
+}
+
+/// Fix round 3 of S3b, item 3: the call of the window changes while the Quick Switcher is over
+/// the panel. Escape shows no panel and starts no read.
+#[gpui::test]
+fn escape_after_the_call_changed_under_the_switcher_shows_no_panel(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    switcher_over_the_panel(&mut window, &call);
+    let other = ActiveCall {
+        identity: format!("{}-again", call.identity),
+        ..call.clone()
+    };
+    show(&mut window, &other);
+    window.pass(Duration::from_millis(300));
+    let before = reads(&mut window);
+    window.press("escape");
+    nothing_read(&mut window, before);
+}
+
 /// Fix round 2 of S3b, item 5: the administration, opened by the event of the state that a
 /// notification of the system sends, replaces the open panel and puts it away: a notice of the
 /// sounds of the server reads no list.
