@@ -147,7 +147,9 @@ impl super::AppState {
                 self.end_marks_at(ends, cx);
                 // The own track is never received, so a play of the person of this device
                 // opens no gate.
-                if *account_id != own {
+                if *account_id == own {
+                    self.own_play_noticed(sound.play_id, false);
+                } else {
                     self.board_engine(BoardCommand::Announce {
                         server_id,
                         call_id: *call_id,
@@ -170,7 +172,10 @@ impl super::AppState {
                 if self.known.soundboard.plays.ended(*account_id, *play_id) {
                     cx.notify();
                 }
-                if *account_id != own {
+                if *account_id == own {
+                    self.own_play_noticed(*play_id, true);
+                    cx.notify();
+                } else {
                     self.board_engine(BoardCommand::Ended {
                         server_id,
                         call_id: *call_id,

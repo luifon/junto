@@ -29,6 +29,8 @@ use crate::text;
 const END_GRACE: Duration = Duration::from_secs(3);
 /// How often the progress of the own play is drawn again.
 const TICK: Duration = Duration::from_millis(100);
+/// How many ends of own plays are kept for the answer that waits.
+const OWN_ENDED_KEPT: usize = 8;
 
 /// What the window asks of the soundboard of the media engine (ADR 0709).
 #[derive(Clone, PartialEq)]
@@ -101,6 +103,8 @@ struct Asked {
     server_id: ServerId,
     key: SoundKey,
     duration: Duration,
+    /// The server times the play from the request.
+    pressed: Instant,
 }
 
 /// Why a press played nothing.
@@ -281,6 +285,8 @@ pub(super) struct SoundboardWork {
     out: Option<u64>,
     /// The newest press made while a request waited, sent after its answer.
     pending: Option<SoundKey>,
+    /// The own plays whose end event came while a request waited for its answer.
+    own_ended: Vec<SoundPlayId>,
     /// The call of this device whose soundboard track was prepared.
     prepared: Option<String>,
     end: Option<gpui::Task<()>>,
@@ -655,6 +661,7 @@ impl super::AppState {
             self.soundboard.prepared = None;
             self.soundboard.pending = None;
             self.soundboard.out = None;
+            self.soundboard.own_ended.clear();
             self.soundboard.asks += 1;
             self.known.soundboard.plays.clear();
             self.soundboard_call_started();
@@ -743,6 +750,33 @@ impl super::AppState {
         };
         if ended {
             self.known.soundboard.play = None;
+        }
+    }
+
+    /// The start or the end event of a play of the person of this device in its call: the
+    /// own play is seen, or ends, with it, in whatever order its answer comes.
+    pub(super) fn own_play_noticed(&mut self, play_id: SoundPlayId, ended: bool) {
+        let own = self
+            .known
+            .soundboard
+            .play
+            .as_mut()
+            .filter(|play| play.play_id == play_id);
+        match (own, ended) {
+            (Some(play), false) => play.seen = true,
+            (Some(_), true) => {
+                self.known.soundboard.play = None;
+                self.soundboard.end = None;
+                self.soundboard.tick = None;
+            }
+            (None, true) if self.soundboard.out.is_some() => {
+                let kept = &mut self.soundboard.own_ended;
+                if kept.len() == OWN_ENDED_KEPT {
+                    kept.remove(0);
+                }
+                kept.push(play_id);
+            }
+            (None, _) => {}
         }
     }
 
@@ -1206,6 +1240,7 @@ impl super::AppState {
             server_id,
             key,
             duration: Duration::from_millis(u64::from(duration_ms)),
+            pressed: Instant::now(),
         };
         cx.spawn(async move |this, cx| {
             let answer = work.await.unwrap_or(Err(Unplayed::Unreadable));
@@ -1226,6 +1261,7 @@ impl super::AppState {
             server_id,
             key,
             duration,
+            pressed,
         } = asked;
         let answered = self.soundboard.out == Some(number);
         if answered {
@@ -1255,14 +1291,19 @@ impl super::AppState {
             return;
         }
         match answer {
+            // The server ended the play before its answer came: nobody would hear it.
+            Ok((play_id, _))
+                if self.soundboard.own_ended.contains(&play_id)
+                    || pressed.elapsed() >= duration => {}
             Ok((play_id, samples)) => {
+                let seen = self.own_listed_play() == Some(play_id);
                 self.known.soundboard.play = Some(OwnPlay {
                     key,
                     play_id,
                     identity,
                     started: Instant::now(),
                     duration,
-                    seen: false,
+                    seen,
                 });
                 self.board_engine(BoardCommand::Play(samples));
                 self.follow_own_play(duration, cx);

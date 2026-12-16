@@ -2253,12 +2253,12 @@ fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sen
 }
 
 /// S3b C2: a press sends one play request, and after its answer the samples of the sound
-/// play on the own track once.
+/// play on the own track once. The answer is held for less than the length of the sound.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppContext) {
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 4_000);
     let window = &mut scene.window;
     open_panel(window);
     ready(window, &fanfare);
@@ -2273,7 +2273,7 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     proxy.release();
     window.until("the sound plays", |window| !plays(window).is_empty());
     window.pass(Duration::from_millis(300));
-    assert_eq!(plays(window), vec![48 * 600]);
+    assert_eq!(plays(window), vec![48 * 4_000]);
     assert_eq!(play_requests(proxy).len(), 1);
     let request = play_requests(proxy).remove(0);
     assert_eq!(request.call_id, call_id(window, &scene.target));
@@ -2289,7 +2289,7 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn quick_presses_send_one_request_at_a_time_and_play_the_newest(cx: &mut TestAppContext) {
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let sounds: Vec<ServerSound> = [("One", 400), ("Two", 500), ("Three", 700)]
+    let sounds: Vec<ServerSound> = [("One", 400), ("Two", 500), ("Three", 3_000)]
         .into_iter()
         .map(|(name, millis)| add_server_sound(&scene.world, &scene.admin, name, None, millis))
         .collect();
@@ -2323,7 +2323,7 @@ fn quick_presses_send_one_request_at_a_time_and_play_the_newest(cx: &mut TestApp
         .map(|request| request.sound_id)
         .collect();
     assert_eq!(sent, vec![Some(sounds[0].id), Some(sounds[2].id)]);
-    assert_eq!(plays(window), vec![48 * 700]);
+    assert_eq!(plays(window), vec![48 * 3_000]);
     scene.leave();
 }
 
@@ -2792,7 +2792,7 @@ fn a_play_taken_while_a_newer_press_waits_is_ended_when_the_newer_request_fails(
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_press_after_stop_waits_for_the_request_that_stop_found_out(cx: &mut TestAppContext) {
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let sounds = ready_sounds(&mut scene, &[("A", 8_000), ("B", 4_000), ("C", 700)]);
+    let sounds = ready_sounds(&mut scene, &[("A", 8_000), ("B", 4_000), ("C", 3_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     window.click(server_key(&sounds[0]));
@@ -2812,7 +2812,7 @@ fn a_press_after_stop_waits_for_the_request_that_stop_found_out(cx: &mut TestApp
     );
     proxy.release();
     window.until("C plays", |window| {
-        plays(window).last() == Some(&(48 * 700))
+        plays(window).last() == Some(&(48 * 3_000))
     });
     let sent: Vec<Option<SoundId>> = play_requests(proxy)
         .iter()
@@ -2823,7 +2823,7 @@ fn a_press_after_stop_waits_for_the_request_that_stop_found_out(cx: &mut TestApp
     window.until("the play of B is ended on the server", |_| {
         ends_of(proxy, answered[1]).contains(&Some(204))
     });
-    assert_eq!(plays(window), [48 * 8_000, 48 * 700]);
+    assert_eq!(plays(window), [48 * 8_000, 48 * 3_000]);
     scene.leave();
 }
 
@@ -2912,5 +2912,92 @@ fn an_answer_that_arrives_after_a_move_to_another_call_plays_nothing(cx: &mut Te
     plays_nothing(&mut scene.window);
     let room = scene.window.channel_row("Focus").unwrap();
     scene.window.click(room);
+    scene.leave();
+}
+
+/// The play of the person of the window that the start event announced.
+fn own_listed(window: &mut Window) -> Option<SoundPlayId> {
+    let own = own_account(window);
+    window.state.read_with(&window.cx, |state, _| {
+        state
+            .known_soundboard()
+            .plays
+            .of(own)
+            .map(|play| play.play_id)
+    })
+}
+
+/// Fix round 1 of S3b, item 4: the play is ended on the server, and its start and end events
+/// reach the window, before the answer: the answer plays nothing and shows no progress and no
+/// refusal.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
+    let server_id = scene.target.server_id;
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the start event names the play", |window| {
+        own_listed(window).is_some()
+    });
+    let play_id = own_listed(window).unwrap();
+    let api = window.state.read_with(&window.cx, |state, _| {
+        state.server(server_id).unwrap().api()
+    });
+    scene.world.run(api.stop_sound(play_id)).unwrap();
+    let window = &mut scene.window;
+    window.until("the end event reached the window", |window| {
+        own_listed(window).is_none()
+    });
+    proxy.release();
+    assert_eq!(the_answered_play(window, proxy), play_id);
+    plays_nothing(window);
+    scene.leave();
+}
+
+/// Fix round 1 of S3b, item 4: the server ends the play by its time, and the start and end
+/// events reach the window before the answer: no progress and no Stop are shown.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Click", 600)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the start event names the play", |window| {
+        own_listed(window).is_some()
+    });
+    window.until("the end event reached the window", |window| {
+        own_listed(window).is_none()
+    });
+    proxy.release();
+    the_answered_play(window, proxy);
+    plays_nothing(window);
+    scene.leave();
+}
+
+/// Fix round 1 of S3b, item 4: the answer arrives after the length of the sound has passed
+/// since the press, before any event of the play: nothing plays and no progress is shown.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_after_the_length_of_the_sound_plays_nothing(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Click", 600)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    proxy.hold_events();
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+    window.pass(Duration::from_millis(900));
+    proxy.release_answers();
+    the_answered_play(window, proxy);
+    plays_nothing(window);
+    proxy.release_events();
     scene.leave();
 }
