@@ -852,8 +852,9 @@ pub struct Occupant {
     pub presence: Presence,
     /// The volume in percent that the person of this device set for the occupant.
     pub volume: u16,
-    /// The sound of a soundboard that the occupant plays, while the state of the call of
-    /// this device holds one (ADR 0524). Absent for the people of other calls.
+    /// The sound of a soundboard that the occupant plays, from the events of the call of this
+    /// device (ADR 0524). Only the tiles and the people of the call of this device show it;
+    /// it is absent for the people of other calls and in the rows of the channel list.
     pub sound: Option<SoundMark>,
 }
 
@@ -2266,7 +2267,7 @@ fn call_people(
             level: Some(media.levels.own.0),
             presence,
             volume: VOLUME_DEFAULT_PERCENT,
-            sound: listed.and_then(sound_mark),
+            sound: None,
         }
     };
     let Some(call) = call else {
@@ -2314,7 +2315,7 @@ fn call_people(
                 level: measured.map(|(level, _)| level),
                 presence: Presence::Here,
                 volume: media.voice.volume(server_id, participant.account_id),
-                sound: active.and_then(|_| sound_mark(participant)),
+                sound: None,
             }
         })
         .collect();
@@ -2326,13 +2327,18 @@ fn call_people(
     occupants
 }
 
-/// The sound of the soundboard that the state of the call lists for a person (ADR 0524).
-fn sound_mark(
-    participant: &junto_client_core::protocol::call::CallParticipant,
-) -> Option<SoundMark> {
-    participant.sound.as_ref().map(|sound| SoundMark {
-        emoji: sound.emoji.clone(),
-    })
+/// The sound of the soundboard that a person of the call of this device plays, from the
+/// events of its plays; hidden while a block of the microphone of the person is shown
+/// (ADR 0524).
+fn sound_mark(occupant: &Occupant, known: &Known) -> Option<SoundMark> {
+    let blocked = matches!(occupant.microphone, Microphone::Held(_));
+    known
+        .soundboard
+        .plays
+        .shown(occupant.account_id, blocked)
+        .map(|play| SoundMark {
+            emoji: play.emoji.clone(),
+        })
 }
 
 /// What the window shows of the request of the person to enter one voice channel.
@@ -4030,10 +4036,13 @@ fn media_panel(
     workspace: Option<&WorkspaceModel>,
     model: &ServerModel,
     known: &Known,
-    people: Vec<Occupant>,
+    mut people: Vec<Occupant>,
     place: PanelPlace,
 ) -> CallPanel {
     let media = &known.media;
+    for occupant in &mut people {
+        occupant.sound = sound_mark(occupant, known);
+    }
     CallPanel {
         phase: active.phase,
         interrupted_at: active.interrupted_at,

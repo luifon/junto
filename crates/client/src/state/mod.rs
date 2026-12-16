@@ -49,7 +49,7 @@ pub mod recording;
 pub mod recording_language;
 pub mod search;
 mod searching;
-mod sound_plays;
+pub mod sound_plays;
 pub mod soundboard;
 mod soundboard_listening;
 pub mod startup;

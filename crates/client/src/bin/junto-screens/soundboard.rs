@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use junto_client::shell::Shell;
+use junto_client::state::sound_plays::SoundPlays;
 use junto_client::state::soundboard::{OwnPlay, ServerSounds, SoundKey, SoundboardKnown};
 use junto_client::state::view::ServerSnapshot;
 use junto_client_core::protocol::ServerPermission;
@@ -80,6 +81,7 @@ fn filled() -> SoundboardKnown {
         play: None,
         refused: None,
         board: Default::default(),
+        plays: Default::default(),
     }
 }
 
@@ -100,6 +102,7 @@ fn empty() -> SoundboardKnown {
         play: None,
         refused: None,
         board: Default::default(),
+        plays: Default::default(),
     }
 }
 
@@ -228,16 +231,11 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
             duration: Duration::from_secs(3),
             seen: true,
         }),
+        plays: playing_now("Luca", Some("👏")),
         ..filled()
     };
     studio.draw(
-        Screen::call("soundboard-running", connected()).servers(players(|call| {
-            for participant in &mut call.participants {
-                if participant.account_id == person("Luca") {
-                    participant.sound = Some(playing(Some("👏")));
-                }
-            }
-        })),
+        Screen::call("soundboard-running", connected()).servers(players(|_| {})),
         board(running, true),
     )?;
     let refused = SoundboardKnown {
@@ -257,15 +255,13 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         ("soundboard-tile-and-row-emoji", Some("🎺")),
         ("soundboard-tile-and-row-without-emoji", None),
     ] {
+        let known = SoundboardKnown {
+            plays: playing_now("Ana", emoji),
+            ..filled()
+        };
         studio.draw(
-            Screen::call(name, connected()).servers(players(move |call| {
-                for participant in &mut call.participants {
-                    if participant.account_id == person("Ana") {
-                        participant.sound = Some(playing(emoji));
-                    }
-                }
-            })),
-            board(filled(), false),
+            Screen::call(name, connected()).servers(players(|_| {})),
+            board(known, false),
         )?;
     }
     draw_fixes(studio)?;
@@ -350,15 +346,13 @@ fn draw_fixes(studio: &mut Studio) -> Result<(), String> {
     }
     // The menu of Ana open: its row has the background of a hovered row.
     studio.draw_after(
-        Screen::call("soundboard-row-mark-menu-open", connected()).servers(players(|call| {
-            for participant in &mut call.participants {
-                if participant.account_id == person("Ana") {
-                    participant.sound = Some(playing(Some("🎺")));
-                }
-            }
-        })),
+        Screen::call("soundboard-row-mark-menu-open", connected()).servers(players(|_| {})),
         Box::new(|shell, window, cx| {
-            board(filled(), false)(shell, window, cx);
+            let known = SoundboardKnown {
+                plays: playing_now("Ana", Some("🎺")),
+                ..filled()
+            };
+            board(known, false)(shell, window, cx);
             shell.open_person_menu(id(34), person("Ana"), window, cx);
         }),
         |shell| shell.person_menu_of().is_some(),
@@ -624,6 +618,13 @@ fn draw_admin(studio: &mut Studio) -> Result<(), String> {
         }),
     )?;
     Ok(())
+}
+
+/// The play of a person that the events of the call announced, with a minute to run.
+fn playing_now(name: &str, emoji: Option<&str>) -> SoundPlays {
+    let mut plays = SoundPlays::default();
+    plays.started(person(name), &playing(emoji), 60_000, Instant::now());
+    plays
 }
 
 fn playing(emoji: Option<&str>) -> PlayingSound {

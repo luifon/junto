@@ -170,6 +170,8 @@ pub struct SoundboardKnown {
     pub refused: Option<String>,
     /// The section "Soundboard" of the settings (ADR 0709).
     pub board: super::board::BoardSettings,
+    /// The running plays of the people of the call of this device.
+    pub plays: super::sound_plays::SoundPlays,
 }
 
 /// The fetch of the sounds of the server of a call into the cache, which belongs to that
@@ -648,8 +650,10 @@ impl super::AppState {
             self.soundboard.pending = None;
             self.soundboard.asking = false;
             self.soundboard.asks += 1;
+            self.known.soundboard.plays.clear();
             self.soundboard_call_started();
         }
+        self.reconcile_sound_plays();
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
                 && self.holds_use_soundboard(refresh.server_id)
@@ -706,20 +710,12 @@ impl super::AppState {
 
     /// Puts away the play of this device when the state of its call tells that it ended,
     /// when the device left the call, or when its time and a margin have passed.
-    /// The play that the state of the call of this device lists for the person.
+    /// The play of the person of this device that the events of the call announced and did
+    /// not end.
     fn own_listed_play(&self) -> Option<SoundPlayId> {
         let call = self.known.media.calls.call.as_ref()?;
-        let model = self
-            .client
-            .server(call.target.server_id)?
-            .live()
-            .view()
-            .model?;
-        model
-            .call_at(&call.target.place)
-            .and_then(|state| state.participant(model.account.id))
-            .and_then(|own| own.sound.as_ref())
-            .map(|sound| sound.play_id)
+        let own = self.client.server(call.target.server_id)?.account()?;
+        self.known.soundboard.plays.of(own).map(|play| play.play_id)
     }
 
     fn end_own_play(&mut self) {

@@ -2495,3 +2495,105 @@ fn a_play_of_the_own_call_reaches_the_engine_and_one_of_another_call_does_not(
     assert_eq!(commands(&mut scene.window).len(), before);
     scene.leave();
 }
+
+/// The administrator of the scene plays a server sound in the call of the scene through the
+/// API, as a client does.
+fn admin_plays(scene: &mut Scene, sound: &ServerSound) -> SoundPlayId {
+    let call = call_id(&mut scene.window, &scene.target);
+    scene
+        .world
+        .run(scene.admin.handle.api().play_sound(&PlaySound {
+            call_id: call,
+            kind: SoundKind::Server,
+            sound_id: Some(sound.id),
+            emoji: None,
+            duration_ms: None,
+        }))
+        .unwrap()
+        .play_id
+}
+
+fn tile_mark(window: &mut Window, person: AccountId) -> bool {
+    window.shows(crate::harness::selector(format!(
+        "call-tile-sound:{person}"
+    ))) && window.shows(crate::harness::selector(format!(
+        "call-tile-sound-ring:{person}"
+    )))
+}
+
+/// S3b D: the tile of a person who plays shows the mark from the start event until the end
+/// event; a snapshot that replaces the state of the server drops it.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
+    cx: &mut TestAppContext,
+) {
+    use junto_client_core::live::Notice;
+    let mut scene = scene(cx, true);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 8_000);
+    let admin_id = scene.admin.handle.account().unwrap();
+    assert!(!tile_mark(&mut scene.window, admin_id));
+    let play_id = admin_plays(&mut scene, &fanfare);
+    scene.window.until("the tile shows the mark", |window| {
+        tile_mark(window, admin_id)
+    });
+    scene
+        .world
+        .run(scene.admin.handle.api().stop_sound(play_id))
+        .unwrap();
+    scene.window.until("the end event ends the mark", |window| {
+        !tile_mark(window, admin_id)
+    });
+
+    admin_plays(&mut scene, &fanfare);
+    scene
+        .window
+        .until("the tile shows the mark again", |window| {
+            tile_mark(window, admin_id)
+        });
+    let server_id = scene.target.server_id;
+    let cursor = scene.window.state.read_with(&scene.window.cx, |state, _| {
+        state
+            .server(server_id)
+            .and_then(|server| server.live().view().model)
+            .unwrap()
+            .cursor
+            .clone()
+    });
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.notice_fixture(server_id, &Notice::Reloaded { cursor }, cx);
+        });
+    scene.window.until("the snapshot drops the mark", |window| {
+        !tile_mark(window, admin_id)
+    });
+    scene.leave();
+}
+
+/// S3b D: the own play is marked on the own tile, and a sound without an emoji shows the
+/// general sound sign.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_own_tile_shows_the_own_play_and_a_sound_without_an_emoji_shows_the_sound_sign(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let gong = add_server_sound(&scene.world, &scene.admin, "Gong", None, 3_000);
+    let own = own_account(&mut scene.window);
+    let window = &mut scene.window;
+    open_panel(window);
+    ready(window, &gong);
+    window.click(server_key(&gong));
+    window.until("the own tile shows the mark", |window| {
+        tile_mark(window, own)
+    });
+    assert!(window.shows(crate::harness::selector(format!(
+        "call-tile-sound-sign:{own}"
+    ))));
+    window.until("the mark ends with the play", |window| {
+        !tile_mark(window, own)
+    });
+    scene.leave();
+}
