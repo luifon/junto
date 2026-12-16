@@ -221,7 +221,7 @@ impl OpenAccountMenu {
                 return self.people.len() == 1
                     && self.people[0].account_id == *account_id
                     && seat.target.server_id == self.owner.entry.server_id
-                    && state.calls().view().call.is_some_and(|call| {
+                    && state.own_call().is_some_and(|call| {
                         call.phase == junto_media::calls::Phase::Connected
                             && call.seat() == *seat.as_ref()
                     })
@@ -523,7 +523,7 @@ impl Shell {
     ) -> Option<OpenAccountMenu> {
         let state = self.state.read(cx);
         let call = state.shown_calls().call?;
-        let owner = state.server(call.target.server_id)?.owner()?;
+        let owner = state.server_owner(call.target.server_id)?;
         Some(OpenAccountMenu {
             owner,
             people: vec![AccountTarget {
@@ -713,11 +713,7 @@ impl Shell {
 
     pub(super) fn account_context_current(&self, open: &OpenAccountMenu, cx: &App) -> bool {
         let state = self.state.read(cx);
-        if state
-            .server(open.owner.entry.server_id)
-            .and_then(|server| server.owner())
-            != Some(open.owner)
-        {
+        if state.server_owner(open.owner.entry.server_id) != Some(open.owner) {
             return false;
         }
         let view = if self.detached {

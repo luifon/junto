@@ -564,6 +564,10 @@ pub struct AppState {
     /// tool draws in place of the link.
     #[cfg(feature = "test-support")]
     browser_fixture: Option<(junto_client_core::browser::link::LinkState, bool)>,
+    /// The account of this device on a server of the screen tool, which the client core
+    /// does not hold.
+    #[cfg(feature = "test-support")]
+    owner_fixture: Option<Owner>,
     timing: Timing,
     settings: InterfaceSettings,
     drafts: drafts::Drafts,
@@ -1172,6 +1176,8 @@ impl AppState {
             media_fixture: None,
             #[cfg(feature = "test-support")]
             browser_fixture: None,
+            #[cfg(feature = "test-support")]
+            owner_fixture: None,
             timing,
             settings,
             drafts,
@@ -1348,6 +1354,15 @@ impl AppState {
 
     pub fn calls(&self) -> &Calls {
         &self.calls
+    }
+
+    /// The call of this device.
+    pub fn own_call(&self) -> Option<ActiveCall> {
+        #[cfg(feature = "test-support")]
+        if let Some(media) = &self.media_fixture {
+            return media.calls.call.clone();
+        }
+        self.calls.view().call
     }
 
     /// The levels of the call of this device as the meters show them.
@@ -3167,6 +3182,25 @@ impl AppState {
 
     pub fn server(&self, server_id: ServerId) -> Option<ServerHandle> {
         self.client.server(server_id)
+    }
+
+    /// The account of this device on a server.
+    pub fn server_owner(&self, server_id: ServerId) -> Option<Owner> {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = self.owner_fixture
+            && owner.entry.server_id == server_id
+        {
+            return Some(owner);
+        }
+        self.server(server_id).and_then(|server| server.owner())
+    }
+
+    /// Takes this account as the account of this device on its server. The screen tool uses
+    /// it for a server of its servers.
+    #[cfg(feature = "test-support")]
+    pub fn show_owner_fixture(&mut self, owner: Owner, cx: &mut Context<Self>) {
+        self.owner_fixture = Some(owner);
+        self.changed(cx);
     }
 
     /// What the window shows now.
