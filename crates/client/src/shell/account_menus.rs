@@ -739,10 +739,12 @@ impl Shell {
             .call_volume_row(&open, window, cx)
             .into_iter()
             .collect();
+        let participant = self.participant_controls(&open, cx);
         items.extend(self.pin_call_controls(&open, cx));
+        items.extend(participant.sounds);
         items.extend(self.share_call_controls(&open, cx));
         items.extend(self.own_call_controls(&open, cx));
-        items.extend(self.participant_controls(&open, cx));
+        items.extend(participant.others);
         for (index, person) in open.people.iter().enumerate() {
             let account = person.account_id;
             let owner = open.owner;

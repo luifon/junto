@@ -590,21 +590,40 @@ impl Shell {
     }
 }
 
+/// The items of the menu of another person in the call: the item for the sounds of the person,
+/// which comes right after the pin, and the others.
+pub(super) struct ParticipantItems {
+    pub(super) sounds: Vec<AnyElement>,
+    pub(super) others: Vec<AnyElement>,
+}
+
 impl Shell {
     pub(super) fn participant_controls(
         &self,
         open: &OpenAccountMenu,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> ParticipantItems {
+        let (sounds, others) = self.participant_items(open, cx);
+        ParticipantItems {
+            sounds: self.call_controls(open, sounds.into_iter().collect(), cx),
+            others: self.call_controls(open, others, cx),
+        }
+    }
+
+    fn participant_items(
+        &self,
+        open: &OpenAccountMenu,
+        cx: &mut Context<Self>,
+    ) -> (Option<CallControl>, Vec<CallControl>) {
         use junto_client_core::protocol::call::CallPlace;
         let Some(AccountSource::CallOccupant {
             seat, account_id, ..
         }) = &open.source
         else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         if *account_id == open.owner.account_id || !self.call_menu_current(open, cx) {
-            return Vec::new();
+            return (None, Vec::new());
         }
         let sounds = self
             .view
@@ -631,7 +650,7 @@ impl Shell {
                 }
             });
         let CallPlace::Channel { channel_id, .. } = seat.target.place else {
-            return self.call_controls(open, sounds.into_iter().collect(), cx);
+            return (sounds, Vec::new());
         };
         if matches!(
             &open.source,
@@ -647,14 +666,14 @@ impl Shell {
                 .and_then(|lists| lists.call.as_ref())
                 .and_then(|panel| panel.channel())
             else {
-                return Vec::new();
+                return (None, Vec::new());
             };
             let Some(member) = channel
                 .outside
                 .iter()
                 .find(|person| person.account_id == *account_id)
             else {
-                return Vec::new();
+                return (None, Vec::new());
             };
             let (id, label, action) = match member.invitation {
                 Some(id) => (
@@ -668,8 +687,8 @@ impl Shell {
                     ParticipantAction::Invite,
                 ),
             };
-            return self.call_controls(
-                open,
+            return (
+                None,
                 vec![CallControl {
                     id,
                     label,
@@ -677,7 +696,6 @@ impl Shell {
                     disabled: !channel.room.ready,
                     detail: None,
                 }],
-                cx,
             );
         }
         let Some(menu) = self
@@ -685,7 +703,7 @@ impl Shell {
             .as_ref()
             .and_then(|view| view.person_menu(channel_id, *account_id))
         else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let make = |id, label, action| CallControl {
             id,
@@ -696,7 +714,7 @@ impl Shell {
         };
         // The moderation group in the order of every menu of a person (ADR 0735): speech,
         // the hand, sound, the move, the disconnection.
-        let mut items: Vec<CallControl> = sounds.into_iter().collect();
+        let mut items: Vec<CallControl> = Vec::new();
         if menu.allow_to_speak {
             items.push(make(
                 "call-menu-allow-speak",
@@ -749,7 +767,7 @@ impl Shell {
                 ParticipantAction::Disconnect,
             ));
         }
-        self.call_controls(open, items, cx)
+        (sounds, items)
     }
 }
 

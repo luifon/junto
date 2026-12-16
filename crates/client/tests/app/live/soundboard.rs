@@ -3484,7 +3484,7 @@ fn the_tile_menu_mutes_the_sounds_of_a_person_and_the_engine_follows(cx: &mut Te
     });
     let item = top_of(window, "call-menu-person-sounds");
     assert!(top_of(window, "call-menu-volume") < item);
-    assert!(top_of(window, "call-person-pin") < item);
+    sounds_item_follows_pin(window);
     window.click("call-menu-person-sounds");
     window.until("the engine mutes the person", |window| {
         commands(window).last() == Some(&BoardCommand::MutePerson(server_id, admin_id, true))
@@ -3513,6 +3513,139 @@ fn the_tile_menu_mutes_the_sounds_of_a_person_and_the_engine_follows(cx: &mut Te
             .load()
             .is_ok_and(|stored| !stored.sounds_muted(server_id, admin_id))
     });
+    scene.leave();
+}
+
+/// The item for the sounds of a person comes right after the pin in the open menu: it is drawn
+/// at the bottom of the pin, and Tab from the pin reaches it.
+#[track_caller]
+fn sounds_item_follows_pin(window: &mut Window) {
+    window.settle();
+    let pin = window.cx.debug_bounds("call-person-pin").unwrap();
+    let item = window.cx.debug_bounds("call-menu-person-sounds").unwrap();
+    assert!(
+        (item.top() - pin.bottom()).abs() < gpui::px(1.0),
+        "the item is not drawn right after the pin: {pin:?}, {item:?}"
+    );
+    window.tab_to("call-person-pin");
+    window.press("tab");
+    assert!(
+        focus_on(window, "call-menu-person-sounds"),
+        "Tab from the pin does not reach the item"
+    );
+}
+
+/// The items of the open menu of a person in a call, by their names, from the top.
+fn menu_order(window: &mut Window) -> Vec<&'static str> {
+    const ITEMS: [&str; 13] = [
+        "call-menu-volume",
+        "call-person-pin",
+        "call-person-unpin",
+        "call-menu-person-sounds",
+        "call-menu-watch-share",
+        "call-menu-stop-watching",
+        "call-menu-mute-share",
+        "call-menu-allow-speak",
+        "call-menu-block-microphone",
+        "call-menu-lower-hand",
+        "call-menu-block-sound",
+        "call-menu-move",
+        "call-menu-disconnect",
+    ];
+    window.settle();
+    let mut drawn: Vec<(gpui::Pixels, &'static str)> = ITEMS
+        .into_iter()
+        .filter_map(|name| window.cx.debug_bounds(name).map(|at| (at.top(), name)))
+        .collect();
+    drawn.sort_by(|one, other| {
+        one.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    drawn.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Opens the menu of the card of the second share of `person`, which is not watched, and
+/// returns its items from the top.
+fn share_menu(window: &mut Window, person: AccountId) -> Vec<&'static str> {
+    window.right_click_named(format!("share-card:{person}:1"));
+    window.until("the share menu is open", |window| {
+        window.shows("call-menu-watch-share") || window.shows("call-menu-stop-watching")
+    });
+    menu_order(window)
+}
+
+/// Fix round 3 of S3b, item 5: in the menu of the share of another person, the item for the
+/// sounds of the person comes right after the pin, before Watch or Stop watching and the mute
+/// of the sound of the share. On a server without a soundboard the menu has the same items
+/// without it.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_share_menu_offers_the_sounds_item_right_after_the_pin(cx: &mut TestAppContext) {
+    let mut scene = scene(cx, true);
+    let admin_id = scene.admin.handle.account().unwrap();
+    let server_id = scene.target.server_id;
+    scene.caller.calls.start_share(CaptureRequest {
+        picture: PictureSource::Display(1),
+        sound: SoundChoice::System,
+        quality: ShareQuality::default(),
+        dialog_parent: None,
+    });
+    let window = &mut scene.window;
+    window.until(
+        "the first share of the administrator is watched",
+        |window| {
+            window
+                .state
+                .read_with(&window.cx, |state, _| state.calls().view().call)
+                .is_some_and(|call| call.watched.is_some())
+        },
+    );
+    scene.caller.calls.start_share(CaptureRequest {
+        picture: PictureSource::Window(11),
+        sound: SoundChoice::Application(SyntheticCapture::player()),
+        quality: ShareQuality::default(),
+        dialog_parent: None,
+    });
+    let window = &mut scene.window;
+    window.until("the second share of the administrator is shown", |window| {
+        window.shows_named(format!("share-card:{admin_id}:1"))
+    });
+    let offered = share_menu(window, admin_id);
+    let item = offered
+        .iter()
+        .position(|name| *name == "call-menu-person-sounds")
+        .unwrap_or_else(|| panic!("the share menu has no item for the sounds: {offered:?}"));
+    assert_eq!(offered[item - 1], "call-person-pin", "{offered:?}");
+    assert!(
+        offered[item + 1..]
+            .iter()
+            .any(|name| name.contains("watch")),
+        "{offered:?}"
+    );
+    sounds_item_follows_pin(window);
+    window.press("escape");
+    window.state.update(&mut window.cx, |state, cx| {
+        state.forget_soundboard_support_for_test(server_id, cx);
+    });
+    window.until("the soundboard states the server", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, _)| label.contains(words::UNSUPPORTED))
+    });
+    let without = share_menu(window, admin_id);
+    let mut expected = offered.clone();
+    expected.remove(item);
+    assert_eq!(without, expected);
+    assert_eq!(
+        without,
+        [
+            "call-menu-volume",
+            "call-person-pin",
+            "call-menu-watch-share",
+            "call-menu-mute-share"
+        ]
+    );
+    window.press("escape");
     scene.leave();
 }
 
@@ -3872,7 +4005,7 @@ fn sounds_item_reads(window: &mut Window, person: AccountId, label: &str) {
     );
     let item = top_of(window, "call-menu-person-sounds");
     assert!(top_of(window, "call-menu-volume") < item);
-    assert!(top_of(window, "call-person-pin") < item);
+    sounds_item_follows_pin(window);
 }
 
 /// Whether the window holds the sounds of `person` of the server as muted.
