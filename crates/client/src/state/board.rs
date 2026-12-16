@@ -109,6 +109,11 @@ pub(super) struct BoardWork {
     changes: u64,
     lists: u64,
     listed: u64,
+    /// The number of the newest Listen press.
+    listens: u64,
+    /// A window test: the next reads of Listen wait for these after the read.
+    #[cfg(feature = "test-support")]
+    listen_holds: std::collections::VecDeque<futures_channel::oneshot::Receiver<()>>,
 }
 
 impl super::AppState {
@@ -281,7 +286,8 @@ impl super::AppState {
     }
 
     /// Listen to a sound of the person in the call of this device; a file that cannot be read
-    /// is stated on the row of the sound.
+    /// is stated on the row of the sound. The read is used only for the newest press, in the
+    /// same call, still connected.
     pub fn listen_to_user_sound(&mut self, id: SoundId, cx: &mut Context<Self>) {
         if !self.may_listen() {
             return;
@@ -292,7 +298,12 @@ impl super::AppState {
         let Some(sound) = sounds.iter().find(|sound| sound.id == id).cloned() else {
             return;
         };
+        self.board_work.listens += 1;
+        let number = self.board_work.listens;
+        let identity = self.call_identity();
         let board = UserSoundboard::new(self.client.data_dir().clone());
+        #[cfg(feature = "test-support")]
+        let hold = self.board_work.listen_holds.pop_front();
         let read = self
             .client
             .runtime()
@@ -304,14 +315,23 @@ impl super::AppState {
                 .ok()
                 .flatten()
                 .filter(|samples| !samples.is_empty());
+            #[cfg(feature = "test-support")]
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
             let _ = this.update(cx, |this, cx| {
+                if number != this.board_work.listens
+                    || !this.may_listen()
+                    || this.call_identity() != identity
+                {
+                    return;
+                }
                 match samples {
-                    Some(samples) if this.may_listen() => {
+                    Some(samples) => {
                         this.board_engine(super::soundboard::BoardCommand::Listen(Arc::from(
                             samples,
                         )));
                     }
-                    Some(_) => {}
                     None => {
                         this.known.soundboard.board.refused = Some((
                             BoardPlace::Sound(id),
@@ -323,6 +343,15 @@ impl super::AppState {
             });
         })
         .detach();
+    }
+
+    /// A window test: the result of the next read of Listen reaches the window only after the
+    /// returned sender is used or dropped.
+    #[cfg(feature = "test-support")]
+    pub fn hold_next_listen_read_for_test(&mut self) -> futures_channel::oneshot::Sender<()> {
+        let (release, released) = futures_channel::oneshot::channel();
+        self.board_work.listen_holds.push_back(released);
+        release
     }
 }
 

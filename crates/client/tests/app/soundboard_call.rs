@@ -987,3 +987,123 @@ fn in_a_call_listen_plays_the_sound_through_the_call(cx: &mut TestAppContext) {
             .read_with(&window.cx, |state, _| state.may_listen())
     );
 }
+
+/// The Listen button of a sound of the person, in the open section "Soundboard" of the
+/// settings.
+fn open_listen(window: &mut Window, sound: &UserSound) -> &'static str {
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+    let listen = selector(format!("soundboard-listen:{}", sound.id));
+    window.until("the sound is listed", |window| window.shows(listen));
+    listen
+}
+
+/// The lengths of the samples that Listen sent to the engine, in their order.
+fn listened(window: &mut Window) -> Vec<usize> {
+    commands(window)
+        .into_iter()
+        .filter_map(|command| match command {
+            BoardCommand::Listen(samples) => Some(samples.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Holds the result of the next read of Listen until the returned sender is used.
+fn hold_listen(window: &mut Window) -> futures_channel::oneshot::Sender<()> {
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_next_listen_read_for_test()
+    })
+}
+
+/// Fix round 1 of S3b, item 5: the read of a Listen ends after the person moved to another
+/// call, and the read of an unreadable file ends after the person left the call. Neither
+/// plays in the next call nor states a refusal there.
+#[gpui::test]
+fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sounds,
+        keep: _keep,
+        ..
+    } = scene_with(cx, 2);
+    show(&mut window, &call);
+    let listen = open_listen(&mut window, &sounds[0]);
+    let hold = hold_listen(&mut window);
+    window.click(listen);
+    let next = ActiveCall {
+        identity: "seat-2".to_owned(),
+        ..call.clone()
+    };
+    show(&mut window, &next);
+    window.until("the window is in the next call", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().call)
+            .is_some_and(|shown| shown.identity == "seat-2")
+    });
+    let _ = hold.send(());
+    window.pass(Duration::from_millis(300));
+    assert_eq!(listened(&mut window), Vec::<usize>::new());
+
+    let data_dir = window
+        .state
+        .read_with(&window.cx, |state, _| state.client().data_dir().clone());
+    std::fs::remove_file(
+        data_dir
+            .root()
+            .join("soundboard")
+            .join(format!("{}.wav", sounds[1].id)),
+    )
+    .unwrap();
+    let broken = selector(format!("soundboard-listen:{}", sounds[1].id));
+    let hold = hold_listen(&mut window);
+    window.click(broken);
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_view_for_test(CallsView::default());
+    window.run_tasks();
+    let _ = hold.send(());
+    window.pass(Duration::from_millis(300));
+    let refused = window.state.read_with(&window.cx, |state, _| {
+        state.known_soundboard().board.refused.clone()
+    });
+    assert_eq!(refused, None);
+    assert_eq!(listened(&mut window), Vec::<usize>::new());
+}
+
+/// Fix round 1 of S3b, item 5: two Listen presses whose reads end in the other order: only
+/// the newest press plays.
+#[gpui::test]
+fn of_two_listen_reads_that_end_out_of_order_only_the_newest_plays(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let data_dir = window
+        .state
+        .read_with(&window.cx, |state, _| state.client().data_dir().clone());
+    let short = UserSoundboard::new(data_dir)
+        .add(&tone(500), "Click", None)
+        .unwrap();
+    show(&mut window, &call);
+    let first = open_listen(&mut window, &sound);
+    let second = selector(format!("soundboard-listen:{}", short.id));
+    window.until("both sounds are listed", |window| window.shows(second));
+    let older = hold_listen(&mut window);
+    window.click(first);
+    let newer = hold_listen(&mut window);
+    window.click(second);
+    let _ = newer.send(());
+    window.until("the newest press plays", |window| {
+        listened(window) == [48 * 500]
+    });
+    let _ = older.send(());
+    window.pass(Duration::from_millis(300));
+    assert_eq!(listened(&mut window), [48 * 500]);
+}
