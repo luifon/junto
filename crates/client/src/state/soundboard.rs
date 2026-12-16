@@ -29,15 +29,15 @@ use crate::text;
 const END_GRACE: Duration = Duration::from_secs(3);
 /// How often the progress of the own play is drawn again.
 const TICK: Duration = Duration::from_millis(100);
-/// How many ends of own plays are kept for the answer that waits.
+/// How many ends of own plays, accepted answers and Stops are kept.
 const OWN_ENDED_KEPT: usize = 8;
-/// The server keeps a play for the length of its sound and this margin (`routes/calls.rs`).
-const SERVER_MARGIN: Duration = Duration::from_millis(250);
 
-/// Whether the server ended a play by its time before its answer came: the request was
-/// sent `waited` before the answer, and the server took it after it was sent.
-fn ended_by_length(waited: Duration, length: Duration) -> bool {
-    waited >= length + SERVER_MARGIN
+/// Keeps the newest `OWN_ENDED_KEPT` entries of a list.
+fn keep_newest<T>(kept: &mut Vec<T>, entry: T) {
+    if kept.len() == OWN_ENDED_KEPT {
+        kept.remove(0);
+    }
+    kept.push(entry);
 }
 
 /// What the window asks of the soundboard of the media engine (ADR 0709).
@@ -100,6 +100,21 @@ struct Asked {
     server_id: ServerId,
     key: SoundKey,
     duration: Duration,
+}
+
+/// An accepted answer of a play request, also a stale one: the call of its press, its request
+/// and its play.
+struct Answered {
+    identity: String,
+    number: u64,
+    play_id: SoundPlayId,
+}
+
+/// A Stop of a play, and whether a start event of an own play that no kept answer names came
+/// after it: a newer play that replaced it on the server.
+struct Stopped {
+    play_id: SoundPlayId,
+    replaced: bool,
 }
 
 /// Why a press played nothing.
@@ -275,19 +290,19 @@ pub(super) struct SoundboardWork {
     app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
     /// The number of the newest press or stop: an answer to an older one plays nothing.
     asks: u64,
-    /// The number of the play request that waits for its answer: one is sent at a time, also
-    /// across a stop.
+    /// The number of the play request that waits for its answer: one is sent at a time in a
+    /// call of this device, also across a stop. A change of the call forgets it, and its task
+    /// still ends the play that its answer names.
     out: Option<u64>,
     /// The newest press made while a request waited, sent after its answer.
     pending: Option<SoundKey>,
     /// The newest end events of own plays that the window did not hold as its play: a play
     /// whose answer, or whose failed stop, comes later.
     own_ended: Vec<SoundPlayId>,
-    /// How many own plays the window learnt of, by an answer or a start event: a failed stop
-    /// restores its play only while no newer one came.
-    own_plays: u64,
-    /// The play of the newest Stop.
-    stopped: Option<SoundPlayId>,
+    /// The newest accepted answers, stale or not.
+    answered: Vec<Answered>,
+    /// The newest Stops.
+    stops: Vec<Stopped>,
     /// The call of this device whose soundboard track was prepared.
     prepared: Option<String>,
     /// The call of this device whose engine took the Soundboard volume and the muted people.
@@ -296,8 +311,6 @@ pub(super) struct SoundboardWork {
     tick: Option<gpui::Task<()>>,
     #[cfg(feature = "test-support")]
     pub(super) sent: Vec<BoardCommand>,
-    #[cfg(feature = "test-support")]
-    length_ignored: bool,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
     #[cfg(feature = "test-support")]
@@ -779,7 +792,8 @@ impl super::AppState {
     }
 
     /// The start or the end event of a play of the person of this device in its call: the
-    /// own play is seen, or ends, with it, in whatever order its answer comes.
+    /// own play is seen, or ends, with it, in whatever order its answer comes. The end of the
+    /// play that the own track still plays stops the track.
     pub(super) fn own_play_noticed(&mut self, play_id: SoundPlayId, ended: bool) {
         let own = self
             .known
@@ -789,23 +803,28 @@ impl super::AppState {
             .filter(|play| play.play_id == play_id);
         match (own, ended) {
             (Some(play), false) => play.seen = true,
-            (Some(_), true) => {
+            (Some(play), true) => {
+                let playing = play.started.elapsed() < play.duration;
                 self.known.soundboard.play = None;
                 self.soundboard.end = None;
                 self.soundboard.tick = None;
+                if playing {
+                    self.board_engine(BoardCommand::Stop);
+                }
             }
             (None, false) => {
-                if self.soundboard.stopped != Some(play_id) {
-                    self.soundboard.own_plays += 1;
+                let known = self
+                    .soundboard
+                    .answered
+                    .iter()
+                    .any(|answered| answered.play_id == play_id);
+                if !known {
+                    for stop in &mut self.soundboard.stops {
+                        stop.replaced = true;
+                    }
                 }
             }
-            (None, true) => {
-                let kept = &mut self.soundboard.own_ended;
-                if kept.len() == OWN_ENDED_KEPT {
-                    kept.remove(0);
-                }
-                kept.push(play_id);
-            }
+            (None, true) => keep_newest(&mut self.soundboard.own_ended, play_id),
         }
     }
 
@@ -1282,9 +1301,8 @@ impl super::AppState {
             let Some(samples) = samples else {
                 return Err(Unplayed::Unreadable);
             };
-            let sent = Instant::now();
             match api.play_sound(&request).await {
-                Ok(played) => Ok((played.play_id, samples, sent)),
+                Ok(played) => Ok((played.play_id, samples)),
                 Err(error) => Err(Unplayed::Refused(error)),
             }
         });
@@ -1305,7 +1323,7 @@ impl super::AppState {
     fn play_answered(
         &mut self,
         asked: Asked,
-        answer: Result<(SoundPlayId, Arc<[i16]>, Instant), Unplayed>,
+        answer: Result<(SoundPlayId, Arc<[i16]>), Unplayed>,
         cx: &mut Context<Self>,
     ) {
         let Asked {
@@ -1320,8 +1338,13 @@ impl super::AppState {
             self.soundboard.out = None;
         }
         let next = answered.then(|| self.soundboard.pending.take()).flatten();
-        if answer.is_ok() {
-            self.soundboard.own_plays += 1;
+        if let Ok((play_id, _)) = &answer {
+            let answered = Answered {
+                identity: identity.clone(),
+                number,
+                play_id: *play_id,
+            };
+            keep_newest(&mut self.soundboard.answered, answered);
         }
         // A stop, a newer press, a change of the call or a call that is not connected came
         // first: the play that the server took meanwhile plays nothing and is ended, also when
@@ -1345,11 +1368,9 @@ impl super::AppState {
             return;
         }
         match answer {
-            // The server ended the play before its answer came: nobody would hear it.
-            Ok((play_id, _, sent))
-                if self.soundboard.own_ended.contains(&play_id)
-                    || self.length_ended(sent, duration) => {}
-            Ok((play_id, samples, _)) => {
+            // The server announced the end of the play before its answer came.
+            Ok((play_id, _)) if self.soundboard.own_ended.contains(&play_id) => {}
+            Ok((play_id, samples)) => {
                 let seen = self.own_listed_play() == Some(play_id);
                 self.known.soundboard.play = Some(OwnPlay {
                     key,
@@ -1370,15 +1391,6 @@ impl super::AppState {
             }
         }
         cx.notify();
-    }
-
-    /// The server ended a play by its time before its answer came.
-    fn length_ended(&self, sent: Instant, duration: Duration) -> bool {
-        #[cfg(feature = "test-support")]
-        if self.soundboard.length_ignored {
-            return false;
-        }
-        ended_by_length(sent.elapsed(), duration)
     }
 
     /// Draws the progress of the own play again while it runs, and puts it away after its
@@ -1426,8 +1438,19 @@ impl super::AppState {
         if let (Some(play), Some(server)) = (play, server) {
             let api = server.api();
             let play_id = play.play_id;
-            self.soundboard.stopped = Some(play_id);
-            let plays = self.soundboard.own_plays;
+            let number = self
+                .soundboard
+                .answered
+                .iter()
+                .rev()
+                .find(|answered| answered.play_id == play_id && answered.identity == play.identity)
+                .map(|answered| answered.number);
+            self.soundboard.stops.retain(|stop| stop.play_id != play_id);
+            let stop = Stopped {
+                play_id,
+                replaced: false,
+            };
+            keep_newest(&mut self.soundboard.stops, stop);
             let work = self
                 .client
                 .runtime()
@@ -1435,7 +1458,7 @@ impl super::AppState {
                 .spawn(async move { api.stop_sound(play_id).await });
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(error)) = work.await {
-                    let _ = this.update(cx, |this, cx| this.stop_failed(play, plays, &error, cx));
+                    let _ = this.update(cx, |this, cx| this.stop_failed(play, number, &error, cx));
                 }
             })
             .detach();
@@ -1445,9 +1468,17 @@ impl super::AppState {
     }
 
     /// The server did not end a play that this device stopped: the others still hear its mark
-    /// and gate, so Stop stays for that play until it ends, with the reason. A newer own play
-    /// replaced it on the server, so then nothing is restored.
-    fn stop_failed(&mut self, play: OwnPlay, plays: u64, error: &ApiError, cx: &mut Context<Self>) {
+    /// and gate, so Stop stays for that play until it ends, with the reason. Nothing is
+    /// restored when a newer own play replaced it on the server: an answer of the same call
+    /// to a request with a higher number, or a start event after the Stop of an own play that
+    /// no kept answer names.
+    fn stop_failed(
+        &mut self,
+        play: OwnPlay,
+        number: Option<u64>,
+        error: &ApiError,
+        cx: &mut Context<Self>,
+    ) {
         let remaining = play.duration.saturating_sub(play.started.elapsed());
         let same_call = self
             .known
@@ -1458,7 +1489,18 @@ impl super::AppState {
             .is_some_and(|call| call.identity == play.identity);
         let ended = self.soundboard.own_ended.contains(&play.play_id)
             || (play.seen && self.own_listed_play() != Some(play.play_id));
-        let replaced = self.soundboard.own_plays != plays;
+        let newer = |number: u64| {
+            self.soundboard
+                .answered
+                .iter()
+                .any(|answered| answered.identity == play.identity && answered.number > number)
+        };
+        let started = self
+            .soundboard
+            .stops
+            .iter()
+            .any(|stop| stop.play_id == play.play_id && stop.replaced);
+        let replaced = number.is_none_or(newer) || started;
         if !same_call
             || ended
             || replaced
@@ -1489,13 +1531,6 @@ impl super::AppState {
     #[cfg(feature = "test-support")]
     pub fn soundboard_commands_for_test(&self) -> Vec<BoardCommand> {
         self.soundboard.sent.clone()
-    }
-
-    /// A window test: an answer plays also after the length of its sound, so that only the
-    /// end event of its play ends it.
-    #[cfg(feature = "test-support")]
-    pub fn ignore_the_length_of_answers_for_test(&mut self) {
-        self.soundboard.length_ignored = true;
     }
 
     /// A window test: the window takes the server for one without a soundboard.
@@ -1995,16 +2030,6 @@ mod tests {
              in the order of their list turns: {taken:?})"
         );
         assert_eq!(taken, [1, 2]);
-    }
-
-    /// Fix round 2 of S3b, item 4: an answer counts as ended by the length of its sound only
-    /// from the length and the margin of the server after its request was sent.
-    #[test]
-    fn an_answer_is_ended_by_the_length_only_from_the_length_and_the_margin_of_the_server() {
-        let length = Duration::from_millis(300);
-        assert!(!ended_by_length(Duration::from_millis(549), length));
-        assert!(ended_by_length(Duration::from_millis(550), length));
-        assert!(ended_by_length(Duration::from_millis(900), length));
     }
 
     #[test]
