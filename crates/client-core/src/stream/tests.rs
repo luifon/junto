@@ -576,16 +576,6 @@ fn has_channel(model: &ServerModel, name: &str) -> bool {
     })
 }
 
-async fn epoch_of_next_event(notices: &mut Notices) -> StreamEpoch {
-    loop {
-        match soon("a notice", notices.next()).await {
-            Some(Ok(Notice::Event { epoch, .. })) => return epoch,
-            Some(Ok(_)) => {}
-            other => panic!("no notice: {other:?}"),
-        }
-    }
-}
-
 async fn next_event(notices: &mut Notices) -> (u64, Arc<Event>) {
     loop {
         match soon("a notice", notices.next()).await {
@@ -993,35 +983,6 @@ async fn another_epoch_in_hello_or_in_a_checkpoint_loads_a_snapshot() {
         }
     );
     assert_eq!(rig.http.count("/snapshot"), 3);
-}
-
-/// The notice of an event names the history of the event stream that the event belongs to:
-/// the first history, and after a state of another history, that one.
-#[tokio::test(start_paused = true)]
-async fn the_notice_of_an_event_names_the_history_of_its_event() {
-    let mut rig = rig();
-    let mut notices = rig.live.notices();
-    rig.want(ConnectionLevel::Selected, "jst_one");
-    let (peer, _, cursor) = rig.served().await;
-    let first = rig.epoch();
-    peer.event(cursor.position + 1, created(&rig.scene, "plans"))
-        .await;
-    assert_eq!(epoch_of_next_event(&mut notices).await, first);
-    peer.close(1001).await;
-
-    let restored = StreamEpoch::generate();
-    rig.set_snapshot(3, |snapshot| snapshot.cursor.epoch = restored);
-    let mut peer = rig.peer().await;
-    peer.hello(restored).await;
-    peer.serve().await;
-    rig.when("live", |view| view.status == StreamStatus::Live)
-        .await;
-    peer.event(4, created(&rig.scene, "after")).await;
-    assert_eq!(
-        epoch_of_next_event(&mut notices).await,
-        restored,
-        "an event of the new history was named by the old one"
-    );
 }
 
 #[tokio::test(start_paused = true)]

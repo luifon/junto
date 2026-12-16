@@ -2774,7 +2774,7 @@ impl Shell {
             Layer::RoomSettings => !matches!(view.call_room, Some(CallRoom::Channel(_))),
             // The menus of the row of own controls belong to the call of this device.
             Layer::ViewMenu | Layer::OwnControlsMore | Layer::ShareSound => view.call.is_none(),
-            // The panel goes with the button: without "use soundboard" there is none. It
+            // The panel goes with the button, which is disabled without "use soundboard". It
             // belongs to the call of this device that it was opened in.
             Layer::Soundboard => {
                 view.call

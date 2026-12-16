@@ -14,6 +14,8 @@ pub const NO_SERVER_SOUNDS: &str = "This server has no sounds.";
 pub const READING: &str = "Reading the sounds…";
 pub const STOP: &str = "Stop";
 pub const UNSUPPORTED: &str = "This server does not support the soundboard.";
+pub const NOT_ALLOWED: &str =
+    "You do not have the permission to use the soundboard on this server.";
 pub const MUTED: &str = "Your microphone is muted. Open it to play a sound.";
 pub const BLOCKED: &str = "Your microphone is blocked in this call, so no sound can be played.";
 pub const NO_MICROPHONE: &str =
@@ -37,6 +39,7 @@ pub const PLAYS_A_SOUND: &str = "Playing a sound";
 pub const fn reason(unusable: Unusable) -> &'static str {
     match unusable {
         Unusable::Unsupported => UNSUPPORTED,
+        Unusable::NotAllowed => NOT_ALLOWED,
         Unusable::Joining => JOINING,
         Unusable::Reconnecting => crate::text::MICROPHONE_PAUSED,
         Unusable::Muted => MUTED,

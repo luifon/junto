@@ -207,7 +207,7 @@ impl AppState {
         if self.admin.sounds.shown == Some(server_id) {
             self.read_server_sounds(cx);
         }
-        self.server_sounds_changed(server_id, cx);
+        self.server_sounds_changed(server_id, notice, cx);
     }
 
     /// Imports a chosen file for a new sound of the server of the page. The form of the new
@@ -488,7 +488,6 @@ mod tests {
         let event = |event: Event| Notice::Event {
             id: 1,
             at: time::OffsetDateTime::UNIX_EPOCH,
-            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             event: std::sync::Arc::new(event),
         };
         assert!(concerns_sounds(Some(&event(Event::ServerSoundRemoved {
@@ -526,7 +525,7 @@ mod tests {
             text::soundboard::admin::NAME_TAKEN
         );
         assert_eq!(
-            conflict_reason(gong.id, &seen, Some("Chime"), &[gong.clone()]),
+            conflict_reason(gong.id, &seen, Some("Chime"), std::slice::from_ref(&gong)),
             text::soundboard::admin::OUTDATED
         );
         assert_eq!(

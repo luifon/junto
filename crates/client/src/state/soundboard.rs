@@ -1,20 +1,22 @@
 //! The soundboard of the call of this device (ADR 0524): the sounds of the person, the sounds
 //! of the server of the call, the play of this device and the reason of a refused play.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Task};
+use gpui::{AsyncApp, Context, WeakEntity};
 use junto_client_core::flow::FlowError;
+use junto_client_core::live::{Notice, StreamStatus};
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::error::ErrorCode;
+use junto_client_core::protocol::events::Event;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::ServerSound;
 use junto_client_core::sound_cache::{CacheError, SoundCache};
-use junto_client_core::soundboard::{UserSound, UserSoundboard};
-use junto_media::calls::{ActiveCall, Phase, PlayError, SoundToPlay};
-use junto_media::engine::MicrophoneState;
+use junto_client_core::soundboard::UserSound;
+use junto_media::calls::{ActiveCall, Phase};
 
 use super::admin::view::holds_server;
 use crate::text;
@@ -22,8 +24,10 @@ use crate::text;
 /// How long after the end of its sound a play is shown when the state of the call does not
 /// tell its end, such as while the event stream is interrupted.
 const END_GRACE: Duration = Duration::from_secs(3);
-/// How often the progress of the play is drawn.
-const TICK: Duration = Duration::from_millis(100);
+
+/// The answer to a play and to Listen until the second audio track of a sound is written
+/// (ADR 0524).
+pub const NOT_AVAILABLE: &str = "Playing a sound is not available in this version.";
 
 /// One sound of one of the two parts of the soundboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,56 +92,273 @@ struct Refresh {
     number: u64,
     server_id: ServerId,
     identity: String,
+    /// The fetch reads the list once more after a fetch that ended `stopped`.
+    again: bool,
     work: tokio::task::AbortHandle,
 }
 
-/// The work of the soundboard: the number of the last request, the timers of the play, the
-/// fetch of the server sounds, and the call that the last refusal belongs to.
+/// The fetches of the server sounds that the window started and whose ticket was not dropped,
+/// by their number: the drop of a ticket, also in a task that was aborted, ends its fetch. The
+/// cache orders the list turns as the runtime runs them, so a fetch takes its turn only after
+/// every fetch that the window started before it ended: a fetch started earlier never takes a
+/// turn after one started later (ADR 0524).
+#[derive(Clone)]
+struct FetchOrder {
+    running: Arc<tokio::sync::watch::Sender<BTreeSet<u64>>>,
+    #[cfg(test)]
+    hook: Arc<std::sync::Mutex<Option<tests::Hook>>>,
+}
+
+impl Default for FetchOrder {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(tokio::sync::watch::channel(BTreeSet::new()).0),
+            #[cfg(test)]
+            hook: Arc::default(),
+        }
+    }
+}
+
+impl FetchOrder {
+    fn ticket(&self, number: u64) -> FetchTicket {
+        self.running.send_modify(|running| {
+            running.insert(number);
+        });
+        FetchTicket {
+            order: self.clone(),
+            number,
+        }
+    }
+}
+
+struct FetchTicket {
+    order: FetchOrder,
+    number: u64,
+}
+
+impl FetchTicket {
+    async fn turn(&self) {
+        let earlier = |running: &BTreeSet<u64>| running.range(..self.number).next().is_some();
+        let mut running = self.order.running.subscribe();
+        #[cfg(test)]
+        if earlier(&running.borrow()) {
+            tests::reached(&self.order, tests::Stage::Waits, self.number);
+        }
+        let _ = running.wait_for(|running| !earlier(running)).await;
+    }
+}
+
+impl Drop for FetchTicket {
+    fn drop(&mut self) {
+        self.order.running.send_modify(|running| {
+            running.remove(&self.number);
+        });
+    }
+}
+
+async fn in_start_order<F: Future>(ticket: FetchTicket, work: impl FnOnce() -> F) -> F::Output {
+    ticket.turn().await;
+    #[cfg(test)]
+    tests::reached(&ticket.order, tests::Stage::Turn, ticket.number);
+    let output = work().await;
+    drop(ticket);
+    output
+}
+
+/// The work of the soundboard: the fetch of the server sounds, and the call that the last
+/// refusal belongs to.
 #[derive(Default)]
 pub(super) struct SoundboardWork {
-    asks: u64,
-    /// The plays of this device that the state of its call listed since the last request.
-    listed: HashSet<SoundPlayId>,
-    end: Option<Task<()>>,
-    tick: Option<Task<()>>,
     refreshes: u64,
     refresh: Option<Refresh>,
+    order: FetchOrder,
     /// The identity of the call of this device when the state was last reconciled.
     call: Option<String>,
+    /// The server of the call on which the panel was opened in this call.
+    opened: Option<ServerId>,
+    reads: ListReads,
+    /// The window and its context, for a read of the list that a change of the state
+    /// starts, which comes without a context.
+    app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
+    #[cfg(feature = "test-support")]
+    handled: HashMap<ServerId, HandledNotices>,
+    #[cfg(feature = "test-support")]
+    ended: HashMap<ServerId, FetchEnds>,
 }
 
-/// What an accepted play becomes: `None` when the state of the call listed it and ended it
-/// before the answer arrived, so that no progress starts; otherwise whether the state lists
-/// it now.
-fn answered_play(
-    play_id: SoundPlayId,
-    listed_now: Option<SoundPlayId>,
-    listed: &HashSet<SoundPlayId>,
-) -> Option<bool> {
-    if listed_now == Some(play_id) {
-        Some(true)
-    } else if listed.contains(&play_id) {
-        None
-    } else {
-        Some(false)
+/// A window test: the ends of the running fetch of the sounds of a server that the window has
+/// handled, by their result.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchEnds {
+    pub read: usize,
+    pub stopped: usize,
+    pub failed: usize,
+}
+
+/// A window test: the notices of a server that can change its list of sounds or the
+/// permission to use them, and that the window has handled.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandledNotices {
+    pub permissions: usize,
+    pub replaced: usize,
+    pub sounds: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListNotice {
+    /// The permissions of the account on the server changed: until the state that the
+    /// client loads for it arrives, the state holds the permissions of before.
+    Permissions,
+    /// A snapshot replaced the state, or the reader missed steps.
+    Replaced,
+    Sounds,
+    Other,
+}
+
+impl ListNotice {
+    pub(super) fn of(notice: Option<&Notice>) -> Self {
+        match notice {
+            None | Some(Notice::Reloaded { .. }) => Self::Replaced,
+            Some(Notice::Event { event, .. }) => match event.as_ref() {
+                Event::PermissionsChanged { workspace_id: None } => Self::Permissions,
+                Event::ServerSoundAdded { .. }
+                | Event::ServerSoundChanged { .. }
+                | Event::ServerSoundRemoved { .. } => Self::Sounds,
+                _ => Self::Other,
+            },
+            Some(_) => Self::Other,
+        }
     }
 }
 
-/// Why the server refused a play: a removed sound, a microphone that may not be sent and a
-/// muted microphone have their own reasons (ADR 0524).
-fn refusal(error: &FlowError) -> String {
-    let code = match error {
-        FlowError::Refused { code, .. } => Some(*code),
-        _ => None,
-    };
-    match code {
-        Some(ErrorCode::NotFound) => text::soundboard::REMOVED.to_owned(),
-        Some(ErrorCode::Forbidden) => text::soundboard::BLOCKED.to_owned(),
-        Some(ErrorCode::Conflict) => text::soundboard::MUTED.to_owned(),
-        _ => text::flow_error(error),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListView {
+    pub live: bool,
+    /// `None` without a state.
+    pub allowed: Option<bool>,
+    pub open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListStep {
+    Nothing,
+    Stop,
+    Read,
+}
+
+/// The servers whose list waits for the state after a notice of changed permissions:
+/// `pending` until the snapshot is installed, `installed` from then until the stream of
+/// the server is live, when the list is read once.
+#[derive(Debug, Default)]
+pub(super) struct ListReads {
+    pending: HashSet<ServerId>,
+    installed: HashSet<ServerId>,
+}
+
+impl ListReads {
+    pub(super) fn noticed(
+        &mut self,
+        server_id: ServerId,
+        notice: ListNotice,
+        view: ListView,
+    ) -> ListStep {
+        match notice {
+            ListNotice::Permissions => {
+                self.installed.remove(&server_id);
+                self.pending.insert(server_id);
+                ListStep::Stop
+            }
+            ListNotice::Replaced => {
+                let installs = self.pending.remove(&server_id) || view.open;
+                if installs {
+                    self.installed.insert(server_id);
+                }
+                match self.check(server_id, view) {
+                    ListStep::Nothing if installs => ListStep::Stop,
+                    step => step,
+                }
+            }
+            ListNotice::Sounds if !self.waits(server_id) && view.open => ListStep::Read,
+            ListNotice::Sounds | ListNotice::Other => ListStep::Nothing,
+        }
     }
+
+    pub(super) fn reconciled(&mut self, view: impl Fn(ServerId) -> ListView) -> Vec<ServerId> {
+        let installed: Vec<ServerId> = self.installed.iter().copied().collect();
+        installed
+            .into_iter()
+            .filter(|server_id| self.check(*server_id, view(*server_id)) == ListStep::Read)
+            .collect()
+    }
+
+    fn check(&mut self, server_id: ServerId, view: ListView) -> ListStep {
+        if !view.live || !self.installed.contains(&server_id) {
+            return ListStep::Nothing;
+        }
+        let Some(allowed) = view.allowed else {
+            return ListStep::Nothing;
+        };
+        self.installed.remove(&server_id);
+        if view.open && allowed {
+            ListStep::Read
+        } else {
+            ListStep::Nothing
+        }
+    }
+
+    /// Nothing is asked of the server until its list is read after the state.
+    pub(super) fn waits(&self, server_id: ServerId) -> bool {
+        self.pending.contains(&server_id) || self.installed.contains(&server_id)
+    }
+
+    fn installed(&self, server_id: ServerId) -> bool {
+        self.installed.contains(&server_id)
+    }
+
+    pub(super) fn has_installed(&self) -> bool {
+        !self.installed.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+        self.installed.clear();
+    }
+}
+
+fn list_view(
+    client: &junto_client_core::Client,
+    known: &super::view::Known,
+    opened: Option<ServerId>,
+    server_id: ServerId,
+) -> ListView {
+    let view = client.server(server_id).map(|server| server.live().view());
+    let live = view
+        .as_ref()
+        .is_some_and(|view| view.status == StreamStatus::Live);
+    let allowed = view
+        .and_then(|view| view.model)
+        .map(|model| holds_server(&model, ServerPermission::UseSoundboard));
+    ListView {
+        live,
+        allowed,
+        open: panel_open(known, opened, server_id),
+    }
+}
+
+/// The panel is open on a call of the server, or read its sounds in this call.
+fn panel_open(known: &super::view::Known, opened: Option<ServerId>, server_id: ServerId) -> bool {
+    let in_call = known
+        .media
+        .calls
+        .call
+        .as_ref()
+        .is_some_and(|call| call.target.server_id == server_id);
+    let shown = known.soundboard.server.contains_key(&server_id) || opened == Some(server_id);
+    in_call && shown
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -151,8 +372,10 @@ impl gpui::EventEmitter<SoundboardTick> for super::AppState {}
 pub enum Unusable {
     /// The server has no soundboard. This is a state of the place, the same for every person.
     Unsupported,
-    /// The media server has not connected the call yet, the server has not admitted this
-    /// device yet, or the microphone is not open yet.
+    /// The person does not hold "use soundboard" on the server (ADR 0790).
+    NotAllowed,
+    /// The media server has not connected the call yet, or the server has not admitted this
+    /// device yet.
     Joining,
     /// The media connection of the call is interrupted, and the client restores it.
     Reconnecting,
@@ -213,20 +436,16 @@ pub struct SoundboardView {
     pub refused: Option<String>,
 }
 
-/// The soundboard of the call of this device. Absent on a server with a soundboard while
-/// the person does not hold "use soundboard" there: the control is then absent (ADR 0790).
+/// The soundboard of the call of this device. A person who does not hold "use soundboard"
+/// on a server with a soundboard sees it disabled with that reason (ADR 0790).
 pub(super) fn derive(
     known: &SoundboardKnown,
-    muted: bool,
     active: &ActiveCall,
     model: Option<&ServerModel>,
 ) -> Option<SoundboardView> {
     let server_id = active.target.server_id;
     let supported = known.supported.contains(&server_id);
-    if supported && !model.is_some_and(|model| holds_server(model, ServerPermission::UseSoundboard))
-    {
-        return None;
-    }
+    let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
     let listed_block = model
         .and_then(|model| {
             model
@@ -236,23 +455,16 @@ pub(super) fn derive(
         .is_some_and(|own| own.microphone_block.is_some());
     let unusable = if !supported {
         Some(Unusable::Unsupported)
-    } else if matches!(active.phase, Phase::Connecting | Phase::Entering) {
+    } else if allowed == Some(false) {
+        Some(Unusable::NotAllowed)
+    } else if allowed.is_none() || matches!(active.phase, Phase::Connecting | Phase::Entering) {
         Some(Unusable::Joining)
     } else if active.phase == Phase::Reconnecting {
         Some(Unusable::Reconnecting)
     } else if active.microphone_block.is_some() || listed_block || active.withheld.microphone {
         Some(Unusable::Blocked)
-    } else if muted {
-        Some(Unusable::Muted)
     } else {
-        match active.microphone {
-            MicrophoneState::Running => None,
-            MicrophoneState::Asking => Some(Unusable::Asking),
-            MicrophoneState::NoPermission | MicrophoneState::Failed(_) => {
-                Some(Unusable::NoMicrophone)
-            }
-            MicrophoneState::Closed => Some(Unusable::Joining),
-        }
+        None
     };
     let user = match &known.user {
         None => SoundList::Reading,
@@ -269,7 +481,7 @@ pub(super) fn derive(
         ),
         Some(Err(reason)) => SoundList::Failed(reason.clone()),
     };
-    let server = if supported {
+    let server = if supported && allowed != Some(false) {
         match known.server.get(&server_id) {
             None | Some(ServerSounds::Reading) => SoundList::Reading,
             Some(ServerSounds::Read { sounds, failed }) => SoundList::Sounds(
@@ -335,7 +547,10 @@ impl super::AppState {
         let identity = self.call_identity();
         if self.soundboard.call != identity {
             self.soundboard.call.clone_from(&identity);
+            self.soundboard.opened = None;
+            self.soundboard.reads.clear();
             self.known.soundboard.refused = None;
+            self.known.soundboard.server.clear();
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
@@ -345,6 +560,18 @@ impl super::AppState {
             self.stop_server_refresh();
         }
         self.end_own_play();
+        if self.soundboard.reads.has_installed() {
+            let (client, known, opened) = (&self.client, &self.known, self.soundboard.opened);
+            let reads = self
+                .soundboard
+                .reads
+                .reconciled(|server_id| list_view(client, known, opened, server_id));
+            if !reads.is_empty()
+                && let Some((this, app)) = self.soundboard.app.clone()
+            {
+                self.fetch_server_sounds_in(this, &app);
+            }
+        }
     }
 
     /// Whether the state of the server, as this device holds it now, lets the person use its
@@ -356,18 +583,26 @@ impl super::AppState {
             .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
     }
 
-    /// Ends the fetch of the server sounds: it asks for no further file. A list that it had
-    /// not read yet is read again when the panel opens.
+    /// Ends the fetch of the server sounds: it asks for no further file.
     fn stop_server_refresh(&mut self) {
         let Some(refresh) = self.soundboard.refresh.take() else {
             return;
         };
         refresh.work.abort();
-        if matches!(
-            self.known.soundboard.server.get(&refresh.server_id),
-            Some(ServerSounds::Reading)
-        ) {
-            self.known.soundboard.server.remove(&refresh.server_id);
+        self.stopped_list(refresh.server_id);
+    }
+
+    /// A fetch of the sounds of this server ended before it completed. It may have deleted
+    /// files that the list that was read names, so the panel waits for the next read and
+    /// shows no sound of that list as ready. A list that it had not read yet is read again
+    /// when the panel opens.
+    fn stopped_list(&mut self, server_id: ServerId) {
+        match self.known.soundboard.server.get_mut(&server_id) {
+            Some(sounds @ ServerSounds::Read { .. }) => *sounds = ServerSounds::Reading,
+            Some(ServerSounds::Reading) => {
+                self.known.soundboard.server.remove(&server_id);
+            }
+            Some(ServerSounds::Failed(_)) | None => {}
         }
     }
 
@@ -390,9 +625,6 @@ impl super::AppState {
     }
 
     fn end_own_play(&mut self) {
-        if let Some(listed) = self.own_listed_play() {
-            self.soundboard.listed.insert(listed);
-        }
         let Some(play) = self.known.soundboard.play.clone() else {
             return;
         };
@@ -411,8 +643,6 @@ impl super::AppState {
         };
         if ended {
             self.known.soundboard.play = None;
-            self.soundboard.end = None;
-            self.soundboard.tick = None;
         }
     }
 
@@ -422,6 +652,13 @@ impl super::AppState {
     /// hold "use soundboard".
     pub fn open_soundboard(&mut self, cx: &mut Context<Self>) {
         self.known.soundboard.refused = None;
+        self.soundboard.opened = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .map(|call| call.target.server_id);
         #[cfg(feature = "test-support")]
         if self.fixture.is_some() {
             cx.notify();
@@ -432,22 +669,77 @@ impl super::AppState {
         cx.notify();
     }
 
-    /// The sounds of a server may have changed: the panel of a call on it, which read them
-    /// once, reads them again (ADR 0709).
-    pub(super) fn server_sounds_changed(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
-        let in_call = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .is_some_and(|call| call.target.server_id == server_id);
-        if in_call && self.known.soundboard.server.contains_key(&server_id) {
-            self.fetch_server_sounds(cx);
+    /// The sounds of a server, or the permission to use them, may have changed: the panel of
+    /// a call on it, which was opened or read them once, reads them again (ADR 0709). A
+    /// notice of changed permissions or a replaced state stops the running fetch, and nothing
+    /// is asked until the snapshot is installed and the stream is live (ADR 0524).
+    pub(super) fn server_sounds_changed(
+        &mut self,
+        server_id: ServerId,
+        notice: Option<&Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = ListNotice::of(notice);
+        #[cfg(feature = "test-support")]
+        self.count_handled_notice(server_id, notice);
+        match notice {
+            ListNotice::Other => return,
+            ListNotice::Sounds => {
+                if panel_open(&self.known, self.soundboard.opened, server_id)
+                    && !self.soundboard.reads.waits(server_id)
+                {
+                    self.fetch_server_sounds(cx);
+                }
+                return;
+            }
+            ListNotice::Permissions | ListNotice::Replaced => {}
+        }
+        let view = list_view(&self.client, &self.known, self.soundboard.opened, server_id);
+        let step = self.soundboard.reads.noticed(server_id, notice, view);
+        if self.soundboard.reads.installed(server_id) {
+            self.soundboard.app = Some((cx.weak_entity(), cx.to_async()));
+        }
+        match step {
+            ListStep::Stop => {
+                if self.stop_replaced_refresh(server_id) {
+                    cx.notify();
+                }
+            }
+            ListStep::Read => {
+                self.stop_replaced_refresh(server_id);
+                self.fetch_server_sounds(cx);
+            }
+            ListStep::Nothing => {}
         }
     }
 
+    /// A notice of changed permissions, and a snapshot or missed notices that replace the
+    /// state, end the running fetch of the server before anything more is asked. The fetch may
+    /// have deleted files that the list of the panel names, so the panel waits for the next
+    /// read and shows no sound as ready. Returns whether a fetch ran.
+    fn stop_replaced_refresh(&mut self, server_id: ServerId) -> bool {
+        let Some(refresh) = self
+            .soundboard
+            .refresh
+            .take_if(|refresh| refresh.server_id == server_id)
+        else {
+            return false;
+        };
+        refresh.work.abort();
+        if let Some(sounds) = self.known.soundboard.server.get_mut(&server_id) {
+            *sounds = ServerSounds::Reading;
+        }
+        true
+    }
+
+    /// Starts a fetch, which can stop the running one and put away the list that the panel
+    /// read: the window draws again.
     fn fetch_server_sounds(&mut self, cx: &mut Context<Self>) {
+        self.fetch_server_sounds_in(cx.weak_entity(), &cx.to_async());
+        cx.notify();
+    }
+
+    fn fetch_server_sounds_in(&mut self, this: WeakEntity<Self>, app: &AsyncApp) {
         let Some((server_id, identity)) = self
             .known
             .media
@@ -458,7 +750,9 @@ impl super::AppState {
         else {
             return;
         };
-        if !self.known.soundboard.supported.contains(&server_id) {
+        if !self.known.soundboard.supported.contains(&server_id)
+            || self.soundboard.reads.waits(server_id)
+        {
             return;
         }
         let Some(server) = self.client.server(server_id) else {
@@ -482,18 +776,22 @@ impl super::AppState {
                 .model
                 .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
         };
+        self.soundboard.refreshes += 1;
+        let number = self.soundboard.refreshes;
+        let ticket = self.soundboard.order.ticket(number);
         let work = self
             .client
             .runtime()
             .handle()
-            .spawn(async move { cache.refresh_while(&api, server_id, &allowed).await });
+            .spawn(in_start_order(ticket, move || async move {
+                cache.refresh_while(&api, server_id, &allowed).await
+            }));
         self.stop_server_refresh();
-        self.soundboard.refreshes += 1;
-        let number = self.soundboard.refreshes;
         self.soundboard.refresh = Some(Refresh {
             number,
             server_id,
             identity,
+            again: false,
             work: work.abort_handle(),
         });
         if !matches!(
@@ -505,7 +803,7 @@ impl super::AppState {
                 .server
                 .insert(server_id, ServerSounds::Reading);
         }
-        cx.spawn(async move |this, cx| {
+        app.spawn(async move |cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this
@@ -516,10 +814,19 @@ impl super::AppState {
                 {
                     return;
                 }
-                this.soundboard.refresh = None;
+                let again = this
+                    .soundboard
+                    .refresh
+                    .take()
+                    .is_some_and(|refresh| refresh.again);
+                #[cfg(feature = "test-support")]
+                this.count_fetch_end(server_id, &result);
                 let failure = match result {
                     Ok(Ok((_, fetched))) if fetched.stopped => {
-                        this.stop_server_refresh_list(server_id);
+                        this.stopped_list(server_id);
+                        if !again {
+                            this.read_again_after_stop(server_id, cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -563,152 +870,44 @@ impl super::AppState {
         .detach();
     }
 
-    /// A fetch that a newer one or the end of the permission stopped leaves no list that it
-    /// had not read.
-    fn stop_server_refresh_list(&mut self, server_id: ServerId) {
-        if matches!(
-            self.known.soundboard.server.get(&server_id),
-            Some(ServerSounds::Reading)
-        ) && self.soundboard.refresh.is_none()
+    /// The running fetch of the server ended `stopped` while the window still ran it, as when
+    /// a newer list of the server started outside this fetch. While the state lets the person
+    /// use the soundboard and the panel shows the list of the server, the list is read once
+    /// more; a read that ends `stopped` again reads nothing further (ADR 0524).
+    fn read_again_after_stop(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
+        if !self.holds_use_soundboard(server_id)
+            || !panel_open(&self.known, self.soundboard.opened, server_id)
+            || self.soundboard.reads.waits(server_id)
         {
-            self.known.soundboard.server.remove(&server_id);
+            return;
+        }
+        self.fetch_server_sounds(cx);
+        if let Some(refresh) = self.soundboard.refresh.as_mut() {
+            refresh.again = true;
         }
     }
 
-    /// Plays a sound in the call of this device. The server is asked first, and the audio
-    /// starts only after its acceptance (`Calls::play_sound`); a new play replaces the one
-    /// that runs. A refusal is stated in the panel.
-    pub fn play_board_sound(&mut self, key: SoundKey, cx: &mut Context<Self>) {
-        let Some(call) = self
+    /// A press on a sound in the call of this device: playing a sound is not available until
+    /// its second audio track is written (ADR 0524), so the panel states it and nothing is
+    /// sent or played.
+    pub fn play_board_sound(&mut self, _key: SoundKey, cx: &mut Context<Self>) {
+        let connected = self
             .known
             .media
             .calls
             .call
             .as_ref()
-            .filter(|call| call.phase == Phase::Connected)
-        else {
-            return;
-        };
-        let identity = call.identity.clone();
-        let server_id = call.target.server_id;
-        let data_dir = self.client.data_dir().clone();
-        let found = match key {
-            SoundKey::User(id) => match &self.known.soundboard.user {
-                Some(Ok(sounds)) => sounds.iter().find(|sound| sound.id == id).map(|sound| {
-                    (
-                        sound.duration_ms,
-                        SoundToPlay::User {
-                            board: UserSoundboard::new(data_dir),
-                            sound: sound.clone(),
-                        },
-                    )
-                }),
-                _ => None,
-            },
-            SoundKey::Server(id) => match self.known.soundboard.server.get(&server_id) {
-                Some(ServerSounds::Read { sounds, .. }) => {
-                    sounds.iter().find(|sound| sound.id == id).map(|sound| {
-                        (
-                            sound.duration_ms,
-                            SoundToPlay::Server {
-                                cache: SoundCache::new(data_dir),
-                                sound: sound.clone(),
-                            },
-                        )
-                    })
-                }
-                _ => None,
-            },
-        };
-        let Some((duration_ms, sound)) = found else {
-            return;
-        };
-        self.soundboard.asks += 1;
-        self.soundboard.listed.clear();
-        let number = self.soundboard.asks;
-        self.known.soundboard.refused = None;
-        let playing = self.calls.play_sound(sound);
-        let duration = Duration::from_millis(u64::from(duration_ms));
-        cx.spawn(async move |this, cx| {
-            let answer = playing.await;
-            let _ = this.update(cx, |this, cx| {
-                this.sound_answered(number, identity, key, duration, answer, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn sound_answered(
-        &mut self,
-        number: u64,
-        identity: String,
-        key: SoundKey,
-        duration: Duration,
-        answer: Result<SoundPlayId, PlayError>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.soundboard.asks != number || self.call_identity().as_deref() != Some(&identity) {
+            .is_some_and(|call| call.phase == Phase::Connected);
+        if !connected {
             return;
         }
-        match answer {
-            Ok(play_id) => {
-                let Some(seen) =
-                    answered_play(play_id, self.own_listed_play(), &self.soundboard.listed)
-                else {
-                    cx.notify();
-                    return;
-                };
-                self.known.soundboard.play = Some(OwnPlay {
-                    key,
-                    play_id,
-                    identity,
-                    started: Instant::now(),
-                    duration,
-                    seen,
-                });
-                let end = cx.background_executor().timer(duration + END_GRACE);
-                self.soundboard.end = Some(cx.spawn(async move |this, cx| {
-                    end.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.end_own_play();
-                        cx.notify();
-                    });
-                }));
-                self.soundboard.tick = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(TICK).await;
-                        let running = this.update(cx, |this, cx| {
-                            cx.emit(SoundboardTick);
-                            this.known.soundboard.play.is_some()
-                        });
-                        if !matches!(running, Ok(true)) {
-                            break;
-                        }
-                    }
-                }));
-            }
-            Err(PlayError::Refused(error)) => {
-                self.known.soundboard.refused = Some(refusal(&FlowError::from(&error)));
-            }
-            Err(PlayError::Unreadable) => {
-                self.known.soundboard.refused = Some(text::soundboard::UNREADABLE.to_owned());
-            }
-            Err(PlayError::StateNotTold(_)) => {
-                self.known.soundboard.refused = Some(text::soundboard::STATE_NOT_TOLD.to_owned());
-            }
-            Err(PlayError::NotInCall | PlayError::Cancelled | PlayError::Ended) => {}
-        }
+        self.known.soundboard.refused = Some(NOT_AVAILABLE.to_owned());
         cx.notify();
     }
 
     /// Stops the sound that this device plays.
     pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
-        self.soundboard.asks += 1;
-        self.soundboard.end = None;
-        self.soundboard.tick = None;
         self.known.soundboard.play = None;
-        self.calls.stop_sound();
         cx.notify();
     }
 
@@ -724,6 +923,77 @@ impl super::AppState {
         cx.notify();
     }
 
+    #[cfg(feature = "test-support")]
+    fn count_handled_notice(&mut self, server_id: ServerId, notice: ListNotice) {
+        let handled = self.soundboard.handled.entry(server_id).or_default();
+        match notice {
+            ListNotice::Permissions => handled.permissions += 1,
+            ListNotice::Replaced => handled.replaced += 1,
+            ListNotice::Sounds => handled.sounds += 1,
+            ListNotice::Other => {}
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn count_fetch_end(
+        &mut self,
+        server_id: ServerId,
+        result: &Result<
+            Result<(Vec<ServerSound>, junto_client_core::sound_cache::Fetched), CacheError>,
+            tokio::task::JoinError,
+        >,
+    ) {
+        let ended = self.soundboard.ended.entry(server_id).or_default();
+        match result {
+            Ok(Ok((_, fetched))) if fetched.stopped => ended.stopped += 1,
+            Ok(Ok(_)) => ended.read += 1,
+            Ok(Err(_)) | Err(_) => ended.failed += 1,
+        }
+    }
+
+    /// A window test: the ends of the running fetches of this server that the window handled.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_fetch_ends_for_test(&self, server_id: ServerId) -> FetchEnds {
+        self.soundboard
+            .ended
+            .get(&server_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A window test: the fetches of the server sounds that the window started.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_fetches_started_for_test(&self) -> u64 {
+        self.soundboard.refreshes
+    }
+
+    /// A window test: the window handles a notice of this event of the server, as a notice that
+    /// the event stream told.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_notice_for_test(
+        &mut self,
+        server_id: ServerId,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) {
+        let notice = Notice::Event {
+            id: 0,
+            at: time::OffsetDateTime::now_utc(),
+            event: Arc::new(event),
+        };
+        self.soundboard_noticed(server_id, Some(&notice), cx);
+    }
+
+    /// A window test: the notices of this server that the soundboard has handled.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_notices_for_test(&self, server_id: ServerId) -> HandledNotices {
+        self.soundboard
+            .handled
+            .get(&server_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Draws this soundboard in place of the one of the client, for the screen tool.
     #[cfg(feature = "test-support")]
     pub fn show_soundboard_fixture(&mut self, known: SoundboardKnown, cx: &mut Context<Self>) {
@@ -735,18 +1005,409 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use junto_client_core::protocol::call::CallPlace;
+    use junto_client_core::protocol::ids::{ChannelId, WorkspaceId};
+    use junto_media::calls::CallTarget;
+    use junto_media::engine::{MicrophoneState, OutputState};
+    use junto_media::permission::MicrophoneAccess;
+
+    fn active(phase: Phase) -> ActiveCall {
+        ActiveCall {
+            camera: junto_media::camera::CameraState::Off,
+            cameras: Vec::new(),
+            target: CallTarget {
+                server_id: ServerId::generate(),
+                place: CallPlace::Channel {
+                    workspace_id: WorkspaceId::generate(),
+                    channel_id: ChannelId::generate(),
+                },
+            },
+            identity: "seat".to_owned(),
+            phase,
+            interrupted_at: None,
+            microphone: MicrophoneState::Running,
+            access: MicrophoneAccess::Allowed,
+            input_device: None,
+            output: OutputState::Running,
+            output_device: None,
+            microphone_block: None,
+            sound_block: None,
+            share_limit: junto_client_core::protocol::call::MAX_SHARES,
+            own_shares: Default::default(),
+            share_ended: None,
+            shares: Vec::new(),
+            share_sounds: Default::default(),
+            watched: None,
+            withheld: Default::default(),
+        }
+    }
+
+    fn model(permissions: &[ServerPermission]) -> ServerModel {
+        let mut model = crate::state::fixtures::model_at(1);
+        model.account.server_permissions = permissions.to_vec();
+        model
+    }
+
+    fn server_read(active: &ActiveCall) -> SoundboardKnown {
+        let sound = ServerSound {
+            id: SoundId::generate(),
+            name: "Fanfare".to_owned(),
+            emoji: None,
+            duration_ms: 600,
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        SoundboardKnown {
+            supported: HashSet::from([active.target.server_id]),
+            user: Some(Ok(Vec::new())),
+            server: HashMap::from([(
+                active.target.server_id,
+                ServerSounds::Read {
+                    sounds: vec![sound],
+                    failed: Vec::new(),
+                },
+            )]),
+            ..SoundboardKnown::default()
+        }
+    }
+
+    /// The server without a soundboard comes first, then the permission of the person, then
+    /// the state of the call. Without the permission the button is there, disabled, and the
+    /// panel shows no server sound.
+    #[test]
+    fn the_reasons_follow_the_server_then_the_permission_then_the_call() {
+        let unusable =
+            |known: &SoundboardKnown, active: &ActiveCall, model: Option<&ServerModel>| {
+                derive(known, active, model).map(|view| view.unusable)
+            };
+        let allowed = model(&[ServerPermission::UseSoundboard]);
+        let refused = model(&[]);
+        let connecting = active(Phase::Connecting);
+        let connected = active(Phase::Connected);
+        let mut blocked = active(Phase::Reconnecting);
+        blocked.withheld.microphone = true;
+
+        let unsupported = SoundboardKnown::default();
+        for call in [&connecting, &connected, &blocked] {
+            for held in [None, Some(&allowed), Some(&refused)] {
+                assert_eq!(
+                    unusable(&unsupported, call, held),
+                    Some(Some(Unusable::Unsupported))
+                );
+            }
+        }
+
+        for call in [&connecting, &connected, &blocked] {
+            let known = server_read(call);
+            assert_eq!(
+                unusable(&known, call, Some(&refused)),
+                Some(Some(Unusable::NotAllowed))
+            );
+            let view = derive(&known, call, Some(&refused));
+            assert_eq!(
+                view.map(|view| view.server),
+                Some(SoundList::Sounds(Vec::new()))
+            );
+            assert_eq!(unusable(&known, call, None), Some(Some(Unusable::Joining)));
+        }
+
+        let known = server_read(&connected);
+        assert_eq!(unusable(&known, &connected, Some(&allowed)), Some(None));
+        let view = derive(&known, &connected, Some(&allowed));
+        assert!(matches!(
+            view.map(|view| view.server),
+            Some(SoundList::Sounds(sounds)) if sounds.len() == 1
+        ));
+        assert_eq!(
+            unusable(&server_read(&connecting), &connecting, Some(&allowed)),
+            Some(Some(Unusable::Joining))
+        );
+        assert_eq!(
+            unusable(&server_read(&blocked), &blocked, Some(&allowed)),
+            Some(Some(Unusable::Reconnecting))
+        );
+    }
+
+    /// The steps of the read of the list of one server, with the number of reads that they
+    /// started.
+    struct Steps {
+        reads: ListReads,
+        server_id: ServerId,
+        view: ListView,
+        started: usize,
+    }
+
+    impl Steps {
+        fn open() -> Self {
+            Self {
+                reads: ListReads::default(),
+                server_id: ServerId::generate(),
+                view: ListView {
+                    live: true,
+                    allowed: Some(true),
+                    open: true,
+                },
+                started: 0,
+            }
+        }
+
+        fn notice(&mut self, notice: ListNotice) -> ListStep {
+            let step = self.reads.noticed(self.server_id, notice, self.view);
+            if step == ListStep::Read {
+                self.started += 1;
+            }
+            step
+        }
+
+        fn changed(&mut self, live: bool, allowed: Option<bool>) {
+            self.view.live = live;
+            self.view.allowed = allowed;
+            let view = self.view;
+            self.started += self.reads.reconciled(|_| view).len();
+        }
+    }
 
     #[test]
-    fn an_answer_whose_play_the_call_state_listed_and_ended_already_starts_no_progress() {
-        let play: SoundPlayId = SoundPlayId::generate();
-        let other: SoundPlayId = SoundPlayId::generate();
-        let mut listed = HashSet::new();
-        assert_eq!(answered_play(play, None, &listed), Some(false));
-        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
-        listed.insert(play);
-        assert_eq!(answered_play(play, Some(play), &listed), Some(true));
-        assert_eq!(answered_play(play, None, &listed), None);
-        assert_eq!(answered_play(play, Some(other), &listed), None);
+    fn a_snapshot_installed_while_connecting_reads_the_list_once_the_stream_is_live() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(false, Some(false));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.started, 0);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_notice_while_the_stream_is_live_with_the_state_of_before_reads_nothing() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Nothing);
+        assert_eq!(steps.started, 0);
+        assert!(steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_snapshot_handled_while_the_stream_is_live_reads_the_list_once() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Read);
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn an_event_between_the_snapshot_and_the_live_stream_reads_the_list_once() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Nothing);
+        steps.changed(false, Some(true));
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_snapshot_at_the_position_of_the_last_read_reads_the_list_once() {
+        let mut steps = Steps::open();
+        assert_eq!(steps.notice(ListNotice::Sounds), ListStep::Read);
+        steps.started = 0;
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Read);
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_snapshot_while_the_stream_connects_stops_the_running_fetch_and_reads_once_it_is_live() {
+        let mut steps = Steps::open();
+        steps.view.live = false;
+        assert_eq!(steps.notice(ListNotice::Replaced), ListStep::Stop);
+        steps.changed(false, Some(true));
+        assert_eq!(steps.started, 0);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    #[test]
+    fn a_seat_change_before_the_live_stream_reads_nothing() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.reads.clear();
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 0);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_state_that_refuses_the_soundboard_reads_nothing() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(true, Some(false));
+        steps.changed(true, Some(false));
+        assert_eq!(steps.started, 0);
+        assert!(!steps.reads.waits(steps.server_id));
+    }
+
+    #[test]
+    fn a_read_stopped_by_a_second_notice_is_read_once_after_its_snapshot() {
+        let mut steps = Steps::open();
+        steps.notice(ListNotice::Permissions);
+        steps.notice(ListNotice::Replaced);
+        assert_eq!(steps.started, 1);
+        steps.started = 0;
+        assert_eq!(steps.notice(ListNotice::Permissions), ListStep::Stop);
+        steps.changed(false, Some(true));
+        steps.notice(ListNotice::Replaced);
+        steps.changed(true, Some(true));
+        steps.changed(true, Some(true));
+        assert_eq!(steps.started, 1);
+    }
+
+    /// Where a fetch is in [`in_start_order`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Stage {
+        /// It waits for a fetch that the window started before it.
+        Waits,
+        /// It is about to take its list turn.
+        Turn,
+        /// It took its list turn.
+        Taken,
+    }
+
+    /// A test: called at each stage of each fetch of an order, on the thread of the fetch.
+    pub(super) type Hook = Arc<dyn Fn(Stage, u64) + Send + Sync>;
+
+    pub(super) fn reached(order: &FetchOrder, stage: Stage, number: u64) {
+        let hook = order
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(stage, number);
+        }
+    }
+
+    /// Review finding 2 of round 2 of the S2a rewrite: the older of two fetches stalls inside
+    /// its first poll, just before its list turn, and the window aborts it and starts a newer
+    /// one. The older takes its turn when it goes on, before its task ends; the newer takes its
+    /// turn after that, so that the cache lets it change the files of the server and its list
+    /// is the one shown.
+    #[test]
+    fn a_fetch_started_later_takes_its_list_turn_after_an_older_one_that_stalled() {
+        use junto_client_core::address::ServerAddress;
+        use junto_client_core::book::{ConnectionMode, ServerBook, ServerEntry};
+        use junto_client_core::paths::DataDir;
+        use junto_client_core::protocol::server::ServerInfo;
+        use std::sync::mpsc;
+
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = DataDir::open(directory.path().join("junto")).unwrap();
+        let info = ServerInfo {
+            server_id: ServerId::generate(),
+            name: "Sounds".to_owned(),
+            logo_path: None,
+            api_versions: vec![1],
+            capabilities: Default::default(),
+        };
+        let server_id = ServerBook::new(data_dir.clone())
+            .add(ServerEntry::new(
+                ServerAddress::parse("sounds.example.test").unwrap(),
+                &info,
+                ConnectionMode::Always,
+            ))
+            .unwrap()
+            .server_id;
+        let cache = SoundCache::new(data_dir);
+        let order = FetchOrder::default();
+        let (tell, told) = mpsc::channel::<(Stage, u64)>();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = std::sync::Mutex::new(resumed);
+        let hook_tell = tell.clone();
+        let hook: Hook = Arc::new(move |stage, number| {
+            let _ = hook_tell.send((stage, number));
+            if (stage, number) == (Stage::Turn, 1) {
+                let _ = resumed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv_timeout(PATIENCE);
+            }
+        });
+        *order.hook.lock().unwrap() = Some(hook);
+        // The work of a fetch as the cache does it: it takes its list turn, waits for its list,
+        // and then changes the files of the server only while its turn is the newest.
+        let fetch = |list: tokio::sync::oneshot::Receiver<()>| {
+            let cache = cache.clone();
+            let tell = tell.clone();
+            move |number: u64| async move {
+                let turn = cache.list_turn(server_id).unwrap();
+                let _ = tell.send((Stage::Taken, number));
+                let _ = list.await;
+                cache.keep_only(turn, &[]).unwrap()
+            }
+        };
+        let mut seen = Vec::new();
+        let mut next = |stages: &mpsc::Receiver<(Stage, u64)>| {
+            let stage = stages.recv_timeout(PATIENCE).unwrap();
+            seen.push(stage);
+            stage
+        };
+
+        let (_older_list, older_listed) = tokio::sync::oneshot::channel();
+        let older_work = fetch(older_listed);
+        let older = runtime.spawn(in_start_order(order.ticket(1), move || older_work(1)));
+        assert_eq!(next(&told), (Stage::Turn, 1));
+        older.abort();
+        let (newer_list, newer_listed) = tokio::sync::oneshot::channel();
+        let newer_work = fetch(newer_listed);
+        let newer = runtime.spawn(in_start_order(order.ticket(2), move || newer_work(2)));
+        // The newer either waits for the older or has taken its turn.
+        loop {
+            match next(&told) {
+                (Stage::Waits | Stage::Taken, 2) => break,
+                (Stage::Turn, 2) => {}
+                other => panic!("unexpected stage {other:?}"),
+            }
+        }
+        resume.send(()).unwrap();
+        let ended = runtime.block_on(async { tokio::time::timeout(PATIENCE, older).await });
+        assert!(ended.unwrap().unwrap_err().is_cancelled());
+        newer_list.send(()).unwrap();
+        let may_change = runtime
+            .block_on(async { tokio::time::timeout(PATIENCE, newer).await })
+            .unwrap()
+            .unwrap();
+        seen.extend(told.try_iter());
+        let taken: Vec<u64> = seen
+            .iter()
+            .filter(|(stage, _)| *stage == Stage::Taken)
+            .map(|(_, number)| *number)
+            .collect();
+        assert!(
+            may_change,
+            "the fetch started later was superseded by the one started before it (the fetches \
+             in the order of their list turns: {taken:?})"
+        );
+        assert_eq!(taken, [1, 2]);
     }
 
     #[test]

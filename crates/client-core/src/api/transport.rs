@@ -32,6 +32,8 @@ pub enum Method {
     Put,
     Patch,
     Delete,
+    /// A `GET` of the file of a sound, which asks for the type of a sound (ADR 0524).
+    GetSoundFile,
 }
 
 /// The body of a request: a JSON document, or the image of an avatar (ADR 0119). A request
@@ -44,10 +46,13 @@ pub struct RequestBody {
 
 const JSON: &str = "application/json";
 const BYTES: &str = "application/octet-stream";
-/// What the client reads: JSON, the image of an avatar, and the file of a sound.
-const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp, audio/wav";
+/// What the client reads: JSON, and the image of an avatar.
+const ACCEPTED: &str = "application/json, image/png, image/jpeg, image/webp";
 /// What the client reads of a download: the file, or the error of the API.
 const ACCEPTED_FILE: &str = "application/octet-stream, application/json";
+/// What the client reads of the download of the file of a sound: the file, or the error of
+/// the API (ADR 0524).
+const ACCEPTED_SOUND: &str = "audio/wav, application/json";
 
 impl RequestBody {
     pub fn json(bytes: SecretBytes) -> Self {
@@ -322,6 +327,11 @@ fn build(
         Method::Put => reqwest::Method::PUT,
         Method::Patch => reqwest::Method::PATCH,
         Method::Delete => reqwest::Method::DELETE,
+        Method::GetSoundFile => {
+            let mut request = request;
+            request.method = Method::Get;
+            return build(client, request, ACCEPTED_SOUND);
+        }
     };
     let mut builder = client
         .request(method, request.url)

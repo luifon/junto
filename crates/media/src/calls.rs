@@ -8,9 +8,6 @@
 
 mod capture_stop;
 mod microphone;
-mod soundboard;
-
-pub use self::soundboard::{PlayError, SoundToPlay};
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -18,7 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use junto_client_core::api::{ApiError, ErrorCategory, ServerApi};
+use junto_client_core::api::{ApiError, ErrorCategory};
 use junto_client_core::book::Membership;
 use junto_client_core::flow::FlowError;
 use junto_client_core::live::{Missed, Notice, Notices, StreamStatus};
@@ -31,7 +28,7 @@ use junto_client_core::protocol::call::{
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::{Cursor, Event};
 use junto_client_core::protocol::ids::{
-    AccountId, CallId, CallInvitationId, CallMoveId, DeviceId, ServerId, SoundPlayId, StreamEpoch,
+    AccountId, CallId, CallInvitationId, CallMoveId, DeviceId, ServerId, StreamEpoch,
 };
 use junto_client_core::{Client, ServerHandle};
 use livekit::prelude::{Room, RoomOptions};
@@ -41,7 +38,6 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::microphone::{Event as MicrophoneEvent, Microphone};
-use self::soundboard::{Acceptance, Answered, OwnSound, PlayReply, Plays, Reading};
 use crate::audio::capture::CaptureLink;
 use crate::audio::{AudioError, AudioHost, DeviceInfo, Devices};
 use crate::engine::{
@@ -375,10 +371,6 @@ enum SessionCommand {
     ShareSoundDefault(AccountId, junto_client_core::voice::ShareSound),
     ViewSize(u32, u32),
     CameraViews(HashMap<Person, (u32, u32)>),
-    /// A play, with the number of fences of the sound when the person asked for it.
-    PlaySound(SoundToPlay, PlayReply, u64),
-    StopSound,
-    Listen(Arc<[i16]>),
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
     #[cfg(feature = "test-support")]
@@ -410,8 +402,6 @@ struct ActiveHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     /// The gate of the microphone of the engine of the call.
     gate: Arc<CaptureLink>,
-    /// The sound of a soundboard that the engine of the call sends.
-    sound: Arc<crate::engine::OwnPlay>,
     /// The identity of the device in the room of the call.
     identity: String,
 }
@@ -506,8 +496,6 @@ struct Inner {
     main_picture: watch::Sender<Option<MainPicture>>,
     small_pictures: watch::Sender<HashMap<ShareId, Arc<VideoPicture>>>,
     turns: mpsc::UnboundedSender<Turn>,
-    /// Plays the sounds that the person listens to outside a call, once one was asked for.
-    previews: Mutex<Option<crate::audio::sounds::SoundPlayer>>,
     /// Runs after a close of the setting has left the lock, for the ordering tests.
     #[cfg(test)]
     after_close: Mutex<Option<AfterClose>>,
@@ -544,7 +532,6 @@ impl Shared {
     fn step(&mut self, event: MicrophoneEvent) -> Stepped {
         let before = self.microphone;
         let gate = self.active.as_ref().map(|active| active.gate.clone());
-        let sound = self.active.as_ref().map(|active| active.sound.clone());
         let device_changed = match gate.as_deref() {
             Some(gate) if event == MicrophoneEvent::Unmute => {
                 let _replacing = gate.hold_replacements();
@@ -554,13 +541,6 @@ impl Shared {
             }
             gate => self.step_at(event, gate),
         };
-        // A sound of a soundboard ends with the setting, at once (ADR 0709).
-        if !before.muted
-            && self.microphone.muted
-            && let Some(sound) = sound
-        {
-            sound.fence(crate::engine::PlayEnd::Muted);
-        }
         Stepped {
             before,
             after: self.microphone,
@@ -749,7 +729,6 @@ impl Calls {
                 main_picture: watch::Sender::new(None),
                 small_pictures: watch::Sender::new(HashMap::new()),
                 turns: turns_given,
-                previews: Mutex::default(),
                 #[cfg(test)]
                 after_close: Mutex::default(),
             }),
@@ -1253,56 +1232,6 @@ impl Calls {
 
     pub fn stop_watching(&self) {
         self.inner.tell(SessionCommand::StopWatching);
-    }
-
-    /// Plays a sound of a soundboard in the call of this device (ADR 0524). The server is
-    /// asked first: on its refusal nothing is sent and the answer is its reason; on its
-    /// acceptance the samples are read and the microphone sends them. Answers the identifier
-    /// of the play. A new play replaces the one that runs.
-    pub fn play_sound(&self, sound: SoundToPlay) -> Pending<Result<SoundPlayId, PlayError>> {
-        let (reply, answer) = oneshot::channel();
-        // The fences are read under the lock in which a mute fences the sound, so a mute after
-        // this request counts as after it.
-        let sent = self.inner.shared().active.as_ref().is_some_and(|active| {
-            let fences = active.sound.fences();
-            active
-                .commands
-                .send(SessionCommand::PlaySound(sound, reply, fences))
-                .is_ok()
-        });
-        Box::pin(async move {
-            if !sent {
-                return Err(PlayError::NotInCall);
-            }
-            answer.await.unwrap_or(Err(PlayError::Ended))
-        })
-    }
-
-    /// Plays mono samples at 48 kHz once on this device, so that the person hears a sound of
-    /// a soundboard without sending it (ADR 0709): in the playout of the call of this device,
-    /// or outside a call on `device`, after the samples listened to before. A call that starts
-    /// stops the samples that play or wait outside it, before its microphone opens.
-    pub fn listen(&self, samples: Arc<[i16]>, device: Option<&crate::audio::DeviceId>) {
-        let shared = self.inner.shared();
-        if let Some(active) = &shared.active {
-            let _ = active.commands.send(SessionCommand::Listen(samples));
-            return;
-        }
-        let mut previews = self
-            .inner
-            .previews
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        previews
-            .get_or_insert_with(|| {
-                crate::audio::sounds::SoundPlayer::new(self.inner.options.host.clone())
-            })
-            .play_samples(samples, device);
-    }
-
-    /// Stops the sound that this device plays, and tells the server.
-    pub fn stop_sound(&self) {
-        self.inner.tell(SessionCommand::StopSound);
     }
 
     /// The volume of the sound of the watched share: 1.0 is 100 %, and 0.0 keeps the
@@ -1923,15 +1852,6 @@ fn start(
         .as_deref()
         .and_then(|model| Withheld::in_call(model, &target.place))
         .unwrap_or_default();
-    // The samples that the person listens to outside a call are not heard in it: they stop
-    // in the lock in which a later listen finds the call. The microphone opens after their
-    // output has stopped.
-    let previews_stopped = inner
-        .previews
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(crate::audio::sounds::SoundPlayer::cancel_stopped);
     if answer.listen_only {
         withheld.microphone = true;
         withheld.camera = true;
@@ -1991,7 +1911,6 @@ fn start(
         target,
         commands,
         gate: engine.gate(),
-        sound: engine.own_play(),
         identity: answer.identity.clone(),
     });
     drop(shared);
@@ -2001,8 +1920,6 @@ fn start(
     if let Some(cursor) = answer.cursor {
         place.told(cursor.position);
     }
-    let mut plays = Plays::default();
-    plays.epoch(read_at.epoch);
     let session = Session {
         inner: inner.clone(),
         key,
@@ -2012,7 +1929,6 @@ fn start(
         fate: Fate::Undecided,
         review: true,
         engine,
-        previews_stopped,
         controls,
         microphone_block: answer.microphone_block,
         sound_block: answer.sound_block,
@@ -2043,20 +1959,9 @@ fn start(
         moving: None,
         probes: Vec::new(),
         sent_open: None,
-        sent_fences: 0,
         #[cfg(test)]
         sent_controls: Vec::new(),
         timing,
-        plays,
-        lane: Lane::default(),
-        #[cfg(test)]
-        told_stops: Vec::new(),
-        #[cfg(test)]
-        errands: None,
-        #[cfg(test)]
-        hold: None,
-        #[cfg(test)]
-        reports_for_test: false,
     };
     let mut session = session;
     if let Some(hand_raised) = granted {
@@ -2118,11 +2023,6 @@ impl<T: PartialEq + Clone> Reporter<T> {
         self.sent = Some(value);
         self.last = Some(now);
         self.in_flight = true;
-    }
-
-    /// Whether `wanted` is not the value that was sent last.
-    pub(crate) fn differs(&self, wanted: &T) -> bool {
-        self.sent.as_ref() != Some(wanted)
     }
 
     /// Retains statements received during a request: a later reset can precede its answer.
@@ -2414,15 +2314,10 @@ impl Place {
         self.events = Some(history);
     }
 
-    /// Takes an event of the server with its number and its history. An event of another
-    /// history than the one of the state, or than the one that a reload or a refresh named
-    /// before a state arrived, tells nothing.
-    pub(crate) fn note(&mut self, id: u64, epoch: StreamEpoch, event: &Event) {
-        if self
-            .history
-            .or(self.events)
-            .is_some_and(|history| history != epoch)
-        {
+    /// Takes an event of the server with its number.
+    pub(crate) fn note(&mut self, id: u64, event: &Event) {
+        if self.events.is_some() && self.history.is_some() && self.events != self.history {
+            // An event of the history before the one of the state.
             return;
         }
         self.read = self.read.max(Some(id));
@@ -2674,37 +2569,15 @@ const MOVE_CONNECT_LIMIT: Duration = Duration::from_secs(15);
 const REPORT_RETRY: Duration = Duration::from_secs(3);
 /// How long the end of a call waits for the event that states its cause.
 const CAUSE_WAIT: Duration = Duration::from_millis(500);
-/// How long a session that starts waits for the output of the sounds listened to outside
-/// the call to stop before its microphone may open.
-const PREVIEW_STOP_WAIT: Duration = Duration::from_secs(3);
 
 enum Done {
     AfkMode(Box<Result<junto_client_core::protocol::call::OwnCallView, ApiError>>),
-    /// A report of the state of the person ended: its error when the server did not take it.
-    State(Option<Box<ApiError>>),
-    /// The server accepted a play request of the lane, whose samples are read now.
-    Accepted(Box<Reading>),
-    /// The answer to a play request of the lane: a refusal, or an accepted play with its
-    /// samples after they were read.
-    Played(Box<Answered>),
-    /// A stop request of the lane ended.
-    Stopped,
+    State(bool),
     Share(bool),
     Watch(bool),
     /// The answer to a request for a new token. The session confirms that it took the
     /// answer; an answer that no session takes gives a place that nobody uses.
     Rejoined(Box<Result<CallJoin, ApiError>>, oneshot::Sender<()>),
-}
-
-impl Done {
-    /// The end of a request of the lane: the lane can send its next one.
-    fn frees_the_lane(&self) -> bool {
-        match self {
-            Self::State(_) | Self::Accepted(_) | Self::Stopped => true,
-            Self::Played(answered) => answered.answer.is_err(),
-            _ => false,
-        }
-    }
 }
 
 /// Asks the server for a new token for the place of a session, in its turn: for the seat
@@ -2829,10 +2702,8 @@ impl MeetingHistory {
         self.untold.is_some_and(|untold| untold > seen)
     }
 
-    /// Takes an event of the history `epoch`. An event of another history than the one of
-    /// the grants tells nothing and moves no position.
-    fn note(&mut self, id: u64, epoch: StreamEpoch, event: &Event, identity: &str) -> Option<bool> {
-        if epoch != self.cursor.epoch || id <= self.cursor.position {
+    fn note(&mut self, id: u64, event: &Event, identity: &str) -> Option<bool> {
+        if id <= self.cursor.position {
             return None;
         }
         if self.untold == Some(u64::MAX) {
@@ -2936,9 +2807,6 @@ struct Session {
     /// The server is read again before the next step.
     review: bool,
     engine: Engine,
-    /// Tells when the output of the sounds listened to outside the call has stopped. The
-    /// microphone opens after that, or after [`PREVIEW_STOP_WAIT`].
-    previews_stopped: Option<oneshot::Receiver<()>>,
     controls: Controls,
     microphone_block: Option<MicrophoneBlock>,
     sound_block: Option<SoundBlock>,
@@ -2988,97 +2856,10 @@ struct Session {
     /// The count of the gate with which the last controls that the engine was given open
     /// the microphone.
     sent_open: Option<u64>,
-    /// The number of fences of the sound of a soundboard that the last controls carried.
-    sent_fences: u64,
     /// The controls that the session gave the engine, with their count, for the tests.
     #[cfg(test)]
     sent_controls: Vec<(bool, u64)>,
     timing: CallTiming,
-    /// The plays of a soundboard of this device: the newest request, the running play and
-    /// what the participant of this device states.
-    plays: Plays,
-    /// The play and stop requests and the reports of the state of the person, sent one at a
-    /// time in the order of the person's actions.
-    lane: Lane,
-    /// The plays whose stop the session told the server, for the tests.
-    #[cfg(test)]
-    told_stops: Vec<SoundPlayId>,
-    /// Takes the requests of the lane in place of the server, for the tests.
-    #[cfg(test)]
-    errands: Option<mpsc::UnboundedSender<Handed>>,
-    /// Holds the loop before it takes the next message, for the tests.
-    #[cfg(test)]
-    hold: Option<Arc<Hold>>,
-    /// The state of the person is reported as by a connected engine with a running
-    /// microphone, for the tests.
-    #[cfg(test)]
-    reports_for_test: bool,
-}
-
-/// Holds the loop of a session while a test holds `gate`, before the loop takes the next
-/// message; `parked` counts the times the loop waited.
-#[cfg(test)]
-pub(crate) struct Hold {
-    pub gate: tokio::sync::Mutex<()>,
-    pub parked: watch::Sender<u64>,
-}
-
-/// A request of the lane of a session.
-enum Errand {
-    Play {
-        number: u64,
-        request: junto_client_core::protocol::soundboard::PlaySound,
-        sound: SoundToPlay,
-        reply: PlayReply,
-    },
-    Stop(SoundPlayId),
-    State((bool, bool)),
-}
-
-/// What a request of the lane asks the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Sent {
-    Play(junto_client_core::protocol::soundboard::PlaySound),
-    Stop(SoundPlayId),
-    State(bool, bool),
-}
-
-/// What the server answered to a request of the lane.
-pub(crate) enum Told {
-    Played(junto_client_core::protocol::soundboard::SoundPlayed),
-    Done,
-}
-
-/// A request of the lane that a test answers in place of the server: the test sends the
-/// answer, and `queued` ends when the session has the outcome.
-#[cfg(test)]
-pub(crate) struct Handed {
-    pub sent: Sent,
-    pub answer: oneshot::Sender<Result<Told, ApiError>>,
-    pub queued: oneshot::Receiver<()>,
-}
-
-/// The requests of a session that wait, and whether one is on its way.
-#[derive(Default)]
-struct Lane {
-    waiting: std::collections::VecDeque<Errand>,
-    busy: bool,
-    /// The accepted plays whose files are read now.
-    reading: Vec<Reading>,
-    /// What each request asked, in the order in which it was sent, for the tests.
-    #[cfg(test)]
-    sent: Vec<Sent>,
-}
-
-async fn send_errand(api: &ServerApi, sent: &Sent) -> Result<Told, ApiError> {
-    match sent {
-        Sent::Play(request) => api.play_sound(request).await.map(Told::Played),
-        Sent::Stop(play_id) => api.stop_sound(*play_id).await.map(|()| Told::Done),
-        Sent::State(muted, deafened) => api
-            .report_call_state(*muted, *deafened)
-            .await
-            .map(|()| Told::Done),
-    }
 }
 
 /// A move of the person of this device that has no outcome yet.
@@ -3145,18 +2926,6 @@ fn far() -> Instant {
 
 impl Session {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
-        // The engine starts with the microphone blocked, and only this loop opens it: a
-        // sound listened to outside the call is not heard in it (ADR 0709).
-        if let Some(stopped) = self.previews_stopped.take()
-            && tokio::time::timeout(PREVIEW_STOP_WAIT, stopped)
-                .await
-                .is_err()
-        {
-            tracing::warn!(
-                "the output of the sounds listened to outside the call did not stop in time; \
-                 the microphone of the call may open"
-            );
-        }
         let mut engine_state = self.engine.state();
         let mut levels = self.engine.levels();
         let mut main_picture = self.engine.main_picture();
@@ -3166,7 +2935,7 @@ impl Session {
         let mut notices = self.server.live().notices();
         self.subscribed(self.server.live().view().model.as_deref());
         let (done, mut finished) = mpsc::unbounded_channel::<Done>();
-        let (reason, ended) = 'session: loop {
+        let (reason, ended) = loop {
             if std::mem::take(&mut self.review) {
                 self.fate = self.read_server();
             }
@@ -3174,13 +2943,6 @@ impl Session {
                 break (Some(reason.clone()), None);
             }
             let wake = self.work(Instant::now(), &done);
-            #[cfg(test)]
-            if let Some(hold) = self.hold.clone()
-                && hold.gate.try_lock().is_err()
-            {
-                hold.parked.send_modify(|parked| *parked += 1);
-                drop(hold.gate.lock().await);
-            }
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(SessionCommand::End { done }) => break (None, Some(done)),
@@ -3227,36 +2989,10 @@ impl Session {
                     None => {}
                 },
                 cursor = refreshed(&mut self.refresh) => self.reloaded_at(cursor),
-                Some(result) = finished.recv() => {
-                    if result.frees_the_lane() || matches!(result, Done::Played(_)) {
-                        // A command of the person that waits is taken before a play answer,
-                        // and before the lane sends its next request.
-                        while let Ok(command) = commands.try_recv() {
-                            match command {
-                                SessionCommand::End { done } => break 'session (None, Some(done)),
-                                command => self.command(command),
-                            }
-                        }
-                    }
-                    self.finished(result);
-                }
+                Some(result) = finished.recv() => self.finished(result),
                 () = tokio::time::sleep_until(wake) => self.review = true,
             }
         };
-        // An accepted play whose file is still read is stopped at the server now, without the
-        // file, and its reply ends.
-        while let Ok(result) = finished.try_recv() {
-            if let Done::Accepted(reading) = result {
-                self.lane.reading.push(*reading);
-            }
-        }
-        for reading in std::mem::take(&mut self.lane.reading) {
-            let api = self.server.api();
-            self.inner.runtime.spawn(async move {
-                let _ = api.stop_sound(reading.play_id).await;
-            });
-            let _ = reading.reply.send(Err(PlayError::Ended));
-        }
         // An answer to a request for a new token that arrives from now on is taken by
         // nobody, and who asked gives the place up.
         drop(finished);
@@ -3288,11 +3024,8 @@ impl Session {
         let reason = match reason {
             Some(EndReason::Server(None)) => {
                 let cause = first_within(CAUSE_WAIT, &mut notices, |notice| {
-                    if let Ok(Notice::Event {
-                        id, epoch, event, ..
-                    }) = notice
-                    {
-                        place.note(id, epoch, &event);
+                    if let Ok(Notice::Event { id, event, .. }) = notice {
+                        place.note(id, &event);
                     }
                     place.cause()
                 })
@@ -3334,16 +3067,12 @@ impl Session {
     fn note(&mut self, notice: &Notice) {
         match notice {
             Notice::Typing(_) => return,
-            Notice::Event {
-                id, epoch, event, ..
-            } => {
-                if let Some(hand_raised) =
-                    self.grants.note(*id, *epoch, event, self.place.identity())
-                {
+            Notice::Event { id, event, .. } => {
+                if let Some(hand_raised) = self.grants.note(*id, event, self.place.identity()) {
                     self.close_for_grant(*id, hand_raised);
                 }
                 self.end_kept_block();
-                self.place.note(*id, *epoch, event);
+                self.place.note(*id, event);
                 self.note_move(event);
                 if let Event::WorkspaceAfkChanged { workspace_id } = &**event
                     && matches!(self.target.place, CallPlace::Channel { workspace_id: current, .. } if current == *workspace_id)
@@ -3366,18 +3095,9 @@ impl Session {
                     && participant.identity == self.place.identity()
                 {
                     self.watch_report.stated(participant.watching);
-                    // The notice names the history of its event; a statement of another
-                    // history than the current one states nothing.
-                    let at = Cursor {
-                        epoch: *epoch,
-                        position: *id,
-                    };
-                    self.sound_stated(participant.sound.as_ref().map(|sound| sound.play_id), at);
                 }
             }
             Notice::Reloaded { cursor } => {
-                let replaced = self.plays.reloaded(cursor.epoch);
-                self.stop_replaced_play(replaced);
                 self.invalidate_afk();
                 if self.grants.cursor.epoch != cursor.epoch {
                     self.grants.restarted(*cursor);
@@ -3400,7 +3120,6 @@ impl Session {
     /// A state that the session asked for is loaded: its cursor.
     fn reloaded_at(&mut self, cursor: Cursor) {
         self.refresh = None;
-        self.sound_epoch(cursor.epoch);
         if self.accepted.epoch != cursor.epoch {
             self.microphone_block = None;
             self.sound_block = None;
@@ -3412,9 +3131,7 @@ impl Session {
             self.place.shown = None;
             self.place.read = None;
             self.place.history = None;
-            // The events that follow belong to the history of the refresh: one of the
-            // earlier history that still waits tells nothing.
-            self.place.events = Some(cursor.epoch);
+            self.place.events = None;
         }
         if self.grants.cursor.epoch != cursor.epoch {
             self.grants.restarted(cursor);
@@ -3431,11 +3148,6 @@ impl Session {
     /// notices of the events between the answer of the server and the state were given to
     /// nobody.
     fn subscribed(&mut self, held: Option<&ServerModel>) {
-        // The stream holds the state of this history, which can be older than the one of the
-        // join answer; a notice of a history other than the one of the plays states nothing.
-        if let Some(model) = held {
-            self.plays.streamed(model.cursor.epoch);
-        }
         if let Some(model) = held
             && model.cursor.epoch == self.grants.cursor.epoch
             && model.cursor.position > self.grants.cursor.position
@@ -3637,20 +3349,6 @@ impl Session {
             SessionCommand::ForgetShareEnd(generation) => self.engine.forget_share_end(generation),
             SessionCommand::Watch(choice) => self.engine.watch(choice),
             SessionCommand::StopWatching => self.engine.stop_watching(),
-            SessionCommand::PlaySound(sound, reply, fences) => {
-                self.play_sound(sound, reply, fences);
-            }
-            SessionCommand::Listen(samples) => self.engine.listen(&samples),
-            SessionCommand::StopSound => {
-                if let Some(own) = self.plays.stop() {
-                    self.engine.stop_sound_play(own.engine_play);
-                    self.tell_sound_stopped(own.play_id);
-                }
-                for reading in std::mem::take(&mut self.lane.reading) {
-                    self.tell_sound_stopped(reading.play_id);
-                    let _ = reading.reply.send(Err(PlayError::Cancelled));
-                }
-            }
             SessionCommand::ShareVolume(gain) => self.engine.set_share_volume(gain),
             SessionCommand::ShareSound(share, sound) => self.engine.set_share_sound(share, sound),
             SessionCommand::ShareSoundDefault(account, sound) => {
@@ -3733,22 +3431,16 @@ impl Session {
         // The count is read with the setting, under the lock of the steps of the microphone:
         // controls that open carry the count of the step that opened, so a close that follows
         // it, also one of the engine, keeps the gate closed. A block closes the gate at once,
-        // and the setting keeps its permission. A close of the setting or a block ends a sound
-        // of a soundboard at once, and the engine starts none until it holds the controls
-        // read after that end.
-        let (muted, deafened, open, fences) = {
+        // and the setting keeps its permission.
+        let (muted, deafened, open) = {
             let mut shared = self.inner.shared();
             if microphone_blocked && !self.controls.microphone_blocked {
                 shared.step(MicrophoneEvent::Fence);
-                self.engine
-                    .own_play()
-                    .fence(crate::engine::PlayEnd::Withdrawn);
             }
             (
                 shared.microphone.muted,
                 shared.deafened,
                 shared.microphone.open,
-                self.engine.own_play().fences(),
             )
         };
         let controls = Controls {
@@ -3764,15 +3456,14 @@ impl Session {
         };
         // An open gives the engine its count also when the controls are the same: the gate
         // opens only with it.
-        if controls != self.controls || open != self.sent_open || fences != self.sent_fences {
+        if controls != self.controls || open != self.sent_open {
             self.controls = controls;
             self.sent_open = open;
-            self.sent_fences = fences;
             let stops = open.unwrap_or_else(|| self.engine.stops());
             #[cfg(test)]
             self.sent_controls
                 .push((controls.muted || controls.microphone_blocked, stops));
-            self.engine.set_controls_counted(controls, stops, fences);
+            self.engine.set_controls_counted(controls, stops);
         }
     }
 
@@ -3903,7 +3594,6 @@ impl Session {
             return;
         };
         let newly_inside = !std::mem::replace(&mut self.admitted, true);
-        self.sound_stated(own.sound.as_ref().map(|sound| sound.play_id), cursor);
         let blocks = (own.microphone_block.clone(), own.sound_block.clone());
         let hand_raised = own.hand_raised;
         // The state can still list the person with the place of another device of the
@@ -4158,309 +3848,7 @@ impl Session {
             self.close_setting(MicrophoneClosed::DeviceChanged);
         }
         self.note_replacements(self.engine.gate().replacements());
-        if let Some(ended) = state.ended_play
-            && let Some(own) = self.plays.engine_ended(ended.play)
-        {
-            // A stop was told already, and a newer play replaced this one at the server. Every
-            // other end is told: the server may not know it, as the end of the capture, or know
-            // it later, as the end of the sound by its time.
-            use crate::engine::PlayEnd;
-            if !matches!(ended.end, PlayEnd::Stopped | PlayEnd::Replaced) {
-                self.tell_sound_stopped(own.play_id);
-            }
-        }
         self.show_with(state);
-    }
-
-    /// Puts a play request into the lane. The state of the person that the server holds is
-    /// reported before it when it differs from the one of now, whatever the spacing of the
-    /// reports: an unmute reaches the server before the play that follows it. `fences`: the
-    /// fences of the sound when the person asked; a play does not start after a later one.
-    fn play_sound(&mut self, sound: SoundToPlay, reply: PlayReply, fences: u64) {
-        let number = self.plays.ask(fences);
-        let request = sound.request(self.grants.call_id);
-        if let Some(wanted) = self.reported_state()
-            && self.state_report.differs(&wanted)
-        {
-            self.state_report.sending(wanted, Instant::now());
-            self.lane.waiting.push_back(Errand::State(wanted));
-        }
-        self.lane.waiting.push_back(Errand::Play {
-            number,
-            request,
-            sound,
-            reply,
-        });
-    }
-
-    /// Sends the next requests of the lane, one at a time. A play that a newer play or a stop
-    /// followed before its turn is not sent.
-    fn send_errands(&mut self, done: &mpsc::UnboundedSender<Done>) {
-        while !self.lane.busy {
-            let Some(errand) = self.lane.waiting.pop_front() else {
-                return;
-            };
-            let (sent, play) = match errand {
-                Errand::Play {
-                    number,
-                    request,
-                    sound,
-                    reply,
-                } => {
-                    if !self.plays.sends(number, self.engine.own_play().fences()) {
-                        let _ = reply.send(Err(PlayError::Cancelled));
-                        continue;
-                    }
-                    (Sent::Play(request), Some((number, sound, reply)))
-                }
-                Errand::Stop(play_id) => (Sent::Stop(play_id), None),
-                Errand::State((muted, deafened)) => (Sent::State(muted, deafened), None),
-            };
-            self.lane.busy = true;
-            #[cfg(test)]
-            self.lane.sent.push(sent.clone());
-            #[cfg(test)]
-            let hook = self.errands.clone();
-            let (api, done) = (self.server.api(), done.clone());
-            let server_id = self.target.server_id;
-            self.inner.runtime.spawn(async move {
-                #[cfg(test)]
-                let (answer, queued) = match hook {
-                    Some(hook) => {
-                        let (answer, answered) = oneshot::channel();
-                        let (queued, waited) = oneshot::channel();
-                        let handed = Handed {
-                            sent: sent.clone(),
-                            answer,
-                            queued: waited,
-                        };
-                        let _ = hook.send(handed);
-                        let answer = answered.await.unwrap_or(Err(ApiError::Stopped));
-                        (answer, Some(queued))
-                    }
-                    None => (send_errand(&api, &sent).await, None),
-                };
-                #[cfg(not(test))]
-                let answer = send_errand(&api, &sent).await;
-                let outcome = match play {
-                    Some((number, sound, reply)) => {
-                        let answer = match answer {
-                            Ok(Told::Played(played)) => Ok(played),
-                            Ok(Told::Done) => Err(ApiError::InvalidResponse {
-                                status: 200,
-                                reason: "a play answer without a play",
-                            }),
-                            Err(error) => Err(error),
-                        };
-                        // The lane is free once the server answered: the file of an
-                        // accepted play is read after that, so no file work holds the lane.
-                        // The session takes the reply with the acceptance, so a stop does not
-                        // wait for the file.
-                        match answer {
-                            Ok(played) => {
-                                let reading = Reading {
-                                    number,
-                                    play_id: played.play_id,
-                                    reply,
-                                };
-                                match done.send(Done::Accepted(Box::new(reading))) {
-                                    Ok(()) => {
-                                        let samples = tokio::task::spawn_blocking(move || {
-                                            sound.samples(server_id)
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                        Done::Played(Box::new(Answered {
-                                            number,
-                                            answer: Ok(played),
-                                            samples,
-                                            reply: None,
-                                        }))
-                                    }
-                                    Err(refused) => {
-                                        // The call ended before the session took the answer.
-                                        let _ = api.stop_sound(played.play_id).await;
-                                        if let Done::Accepted(reading) = refused.0 {
-                                            let _ = reading.reply.send(Err(PlayError::Ended));
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(error) => Done::Played(Box::new(Answered {
-                                number,
-                                answer: Err(error),
-                                samples: None,
-                                reply: Some(reply),
-                            })),
-                        }
-                    }
-                    None if matches!(sent, Sent::State(..)) => {
-                        Done::State(answer.err().map(Box::new))
-                    }
-                    None => {
-                        if let Err(error) = answer {
-                            tracing::debug!(%error, "the stop of a sound was not told");
-                        }
-                        Done::Stopped
-                    }
-                };
-                if let Err(refused) = done.send(outcome)
-                    && let Done::Played(answered) = refused.0
-                {
-                    // The call ended before the session took the answer.
-                    if let Ok(played) = &answered.answer {
-                        let _ = api.stop_sound(played.play_id).await;
-                    }
-                    if let Some(reply) = answered.reply {
-                        let _ = reply.send(Err(PlayError::Ended));
-                    }
-                }
-                #[cfg(test)]
-                if let Some(queued) = queued {
-                    let _ = queued.send(());
-                }
-            });
-        }
-    }
-
-    /// The state of the person as the server is told it: `None` while it is not told.
-    fn reported_state(&self) -> Option<(bool, bool)> {
-        let state = self.engine.state();
-        let state = state.borrow();
-        let connected = state.connection == Connection::Connected;
-        let running = matches!(
-            state.microphone,
-            MicrophoneState::Running | MicrophoneState::Closed
-        );
-        #[cfg(test)]
-        let (connected, running) = (
-            connected || self.reports_for_test,
-            running || self.reports_for_test,
-        );
-        if !connected || !self.admitted {
-            return None;
-        }
-        // A person whose microphone cannot be used is told to the others as muted.
-        let silent = self.controls.muted || self.listen_only || !running;
-        Some((silent, self.controls.deafened))
-    }
-
-    /// Starts a play that the server accepted when it is the newest request, no stop came
-    /// after it and the server has not ended it. An answer that does not start tells the
-    /// server to stop its play when a stop or a newer request came after it.
-    fn play_answered(&mut self, answered: Answered) {
-        let Answered {
-            number,
-            answer,
-            samples,
-            reply,
-        } = answered;
-        // The reply of an accepted play is held by the session while its file is read; a stop
-        // or the end of the call took it, and told the server.
-        let reply = match reply {
-            Some(reply) => reply,
-            None => {
-                let held = self
-                    .lane
-                    .reading
-                    .iter()
-                    .position(|reading| reading.number == number);
-                match held {
-                    Some(index) => self.lane.reading.remove(index).reply,
-                    None => {
-                        self.plays.unanswered(number);
-                        return;
-                    }
-                }
-            }
-        };
-        let played = match answer {
-            Ok(played) => played,
-            Err(error) => {
-                self.plays.unanswered(number);
-                let _ = reply.send(Err(PlayError::Refused(error)));
-                return;
-            }
-        };
-        let play_id = played.play_id;
-        let Some(samples) = samples else {
-            self.plays.unanswered(number);
-            self.tell_sound_stopped(play_id);
-            let _ = reply.send(Err(PlayError::Unreadable));
-            return;
-        };
-        let fences = self.engine.own_play().fences();
-        match self.plays.accepted(number, play_id, played.cursor, fences) {
-            Acceptance::Start => {
-                let engine_play = self.engine.start_sound_play(samples);
-                self.plays.started(play_id, played.cursor, engine_play);
-            }
-            Acceptance::Drop { stop } => {
-                if stop {
-                    self.tell_sound_stopped(play_id);
-                }
-            }
-        }
-        let _ = reply.send(Ok(play_id));
-    }
-
-    /// Takes the play that the participant of this device states in a state at `at`: from an
-    /// event, a state of the call, a reload or the answer to a request for a new token. A play
-    /// that the server ended stops sending.
-    fn sound_stated(&mut self, stated: Option<SoundPlayId>, at: Cursor) {
-        if let Some(own) = self.plays.stated(stated, at) {
-            self.engine.stop_sound_play(own.engine_play);
-        }
-    }
-
-    /// The history of the event stream is `epoch` from now on: a play that was accepted in
-    /// another one stops, and the server is told.
-    fn sound_epoch(&mut self, epoch: StreamEpoch) {
-        let replaced = self.plays.epoch(epoch);
-        self.stop_replaced_play(replaced);
-    }
-
-    fn stop_replaced_play(&mut self, replaced: Option<OwnSound>) {
-        if let Some(own) = replaced {
-            self.engine.stop_sound_play(own.engine_play);
-            self.tell_sound_stopped(own.play_id);
-        }
-    }
-
-    /// A report of the state failed after its retries: the plays that wait behind it, up to
-    /// the next report, are not sent, because the server holds another state than the one
-    /// that the person played in. The newest fails with the error of the report.
-    fn fail_plays_behind(&mut self, error: ApiError) {
-        let mut error = Some(error);
-        let mut kept = std::collections::VecDeque::new();
-        let mut behind = true;
-        while let Some(errand) = self.lane.waiting.pop_front() {
-            match errand {
-                Errand::State(_) => {
-                    behind = false;
-                    kept.push_back(errand);
-                }
-                Errand::Play { number, reply, .. } if behind => {
-                    let newest = self.plays.sends(number, self.engine.own_play().fences());
-                    self.plays.unanswered(number);
-                    let failed = match newest.then(|| error.take()).flatten() {
-                        Some(error) => PlayError::StateNotTold(error),
-                        None => PlayError::Cancelled,
-                    };
-                    let _ = reply.send(Err(failed));
-                }
-                errand => kept.push_back(errand),
-            }
-        }
-        self.lane.waiting = kept;
-    }
-
-    fn tell_sound_stopped(&mut self, play_id: SoundPlayId) {
-        #[cfg(test)]
-        self.told_stops.push(play_id);
-        self.lane.waiting.push_back(Errand::Stop(play_id));
     }
 
     /// Takes the replacements of the input device that the engine made. The engine closed
@@ -4506,24 +3894,7 @@ impl Session {
                     _ => {}
                 }
             }
-            Done::State(failed) => {
-                self.lane.busy = false;
-                self.state_report.done(failed.is_none(), REPORT_RETRY, now);
-                if let Some(error) = failed {
-                    self.fail_plays_behind(*error);
-                }
-            }
-            Done::Accepted(reading) => {
-                self.lane.busy = false;
-                self.lane.reading.push(*reading);
-            }
-            Done::Played(answered) => {
-                if answered.answer.is_err() {
-                    self.lane.busy = false;
-                }
-                self.play_answered(*answered);
-            }
-            Done::Stopped => self.lane.busy = false,
+            Done::State(taken) => self.state_report.done(taken, REPORT_RETRY, now),
             Done::Share(taken) => self.share_reports.done(taken, REPORT_RETRY, now),
             Done::Watch(taken) => self.watch_report.done(taken, REPORT_RETRY, now),
             Done::Rejoined(answer, taken) => {
@@ -4591,18 +3962,6 @@ impl Session {
                             if new_seat {
                                 self.place.given(cursor.position);
                             }
-                        }
-                        // The answer states the play of the participant at its position, as a
-                        // state does.
-                        if let Some(cursor) = answer.cursor
-                            && let Some(own) = answer
-                                .call
-                                .participants
-                                .iter()
-                                .find(|person| person.identity == answer.identity)
-                        {
-                            let stated = own.sound.as_ref().map(|sound| sound.play_id);
-                            self.sound_stated(stated, cursor);
                         }
                         if self.place.void().is_some() {
                             // The seat is not used (ADR 0785). The call ends at the next
@@ -4717,12 +4076,6 @@ impl Session {
 
     /// Starts what is due now and returns when the next thing is due.
     fn work(&mut self, now: Instant, done: &mpsc::UnboundedSender<Done>) -> Instant {
-        let wake = self.work_due(now, done);
-        self.send_errands(done);
-        wake
-    }
-
-    fn work_due(&mut self, now: Instant, done: &mpsc::UnboundedSender<Done>) -> Instant {
         let mut wake = far();
         if self.afk_dirty && !self.afk_reading {
             if now >= self.afk_read_at {
@@ -4769,16 +4122,26 @@ impl Session {
                 )));
             }
         }
-        let Some(wanted) = self.reported_state() else {
-            return wake;
-        };
         let state = self.engine.state().borrow().clone();
+        if state.connection != Connection::Connected || !self.admitted {
+            return wake;
+        }
+        // A person whose microphone cannot be used is told to the others as muted.
+        let silent = self.controls.muted
+            || self.listen_only
+            || !matches!(
+                state.microphone,
+                MicrophoneState::Running | MicrophoneState::Closed
+            );
+        let wanted = (silent, self.controls.deafened);
         match self.state_report.step(&wanted, now) {
             Step::Send => {
-                // The report takes its place in the lane, after the plays and stops that
-                // came before it.
                 self.state_report.sending(wanted, now);
-                self.lane.waiting.push_back(Errand::State(wanted));
+                let (api, done) = (self.server.api(), done.clone());
+                self.inner.runtime.spawn(async move {
+                    let taken = api.report_call_state(wanted.0, wanted.1).await.is_ok();
+                    let _ = done.send(Done::State(taken));
+                });
             }
             Step::Wait(at) => wake = wake.min(at),
             Step::Idle => {}
@@ -5529,13 +4892,9 @@ mod tests {
         static HISTORY: StreamEpoch = StreamEpoch::generate();
     }
 
-    fn history() -> StreamEpoch {
-        HISTORY.with(|history| *history)
-    }
-
     /// A current state of the server at an event of the history of the test.
     fn at(position: u64, own: Option<&OwnCall>) -> Option<(Cursor, Option<&OwnCall>)> {
-        let epoch = history();
+        let epoch = HISTORY.with(|history| *history);
         Some((Cursor { epoch, position }, own))
     }
 
@@ -5580,12 +4939,8 @@ mod tests {
         let start = Instant::now();
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         assert_eq!(place.fate(at(7, None), false, start), Fate::Undecided);
-        place.note(6, history(), &changed(Some(own("ours")), None));
-        place.note(
-            7,
-            history(),
-            &changed(None, Some(LeaveReason::Disconnected)),
-        );
+        place.note(6, &changed(Some(own("ours")), None));
+        place.note(7, &changed(None, Some(LeaveReason::Disconnected)));
         let removed = ended(Some(LeaveReason::Disconnected));
         assert_eq!(place.fate(at(7, None), false, start), removed);
         // The events decide without a current state too.
@@ -5595,19 +4950,15 @@ mod tests {
         // The leave of the call before this one is no end of this one: its event comes
         // before the event of the join.
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
-        place.note(4, history(), &changed(None, Some(LeaveReason::Switched)));
+        place.note(4, &changed(None, Some(LeaveReason::Switched)));
         assert_eq!(place.fate(at(4, None), false, start), Fate::Undecided);
-        place.note(5, history(), &changed(Some(own("ours")), None));
+        place.note(5, &changed(Some(own("ours")), None));
         let ours = own("ours");
         assert_eq!(place.fate(at(5, Some(&ours)), false, start), Fate::Held);
         // The end of this place, before its event is read: the cause is not known yet.
         assert_eq!(place.fate(at(6, None), false, start), ended(None));
         assert_eq!(place.cause(), None);
-        place.note(
-            6,
-            history(),
-            &changed(None, Some(LeaveReason::ConnectionLost)),
-        );
+        place.note(6, &changed(None, Some(LeaveReason::ConnectionLost)));
         assert_eq!(place.cause(), Some(LeaveReason::ConnectionLost));
     }
 
@@ -5619,16 +4970,12 @@ mod tests {
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         let ours = own("ours");
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
-        place.note(4, history(), &changed(None, Some(LeaveReason::Switched)));
-        place.note(5, history(), &changed(Some(own("ours")), None));
+        place.note(4, &changed(None, Some(LeaveReason::Switched)));
+        place.note(5, &changed(Some(own("ours")), None));
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // An event after that state ends the place.
-        place.note(
-            10,
-            history(),
-            &changed(None, Some(LeaveReason::Disconnected)),
-        );
+        place.note(10, &changed(None, Some(LeaveReason::Disconnected)));
         assert_eq!(
             place.fate(at(9, Some(&ours)), false, start),
             ended(Some(LeaveReason::Disconnected))
@@ -5651,20 +4998,12 @@ mod tests {
         assert_eq!(place.fate(state, false, start), Fate::Held);
         // An event of the earlier history is read after that: a removal that the
         // restored server does not hold.
-        place.note(
-            101,
-            history(),
-            &changed(None, Some(LeaveReason::Disconnected)),
-        );
+        place.note(101, &changed(None, Some(LeaveReason::Disconnected)));
         assert_eq!(place.fate(state, false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // The events of the new history follow the notice of the reload, and count.
         place.reloaded(restored.epoch);
-        place.note(
-            51,
-            restored.epoch,
-            &changed(None, Some(LeaveReason::Disconnected)),
-        );
+        place.note(51, &changed(None, Some(LeaveReason::Disconnected)));
         assert_eq!(
             place.fate(state, false, start),
             ended(Some(LeaveReason::Disconnected))

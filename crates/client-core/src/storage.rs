@@ -346,20 +346,12 @@ impl Dir {
         let replaced = self.write_temporary(name, bytes).and_then(|temporary| {
             self.handle
                 .rename(&temporary, name)
-                .and_then(|()| self.sync_after_rename())
+                .and_then(|()| self.handle.sync())
                 .inspect_err(|_| {
                     let _ = self.handle.remove(&temporary);
                 })
         });
         replaced.map_err(|error| StorageError::io("write", &path, error))
-    }
-
-    fn sync_after_rename(&self) -> io::Result<()> {
-        #[cfg(test)]
-        if FAIL_SYNC_AFTER_RENAME.with(|fail| fail.replace(false)) {
-            return Err(io::Error::other("the test failed the sync"));
-        }
-        self.handle.sync()
     }
 
     /// Creates a file in one step and never replaces one. False when the name is taken.
@@ -446,6 +438,8 @@ impl Dir {
             };
             #[cfg(test)]
             pause_after_take(self.identity);
+            #[cfg(test)]
+            pause_listed_after_take(self.identity);
             let file = self
                 .handle
                 .open_lock(LOCK_NAME)
@@ -585,8 +579,7 @@ impl InProcess {
 }
 
 /// A pause of the next thread that takes this directory, between the entry among the
-/// threads and the lock of the file: it tells `paused` and waits for `resume`. Each directory
-/// has its own, so that tests that run at the same time do not take each other's pause.
+/// threads and the lock of the file: it tells `paused` and waits for `resume`.
 #[cfg(test)]
 type Pause = (
     Identity,
@@ -594,53 +587,88 @@ type Pause = (
     std::sync::mpsc::Receiver<()>,
 );
 #[cfg(test)]
-static PAUSES: std::sync::Mutex<Vec<Pause>> = std::sync::Mutex::new(Vec::new());
+static PAUSE: std::sync::Mutex<Option<Pause>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn arm_pause(directory: Identity) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-    let (paused, has_paused) = std::sync::mpsc::channel();
-    let (resume, resumed) = std::sync::mpsc::channel();
-    PAUSES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((directory, paused, resumed));
-    (has_paused, resume)
+fn pause_after_take(directory: Identity) {
+    let pause = {
+        let mut pause = PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pause.as_ref().is_some_and(|(held, ..)| *held == directory) {
+            pause.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, paused, resume)) = pause {
+        let _ = paused.send(());
+        let _ = resume.recv();
+    }
+}
+
+/// The pauses of `pause_next_lock`, one for each directory, so that tests that run at the
+/// same time do not take each other's pause.
+#[cfg(test)]
+static PAUSES: std::sync::Mutex<Vec<(u64, Pause)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static PAUSE_NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The receiver of `pause_next_lock`. Dropped before a thread paused, it takes its pause
+/// away, so that a test that ends early leaves none behind.
+#[cfg(test)]
+pub(crate) struct PausedLock {
+    number: u64,
+    has_paused: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for PausedLock {
+    type Target = std::sync::mpsc::Receiver<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.has_paused
+    }
+}
+
+#[cfg(test)]
+impl Drop for PausedLock {
+    fn drop(&mut self) {
+        PAUSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(number, _)| *number != self.number);
+    }
 }
 
 /// Pauses the next thread that takes the lock of `directory`, after the entry among the
 /// threads and before the lock of the file. Returns the receiver that tells that it paused
 /// and the sender that resumes it.
 #[cfg(test)]
-pub(crate) fn pause_next_lock(
-    directory: &Dir,
-) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-    arm_pause(directory.identity)
+pub(crate) fn pause_next_lock(directory: &Dir) -> (PausedLock, std::sync::mpsc::Sender<()>) {
+    let (paused, has_paused) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    let number = PAUSE_NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PAUSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((number, (directory.identity, paused, resumed)));
+    (PausedLock { number, has_paused }, resume)
 }
 
 #[cfg(test)]
-thread_local! {
-    static FAIL_SYNC_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The next write on this thread renames its file into place and then fails the sync of
-/// the directory, as a disk that fails after the rename does.
-#[cfg(test)]
-pub(crate) fn fail_next_sync_after_rename() {
-    FAIL_SYNC_AFTER_RENAME.with(|fail| fail.set(true));
-}
-
-#[cfg(test)]
-fn pause_after_take(directory: Identity) {
+fn pause_listed_after_take(directory: Identity) {
     let pause = {
         let mut pauses = PAUSES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pauses
             .iter()
-            .position(|(held, ..)| *held == directory)
+            .position(|(_, (held, ..))| *held == directory)
             .map(|index| pauses.remove(index))
     };
-    if let Some((_, paused, resume)) = pause {
+    if let Some((_, (_, paused, resume))) = pause {
         let _ = paused.send(());
         let _ = resume.recv();
     }
@@ -784,7 +812,7 @@ fn shape_of(error: &serde_json::Error) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use serde::Serialize;
     use std::ffi::OsString;
@@ -1323,10 +1351,12 @@ pub(crate) mod tests {
     /// file. A `try_lock` of another thread waits for it, as for a change of a few
     /// milliseconds, and then takes the lock: no other program holds the file.
     #[test]
-    pub(crate) fn a_try_waits_for_a_thread_that_is_taking_the_file() {
+    fn a_try_waits_for_a_thread_that_is_taking_the_file() {
         let (_directory, private) = private();
         let path = private.path().to_owned();
-        let (has_paused, resume) = arm_pause(private.identity);
+        let (paused, has_paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *PAUSE.lock().unwrap() = Some((private.identity, paused, resumed));
         let taking_path = path.clone();
         let taker = std::thread::spawn(move || {
             let taking = Dir::open(&taking_path).unwrap();
@@ -1475,5 +1505,25 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A pause of the next lock that the test drops before any thread took the lock leaves
+    /// no registration behind.
+    #[test]
+    fn a_dropped_pause_of_the_next_lock_leaves_no_registration() {
+        let (_directory, private) = private();
+        let registered = || {
+            PAUSES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(_, (held, ..))| *held == private.identity)
+                .count()
+        };
+        let (paused, resume) = pause_next_lock(&private);
+        assert_eq!(registered(), 1);
+        drop(paused);
+        drop(resume);
+        assert_eq!(registered(), 0);
     }
 }

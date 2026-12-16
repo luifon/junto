@@ -116,8 +116,9 @@ fn invalid(detail: &str) -> OpenError {
 }
 
 /// The request that opens the event stream: the upgrade to a WebSocket, with the headers of
-/// the group conversations that every request of the client carries (ADR 0302) and the event
-/// revision of the client, by which the server names permissions (ADR 0216).
+/// the group conversations that every request of the client carries (ADR 0302).
+/// It also states the event revision of the client, by which the server names permissions
+/// (ADR 0216).
 fn upgrade_request(
     client: &reqwest::Client,
     request: StreamRequest,
@@ -275,8 +276,20 @@ mod tests {
             headers[junto_protocol::message::GROUP_NAMES_HEADER],
             junto_protocol::message::GROUP_NAMES_OPTIONAL
         );
+    }
+
+    /// The event stream states the event revision of the client, as every request does.
+    #[test]
+    fn the_event_stream_states_the_event_revision_of_the_client() {
+        let request = StreamRequest {
+            url: Url::parse("https://chat.example.test/api/v1/events").unwrap(),
+            bearer: SecretToken::new("jst_secret-token".to_owned()),
+        };
+        let built = upgrade_request(&reqwest::Client::new(), request, "key")
+            .build()
+            .unwrap();
         assert_eq!(
-            headers["Junto-Event-Revision"],
+            built.headers()["Junto-Event-Revision"],
             junto_protocol::events::EVENT_REVISION.to_string()
         );
     }

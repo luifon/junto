@@ -1,6 +1,7 @@
 //! The soundboard of a call whose state the test gives to the window without a media
-//! server (ADR 0524): it can be used only while the call is admitted and connected and the
-//! microphone is open, and every other state disables it with its reason.
+//! server (ADR 0524): it can be used while the call is admitted and connected, also muted and
+//! without an open microphone, every other state disables it with its reason, and a play
+//! answers that playing a sound is not available.
 
 use gpui::TestAppContext;
 use junto_client_core::protocol::ServerPermission;
@@ -180,11 +181,9 @@ fn usable(window: &mut Window, sound: &UserSound) {
 
 /// A call that the media server has not connected yet, or that the server has not admitted
 /// yet, disables the soundboard with its reason, also in the open panel; the admitted call
-/// with an open microphone enables it.
+/// enables it.
 #[gpui::test]
-fn the_soundboard_waits_until_the_call_is_admitted_and_the_microphone_is_open(
-    cx: &mut TestAppContext,
-) {
+fn the_soundboard_waits_until_the_call_is_admitted(cx: &mut TestAppContext) {
     let Scene {
         mut window,
         call,
@@ -193,7 +192,6 @@ fn the_soundboard_waits_until_the_call_is_admitted_and_the_microphone_is_open(
         ..
     } = scene(cx);
     let joining = "You are still joining the call. A sound can be played once you have joined.";
-    let asking = "Junto is asking for your microphone. A sound can be played once it is open.";
     show(&mut window, &call);
     usable(&mut window, &sound);
     window.click("own-soundboard");
@@ -211,14 +209,105 @@ fn the_soundboard_waits_until_the_call_is_admitted_and_the_microphone_is_open(
         show(&mut window, &waiting);
         refuses(&mut window, &sound, joining);
     }
-    let asked = ActiveCall {
-        microphone: MicrophoneState::Asking,
-        ..call.clone()
-    };
-    show(&mut window, &asked);
-    refuses(&mut window, &sound, asking);
     show(&mut window, &call);
     usable(&mut window, &sound);
+}
+
+/// A muted person, and a person whose microphone is not open, may play: the soundboard of an
+/// admitted, connected call is usable in each of these states, also in the open panel.
+#[gpui::test]
+fn a_muted_person_and_one_without_an_open_microphone_may_use_the_soundboard(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_view_for_test(CallsView {
+        call: Some(call.clone()),
+        muted: true,
+        ..Default::default()
+    });
+    window.run_tasks();
+    window.until("the window knows the mute", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().view().muted)
+    });
+    usable(&mut window, &sound);
+    for microphone in [
+        MicrophoneState::Asking,
+        MicrophoneState::NoPermission,
+        MicrophoneState::Closed,
+    ] {
+        let closed = ActiveCall {
+            microphone: microphone.clone(),
+            ..call.clone()
+        };
+        show(&mut window, &closed);
+        window.until("the window knows the microphone", |window| {
+            window
+                .state
+                .read_with(&window.cx, |state, _| state.calls().view().call)
+                .is_some_and(|shown| shown.microphone == microphone)
+        });
+        usable(&mut window, &sound);
+    }
+}
+
+/// A press on a sound of an admitted, connected call answers in the panel that playing a
+/// sound is not available, and starts no play.
+#[gpui::test]
+fn a_play_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    let placed = |window: &mut Window| {
+        [
+            sound_key(&sound),
+            "own-soundboard",
+            "own-microphone",
+            "own-leave",
+        ]
+        .map(|name| bounds(window, name))
+    };
+    let before = placed(&mut window);
+    window.click(sound_key(&sound));
+    window.until("the panel states the answer", |window| {
+        window.shows("soundboard-refused")
+    });
+    assert_eq!(placed(&mut window), before);
+    assert!(
+        crate::admin_pages::drawn_text(&mut window)
+            .iter()
+            .any(|painted| painted.text == junto_client::state::soundboard::NOT_AVAILABLE)
+    );
+    assert!(window.shows(sound_key(&sound)));
+    assert!(!window.shows("soundboard-stop"));
+    let play = window
+        .state
+        .read_with(&window.cx, |state, _| state.known_soundboard().play.clone());
+    assert_eq!(play, None);
 }
 
 /// A call whose media connection is interrupted disables the soundboard with the reason of
@@ -308,8 +397,13 @@ fn the_panel_fits_the_smallest_call_window_and_its_last_sound_can_be_reached(
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
     calls.show_view_for_test(CallsView {
-        call: Some(call.clone()),
-        muted: true,
+        call: Some(ActiveCall {
+            withheld: junto_media::calls::Withheld {
+                microphone: true,
+                ..call.withheld
+            },
+            ..call.clone()
+        }),
         ..Default::default()
     });
     detached.until("the panel states the reason", |window| {

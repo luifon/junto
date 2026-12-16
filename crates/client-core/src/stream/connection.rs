@@ -1274,12 +1274,7 @@ impl Client {
                 }
             }
         }
-        self.untold.push(Notice::Event {
-            id,
-            at,
-            epoch: model.cursor.epoch,
-            event,
-        });
+        self.untold.push(Notice::Event { id, at, event });
         self.follow(follow);
         for part in again {
             self.start(Load::Part(part));

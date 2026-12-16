@@ -61,8 +61,8 @@ fn heights(button: Bounds<Pixels>, rem: Pixels) -> (Pixels, Pixels) {
     (room, list)
 }
 
-/// How the Soundboard button is offered: absent without "use soundboard" on a server that has
-/// a soundboard, and disabled with its reason while the state refuses a play (ADR 0790).
+/// How the Soundboard button is offered: disabled with its reason while the state refuses a
+/// play, also without "use soundboard" on a server that has a soundboard (ADR 0790).
 pub(crate) fn soundboard_offer(board: Option<&SoundboardView>) -> Offer {
     Offer::permitted_now(
         board.is_some(),
@@ -182,7 +182,11 @@ impl Shell {
             theme,
             cx,
         );
-        let server = (board.unusable != Some(Unusable::Unsupported)).then(|| {
+        let server = !matches!(
+            board.unusable,
+            Some(Unusable::Unsupported | Unusable::NotAllowed)
+        );
+        let server = server.then(|| {
             self.render_sound_part(
                 &board.server,
                 board,
@@ -364,6 +368,7 @@ mod tests {
         assert!(free.shown() && !free.disabled());
         for unusable in [
             Unusable::Unsupported,
+            Unusable::NotAllowed,
             Unusable::Joining,
             Unusable::Reconnecting,
             Unusable::Muted,

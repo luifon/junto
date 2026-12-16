@@ -19,7 +19,6 @@ struct Fixture {
     session: Session,
     model: ServerModel,
     answer: CallJoin,
-    host: Arc<crate::audio::synthetic::SyntheticHost>,
     _directory: tempfile::TempDir,
 }
 
@@ -60,10 +59,9 @@ fn fixture() -> Fixture {
         .unwrap();
     let client = Client::open(ClientOptions::new(root)).unwrap();
     let server = client.server(server_id).unwrap();
-    let host = Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0));
     let options = MediaOptions {
         camera: Arc::new(crate::camera::synthetic::SyntheticCamera::new()),
-        host: host.clone(),
+        host: Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0)),
         permission: Arc::new(crate::permission::FixedPermission::allowed()),
         capture: Arc::new(crate::share::synthetic::SyntheticCapture::new()),
         timing: CallTiming::default(),
@@ -202,7 +200,6 @@ fn fixture() -> Fixture {
     );
     let timing = options.timing;
     let session = Session {
-        previews_stopped: None,
         afk_dirty: false,
         afk_reading: false,
         afk_read_at: Instant::now(),
@@ -243,21 +240,13 @@ fn fixture() -> Fixture {
         moving: None,
         probes: Vec::new(),
         sent_open: None,
-        sent_fences: 0,
         sent_controls: Vec::new(),
         timing,
-        plays: super::soundboard::Plays::default(),
-        lane: Lane::default(),
-        told_stops: Vec::new(),
-        errands: None,
-        hold: None,
-        reports_for_test: false,
     };
     Fixture {
         session,
         model,
         answer,
-        host,
         _directory: directory,
     }
 }
@@ -541,7 +530,6 @@ async fn a_meeting_grant_notice_still_requires_unmute_after_a_newer_model_ended_
         f.session.note(&Notice::Event {
             id,
             at: OffsetDateTime::UNIX_EPOCH,
-            epoch: f.model.cursor.epoch,
             event: Arc::new(event),
         });
     }
@@ -557,14 +545,6 @@ async fn a_meeting_grant_notice_still_requires_unmute_after_a_newer_model_ended_
 // (ADR 0785).
 
 /// The controls that the engine was told from its request number `from` on.
-/// A sound of a soundboard without an engine.
-fn spare_sound() -> Arc<crate::engine::OwnPlay> {
-    Arc::new(crate::engine::OwnPlay::new(
-        crate::audio::playout::Mixer::shared(),
-        |_| {},
-    ))
-}
-
 fn told_from(f: &Fixture, from: usize) -> Vec<Controls> {
     f.session
         .engine
@@ -573,12 +553,7 @@ fn told_from(f: &Fixture, from: usize) -> Vec<Controls> {
         .skip(from)
         .filter_map(|asked| match asked {
             Asked::Controls(controls) => Some(controls),
-            Asked::Camera
-            | Asked::Microphone
-            | Asked::Share
-            | Asked::Talking(..)
-            | Asked::SoundStart(_)
-            | Asked::SoundStop(_) => None,
+            Asked::Camera | Asked::Microphone | Asked::Share | Asked::Talking(..) => None,
         })
         .collect()
 }
@@ -1319,7 +1294,6 @@ async fn an_unmute_without_a_call_is_for_no_call() {
         target: f.session.target,
         commands,
         gate: Arc::default(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     calls.unmute_in(None);
@@ -1516,9 +1490,7 @@ async fn a_removal_that_the_events_tell_ends_the_call_with_its_reason_while_a_st
     // The new state arrives after the event: the reason of the end is the one of the event.
     let mut f = fixture();
     lose(&mut f);
-    f.session
-        .place
-        .note(41, f.model.cursor.epoch, &ended(removed));
+    f.session.place.note(41, &ended(removed));
     let cursor = Cursor {
         epoch: f.model.cursor.epoch,
         position: 45,
@@ -1628,7 +1600,6 @@ async fn a_pause_of_strong_noise_suppression_is_shown_until_the_person_chooses_i
         target: f.session.target,
         commands,
         gate: Arc::default(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     told(&mut f, false).await;
@@ -1704,7 +1675,6 @@ async fn closing_the_microphone_stops_the_gate_of_the_call_at_once() {
         target: f.session.target,
         commands,
         gate: gate.clone(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     let before = gate.stops();
@@ -1749,7 +1719,6 @@ async fn a_press_of_the_talk_key_does_not_open_after_its_release() {
         target: f.session.target,
         commands,
         gate: gate.clone(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     // The person presses the key and releases it before the session has taken the press.
@@ -1899,7 +1868,6 @@ fn looping(mut f: Fixture) -> Looping {
         target: f.session.target,
         commands: commands.clone(),
         gate: f.session.engine.gate(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     f.session.review = true;
@@ -2053,13 +2021,11 @@ async fn the_loop_of_a_session_takes_missed_notices_as_events_that_were_not_told
     // gives the state of 44 and more notices than a reader may leave unread.
     let inner = looping.calls.inner.clone();
     let held = inner.shared();
-    let after_epoch = after.cursor.epoch;
     looping.live.show_for_test(StreamStatus::Live, Some(after));
     for id in 0..1_200 {
         looping.live.tell_for_test(Notice::Event {
             id: 1_000 + id,
             at: OffsetDateTime::UNIX_EPOCH,
-            epoch: after_epoch,
             event: Arc::new(Event::CallLockChanged {
                 call_id,
                 place,
@@ -2100,7 +2066,6 @@ async fn renewal_waits_for_its_answer_when_the_old_seat_ends() {
     );
     place.note(
         41,
-        f.model.cursor.epoch,
         &Event::OwnCallChanged {
             call: None,
             left: Some(LeaveReason::ConnectionLost),
@@ -2226,7 +2191,6 @@ fn tell(f: &mut Fixture, events: Vec<(u64, Event)>) {
         f.session.note(&Notice::Event {
             id,
             at: OffsetDateTime::UNIX_EPOCH,
-            epoch: f.model.cursor.epoch,
             event: Arc::new(event),
         });
     }
@@ -2237,12 +2201,12 @@ async fn a_new_history_does_not_compare_its_grants_with_old_positions() {
     let mut f = fixture();
     let presenter = AccountId::generate();
     // The server starts another history, whose positions are lower than the ones before.
-    let cursor = Cursor {
-        epoch: StreamEpoch::generate(),
-        position: 5,
-    };
-    f.session.note(&Notice::Reloaded { cursor });
-    f.model.cursor = cursor;
+    f.session.note(&Notice::Reloaded {
+        cursor: Cursor {
+            epoch: StreamEpoch::generate(),
+            position: 5,
+        },
+    });
     let events = a_grant(&mut f, presenter, 6);
     tell(&mut f, events);
     assert!(f.session.inner.shared().microphone.muted);
@@ -3110,7 +3074,6 @@ async fn a_dropped_afk_disable_notice_refreshes_the_same_seat_without_accepting_
     let mut notices = live.notices();
     live.tell_for_test(Notice::Event {
         id: 41,
-        epoch: f.model.cursor.epoch,
         event: Arc::new(Event::WorkspaceAfkChanged {
             workspace_id: f.model.workspaces[0].workspace.id,
         }),
@@ -3171,7 +3134,6 @@ fn active_calls(f: &mut Fixture) -> (Calls, mpsc::UnboundedReceiver<SessionComma
         target: f.session.target,
         commands,
         gate: f.session.engine.gate(),
-        sound: f.session.engine.own_play(),
         identity: "seat".into(),
     });
     // The session gives the engine the controls of the open microphone.
@@ -3515,7 +3477,6 @@ async fn a_replacement_during_an_open_sends_no_frame_of_the_replaced_device() {
             target,
             commands,
             gate: link.clone(),
-            sound: spare_sound(),
             identity: "seat".into(),
         });
         let lock = || shared.lock().unwrap();
@@ -3657,1067 +3618,4 @@ async fn an_unmute_after_a_replacement_opens_once_and_keeps_its_notice() {
         "the replacement was counted again after the unmute"
     );
     f.session.engine.close().await;
-}
-
-// The sound of a soundboard of the session (ADR 0709, ADR 0524).
-
-/// A mute and an unmute that both come before the session has taken the mute end the sound
-/// of a soundboard at once, as the mute closes the gate, and the controls that the engine
-/// takes next carry that end. The release of push-to-talk ends nothing; a block ends it.
-#[tokio::test]
-async fn a_mute_and_an_unmute_before_the_session_takes_them_end_the_sound_at_once() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    f.session.apply_controls();
-    let sound = f.session.engine.own_play();
-    let calls = Calls {
-        inner: f.session.inner.clone(),
-    };
-    let (commands, mut told) = mpsc::unbounded_channel();
-    f.session.inner.shared().start(ActiveHandle {
-        key: f.session.key,
-        target: f.session.target,
-        commands,
-        gate: f.session.engine.gate(),
-        sound: sound.clone(),
-        identity: "seat".into(),
-    });
-    let before = sound.fences();
-    calls.inner.set_muted(true);
-    calls.inner.set_muted(false);
-    assert_eq!(
-        sound.fences(),
-        before + 1,
-        "the mute did not end the sound at once"
-    );
-    assert_eq!(sound.fenced(), Some(crate::engine::PlayEnd::Muted));
-    while let Ok(command) = told.try_recv() {
-        f.session.command(command);
-    }
-    assert!(!f.session.controls.muted);
-    assert_eq!(
-        f.session.sent_fences,
-        before + 1,
-        "the controls for the engine do not carry the end"
-    );
-    calls.set_talking(true);
-    calls.set_talking(false);
-    assert_eq!(
-        sound.fences(),
-        before + 1,
-        "the release of push-to-talk ended the sound"
-    );
-    f.session
-        .set_blocks((Some(a_block(AccountId::generate())), None));
-    assert_eq!(sound.fences(), before + 2, "a block did not end the sound");
-    f.session.inner.shared().end();
-    f.session.engine.close().await;
-}
-
-type Replied = oneshot::Receiver<Result<SoundPlayId, super::soundboard::PlayError>>;
-
-/// The answer of the server to the request `number`, with the position `position`, and
-/// its play.
-fn answer(f: &Fixture, number: u64, position: u64) -> (Answered, SoundPlayId, Replied) {
-    let (reply, replied) = oneshot::channel();
-    let play_id = SoundPlayId::generate();
-    let answered = Answered {
-        number,
-        answer: Ok(junto_client_core::protocol::soundboard::SoundPlayed {
-            play_id,
-            cursor: Some(Cursor {
-                epoch: f.model.cursor.epoch,
-                position,
-            }),
-        }),
-        samples: Some(Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES])),
-        reply: Some(reply),
-    };
-    (answered, play_id, replied)
-}
-
-fn sounds_asked(f: &Fixture, from: usize) -> Vec<Asked> {
-    f.session
-        .engine
-        .asked()
-        .into_iter()
-        .skip(from)
-        .filter(|asked| matches!(asked, Asked::SoundStart(_) | Asked::SoundStop(_)))
-        .collect()
-}
-
-fn started(f: &Fixture, from: usize) -> u64 {
-    match sounds_asked(f, from).last() {
-        Some(Asked::SoundStart(play)) => *play,
-        other => panic!("no sound started: {other:?}"),
-    }
-}
-
-/// A stop between the request of a play and its answer: no sound starts, and the server is
-/// told to stop the play. A stop while a play runs and a newer one waits ends both.
-#[tokio::test]
-async fn a_stop_before_the_answer_of_a_play_starts_nothing_and_stops_it_at_the_server() {
-    let mut f = fixture();
-    let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    f.session.command(SessionCommand::StopSound);
-    let (accepted, first, mut replied) = answer(&f, number, 50);
-    f.session.play_answered(accepted);
-    assert_eq!(sounds_asked(&f, from), [], "a stopped play started");
-    assert_eq!(f.session.told_stops, [first]);
-    assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == first));
-
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, running, _replied) = answer(&f, number, 60);
-    f.session.play_answered(accepted);
-    let engine_play = started(&f, from);
-    let waiting = f.session.plays.ask(f.session.engine.own_play().fences());
-    f.session.command(SessionCommand::StopSound);
-    let (accepted, pending, _replied) = answer(&f, waiting, 70);
-    f.session.play_answered(accepted);
-    assert_eq!(
-        sounds_asked(&f, from),
-        [
-            Asked::SoundStart(engine_play),
-            Asked::SoundStop(engine_play)
-        ]
-    );
-    assert_eq!(f.session.told_stops, [first, running, pending]);
-    f.session.engine.close().await;
-}
-
-/// A reload that shows the participant without a play, after the position of its answer,
-/// stops the running play, also when no event told its start; one during a request that
-/// waits keeps that play from starting.
-#[tokio::test]
-async fn a_reload_without_the_play_stops_it_or_keeps_it_from_starting() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, _, _replied) = answer(&f, number, 50);
-    f.session.play_answered(accepted);
-    let engine_play = started(&f, from);
-    let reloaded = |f: &mut Fixture, position: u64| {
-        f.call().participants[0].sound = None;
-        f.model.cursor.position = position;
-        let cursor = f.model.cursor;
-        f.session.note(&Notice::Reloaded { cursor });
-        f.session.read_blocks(&f.model);
-    };
-    reloaded(&mut f, 60);
-    assert_eq!(
-        sounds_asked(&f, from),
-        [
-            Asked::SoundStart(engine_play),
-            Asked::SoundStop(engine_play)
-        ],
-        "a play that the reloaded state does not show was sent on"
-    );
-
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    reloaded(&mut f, 80);
-    let (accepted, _, _replied) = answer(&f, number, 70);
-    f.session.play_answered(accepted);
-    assert_eq!(
-        sounds_asked(&f, from).len(),
-        2,
-        "a play that the server ended started"
-    );
-    f.session.engine.close().await;
-}
-
-/// A reload in a new history of the event stream stops the play that was accepted in the
-/// old one and tells the server; an answer in the new history starts, and an event read in
-/// the old history after the reload states nothing.
-#[tokio::test]
-async fn a_reload_in_a_new_history_stops_a_play_accepted_in_the_old_one() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, old_play, _replied) = answer(&f, number, 50);
-    f.session.play_answered(accepted);
-    let engine_play = started(&f, from);
-    let old_epoch = f.model.cursor.epoch;
-    f.model.cursor = Cursor {
-        epoch: StreamEpoch::generate(),
-        position: 10,
-    };
-    let cursor = f.model.cursor;
-    f.session.note(&Notice::Reloaded { cursor });
-    assert_eq!(
-        sounds_asked(&f, from),
-        [
-            Asked::SoundStart(engine_play),
-            Asked::SoundStop(engine_play)
-        ],
-        "a play of the replaced history was sent on"
-    );
-    assert_eq!(f.session.told_stops, [old_play]);
-
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, _, _replied) = answer(&f, number, 20);
-    f.session.play_answered(accepted);
-    let newer = started(&f, from);
-    assert_ne!(newer, engine_play);
-    f.session.sound_stated(
-        None,
-        Cursor {
-            epoch: old_epoch,
-            position: 1_000,
-        },
-    );
-    assert_eq!(
-        sounds_asked(&f, from).last(),
-        Some(&Asked::SoundStart(newer)),
-        "a statement of the old history ended the play of the new one"
-    );
-    f.session.engine.close().await;
-}
-
-/// Review R1: the join answer is read in history B while the event stream still holds the
-/// older A, and the stream then reloads into B. The stream showed that A was replaced, not B:
-/// a play of B starts.
-#[tokio::test]
-async fn a_stream_that_catches_up_with_the_history_of_the_join_keeps_its_plays() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    let from = f.session.engine.asked().len();
-    let joined = Cursor {
-        epoch: StreamEpoch::generate(),
-        position: 10,
-    };
-    // As the start of a session takes the history of its join answer.
-    let _ = f.session.plays.epoch(joined.epoch);
-    f.session.subscribed(Some(&f.model));
-    f.model.cursor = joined;
-    f.session.note(&Notice::Reloaded { cursor: joined });
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, play_id, mut replied) = answer(&f, number, 20);
-    f.session.play_answered(accepted);
-    assert!(
-        matches!(sounds_asked(&f, from).last(), Some(Asked::SoundStart(_))),
-        "a play of the history of the join was dropped: {:?}",
-        sounds_asked(&f, from)
-    );
-    assert!(
-        f.session.told_stops.is_empty(),
-        "{:?}",
-        f.session.told_stops
-    );
-    assert!(matches!(replied.try_recv(), Ok(Ok(id)) if id == play_id));
-    f.session.engine.close().await;
-}
-
-/// Review R4, the grants: a refresh into history B is taken while an event of the older A
-/// waits. The A event changes no grant and moves no cursor, so the events of B that follow
-/// are read.
-#[tokio::test]
-async fn an_event_of_a_replaced_history_after_a_refresh_changes_no_grant() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    let old = f.model.cursor.epoch;
-    let call_id = f.call().id;
-    let place = f.call().place;
-    let refreshed = Cursor {
-        epoch: StreamEpoch::generate(),
-        position: 10,
-    };
-    f.model.cursor = refreshed;
-    f.session.reloaded_at(refreshed);
-    f.session.note(&Notice::Event {
-        id: 1_000,
-        at: OffsetDateTime::UNIX_EPOCH,
-        epoch: old,
-        event: Arc::new(Event::CallMeetingStarted {
-            call_id,
-            place,
-            meeting: Meeting {
-                presenter: AccountId::generate(),
-                started_at: OffsetDateTime::UNIX_EPOCH,
-            },
-        }),
-    });
-    assert!(!f.session.grants.blocked, "an event of A set a block");
-    f.session.note(&Notice::Event {
-        id: 20,
-        at: OffsetDateTime::UNIX_EPOCH,
-        epoch: refreshed.epoch,
-        event: Arc::new(Event::CallMeetingEnded {
-            call_id,
-            place,
-            reason: MeetingEnd::TurnedOff,
-        }),
-    });
-    assert_eq!(
-        f.session.grants.unblocked,
-        Some(20),
-        "an event of B was ignored after an event of A"
-    );
-    f.session.engine.close().await;
-}
-
-/// Review R4, the place: a refresh into history B is taken while an event of the older A that
-/// tells the end of the place waits. That event ends nothing.
-#[tokio::test]
-async fn an_event_of_a_replaced_history_after_a_refresh_ends_no_place() {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    f.session.fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
-    let old = f.model.cursor.epoch;
-    let refreshed = Cursor {
-        epoch: StreamEpoch::generate(),
-        position: 10,
-    };
-    f.model.cursor = refreshed;
-    f.session.reloaded_at(refreshed);
-    f.session.note(&Notice::Event {
-        id: 1_000,
-        at: OffsetDateTime::UNIX_EPOCH,
-        epoch: old,
-        event: Arc::new(ended(Some(LeaveReason::Disconnected))),
-    });
-    assert_eq!(
-        f.session.place.cause(),
-        None,
-        "an event of A ended the place"
-    );
-    f.session.fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
-    assert_eq!(f.session.fate, Fate::Held);
-    f.session.engine.close().await;
-}
-
-/// The answer of a renewal states the participant without a play: a running play from
-/// before stops, and the late answer of an older request starts nothing.
-#[tokio::test]
-async fn the_answer_of_a_renewal_states_the_play_of_the_participant() {
-    let mut f = fixture();
-    let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, _, _replied) = answer(&f, number, 50);
-    f.session.play_answered(accepted);
-    let engine_play = started(&f, from);
-    let late = f.session.plays.ask(f.session.engine.own_play().fences());
-    f.answer.cursor = Some(Cursor {
-        epoch: f.model.cursor.epoch,
-        position: 70,
-    });
-    renewed(&mut f);
-    let (accepted, _, _replied) = answer(&f, late, 60);
-    f.session.play_answered(accepted);
-    assert_eq!(
-        sounds_asked(&f, from),
-        [
-            Asked::SoundStart(engine_play),
-            Asked::SoundStop(engine_play)
-        ],
-        "a play that the answer of the renewal ended was sent"
-    );
-    f.session.engine.close().await;
-}
-
-/// The engine tells the end of the running play B, and then the end of the older play A
-/// that came late: the session still sees the end of B and tells the server.
-#[tokio::test]
-async fn a_late_end_of_an_older_play_does_not_hide_the_end_of_the_running_one() {
-    use crate::engine::{EndedPlay, PlayEnd};
-
-    let mut f = fixture();
-    let from = f.session.engine.asked().len();
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, _, _replied) = answer(&f, number, 50);
-    f.session.play_answered(accepted);
-    let older = started(&f, from);
-    let number = f.session.plays.ask(f.session.engine.own_play().fences());
-    let (accepted, running, _replied) = answer(&f, number, 60);
-    f.session.play_answered(accepted);
-    let newer = started(&f, from);
-    let mut state = f.session.engine.state().borrow().clone();
-    state.play_ended(EndedPlay {
-        play: newer,
-        end: PlayEnd::PlayedOut,
-    });
-    state.play_ended(EndedPlay {
-        play: older,
-        end: PlayEnd::Replaced,
-    });
-    f.session.engine_changed(&state);
-    assert_eq!(
-        f.session.told_stops,
-        [running],
-        "the end of the running play was lost"
-    );
-    f.session.engine.close().await;
-}
-
-/// A loop of a session whose lane the test answers in place of the server, with the record
-/// of its engine and the hold of its loop.
-struct Laned {
-    looping: Looping,
-    /// The data directory of the client, and the server of the call.
-    root: std::path::PathBuf,
-    server_id: ServerId,
-    /// The history of the state of the loop, and the participant of this device in it.
-    epoch: StreamEpoch,
-    own: Event,
-    handed: mpsc::UnboundedReceiver<Handed>,
-    asked: Arc<Mutex<Vec<Asked>>>,
-    hold: Arc<Hold>,
-}
-
-/// `reports`: the state of the person is reported as by a connected engine. The engine has
-/// no media connection: it ends each play that it starts at once, and the session tells the
-/// server to stop it. Returns after the first review of the loop, whose withheld microphone
-/// fences the sound.
-async fn laned(reports: bool) -> Laned {
-    let mut f = fixture();
-    f.session.rejoining = false;
-    f.session.reports_for_test = reports;
-    let (errands, handed) = mpsc::unbounded_channel();
-    f.session.errands = Some(errands);
-    let hold = Arc::new(Hold {
-        gate: tokio::sync::Mutex::new(()),
-        parked: watch::channel(0).0,
-    });
-    f.session.hold = Some(hold.clone());
-    let asked = f.session.engine.asked_record();
-    let root = f._directory.path().join("client");
-    let server_id = f.session.target.server_id;
-    let epoch = f.model.cursor.epoch;
-    let own = Event::CallParticipantUpdated {
-        call_id: f.session.grants.call_id,
-        place: f.session.target.place,
-        participant: f.call().participants[0].clone(),
-    };
-    let laned = Laned {
-        root,
-        server_id,
-        epoch,
-        own,
-        looping: looping(f),
-        handed,
-        asked,
-        hold,
-    };
-    drop(laned.park().await);
-    laned
-}
-
-impl Laned {
-    /// The fences of the sound of the session now.
-    fn fences(&self) -> u64 {
-        self.looping
-            .calls
-            .inner
-            .shared()
-            .active
-            .as_ref()
-            .map_or(0, |active| active.sound.fences())
-    }
-
-    async fn next(&mut self) -> Handed {
-        match tokio::time::timeout(Duration::from_secs(20), self.handed.recv()).await {
-            Ok(Some(handed)) => handed,
-            _ => panic!("the lane sent no request"),
-        }
-    }
-
-    /// What is sent within `wait`.
-    async fn quiet(&mut self, wait: Duration) -> Option<Sent> {
-        tokio::time::timeout(wait, self.handed.recv())
-            .await
-            .ok()
-            .flatten()
-            .map(|handed| handed.sent)
-    }
-
-    fn play(&self) -> Replied {
-        self.play_frames(10)
-    }
-
-    /// A play of a sound of `frames` frames of 10 ms.
-    fn play_frames(&self, frames: usize) -> Replied {
-        let (reply, replied) = oneshot::channel();
-        let samples = Arc::from(vec![1_000i16; crate::audio::FRAME_SAMPLES * frames]);
-        self.looping
-            .commands
-            .send(SessionCommand::PlaySound(
-                SoundToPlay::Samples(samples),
-                reply,
-                self.fences(),
-            ))
-            .unwrap();
-        replied
-    }
-
-    fn starts(&self) -> usize {
-        self.asked
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|asked| matches!(asked, Asked::SoundStart(_)))
-            .count()
-    }
-
-    /// Holds the loop at its next turn, and returns when it waits there.
-    async fn park(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        let mut parked = self.hold.parked.subscribe();
-        let before = *parked.borrow_and_update();
-        let guard = self.hold.gate.lock().await;
-        self.looping
-            .commands
-            .send(SessionCommand::Controls)
-            .unwrap();
-        let waited = tokio::time::timeout(
-            Duration::from_secs(20),
-            parked.wait_for(|parked| *parked > before),
-        )
-        .await;
-        assert!(matches!(waited, Ok(Ok(_))), "the loop did not wait");
-        guard
-    }
-}
-
-/// Answers a play request with a play without a position, and returns when the session has
-/// the answer.
-async fn accept(handed: Handed) -> SoundPlayId {
-    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
-    let play_id = SoundPlayId::generate();
-    let played = junto_client_core::protocol::soundboard::SoundPlayed {
-        play_id,
-        cursor: None,
-    };
-    let _ = handed.answer.send(Ok(Told::Played(played)));
-    let _ = handed.queued.await;
-    play_id
-}
-
-async fn replied_with(replied: Replied) -> Result<SoundPlayId, PlayError> {
-    match tokio::time::timeout(Duration::from_secs(20), replied).await {
-        Ok(Ok(result)) => result,
-        _ => panic!("the play was not answered"),
-    }
-}
-
-/// A stop of the person that waits when the answer of the play arrives is taken first, in
-/// the loop of the session: the engine is not asked to start the play, and the server is
-/// told to stop it.
-#[tokio::test]
-async fn a_stop_that_waits_with_the_answer_of_its_play_is_taken_first() {
-    for _ in 0..6 {
-        let mut l = laned(false).await;
-        let replied = l.play();
-        let handed = l.next().await;
-        let guard = l.park().await;
-        let play_id = accept(handed).await;
-        l.looping.commands.send(SessionCommand::StopSound).unwrap();
-        drop(guard);
-        assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
-        assert_eq!(l.next().await.sent, Sent::Stop(play_id));
-        assert_eq!(l.starts(), 0, "a stopped play was started");
-        l.looping.end().await;
-    }
-}
-
-/// A newer play of the person that waits when the answer of the older play arrives is taken
-/// first: the older play does not start, the newer one is asked for and starts, and then the
-/// server is told to stop the older one.
-#[tokio::test]
-async fn a_newer_play_that_waits_with_the_answer_of_the_older_one_is_taken_first() {
-    for _ in 0..6 {
-        let mut l = laned(false).await;
-        let older = l.play();
-        let handed = l.next().await;
-        let guard = l.park().await;
-        let older_id = accept(handed).await;
-        let newer = l.play();
-        drop(guard);
-        assert!(matches!(replied_with(older).await, Ok(id) if id == older_id));
-        let handed = l.next().await;
-        assert_eq!(l.starts(), 0, "the older play was started");
-        let newer_id = accept(handed).await;
-        assert!(matches!(replied_with(newer).await, Ok(id) if id == newer_id));
-        assert_eq!(l.next().await.sent, Sent::Stop(older_id));
-        assert_eq!(l.starts(), 1);
-        l.looping.end().await;
-    }
-}
-
-/// The requests of a session go one at a time in the order of the person's actions: a newer
-/// play is sent only after the answer of the older one, and a play that a newer one replaced
-/// before its turn is not sent.
-#[tokio::test]
-async fn a_newer_play_is_sent_after_the_answer_of_the_older_one() {
-    let mut l = laned(false).await;
-    let first = l.play();
-    let handed = l.next().await;
-    let second = l.play();
-    assert_eq!(
-        l.quiet(Duration::from_millis(300)).await,
-        None,
-        "the newer play was sent before the answer of the older one"
-    );
-    let first_id = accept(handed).await;
-    let handed = l.next().await;
-    let second_id = accept(handed).await;
-    assert!(matches!(replied_with(first).await, Ok(id) if id == first_id));
-    assert!(matches!(replied_with(second).await, Ok(id) if id == second_id));
-    assert_eq!(l.next().await.sent, Sent::Stop(first_id));
-    assert_eq!(l.next().await.sent, Sent::Stop(second_id));
-
-    let third = l.play();
-    let handed = l.next().await;
-    let replaced = l.play();
-    let newest = l.play();
-    let third_id = accept(handed).await;
-    assert!(matches!(replied_with(third).await, Ok(id) if id == third_id));
-    let handed = l.next().await;
-    let newest_id = accept(handed).await;
-    assert!(matches!(
-        replied_with(replaced).await,
-        Err(PlayError::Cancelled)
-    ));
-    assert!(matches!(replied_with(newest).await, Ok(id) if id == newest_id));
-    assert_eq!(l.next().await.sent, Sent::Stop(third_id));
-    assert_eq!(l.next().await.sent, Sent::Stop(newest_id));
-    assert_eq!(l.quiet(Duration::from_millis(300)).await, None);
-    l.looping.end().await;
-}
-
-/// A mute, an unmute and a play: the report of the unmute is sent only after the answer to
-/// the report of the mute, and the play after it, within the spacing of the reports. No
-/// report of the mute follows the play.
-#[tokio::test]
-async fn a_play_after_a_mute_and_an_unmute_goes_after_the_report_of_the_unmute() {
-    let mut l = laned(true).await;
-    let first = l.next().await;
-    assert_eq!(first.sent, Sent::State(false, false));
-    let _ = first.answer.send(Ok(Told::Done));
-    l.looping.calls.set_muted(true);
-    let muted = l.next().await;
-    assert_eq!(muted.sent, Sent::State(true, false));
-    l.looping.calls.set_muted(false);
-    let replied = l.play();
-    assert_eq!(
-        l.quiet(Duration::from_millis(300)).await,
-        None,
-        "a request was sent before the answer to the report of the mute"
-    );
-    let _ = muted.answer.send(Ok(Told::Done));
-    let unmuted = l.next().await;
-    assert_eq!(unmuted.sent, Sent::State(false, false));
-    let _ = unmuted.answer.send(Ok(Told::Done));
-    let play_id = accept(l.next().await).await;
-    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
-    assert_eq!(l.next().await.sent, Sent::Stop(play_id));
-    assert_eq!(l.quiet(Duration::from_millis(1_200)).await, None);
-    l.looping.end().await;
-}
-
-/// An unmute and a play right after it: the report of the unmute goes first, whatever the
-/// spacing of the reports.
-#[tokio::test]
-async fn a_play_right_after_an_unmute_goes_after_its_report() {
-    let mut l = laned(true).await;
-    let first = l.next().await;
-    let _ = first.answer.send(Ok(Told::Done));
-    l.looping.calls.set_muted(true);
-    let muted = l.next().await;
-    assert_eq!(muted.sent, Sent::State(true, false));
-    let _ = muted.answer.send(Ok(Told::Done));
-    let _ = muted.queued.await;
-    l.looping.calls.set_muted(false);
-    let asked = std::time::Instant::now();
-    let replied = l.play();
-    let unmuted = l.next().await;
-    assert_eq!(unmuted.sent, Sent::State(false, false));
-    assert!(
-        asked.elapsed() < Duration::from_millis(400),
-        "the report waited for its spacing: {:?}",
-        asked.elapsed()
-    );
-    let _ = unmuted.answer.send(Ok(Told::Done));
-    let play_id = accept(l.next().await).await;
-    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
-    l.looping.end().await;
-}
-
-impl Laned {
-    /// The requests that the lane sends within `wait`, each answered as done.
-    async fn drain(&mut self, wait: Duration) -> Vec<Sent> {
-        let mut sent = Vec::new();
-        while let Ok(Some(handed)) = tokio::time::timeout(wait, self.handed.recv()).await {
-            sent.push(handed.sent);
-            let _ = handed.answer.send(Ok(Told::Done));
-        }
-        sent
-    }
-}
-
-/// Play A waits for its answer while the person mutes and unmutes, and its answer arrives
-/// after the session took the unmute: A does not start, and the server is told to stop it.
-#[tokio::test]
-async fn a_play_requested_before_a_mute_does_not_start_after_a_quick_unmute() {
-    for _ in 0..4 {
-        let mut l = laned(true).await;
-        let first = l.next().await;
-        assert_eq!(first.sent, Sent::State(false, false));
-        let _ = first.answer.send(Ok(Told::Done));
-        let _ = first.queued.await;
-        let replied = l.play();
-        let handed = l.next().await;
-        let guard = l.park().await;
-        let play_id = accept(handed).await;
-        l.looping.calls.set_muted(true);
-        l.looping.calls.set_muted(false);
-        drop(guard);
-        let _ = replied_with(replied).await;
-        let sent = l.drain(Duration::from_millis(1_500)).await;
-        assert_eq!(l.starts(), 0, "a play from before the mute started");
-        assert!(
-            sent.contains(&Sent::Stop(play_id)),
-            "the server was not told to stop the play: {sent:?}"
-        );
-        l.looping.end().await;
-    }
-}
-
-/// The loudest sample that the output of the host played in the last `window`.
-fn loudest(host: &crate::audio::synthetic::SyntheticHost, window: Duration) -> f32 {
-    host.played(window)
-        .0
-        .iter()
-        .fold(0.0f32, |most, sample| most.max(sample.abs()))
-}
-
-/// A long preview of a sound outside a call, with a second one queued after it, stops when the
-/// person enters a call: once the call has started, before its microphone opens, the output
-/// plays nothing more of either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_preview_outside_a_call_stops_when_the_person_enters_a_call() {
-    let f = fixture();
-    let inner = f.session.inner.clone();
-    let calls = Calls {
-        inner: inner.clone(),
-    };
-    let samples: Arc<[i16]> = (0..48_000 * 5)
-        .map(|index| {
-            let time = index as f32 / 48_000.0;
-            (16_000.0 * (std::f32::consts::TAU * 1_000.0 * time).sin()) as i16
-        })
-        .collect();
-    for _ in 0..2 {
-        calls.listen(samples.clone(), None);
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while loudest(&f.host, Duration::from_millis(100)) < 0.2 {
-        assert!(Instant::now() < deadline, "the preview was not played");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    f.session
-        .server
-        .set_access_for_test(junto_client_core::flow::access::AccessState::LoggedIn {
-            account_id: f.session.grants.account_id,
-            device_id: own_device(&f),
-            session_expires_at: OffsetDateTime::UNIX_EPOCH,
-            recoveries: Vec::new(),
-            previous_account: None,
-        });
-    let key = {
-        let mut shared = inner.shared();
-        shared.next_key += 1;
-        let key = shared.next_key;
-        shared.joining = Some(Joining {
-            key,
-            target: f.session.target,
-        });
-        key
-    };
-    assert!(start(
-        &inner,
-        key,
-        f.session.server.clone(),
-        f.session.target,
-        f.answer.clone()
-    ));
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(
-        loudest(&f.host, Duration::from_millis(300)) < 0.01,
-        "a preview from before the call plays in the call"
-    );
-    assert!(end_active(&inner).await.is_some());
-    f.session.engine.close().await;
-}
-
-/// Review R6: the engine of a call starts with the microphone blocked, and only the controls
-/// of the session open it. The session sends no controls before the output of the previews
-/// outside the call has stopped, and sends them once it has.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_microphone_of_a_call_waits_for_the_output_of_the_previews_to_stop() {
-    let mut f = fixture();
-    let (stop, stopped) = oneshot::channel();
-    f.session.previews_stopped = Some(stopped);
-    let asked = f.session.engine.asked_record();
-    let controls = move || {
-        asked
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|asked| matches!(asked, Asked::Controls(_)))
-            .count()
-    };
-    let looping = looping(f);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        controls(),
-        0,
-        "the session sent controls to the engine before the previews stopped"
-    );
-    let _ = stop.send(());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while controls() == 0 {
-        assert!(Instant::now() < deadline, "the session sent no controls");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    looping.end().await;
-}
-
-/// Play A waits in the lane behind a report of the state. A newer play B, or a stop, waits in
-/// the inbox when the answer of the report frees the lane: it is taken before A is sent, so A
-/// is not sent.
-#[tokio::test]
-async fn a_newer_play_or_a_stop_that_waits_with_a_state_answer_goes_before_the_waiting_play() {
-    for stop in [false, true] {
-        for _ in 0..6 {
-            let mut l = laned(true).await;
-            let report = l.next().await;
-            assert!(matches!(report.sent, Sent::State(..)), "{:?}", report.sent);
-            let older = l.play();
-            assert_eq!(l.quiet(Duration::from_millis(300)).await, None);
-            let guard = l.park().await;
-            let _ = report.answer.send(Ok(Told::Done));
-            let _ = report.queued.await;
-            let newer = if stop {
-                l.looping.commands.send(SessionCommand::StopSound).unwrap();
-                None
-            } else {
-                Some(l.play_frames(20))
-            };
-            drop(guard);
-            let handed = tokio::time::timeout(Duration::from_millis(500), l.handed.recv())
-                .await
-                .ok()
-                .flatten();
-            let duration = |handed: &Option<Handed>| match handed.as_ref().map(|h| &h.sent) {
-                Some(Sent::Play(request)) => request.duration_ms,
-                _ => None,
-            };
-            assert_ne!(
-                duration(&handed),
-                Some(100),
-                "the waiting play was sent before the command that followed it (stop: {stop})"
-            );
-            assert!(matches!(
-                replied_with(older).await,
-                Err(PlayError::Cancelled)
-            ));
-            match newer {
-                Some(newer) => {
-                    assert_eq!(duration(&handed), Some(200));
-                    let newer_id = accept(handed.unwrap()).await;
-                    assert!(matches!(replied_with(newer).await, Ok(id) if id == newer_id));
-                }
-                None => assert!(handed.is_none(), "a request was sent after the stop"),
-            }
-            l.looping.end().await;
-        }
-    }
-}
-
-/// The report of an unmute fails after its retries while a play waits behind it: the play is
-/// not sent to a server that still holds the mute, and it fails with the reason that the state
-/// of the microphone did not reach the server.
-#[tokio::test]
-async fn a_play_behind_a_failed_report_of_an_unmute_is_not_sent_and_says_why() {
-    let mut l = laned(true).await;
-    let first = l.next().await;
-    let _ = first.answer.send(Ok(Told::Done));
-    l.looping.calls.set_muted(true);
-    let muted = l.next().await;
-    assert_eq!(muted.sent, Sent::State(true, false));
-    let _ = muted.answer.send(Ok(Told::Done));
-    let _ = muted.queued.await;
-    l.looping.calls.set_muted(false);
-    let replied = l.play();
-    let unmuted = l.next().await;
-    assert_eq!(unmuted.sent, Sent::State(false, false));
-    let _ = unmuted.answer.send(Err(ApiError::OutcomeUnknown));
-    let sent = tokio::time::timeout(Duration::from_millis(500), l.handed.recv())
-        .await
-        .ok()
-        .flatten();
-    assert!(
-        !matches!(
-            sent.as_ref().map(|handed| &handed.sent),
-            Some(Sent::Play(_))
-        ),
-        "the play was sent to a server that holds the mute"
-    );
-    assert!(
-        matches!(replied_with(replied).await, Err(PlayError::StateNotTold(_))),
-        "the play did not fail with the reason of the report"
-    );
-    l.looping.end().await;
-}
-
-/// A cached server sound whose file is damaged is played while another program holds the lock
-/// of the data directory, which the read waits for to delete the file. The person mutes after
-/// the server accepted the play: the report of the mute goes out at once. A stop while the lock
-/// is still held tells the server to stop the play at once and ends the reply; the file that
-/// is read later starts nothing and stops nothing again.
-#[tokio::test]
-async fn a_damaged_cached_sound_that_waits_for_the_data_lock_does_not_hold_the_lane() {
-    use junto_client_core::protocol::ids::SoundId;
-    use junto_client_core::protocol::soundboard::ServerSound;
-    let mut l = laned(true).await;
-    let first = l.next().await;
-    let _ = first.answer.send(Ok(Told::Done));
-    let _ = first.queued.await;
-    let sha256 = "ab".repeat(32);
-    let cache = l.root.join("sound-cache");
-    {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        let mut directory = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        directory.mode(0o700);
-        directory.create(&cache).unwrap();
-        let mut file = std::fs::File::options();
-        file.write(true).create_new(true);
-        #[cfg(unix)]
-        file.mode(0o600);
-        file.open(
-            cache.join(junto_client_core::sound_cache::file_name(l.server_id, &sha256).unwrap()),
-        )
-        .unwrap()
-        .write_all(b"not a sound")
-        .unwrap();
-    }
-    // The data directory takes its lock when it opens.
-    let data_dir = junto_client_core::paths::DataDir::open(&l.root).unwrap();
-    let held = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(l.root.join("lock"))
-        .unwrap();
-    held.try_lock().unwrap();
-    let sound = SoundToPlay::Server {
-        cache: junto_client_core::sound_cache::SoundCache::new(data_dir),
-        sound: ServerSound {
-            id: SoundId::generate(),
-            name: "Gong".into(),
-            emoji: None,
-            duration_ms: 100,
-            size: 9_644,
-            sha256,
-        },
-    };
-    let (reply, replied) = oneshot::channel();
-    let fences = l.fences();
-    l.looping
-        .commands
-        .send(SessionCommand::PlaySound(sound, reply, fences))
-        .unwrap();
-    let handed = l.next().await;
-    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
-    let play_id = SoundPlayId::generate();
-    let played = junto_client_core::protocol::soundboard::SoundPlayed {
-        play_id,
-        cursor: None,
-    };
-    let _ = handed.answer.send(Ok(Told::Played(played)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    l.looping.calls.set_muted(true);
-    let reported = tokio::time::timeout(Duration::from_secs(1), l.handed.recv())
-        .await
-        .ok()
-        .flatten();
-    let reported_sent = reported.as_ref().map(|handed| handed.sent.clone());
-    if let Some(reported) = reported {
-        let _ = reported.answer.send(Ok(Told::Done));
-    }
-    // Review R2: a stop while the read still waits for the lock tells the server at once and
-    // ends the reply, without the file.
-    l.looping.commands.send(SessionCommand::StopSound).unwrap();
-    let stopped = tokio::time::timeout(Duration::from_secs(1), l.handed.recv())
-        .await
-        .ok()
-        .flatten();
-    let stopped_sent = stopped.as_ref().map(|handed| handed.sent.clone());
-    if let Some(stopped) = stopped {
-        let _ = stopped.answer.send(Ok(Told::Done));
-    }
-    let ended = tokio::time::timeout(Duration::from_secs(1), replied).await;
-    held.unlock().unwrap();
-    assert_eq!(
-        reported_sent,
-        Some(Sent::State(true, false)),
-        "the report of the mute waited for the file of the sound"
-    );
-    assert_eq!(
-        stopped_sent,
-        Some(Sent::Stop(play_id)),
-        "the stop of the accepted play waited for the file of the sound"
-    );
-    assert!(
-        matches!(ended, Ok(Ok(Err(PlayError::Cancelled)))),
-        "the reply waited for the file of the sound: {ended:?}"
-    );
-    assert!(
-        !l.drain(Duration::from_millis(1_000))
-            .await
-            .contains(&Sent::Stop(play_id)),
-        "the play was stopped twice"
-    );
-    assert_eq!(l.starts(), 0);
-    l.looping.end().await;
-}
-
-/// After the loop read a state of one history, an event of an older history states the
-/// participant of this device without a play at a far position: the notice carries its own
-/// history, so it is not taken as a statement of the current one, and a play accepted at an
-/// earlier position of the current history starts.
-#[tokio::test]
-async fn an_event_of_an_older_history_states_nothing_of_the_play_of_the_current_one() {
-    let mut l = laned(false).await;
-    l.looping.live.tell_for_test(Notice::Event {
-        id: 1_000_000,
-        at: OffsetDateTime::UNIX_EPOCH,
-        epoch: StreamEpoch::generate(),
-        event: Arc::new(l.own.clone()),
-    });
-    let replied = l.play();
-    let handed = l.next().await;
-    assert!(matches!(handed.sent, Sent::Play(_)), "{:?}", handed.sent);
-    let play_id = SoundPlayId::generate();
-    let played = junto_client_core::protocol::soundboard::SoundPlayed {
-        play_id,
-        cursor: Some(Cursor {
-            epoch: l.epoch,
-            position: 50,
-        }),
-    };
-    let _ = handed.answer.send(Ok(Told::Played(played)));
-    let _ = handed.queued.await;
-    assert!(matches!(replied_with(replied).await, Ok(id) if id == play_id));
-    assert_eq!(
-        l.starts(),
-        1,
-        "an event of an older history was taken as a statement of the current one"
-    );
-    l.looping.end().await;
 }

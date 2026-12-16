@@ -140,7 +140,7 @@ impl OpenStream {
 
     /// Cancels delivery and waits on this thread, which needs no runtime, until the native
     /// stream is closed or `limit` has passed. Returns whether it was closed.
-    pub(crate) fn close_within(mut self, limit: std::time::Duration) -> bool {
+    pub fn close_within(mut self, limit: std::time::Duration) -> bool {
         use tokio::sync::oneshot::error::TryRecvError;
         let Some(mut stopped) = self.stopped.take() else {
             drop(self);
@@ -265,6 +265,29 @@ mod tests {
         let _ = release.send(());
         assert!(matches!(result.unwrap(), Err(CaptureError::StopFailed(_))));
         assert_eq!(notice.unwrap().kind, CaptureKind::Microphone);
+    }
+
+    #[test]
+    fn a_stream_is_closed_within_its_limit_unless_its_device_stalls() {
+        struct Native(std::sync::mpsc::Receiver<()>);
+        impl Drop for Native {
+            fn drop(&mut self) {
+                let _ = self.0.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        }
+        let limit = std::time::Duration::from_secs(4);
+        assert!(OpenStream::new(device("output", true), ()).close_within(limit));
+        let (release, held) = std::sync::mpsc::channel();
+        let stalled = OpenStream::new(device("output", true), Native(held));
+        let started = std::time::Instant::now();
+        let closed = stalled.close_within(std::time::Duration::from_millis(200));
+        let waited = started.elapsed();
+        let _ = release.send(());
+        assert!(!closed);
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "the close waited {waited:?}, beyond its limit of 200 ms"
+        );
     }
 
     #[test]
