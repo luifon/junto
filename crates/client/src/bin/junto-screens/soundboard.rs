@@ -18,6 +18,7 @@ use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKind};
 use junto_client_core::soundboard::UserSound;
+use junto_client_core::{EntryKey, Owner};
 use junto_media::calls::Phase;
 use junto_media::engine::MicrophoneState;
 
@@ -367,6 +368,48 @@ fn draw_fixes(studio: &mut Studio) -> Result<(), String> {
             shell.open_person_menu(id(34), person("Ana"), window, cx);
         }),
         |shell| shell.person_menu_of().is_some(),
+    )?;
+    // The menu of Ana in the call: the item for her sounds follows the volume.
+    studio.draw_answered(
+        Screen::call("soundboard-call-person-menu-open", connected()).servers(players(|_| {})),
+        |shell, window, cx| {
+            junto_client::ui::record_controls();
+            board(filled(), false)(shell, window, cx);
+            shell.state().update(cx, |state, cx| {
+                state.show_owner_fixture(
+                    Owner {
+                        entry: EntryKey {
+                            server_id: id(1),
+                            generation: 1,
+                        },
+                        account_id: person("Luca"),
+                    },
+                    cx,
+                );
+            });
+        },
+        |shell, window, cx| {
+            // The pointer rests on the name of Ana in her row, the first seat of the fourth
+            // channel, left of its menu button, where no tooltip opens.
+            let row = junto_client::ui::take_controls()
+                .into_iter()
+                .rev()
+                .find(|control| control.name.as_ref() == "menu-button:occupant-4000");
+            if let Some(row) = row {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position: gpui::point(
+                            row.bounds.left() - gpui::px(240.0),
+                            row.bounds.center().y,
+                        ),
+                        pressed_button: None,
+                        modifiers: gpui::Modifiers::default(),
+                    }),
+                    cx,
+                );
+            }
+            shell.open_person_menu(id(34), person("Ana"), window, cx);
+        },
     )
 }
 
