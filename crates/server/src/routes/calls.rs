@@ -730,10 +730,11 @@ const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// request has stored the play in a transaction attempt, and waits until the request has no
 /// attempt running. It then asks PostgreSQL whether the transaction of the last attempt that
 /// stored the play committed: a COMMIT that still runs, because the request was dropped while
-/// it ran, is asked about again each second, for at most a minute; a transaction that did not
-/// commit stored no play, which is not ended or announced. A failed end is tried again. The
-/// start of the server ends every play that this did not end, and the next play in the call
-/// ends one whose time has passed.
+/// it ran, is asked about again after a wait of one second, at most 60 times, and when the 60th
+/// re-read still reports it running, the timer logs one warning and stops; a transaction that
+/// did not commit stored no play, which is not ended or announced. A failed end is tried again.
+/// The start of the server ends every play that this did not end, and the next play in the
+/// call ends one whose time has passed.
 async fn end_play_after(
     app: WeakState,
     mut stored_in: tokio::sync::watch::Receiver<Option<i64>>,
