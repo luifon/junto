@@ -2974,7 +2974,8 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let sounds = ready_sounds(&mut scene, &[("Click", 600)]);
+    // Long enough that the start is seen before the end under load.
+    let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
