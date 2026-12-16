@@ -147,6 +147,7 @@ impl super::AppState {
             .settings
             .set_sounds_muted(server_id, account_id, muted)
         {
+            listening.mute_changes += 1;
             listening.mute_failed = Some(text::flow_error(&FlowError::Storage(full.to_string())));
             cx.notify();
             return;
@@ -728,5 +729,34 @@ mod tests {
         assert_eq!(error(&state, cx), None);
         let stored = store.load().unwrap();
         assert!(stored.sounds_muted(server_id, first) && stored.sounds_muted(server_id, second));
+    }
+
+    /// Fix round 3 of S3b, item 4: the window holds one muted person fewer than its bound. A
+    /// mute of A is queued, and a mute of B is refused as full: the later success of the write
+    /// of A keeps the error for B.
+    #[gpui::test]
+    fn a_refusal_as_full_keeps_its_error_after_an_older_successful_write(cx: &mut TestAppContext) {
+        use junto_client_core::soundboard_settings::SOUND_MUTES_STORED;
+        let (_directory, state, store) = open(cx);
+        let server_id = ServerId::generate();
+        state.update(cx, |state, _| {
+            for _ in 1..SOUND_MUTES_STORED {
+                state
+                    .soundboard_listening
+                    .settings
+                    .set_sounds_muted(server_id, AccountId::generate(), true)
+                    .unwrap();
+            }
+        });
+        let (first, second) = (AccountId::generate(), AccountId::generate());
+        defer_results(&state, cx);
+        mute(&state, server_id, first, cx);
+        mute(&state, server_id, second, cx);
+        assert!(error(&state, cx).is_some());
+        finish(cx);
+        show_results_newest_first(&state, 1, cx);
+        assert!(error(&state, cx).is_some(), "the error for B was erased");
+        let stored = store.load().unwrap();
+        assert!(stored.sounds_muted(server_id, first) && !stored.sounds_muted(server_id, second));
     }
 }
