@@ -2,6 +2,7 @@
 //! volume of the section "Soundboard" of the settings, and the people whose sounds are muted.
 //! They are kept in their own file of the data directory.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "test-support")]
@@ -41,7 +42,16 @@ fn slot(volume: &Mutex<VolumeSlot>) -> MutexGuard<'_, VolumeSlot> {
 pub(super) struct Listening {
     settings: SoundboardSettings,
     volume: Arc<Mutex<VolumeSlot>>,
-    failed: Option<String>,
+    /// Why the file was not read, until a write succeeds.
+    load_failed: Option<String>,
+    /// Why the volume that the window shows is not in the file.
+    volume_failed: Option<String>,
+    /// Why the newest change of a muted person is not in the file.
+    mute_failed: Option<String>,
+    /// The changes of muted people that are not known to be in the file, with the number of
+    /// their change: each write of a change takes them all again.
+    unwritten: BTreeMap<(ServerId, AccountId), (u64, bool)>,
+    mute_changes: u64,
     #[cfg(feature = "test-support")]
     before_write: Option<BeforeWrite>,
     /// How many of the next writes fail, and how many writes were queued, for a test.
@@ -68,7 +78,7 @@ impl Listening {
             Err(error) => {
                 tracing::warn!(%error, "the soundboard settings were not read");
                 Self {
-                    failed: Some(text::flow_error(&FlowError::Storage(error.to_string()))),
+                    load_failed: Some(text::flow_error(&FlowError::Storage(error.to_string()))),
                     ..Self::default()
                 }
             }
@@ -93,7 +103,12 @@ impl super::AppState {
 
     /// Why the soundboard settings that the window shows are not in their file.
     pub fn soundboard_listening_error(&self) -> Option<&str> {
-        self.soundboard_listening.failed.as_deref()
+        let listening = &self.soundboard_listening;
+        listening
+            .volume_failed
+            .as_deref()
+            .or(listening.mute_failed.as_deref())
+            .or(listening.load_failed.as_deref())
     }
 
     /// The Soundboard volume: the window shows it at once, and a change is written when
@@ -114,7 +129,8 @@ impl super::AppState {
     }
 
     /// Mutes or unmutes the sounds that a person of a server plays: the call of this device
-    /// follows at once, and the change is written on the ordered background queue.
+    /// follows at once, and the change is written on the ordered background queue with every
+    /// earlier change that is not in the file yet.
     pub fn set_person_sounds_muted(
         &mut self,
         server_id: ServerId,
@@ -127,29 +143,69 @@ impl super::AppState {
             .settings
             .set_sounds_muted(server_id, account_id, muted)
         {
-            listening.failed = Some(text::flow_error(&FlowError::Storage(full.to_string())));
+            listening.mute_failed = Some(text::flow_error(&FlowError::Storage(full.to_string())));
             cx.notify();
             return;
         }
+        listening.mute_changes += 1;
+        let number = listening.mute_changes;
+        listening
+            .unwritten
+            .insert((server_id, account_id), (number, muted));
+        let changes: Vec<_> = listening
+            .unwritten
+            .iter()
+            .map(|(key, change)| (*key, *change))
+            .collect();
         self.soundboard_mute_changed(server_id, account_id, muted);
         let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
+        #[cfg(test)]
+        let fails = self.soundboard_listening.take_failure();
         Self::queue_write(
             cx,
             move || {
+                #[cfg(test)]
+                if fails {
+                    return Err(tests::refused().to_string());
+                }
+                let mut written = Vec::new();
+                let mut full = None;
                 store
                     .update(|stored| {
-                        let _ = stored.set_sounds_muted(server_id, account_id, muted);
+                        for ((server_id, account_id), (number, muted)) in changes {
+                            match stored.set_sounds_muted(server_id, account_id, muted) {
+                                Ok(()) => written.push(((server_id, account_id), number)),
+                                Err(error) => full = Some(error.to_string()),
+                            }
+                        }
                     })
-                    .err()
-                    .map(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                Ok((written, full))
             },
-            |this, refused, cx| {
-                if let Some(error) = refused {
+            |this, outcome, cx| {
+                let listening = &mut this.soundboard_listening;
+                let refused = match outcome {
+                    Ok((written, full)) => {
+                        listening.load_failed = None;
+                        for (key, number) in written {
+                            if listening
+                                .unwritten
+                                .get(&key)
+                                .is_some_and(|(held, _)| *held == number)
+                            {
+                                listening.unwritten.remove(&key);
+                            }
+                        }
+                        full
+                    }
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = &refused {
                     tracing::warn!(%error, "a muted person of the soundboard was not written");
-                    this.soundboard_listening.failed =
-                        Some(text::flow_error(&FlowError::Storage(error)));
-                    cx.notify();
                 }
+                listening.mute_failed =
+                    refused.map(|error| text::flow_error(&FlowError::Storage(error)));
+                cx.notify();
             },
         );
         cx.notify();
@@ -244,15 +300,18 @@ impl super::AppState {
     /// result is of: no error while a newer write waits.
     fn show_volume_written(&mut self, cx: &mut Context<Self>) {
         let listening = &mut self.soundboard_listening;
-        let refused = {
+        let (refused, written) = {
             let outcome = slot(&listening.volume);
             if outcome.waiting {
-                None
+                (None, false)
             } else {
-                outcome.refused.clone()
+                (outcome.refused.clone(), outcome.refused.is_none())
             }
         };
-        listening.failed = refused.map(|error| text::flow_error(&FlowError::Storage(error)));
+        if written {
+            listening.load_failed = None;
+        }
+        listening.volume_failed = refused.map(|error| text::flow_error(&FlowError::Storage(error)));
         cx.notify();
     }
 }
@@ -262,6 +321,7 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use gpui::{AppContext as _, Entity, TestAppContext};
+    use junto_client_core::protocol::ids::{AccountId, ServerId};
     use junto_client_core::soundboard_settings::SoundboardSettingsStore;
     use junto_client_core::storage::StorageError;
     use junto_client_core::{Client, ClientOptions};
@@ -519,5 +579,73 @@ mod tests {
         let (error, stored) = two_writes_shown_newest_first(40, cx);
         assert!(error.is_some());
         assert_eq!(stored, 30);
+    }
+
+    fn mute(
+        state: &Entity<AppState>,
+        server_id: ServerId,
+        account_id: AccountId,
+        cx: &mut TestAppContext,
+    ) {
+        state.update(cx, |state, cx| {
+            state.set_person_sounds_muted(server_id, account_id, true, cx);
+        });
+    }
+
+    /// Fix round 1 of S3b, item 9: a write of a muted person fails, and the next one succeeds:
+    /// the error of the first is gone, and both people are stored.
+    #[gpui::test]
+    fn a_successful_mute_write_clears_the_error_of_a_failed_one(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        let server_id = ServerId::generate();
+        let (first, second) = (AccountId::generate(), AccountId::generate());
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        mute(&state, server_id, first, cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        mute(&state, server_id, second, cx);
+        finish(cx);
+        assert_eq!(error(&state, cx), None);
+        let stored = store.load().unwrap();
+        assert!(stored.sounds_muted(server_id, first) && stored.sounds_muted(server_id, second));
+    }
+
+    /// Fix round 1 of S3b, item 9: a write of the volume fails, and a later write of a muted
+    /// person succeeds. The volume is still not in the file, so its error stays.
+    #[gpui::test]
+    fn a_successful_mute_write_keeps_the_error_of_a_failed_volume_write(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        set(&state, 30, cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        mute(&state, ServerId::generate(), AccountId::generate(), cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        assert_eq!(store.load().unwrap().volume_percent, 100);
+    }
+
+    /// Fix round 1 of S3b, item 9: the file holds the most muted people, which the window did
+    /// not read. A new muted person passes the bound of the window, and the merge with the
+    /// file refuses it: the window states the error.
+    #[gpui::test]
+    fn a_merge_with_the_file_that_hits_the_bound_states_the_error(cx: &mut TestAppContext) {
+        use junto_client_core::soundboard_settings::SOUND_MUTES_STORED;
+        let (_directory, state, store) = open(cx);
+        let server_id = ServerId::generate();
+        store
+            .update(|stored| {
+                for _ in 0..SOUND_MUTES_STORED {
+                    stored
+                        .set_sounds_muted(server_id, AccountId::generate(), true)
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        let newest = AccountId::generate();
+        mute(&state, server_id, newest, cx);
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        assert!(!store.load().unwrap().sounds_muted(server_id, newest));
     }
 }
