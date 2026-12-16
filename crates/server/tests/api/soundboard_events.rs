@@ -841,7 +841,6 @@ async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
     server.require_no_statement_eviction(evictions).await;
 }
 
-/// The tries of an end that the test keeps the time of.
 const TIMED_TRIES: i64 = 5;
 
 /// Refuses the deletion of a play the first `refused` times and counts every try. The time of
@@ -962,14 +961,17 @@ impl std::io::Write for Logged {
 }
 
 impl Logged {
-    fn count(&self, text: &str) -> usize {
+    /// The logged lines that hold `text`, each beginning with its level.
+    fn lines(&self, text: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
-            .matches(text)
-            .count()
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_owned)
+            .collect()
     }
 }
 
-/// An end that fails four times, one second apart, is logged once as a warning and leaves
+/// An end that fails four times, one second apart, is logged once at level WARN and leaves
 /// the play stored, without an end, until a later play in the call ends it.
 #[tokio::test]
 async fn an_end_is_tried_three_more_times_and_the_next_play_ends_it() {
@@ -978,6 +980,7 @@ async fn an_end_is_tried_three_more_times_and_the_next_play_ends_it() {
     let _logging = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
+            .without_time()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish(),
@@ -1003,7 +1006,13 @@ async fn an_end_is_tried_three_more_times_and_the_next_play_ends_it() {
     tokio::time::sleep(Wait::from_millis(1_500)).await;
     assert_eq!(end_tries(server).await, 4);
     one_second_apart(&end_intervals(server, 4).await);
-    assert_eq!(logged.count("the end of a sound of a soundboard failed"), 1);
+    let warned = logged.lines("the end of a sound of a soundboard failed");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(
+        warned[0].split_whitespace().next(),
+        Some("WARN"),
+        "{warned:?}"
+    );
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     assert_eq!(
         sounds_told(server, ben, &mut to_ben)
