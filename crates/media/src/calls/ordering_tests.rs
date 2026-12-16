@@ -3619,3 +3619,149 @@ async fn an_unmute_after_a_replacement_opens_once_and_keeps_its_notice() {
     );
     f.session.engine.close().await;
 }
+
+// The soundboard functions of the calls (ADR 0709): each reaches the engine of the call, and
+// does nothing without a call, in a call of another server or, when it names a call, in
+// another call.
+
+fn soundboard_calls(f: &Fixture) -> (Calls, mpsc::UnboundedReceiver<SessionCommand>) {
+    let (commands, taken) = mpsc::unbounded_channel();
+    f.session.inner.shared().start(ActiveHandle {
+        key: 1,
+        target: f.session.target,
+        commands,
+        gate: Arc::default(),
+        identity: "seat".into(),
+    });
+    let calls = Calls {
+        inner: f.session.inner.clone(),
+    };
+    (calls, taken)
+}
+
+async fn soundboard_reaches_the_engine(name: &str, call: impl Fn(&Calls, ServerId, CallId)) {
+    let mut f = fixture();
+    let (server_id, call_id) = (f.session.target.server_id, f.session.grants.call_id);
+    let without = Calls {
+        inner: f.session.inner.clone(),
+    };
+    call(&without, server_id, call_id);
+    let (calls, mut taken) = soundboard_calls(&f);
+    call(&calls, server_id, call_id);
+    let command = taken.try_recv().unwrap();
+    assert!(taken.try_recv().is_err());
+    f.session.command(command);
+    let check = f.session.engine.soundboard_check().await.unwrap();
+    assert_eq!(check.taken, [name]);
+    f.session.engine.close().await;
+}
+
+async fn soundboard_of_another_server_sends_nothing(call: impl Fn(&Calls, ServerId, CallId)) {
+    let f = fixture();
+    let call_id = f.session.grants.call_id;
+    let (calls, mut taken) = soundboard_calls(&f);
+    call(&calls, ServerId::generate(), call_id);
+    assert!(taken.try_recv().is_err());
+    f.session.engine.close().await;
+}
+
+/// A command for another call of the server of the call does not reach its engine.
+async fn soundboard_of_another_call_does_nothing(call: impl Fn(&Calls, ServerId, CallId)) {
+    let mut f = fixture();
+    let server_id = f.session.target.server_id;
+    let (calls, mut taken) = soundboard_calls(&f);
+    call(&calls, server_id, CallId::generate());
+    if let Ok(command) = taken.try_recv() {
+        f.session.command(command);
+    }
+    let check = f.session.engine.soundboard_check().await.unwrap();
+    assert!(check.taken.is_empty(), "{:?}", check.taken);
+    f.session.engine.close().await;
+}
+
+#[tokio::test]
+async fn soundboard_prepare_reaches_the_engine_of_the_call() {
+    soundboard_reaches_the_engine("prepare", |calls, _, _| calls.soundboard_prepare()).await;
+}
+
+#[tokio::test]
+async fn soundboard_play_reaches_the_engine_of_the_call() {
+    soundboard_reaches_the_engine("play", |calls, _, _| {
+        calls.soundboard_play(Arc::from(vec![100i16; 480]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn soundboard_stop_reaches_the_engine_of_the_call() {
+    soundboard_reaches_the_engine("stop", |calls, _, _| calls.soundboard_stop()).await;
+}
+
+#[tokio::test]
+async fn soundboard_listen_reaches_the_engine_of_the_call() {
+    soundboard_reaches_the_engine("listen", |calls, _, _| {
+        calls.soundboard_listen(Arc::from(vec![100i16; 480]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn soundboard_volume_reaches_the_engine_of_the_call() {
+    soundboard_reaches_the_engine("volume", |calls, _, _| calls.soundboard_volume(0.5)).await;
+}
+
+#[tokio::test]
+async fn soundboard_mute_person_reaches_the_engine_of_the_call_of_its_server() {
+    let call = |calls: &Calls, server_id, _| {
+        calls.soundboard_mute_person(server_id, AccountId::generate(), true);
+    };
+    soundboard_reaches_the_engine("mute person", call).await;
+    soundboard_of_another_server_sends_nothing(call).await;
+}
+
+#[tokio::test]
+async fn soundboard_announce_reaches_the_engine_of_the_call_of_its_server() {
+    use junto_client_core::protocol::ids::SoundPlayId;
+    let call = |calls: &Calls, server_id, call_id| {
+        calls.soundboard_announce(
+            server_id,
+            call_id,
+            AccountId::generate(),
+            SoundPlayId::generate(),
+            Duration::from_secs(2),
+        );
+    };
+    soundboard_reaches_the_engine("announce", call).await;
+    soundboard_of_another_server_sends_nothing(call).await;
+}
+
+#[tokio::test]
+async fn soundboard_ended_reaches_the_engine_of_the_call_of_its_server() {
+    use junto_client_core::protocol::ids::SoundPlayId;
+    let call = |calls: &Calls, server_id, call_id| {
+        calls.soundboard_ended(
+            server_id,
+            call_id,
+            AccountId::generate(),
+            SoundPlayId::generate(),
+        );
+    };
+    soundboard_reaches_the_engine("ended", call).await;
+    soundboard_of_another_server_sends_nothing(call).await;
+    soundboard_of_another_call_does_nothing(call).await;
+}
+
+#[tokio::test]
+async fn soundboard_announce_for_another_call_of_the_server_opens_no_gate() {
+    use junto_client_core::protocol::ids::SoundPlayId;
+    soundboard_of_another_call_does_nothing(|calls, server_id, call_id| {
+        calls.soundboard_announce(
+            server_id,
+            call_id,
+            AccountId::generate(),
+            SoundPlayId::generate(),
+            Duration::from_secs(2),
+        );
+    })
+    .await;
+}

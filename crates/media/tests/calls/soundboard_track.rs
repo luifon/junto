@@ -1,0 +1,1686 @@
+//! The soundboard track (ADR 0709). The test of a call without a soundboard runs two clients
+//! against the server of this repository. The other tests run engines, two in most of them,
+//! and some a participant of the call library without an engine, in a room of the LiveKit
+//! server of the test run, with a join token that the test signs with the key of that server:
+//! the server of this repository grants no source Unknown yet, and an empty list of sources in
+//! a token allows every source.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
+use junto_client_core::protocol::secret::CallToken;
+use junto_media::audio::synthetic::{SyntheticHost, tone_level};
+use junto_media::camera::synthetic::SyntheticCamera;
+use junto_media::engine::soundboard::{Soundboard, SoundboardCheck};
+use junto_media::engine::{Controls, Engine, EngineOptions, MediaJoin, Watching};
+use junto_media::permission::FixedPermission;
+use junto_media::share::synthetic::SyntheticCapture;
+use livekit::prelude::{TrackSid, TrackSource};
+use sha2::{Digest, Sha256};
+
+use crate::limit::{limited, step};
+use crate::scene::{
+    ABSENT_DBFS, HEARD_DBFS, PATIENCE, Person, Room, media_server_shared, plain_voice,
+};
+
+const SOUND_HZ: f32 = 1_000.0;
+/// The tone of a later play, which no earlier play holds.
+const LATER_HZ: f32 = 1_500.0;
+/// The bound of a step that no gate, sound length or deadline decides: a publication, a
+/// subscription, the mute state after a stop.
+const STEP: Duration = Duration::from_secs(15);
+/// The length that an announce asks for: the gate of the listener cuts it to the longest sound
+/// of the protocol.
+const LONGEST: Duration = Duration::from_secs(10);
+/// How long a gate stays open after its announce: the longest sound and the margin.
+const GATE: Duration = Duration::from_secs(11);
+/// The bound of a step that a gate, the length of a sound or a deadline decides. A test runs
+/// at most three such steps after one announce and checks that they ended inside the gate.
+const SHORT: Duration = Duration::from_secs(3);
+/// The bound of the publication again after a full new connection of the call library.
+const REPUBLISH: Duration = Duration::from_secs(5);
+/// A sound that outlasts every step of the longest test.
+const LONG: Duration = Duration::from_secs(160);
+
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |value, (index, byte)| {
+            value | u32::from(*byte) << (16 - 8 * index)
+        });
+        for index in 0..=chunk.len() {
+            text.push(char::from(
+                ALPHABET[(value >> (18 - 6 * index) & 63) as usize],
+            ));
+        }
+    }
+    text
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |byte: u8| block.iter().map(|key| key ^ byte).collect::<Vec<u8>>();
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .to_vec()
+}
+
+/// A join token of the LiveKit server of the test run for one room, with every source.
+fn token(room: &str, identity: &str) -> CallToken {
+    let key = std::env::var("JUNTO_TEST_LIVEKIT_API_KEY").expect("the key of the media server");
+    let secret = std::env::var("JUNTO_TEST_LIVEKIT_API_SECRET").expect("its secret");
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let claims = serde_json::json!({
+        "iss": key,
+        "sub": identity,
+        "name": identity,
+        "nbf": now - 10,
+        "exp": now + 3_600,
+        "video": {
+            "room": room,
+            "roomJoin": true,
+            "canSubscribe": true,
+            "canPublish": true,
+            "canPublishData": false,
+        },
+    });
+    let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let signed = format!("{header}.{}", base64url(claims.to_string().as_bytes()));
+    let signature = base64url(&hmac_sha256(secret.as_bytes(), signed.as_bytes()));
+    CallToken::new(format!("{signed}.{signature}"))
+}
+
+/// A sound of the soundboard: a tone, `millis` long.
+fn sound(millis: usize) -> Arc<[i16]> {
+    tone(SOUND_HZ, millis)
+}
+
+fn tone(hz: f32, millis: usize) -> Arc<[i16]> {
+    (0..millis * 48)
+        .map(|index| {
+            let time = index as f32 / 48_000.0;
+            (8_000.0 * (std::f32::consts::TAU * hz * time).sin()) as i16
+        })
+        .collect()
+}
+
+const FIRST_SEAT: &str = "0123456789abcdef0123456789abcdef";
+/// The seat of a second device of an account: greater than the first.
+const SECOND_SEAT: &str = "fedcba9876543210fedcba9876543210";
+
+/// One device in the room: an engine with a tone as its microphone and a sink that measures.
+struct App {
+    engine: Engine,
+    host: SyntheticHost,
+    account: AccountId,
+    hz: f32,
+}
+
+impl App {
+    fn new(room: &str, hz: f32, controls: Controls) -> Self {
+        Self::seat(room, hz, controls, AccountId::generate(), FIRST_SEAT)
+    }
+
+    /// A device of this account in this seat.
+    fn seat(room: &str, hz: f32, controls: Controls, account: AccountId, seat: &str) -> Self {
+        let host = SyntheticHost::with_tone(hz);
+        let identity = format!("{account}:{seat}");
+        let engine = Engine::start(
+            &tokio::runtime::Handle::current(),
+            EngineOptions {
+                camera: Arc::new(SyntheticCamera::new()),
+                host: Arc::new(host.clone()),
+                permission: Arc::new(FixedPermission::allowed()),
+                capture: Arc::new(SyntheticCapture::new()),
+            },
+            MediaJoin {
+                url: std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server"),
+                token: token(room, &identity),
+                shares: 3,
+            },
+            plain_voice(),
+            controls,
+            HashMap::new(),
+            Watching::default(),
+        );
+        Self {
+            engine,
+            host,
+            account,
+            hz,
+        }
+    }
+
+    fn hears(&self, hz: f32) -> f32 {
+        let (played, rate) = self.host.played(Duration::from_millis(500));
+        tone_level(&played, rate, hz)
+    }
+
+    async fn check(&self) -> SoundboardCheck {
+        self.engine
+            .soundboard_check()
+            .await
+            .expect("the engine runs")
+    }
+
+    async fn until_level(&self, hz: f32, what: &str, holds: impl Fn(f32) -> bool) -> f32 {
+        self.until_level_within(STEP, hz, what, holds).await
+    }
+
+    async fn until_level_within(
+        &self,
+        patience: Duration,
+        hz: f32,
+        what: &str,
+        holds: impl Fn(f32) -> bool,
+    ) -> f32 {
+        step(format!("{what}: {hz} Hz"));
+        let started = tokio::time::Instant::now();
+        loop {
+            let level = self.hears(hz);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < patience || !holds(level),
+                "{what} held only after {elapsed:?}, past {patience:?}"
+            );
+            if holds(level) {
+                return level;
+            }
+            assert!(
+                elapsed < patience,
+                "after {patience:?} this did not hold: {what}; {hz} Hz is at {level} dBFS; {:?}",
+                self.check().await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn until_check(&self, what: &str, holds: impl Fn(&SoundboardCheck) -> bool) {
+        self.until_check_within(STEP, what, holds).await;
+    }
+
+    async fn until_check_within(
+        &self,
+        patience: Duration,
+        what: &str,
+        holds: impl Fn(&SoundboardCheck) -> bool,
+    ) {
+        step(what);
+        let started = tokio::time::Instant::now();
+        loop {
+            let check = self.check().await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < patience || !holds(&check),
+                "{what} held only after {elapsed:?}, past {patience:?}: {check:?}"
+            );
+            if holds(&check) {
+                return;
+            }
+            assert!(
+                elapsed < patience,
+                "after {patience:?} this did not hold: {what}; {check:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The level of a tone stays below `limit` for `span`.
+    async fn stays_below(&self, hz: f32, limit: f32, span: Duration) {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < span {
+            let level = self.hears(hz);
+            assert!(level < limit, "{hz} Hz is at {level} dBFS");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Opens the gate of a person: the play and the time at which the gate opened.
+    fn announce(&self, of: &App) -> (SoundPlayId, tokio::time::Instant) {
+        let play = SoundPlayId::generate();
+        let opened = tokio::time::Instant::now();
+        self.engine.soundboard(Soundboard::Announce {
+            person: of.account,
+            play,
+            length: LONGEST,
+        });
+        (play, opened)
+    }
+}
+
+/// The steps since a gate opened ended while it was open: what they saw was not its close.
+fn inside_gate(opened: tokio::time::Instant, what: &str) {
+    assert!(
+        opened.elapsed() < GATE,
+        "{what} took {:?}, past the gate",
+        opened.elapsed()
+    );
+}
+
+fn muted_track() -> (String, TrackSource, bool) {
+    ("soundboard".to_owned(), TrackSource::Unknown, true)
+}
+
+fn room_name() -> String {
+    format!("soundboard-{}", uuid::Uuid::new_v4())
+}
+
+/// Two engines in one room that hear each other.
+async fn two(controls: Controls) -> (App, App) {
+    two_in(&room_name(), controls).await
+}
+
+async fn two_in(room: &str, controls: Controls) -> (App, App) {
+    let (ann, ben) = (
+        App::new(room, 440.0, controls),
+        App::new(room, 880.0, Controls::default()),
+    );
+    ben.until_level_within(PATIENCE, ann.hz, "Ben hears Ann", |level| {
+        level > HEARD_DBFS
+    })
+    .await;
+    (ann, ben)
+}
+
+fn soundboard_tracks(check: &SoundboardCheck) -> Vec<&(String, TrackSource, bool)> {
+    check
+        .own
+        .iter()
+        .filter(|(name, _, _)| name == "soundboard")
+        .collect()
+}
+
+/// Test 3 of the acceptance (C6): two clients in a call send no soundboard command, and each
+/// publishes and receives the tracks that it does on `main`: its microphone, and the
+/// microphone of the other. The list of `main` is what this test gave on the base commit,
+/// whose media engine is that of `main`, before the soundboard was added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_call_without_a_soundboard_has_the_tracks_of_main() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Acme", &ann, "Ann").await;
+        room.member(&ann_at, &ben, "Ben").await;
+        ann.calls.set_voice(plain_voice());
+        ben.calls.set_voice(plain_voice());
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ben.until_heard(&ann).await;
+        ann.until_heard(&ben).await;
+        for (listener, other) in [(&ann, &ben), (&ben, &ann)] {
+            let check = listener.calls.sound_check().await.unwrap();
+            let other_identity = other.calls.view().call.unwrap().identity;
+            let mut tracks: Vec<(String, String, String, bool)> = check
+                .remote_participants
+                .iter()
+                .flat_map(|participant| {
+                    let identity = participant.identity().as_str().to_owned();
+                    participant
+                        .track_publications()
+                        .into_values()
+                        .map(move |publication| {
+                            (
+                                identity.clone(),
+                                format!("{:?}", publication.source()),
+                                publication.name(),
+                                publication.is_subscribed(),
+                            )
+                        })
+                })
+                .collect();
+            tracks.sort();
+            assert!(
+                tracks.iter().all(|(_, source, _, _)| source != "Unknown"),
+                "{tracks:?}"
+            );
+            assert_eq!(
+                tracks,
+                [(
+                    other_identity,
+                    "Microphone".to_owned(),
+                    "microphone".to_owned(),
+                    true
+                )]
+            );
+            assert_eq!(check.own_track, Some(false), "the own microphone track");
+            assert_eq!(check.remote_share_tracks, []);
+        }
+    })
+    .await;
+}
+
+/// The microphone track carries nothing of a sound: with no soundboard command, and while a
+/// sound plays into the soundboard track of the same device, a listener whose gate of that
+/// person is closed hears the microphone and nothing of the sound. The frames of the pump
+/// byte for byte: `engine::soundboard::tests::the_microphone_frames_are_those_of_the_frame_queue_with_and_without_a_sound`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_microphone_track_carries_nothing_of_a_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(1))
+            .await;
+        let check = ann.check().await;
+        assert!(soundboard_tracks(&check).is_empty(), "{check:?}");
+        assert_eq!(
+            check.player, None,
+            "a call without a soundboard command has no player"
+        );
+
+        // Two steps and three seconds.
+        let length = Duration::from_secs(40);
+        let played = tokio::time::Instant::now();
+        ann.engine.soundboard(Soundboard::Play(
+            sound(length.as_millis() as usize),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received == [(ann.account, 0.0)]
+        })
+        .await;
+        ann.until_level_within(SHORT, SOUND_HZ, "Ann hears her sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(3))
+            .await;
+        assert!(played.elapsed() < length, "the sound ended");
+        let heard = ben.hears(ann.hz);
+        assert!(
+            heard > HEARD_DBFS,
+            "the microphone of Ann is at {heard} dBFS"
+        );
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published and muted", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, true)]
+        })
+        .await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        // The actor starts an attempt while it handles the prepare, before this check.
+        let check = ann.check().await;
+        assert_eq!(check.attempts, 1, "a second publication attempt: {check:?}");
+        ben.until_check("Ben receives it", |check| {
+            check.received == [(ann.account, 0.0)]
+        })
+        .await;
+        let check = ann.check().await;
+        assert_eq!(soundboard_tracks(&check).len(), 1, "{check:?}");
+        assert_eq!(
+            check
+                .own
+                .iter()
+                .filter(|(_, source, _)| *source == TrackSource::Unknown)
+                .count(),
+            1
+        );
+    })
+    .await;
+}
+
+/// The listener hears a sound only while the gate of the player is open, the player is not
+/// muted for it and its volume is above 0; a stop silences it, and the end of the connection
+/// of the player drops the track. A listen is heard on this device only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_listener_hears_a_sound_only_through_an_open_gate_and_its_own_settings() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        let played = tokio::time::Instant::now();
+        ann.engine.soundboard(Soundboard::Play(
+            sound(LONG.as_millis() as usize),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received.len() == 1
+        })
+        .await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(1))
+            .await;
+
+        let (_, opened) = ben.announce(&ann);
+        ben.until_level_within(SHORT, SOUND_HZ, "the gate is open", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        ben.engine
+            .soundboard(Soundboard::MutePerson(ann.account, true));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ann is muted", |level| level < ABSENT_DBFS)
+            .await;
+        ben.engine
+            .soundboard(Soundboard::MutePerson(ann.account, false));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ann is not muted", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the mute of a person");
+
+        let (_, opened) = ben.announce(&ann);
+        ben.engine.soundboard(Soundboard::Volume(0.0));
+        ben.until_level_within(SHORT, SOUND_HZ, "the volume is 0", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        ben.engine.soundboard(Soundboard::Volume(1.0));
+        ben.until_level_within(SHORT, SOUND_HZ, "the volume is back", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the volume");
+
+        let (play, opened) = ben.announce(&ann);
+        ben.until_level_within(SHORT, SOUND_HZ, "a new play", |level| level > HEARD_DBFS)
+            .await;
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play,
+        });
+        ben.until_level_within(SHORT, SOUND_HZ, "the play ended", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        inside_gate(opened, "the end of a play");
+
+        let (_, opened) = ben.announce(&ann);
+        ben.until_level_within(SHORT, SOUND_HZ, "another play", |level| level > HEARD_DBFS)
+            .await;
+        assert!(played.elapsed() < LONG, "the sound ended before the stop");
+        ann.engine.soundboard(Soundboard::Stop);
+        ben.until_level_within(SHORT, SOUND_HZ, "the stop", |level| level < ABSENT_DBFS)
+            .await;
+        inside_gate(opened, "the stop");
+        ann.until_check("the track is muted", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+
+        ben.engine.soundboard(Soundboard::Listen(sound(5_000)));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben listens", |level| level > HEARD_DBFS)
+            .await;
+        assert!(ann.hears(SOUND_HZ) < ABSENT_DBFS, "{}", ann.hears(SOUND_HZ));
+        let check = ben.check().await;
+        assert!(
+            check
+                .own
+                .iter()
+                .all(|(_, source, _)| *source != TrackSource::Unknown),
+            "a listen publishes nothing: {check:?}"
+        );
+
+        ann.engine.close().await;
+        ben.until_check("the track of Ann is dropped", |check| {
+            check.received.is_empty()
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_sound_raises_no_speaking_level_of_the_player() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let muted = Controls {
+            muted: true,
+            ..Controls::default()
+        };
+        let (ann, ben) = (
+            App::new(&room, 440.0, muted),
+            App::new(&room, 880.0, Controls::default()),
+        );
+        ann.until_level(ben.hz, "Ann hears Ben", |level| level > HEARD_DBFS)
+            .await;
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        let levels = ben.engine.levels();
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            let ann_level = levels.borrow().people.get(&ann.account).copied();
+            assert!(
+                ann_level.is_none_or(|level| level.level < 0.05 && !level.speaking),
+                "{ann_level:?}"
+            );
+            assert!(ben.hears(SOUND_HZ) > HEARD_DBFS);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        inside_gate(opened, "the levels while the sound is heard");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_prepare_during_a_camera_publication_publishes_after_it() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine.start_camera(None);
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            !soundboard_tracks(check).is_empty()
+        })
+        .await;
+        let check = ann.check().await;
+        assert!(
+            check.guards.first() == Some(&true),
+            "the prepare was handled while the camera publication was under way: {check:?}"
+        );
+        assert_eq!(check.guards.last(), Some(&false), "{check:?}");
+        let beside = check.beside.clone().unwrap_or_default();
+        assert!(beside.contains(&TrackSource::Camera), "{check:?}");
+        assert!(
+            check
+                .own
+                .iter()
+                .any(|(_, source, _)| *source == TrackSource::Camera),
+            "{check:?}"
+        );
+    })
+    .await;
+}
+
+/// A participant of the room without an engine: what the media server tells it is what every
+/// listener sees first.
+async fn observer(
+    room: &str,
+) -> (
+    livekit::Room,
+    tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+) {
+    let mut options = livekit::RoomOptions::default();
+    options.auto_subscribe = false;
+    let url = std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server");
+    livekit::Room::connect(&url, token(room, "observer").expose(), options)
+        .await
+        .expect("the observer joins")
+}
+
+/// The first publication of the player that the observer sees with this name: whether it is
+/// muted.
+async fn first_sight(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+    of: &App,
+    name: &str,
+) -> bool {
+    step(format!("the observer sees the track {name}"));
+    let player = of.account.to_string();
+    loop {
+        let event = tokio::time::timeout(PATIENCE, events.recv())
+            .await
+            .expect("the observer saw the publication")
+            .expect("the observer is in the room");
+        if let livekit::RoomEvent::TrackPublished {
+            publication,
+            participant,
+        } = event
+            && publication.name() == name
+            && participant.identity().as_str().starts_with(&player)
+        {
+            return publication.is_muted();
+        }
+    }
+}
+
+/// The soundboard track is muted when the call library publishes it, at a prepare and at a
+/// first play; a play unmutes it after the answer. After a prepare a listener sees the
+/// publication muted first; after a play the first sight is muted or unmuted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_soundboard_track_is_published_muted() {
+    limited(async {
+        let _media = media_server_shared().await;
+        for what in ["prepare", "play"] {
+            let room = room_name();
+            let (seen, mut events) = observer(&room).await;
+            let ann = App::new(&room, 440.0, Controls::default());
+            first_sight(&mut events, &ann, "microphone").await;
+            let prepare = what == "prepare";
+            ann.engine.soundboard(if prepare {
+                Soundboard::Prepare
+            } else {
+                Soundboard::Play(sound(5_000), tokio::time::Instant::now())
+            });
+            let first = first_sight(&mut events, &ann, "soundboard").await;
+            if prepare {
+                assert!(first, "the first sight after a prepare is unmuted");
+            }
+            ann.until_check("the answer to the publication", |check| {
+                !check.published_muted.is_empty()
+            })
+            .await;
+            let check = ann.check().await;
+            assert_eq!(check.published_muted, [true], "{what}: {check:?}");
+            ann.engine.close().await;
+            let _ = seen.close().await;
+        }
+    })
+    .await;
+}
+
+/// Prepares the soundboard track of Ann, waits until Ben receives it, and withdraws it: the
+/// identifier of the withdrawn publication and of its track object.
+async fn prepared_then_withdrawn(ann: &App, ben: &App) -> (TrackSid, Option<String>) {
+    ann.engine.soundboard(Soundboard::Prepare);
+    ann.until_check("the soundboard track is published", |check| {
+        check.soundboard.len() == 1 && check.track.is_some()
+    })
+    .await;
+    let before = ann.check().await;
+    let (sid, track) = before.soundboard[0].clone();
+    assert_eq!(track, before.track, "{before:?}");
+    ben.until_check("Ben receives the soundboard track of Ann", |check| {
+        check.received.len() == 1
+    })
+    .await;
+    ann.engine.soundboard_withdraw();
+    ann.until_check("the soundboard track is gone", |check| {
+        soundboard_tracks(check).is_empty()
+    })
+    .await;
+    ben.until_check("Ben dropped it", |check| check.received.is_empty())
+        .await;
+    (sid, track)
+}
+
+/// After a play, one soundboard publication under a new identifier with the track object of
+/// before, and Ben hears the sound.
+async fn published_again_and_heard(ann: &App, ben: &App, old: &(TrackSid, Option<String>)) {
+    ann.until_check("the soundboard track is published again", |check| {
+        check.soundboard.len() == 1 && check.soundboard[0].0 != old.0
+    })
+    .await;
+    let check = ann.check().await;
+    assert_eq!(
+        check.soundboard[0].1, old.1,
+        "the same track object: {check:?}"
+    );
+    assert_eq!(check.track, old.1, "{check:?}");
+    ben.until_check("Ben receives the soundboard track again", |check| {
+        check.received.len() == 1
+    })
+    .await;
+    let (_, opened) = ben.announce(ann);
+    ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
+        level > HEARD_DBFS
+    })
+    .await;
+    inside_gate(
+        opened,
+        "the sound on the publication of the same track object",
+    );
+    let check = ann.check().await;
+    assert_eq!(check.soundboard.len(), 1, "{check:?}");
+    ann.engine.soundboard(Soundboard::Stop);
+}
+
+fn microphone_of(check: &SoundboardCheck) -> Option<TrackSid> {
+    check
+        .publications
+        .iter()
+        .find(|(name, _)| name == "microphone")
+        .map(|(_, sid)| sid.clone())
+}
+
+/// A publication withdrawn in the same session is published again with the same track object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_lost_soundboard_publication_is_published_again() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        let old = prepared_then_withdrawn(&ann, &ben).await;
+        ann.engine
+            .soundboard(Soundboard::Play(sound(60_000), tokio::time::Instant::now()));
+        published_again_and_heard(&ann, &ben, &old).await;
+    })
+    .await;
+}
+
+/// A publication that a full new connection does not publish again, because it was not in the
+/// map, is published again in the new session with the same track object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_publication_lost_before_a_full_new_connection_is_published_again_in_the_new_session() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        let old = prepared_then_withdrawn(&ann, &ben).await;
+        let microphone = microphone_of(&ann.check().await);
+        assert!(microphone.is_some());
+        ann.engine.simulate_full_reconnect();
+        ann.until_check(
+            "the microphone is published again and the room is connected",
+            |check| {
+                check.connected && microphone_of(check).is_some_and(|sid| Some(sid) != microphone)
+            },
+        )
+        .await;
+        assert!(soundboard_tracks(&ann.check().await).is_empty());
+        ann.engine
+            .soundboard(Soundboard::Play(sound(60_000), tokio::time::Instant::now()));
+        published_again_and_heard(&ann, &ben, &old).await;
+    })
+    .await;
+}
+
+/// The read says lost while the publication is in the map: the next prepare takes the
+/// publication of the kept track object and makes no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_wrong_loss_takes_the_publication_in_the_map_with_no_request() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published and muted", |check| {
+            soundboard_tracks(check) == [&muted_track()] && check.track.is_some()
+        })
+        .await;
+        ben.until_check("Ben receives the soundboard track of Ann", |check| {
+            check.received.len() == 1
+        })
+        .await;
+        let before = ann.check().await;
+        ann.engine.soundboard_lose();
+        let lost = ann.check().await;
+        assert_eq!(lost.track, None, "{lost:?}");
+        assert_eq!(lost.soundboard, before.soundboard, "{lost:?}");
+        ann.engine.soundboard(Soundboard::Prepare);
+        let after = ann.check().await;
+        assert_eq!(after.track, before.track, "{after:?}");
+        assert_eq!(after.soundboard, before.soundboard, "{after:?}");
+        assert_eq!(after.attempts, before.attempts, "no request: {after:?}");
+        assert_eq!(soundboard_tracks(&after), [&muted_track()]);
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the sound on the taken publication");
+        let check = ann.check().await;
+        assert_eq!(check.soundboard, before.soundboard, "{check:?}");
+        assert_eq!(check.attempts, before.attempts, "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// The actor reads the time of a publication attempt after its reads of the map: a wait whose
+/// end comes while the actor reads makes no attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_publication_whose_end_comes_during_the_reads_of_the_actor_is_not_made() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine
+            .soundboard_publish_late(Duration::from_millis(100), Duration::from_millis(300));
+        let check = ann.check().await;
+        assert_eq!(check.guards, [false], "the step ran: {check:?}");
+        assert_eq!(check.attempts, 0, "{check:?}");
+        assert_eq!(check.track, None, "{check:?}");
+        assert!(soundboard_tracks(&check).is_empty(), "{check:?}");
+        ann.engine
+            .soundboard_publish_late(Duration::from_secs(5), Duration::from_millis(10));
+        ann.until_check("a publication whose end comes later is made", |check| {
+            check.attempts == 1 && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The subscription of a publication reaches the soundboard of the listener after the
+/// publication was removed, then the same track object is published again: the listener
+/// receives the current publication, stays subscribed to it and hears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_late_subscription_of_a_removed_publication_leaves_the_current_one_received() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.engine.soundboard_hold_subscription();
+        ben.check().await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let removed = ann.check().await.soundboard[0].0.clone();
+        ben.until_check("Ben holds the subscription", |check| {
+            check.held_subscriptions == [removed.clone()] && check.received.is_empty()
+        })
+        .await;
+        ann.engine.soundboard_withdraw();
+        ben.until_check("the publication left the room of Ben", |check| {
+            check.remote.is_empty()
+        })
+        .await;
+        ben.engine.soundboard_release_subscription();
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, [], "nothing was built: {check:?}");
+        assert_eq!(check.held_subscriptions, [], "{check:?}");
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published again", |check| {
+            check.soundboard.len() == 1 && check.soundboard[0].0 != removed
+        })
+        .await;
+        let current = ann.check().await.soundboard[0].0.clone();
+        let expected = [(ann.account, current.clone())];
+        ben.until_check("Ben receives the current publication", |check| {
+            check.received_tracks == expected
+        })
+        .await;
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the sound", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the sound on the current publication");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, expected, "{check:?}");
+        assert_eq!(check.remote, [(current, true)], "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// A second seat of the account of Ann joins the room and prepares: Ben receives both
+/// soundboard tracks of Ann and plays the one of the seat that joined last. When that seat
+/// leaves, the track of the first seat plays with no new subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_second_seat_of_a_person_is_received_beside_the_first_and_heard_after_it_goes() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("seat 1 publishes its soundboard track", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let first = ann.check().await.soundboard[0].0.clone();
+        received_by(&ben, &ann, &first).await;
+
+        let second_seat = App::seat(&room, 660.0, Controls::default(), ann.account, SECOND_SEAT);
+        second_seat.engine.soundboard(Soundboard::Prepare);
+        second_seat
+            .until_check("seat 2 publishes its soundboard track", |check| {
+                check.soundboard.len() == 1 && check.track.is_some()
+            })
+            .await;
+        let second = second_seat.check().await.soundboard[0].0.clone();
+        let mut both = vec![(ann.account, first.clone()), (ann.account, second.clone())];
+        both.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut remote = vec![(first.clone(), true), (second.clone(), true)];
+        remote.sort();
+        ben.until_check("Ben receives both soundboard tracks of Ann", |check| {
+            check.received_tracks == both && check.remote == remote
+        })
+        .await;
+
+        let (_, opened) = ben.announce(&ann);
+        let check = ben.check().await;
+        let gains: Vec<(TrackSid, f32)> = check
+            .received_tracks
+            .iter()
+            .zip(&check.received)
+            .map(|((_, sid), (_, gain))| (sid.clone(), *gain))
+            .collect();
+        let mut expected = vec![(first.clone(), 0.0), (second.clone(), 1.0)];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(gains, expected, "the track of seat 2 plays: {check:?}");
+        second_seat.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_level_within(SHORT, LATER_HZ, "Ben hears seat 2", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the play of seat 2");
+
+        second_seat.engine.close().await;
+        let only_first = [(ann.account, first.clone())];
+        ben.until_check("seat 2 left: Ben receives the track of seat 1", |check| {
+            check.received_tracks == only_first
+        })
+        .await;
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears seat 1", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the play of seat 1 after seat 2 left");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, only_first, "{check:?}");
+        assert_eq!(check.remote, [(first, true)], "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// The soundboard volume of the listener in the test of two attached tracks of one seat.
+const VOLUME: f32 = 0.6;
+
+/// A participant of the call library without an engine, in the first seat of an account,
+/// that publishes two audio tracks of source Unknown. Its events and sources are kept with it.
+async fn two_tracks_of_a_seat(
+    room: &str,
+    account: AccountId,
+) -> (
+    livekit::Room,
+    tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+    Vec<livekit::webrtc::audio_source::native::NativeAudioSource>,
+) {
+    use livekit::webrtc::audio_source::native::NativeAudioSource;
+    use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
+
+    let mut options = livekit::RoomOptions::default();
+    options.auto_subscribe = false;
+    let url = std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server");
+    let identity = format!("{account}:{FIRST_SEAT}");
+    let (seat, events) = livekit::Room::connect(&url, token(room, &identity).expose(), options)
+        .await
+        .expect("the seat joins");
+    let mut sources = Vec::new();
+    for name in ["soundboard-1", "soundboard-2"] {
+        let source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
+            48_000,
+            1,
+            50,
+        );
+        let track = livekit::prelude::LocalAudioTrack::create_audio_track(
+            name,
+            RtcAudioSource::Native(source.clone()),
+        );
+        seat.local_participant()
+            .publish_track(
+                livekit::prelude::LocalTrack::Audio(track),
+                livekit::options::TrackPublishOptions {
+                    source: TrackSource::Unknown,
+                    ..livekit::options::TrackPublishOptions::default()
+                },
+            )
+            .await
+            .expect("the seat publishes");
+        sources.push(source);
+    }
+    (seat, events, sources)
+}
+
+/// Ben, who holds every soundboard subscription, and a participant of the call library in the
+/// first seat of the account of Ann with two attached soundboard tracks whose subscriptions
+/// Ben holds.
+struct Attached {
+    ben: App,
+    ann: AccountId,
+    seat: livekit::Room,
+    _events: tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+    _sources: Vec<livekit::webrtc::audio_source::native::NativeAudioSource>,
+    lo: TrackSid,
+    hi: TrackSid,
+}
+
+impl Attached {
+    async fn new(part: &str) -> Self {
+        let room = room_name();
+        let ann = AccountId::generate();
+        let ben = App::new(&room, 880.0, Controls::default());
+        ben.until_check_within(PATIENCE, "Ben is connected", |check| check.connected)
+            .await;
+        ben.engine.soundboard(Soundboard::Volume(VOLUME));
+        ben.engine.soundboard_hold_every_subscription();
+        ben.check().await;
+        let (seat, events, sources) = two_tracks_of_a_seat(&room, ann).await;
+        let mut sids: Vec<TrackSid> = seat
+            .local_participant()
+            .track_publications()
+            .into_keys()
+            .collect();
+        sids.sort();
+        let [lo, hi] = <[TrackSid; 2]>::try_from(sids).expect("two publications");
+        let attached = Self {
+            ben,
+            ann,
+            seat,
+            _events: events,
+            _sources: sources,
+            lo,
+            hi,
+        };
+        attached
+            .ben
+            .until_check(
+                &format!("part {part}: Ben holds both subscriptions of attached tracks"),
+                |check| {
+                    let mut held = check.held_subscriptions.clone();
+                    held.sort();
+                    held == [attached.lo.clone(), attached.hi.clone()]
+                        && check.remote == attached.remote()
+                        && check.received_tracks.is_empty()
+                },
+            )
+            .await;
+        attached
+    }
+
+    /// The other track of the seat.
+    fn other(&self, sid: &TrackSid) -> TrackSid {
+        if *sid == self.lo {
+            self.hi.clone()
+        } else {
+            self.lo.clone()
+        }
+    }
+
+    fn remote(&self) -> [(TrackSid, bool); 2] {
+        [(self.lo.clone(), true), (self.hi.clone(), true)]
+    }
+
+    fn both(&self) -> [(AccountId, TrackSid); 2] {
+        [(self.ann, self.lo.clone()), (self.ann, self.hi.clone())]
+    }
+
+    /// A value for each of the two tracks, by identifier.
+    fn each<T>(&self, sid: &TrackSid, of_sid: T, of_other: T) -> Vec<(TrackSid, T)> {
+        let mut values = vec![(sid.clone(), of_sid), (self.other(sid), of_other)];
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values
+    }
+
+    fn announce(&self) -> tokio::time::Instant {
+        let opened = tokio::time::Instant::now();
+        self.ben.engine.soundboard(Soundboard::Announce {
+            person: self.ann,
+            play: SoundPlayId::generate(),
+            length: LONGEST,
+        });
+        opened
+    }
+
+    async fn close(self) {
+        self.ben.engine.close().await;
+        let _ = self.seat.close().await;
+    }
+}
+
+/// For each received track, by its identifier: the gain that its source was given last.
+fn gains(check: &SoundboardCheck) -> Vec<(TrackSid, f32)> {
+    check
+        .received_tracks
+        .iter()
+        .zip(&check.received)
+        .map(|((_, sid), (_, gain))| (sid.clone(), *gain))
+        .collect()
+}
+
+/// For each received track, by its identifier: its number of arrival, or none.
+fn numbers(check: &SoundboardCheck) -> Vec<(TrackSid, Option<u64>)> {
+    check
+        .received_tracks
+        .iter()
+        .zip(&check.arrivals)
+        .map(|((_, sid), number)| (sid.clone(), *number))
+        .collect()
+}
+
+/// Two attached soundboard tracks of one seat whose subscription events Ben holds and releases
+/// one by one: whichever identifier is greater, Ben plays the track whose event it handled
+/// last, and a track whose event it has not handled plays only while neither has a number.
+/// Each part releases the event of one of them first, with or without an announce before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn of_two_attached_tracks_of_a_seat_the_one_subscribed_last_plays() {
+    limited(async {
+        let _media = media_server_shared().await;
+        for (part, first_hi, announce_first) in [
+            ("A", true, false),
+            ("B", true, true),
+            ("C", false, false),
+            ("D", false, true),
+        ] {
+            subscribed_last_part(part, first_hi, announce_first).await;
+        }
+    })
+    .await;
+}
+
+async fn subscribed_last_part(part: &'static str, first_hi: bool, announce_first: bool) {
+    let seat = Attached::new(part).await;
+    let ben = &seat.ben;
+    let (first, other) = if first_hi {
+        (seat.hi.clone(), seat.lo.clone())
+    } else {
+        (seat.lo.clone(), seat.hi.clone())
+    };
+    let early = announce_first.then(|| seat.announce());
+    if early.is_some() {
+        let check = ben.check().await;
+        assert_eq!(
+            check.received_tracks,
+            seat.both(),
+            "part {part}: the announce receives both: {check:?}"
+        );
+        assert_eq!(
+            numbers(&check),
+            seat.each(&first, None, None),
+            "part {part}: neither has a number: {check:?}"
+        );
+        assert_eq!(
+            gains(&check),
+            seat.each(&seat.hi, VOLUME, 0.0),
+            "part {part}: the greater identifier plays: {check:?}"
+        );
+    }
+    ben.engine.soundboard_release_subscription_of(first.clone());
+    ben.until_check(
+        &format!("part {part}: Ben receives both after the event of {first}"),
+        |check| check.received_tracks == seat.both(),
+    )
+    .await;
+    let check = ben.check().await;
+    assert_eq!(
+        numbers(&check),
+        seat.each(&first, Some(1), None),
+        "part {part}: {first} is numbered by its event, {other} has none: {check:?}"
+    );
+    assert_eq!(
+        check.held_subscriptions,
+        std::slice::from_ref(&other),
+        "{check:?}"
+    );
+    let opened = early.unwrap_or_else(|| seat.announce());
+    let check = ben.check().await;
+    assert_eq!(
+        gains(&check),
+        seat.each(&first, VOLUME, 0.0),
+        "part {part}: {first}, the numbered track, plays beside {other}, whose event the engine \
+         has not handled: {check:?}"
+    );
+    ben.engine.soundboard_release_subscription_of(other.clone());
+    let check = ben.check().await;
+    assert_eq!(check.held_subscriptions, [], "{check:?}");
+    assert_eq!(
+        numbers(&check),
+        seat.each(&first, Some(1), Some(2)),
+        "part {part}: both numbered: {check:?}"
+    );
+    assert_eq!(
+        gains(&check),
+        seat.each(&other, VOLUME, 0.0),
+        "part {part}: {other}, whose event came last, plays: {check:?}"
+    );
+    inside_gate(opened, &format!("part {part}: the gains after the events"));
+    seat.close().await;
+}
+
+/// Two attached soundboard tracks of one seat whose subscription events Ben holds, and a test
+/// command that drops one of them by its identifier as its unsubscribe or unpublish event does,
+/// while the room still holds it: Ben then plays the other track, also after the event of that
+/// other track and after an announce. Each order runs with the dropped track of the greater and
+/// of the smaller identifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_dropped_track_that_the_room_still_holds_does_not_play_in_place_of_the_other() {
+    limited(async {
+        let _media = media_server_shared().await;
+        for (part, dropped_hi, drop_first) in [
+            ("A", true, true),
+            ("B", false, true),
+            ("C", true, false),
+            ("D", false, false),
+        ] {
+            dropped_part(part, dropped_hi, drop_first).await;
+        }
+    })
+    .await;
+}
+
+/// With `drop_first`: an announce, the event of the dropped track, its drop, then the event of
+/// the current track. Otherwise: both events, the drop, then an announce.
+async fn dropped_part(part: &'static str, dropped_hi: bool, drop_first: bool) {
+    let seat = Attached::new(part).await;
+    let ben = &seat.ben;
+    let (old, new) = if dropped_hi {
+        (seat.hi.clone(), seat.lo.clone())
+    } else {
+        (seat.lo.clone(), seat.hi.clone())
+    };
+    let only_new = [(seat.ann, new.clone())];
+    let opened = if drop_first {
+        let opened = seat.announce();
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, seat.both(), "part {part}: {check:?}");
+        assert_eq!(
+            numbers(&check),
+            seat.each(&old, None, None),
+            "part {part}: the announce numbers neither: {check:?}"
+        );
+        ben.engine.soundboard_release_subscription_of(old.clone());
+        let check = ben.check().await;
+        assert_eq!(
+            numbers(&check),
+            seat.each(&old, Some(1), None),
+            "part {part}: {check:?}"
+        );
+        assert_eq!(
+            gains(&check),
+            seat.each(&old, VOLUME, 0.0),
+            "part {part}: {old}, the numbered track, plays: {check:?}"
+        );
+        ben.engine.soundboard_drop_received(old.clone());
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, only_new, "part {part}: {check:?}");
+        assert_eq!(
+            check.remote,
+            seat.remote(),
+            "the room holds both: {check:?}"
+        );
+        assert_eq!(
+            gains(&check),
+            [(new.clone(), VOLUME)],
+            "part {part}: {new} plays after the drop of {old}: {check:?}"
+        );
+        ben.engine.soundboard_release_subscription_of(new.clone());
+        opened
+    } else {
+        ben.engine.soundboard_release_subscription_of(old.clone());
+        ben.engine.soundboard_release_subscription_of(new.clone());
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, seat.both(), "part {part}: {check:?}");
+        assert_eq!(
+            numbers(&check),
+            seat.each(&old, Some(1), Some(2)),
+            "part {part}: both numbered: {check:?}"
+        );
+        ben.engine.soundboard_drop_received(old.clone());
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, only_new, "part {part}: {check:?}");
+        assert_eq!(
+            check.remote,
+            seat.remote(),
+            "the room holds both: {check:?}"
+        );
+        seat.announce()
+    };
+    let check = ben.check().await;
+    assert_eq!(check.held_subscriptions, [], "{check:?}");
+    assert_eq!(
+        check.received_tracks,
+        seat.both(),
+        "part {part}: {old} is received again from the room: {check:?}"
+    );
+    assert_eq!(
+        numbers(&check),
+        seat.each(&new, Some(2), None),
+        "part {part}: {new} numbered, {old} without a number: {check:?}"
+    );
+    assert_eq!(
+        gains(&check),
+        seat.each(&new, VOLUME, 0.0),
+        "part {part}: {new} plays, not {old}: {check:?}"
+    );
+    inside_gate(opened, &format!("part {part}: the gains after the drop"));
+    seat.close().await;
+}
+
+/// The subscription of the soundboard track of Ann reaches the soundboard of Ben after a full
+/// new connection of Ben, under the identifier that the room still holds: Ben keeps hearing
+/// the track of the current connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_late_subscription_after_a_new_connection_of_the_listener_keeps_the_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ben.engine.soundboard_hold_subscription();
+        ben.check().await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let sid = ann.check().await.soundboard[0].0.clone();
+        ben.until_check("Ben holds the subscription", |check| {
+            check.held_subscriptions == [sid.clone()]
+        })
+        .await;
+        ben.engine.simulate_full_reconnect();
+        let expected = [(ann.account, sid.clone())];
+        ben.until_check(
+            "Ben is connected again and receives the soundboard track of Ann",
+            |check| check.connected && check.received_tracks == expected,
+        )
+        .await;
+        let check = ann.check().await;
+        assert_eq!(check.soundboard.len(), 1, "{check:?}");
+        assert_eq!(check.soundboard[0].0, sid, "the same identifier: {check:?}");
+
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(SHORT, SOUND_HZ, "Ben hears a first play", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        inside_gate(opened, "the first play after the new connection");
+        ann.engine.soundboard(Soundboard::Stop);
+        ann.until_check("the track is muted after the stop", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+
+        ben.engine.soundboard_release_subscription();
+        let check = ben.check().await;
+        assert_eq!(check.held_subscriptions, [], "{check:?}");
+        let (_, opened) = ben.announce(&ann);
+        ann.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_level_within(
+            SHORT,
+            LATER_HZ,
+            "Ben hears a play after the late subscription",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the play after the late subscription");
+        let check = ben.check().await;
+        assert_eq!(check.received_tracks, expected, "{check:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+/// Ben receives the soundboard publication of Ann of this identifier, and only that one: the
+/// identifier that Ben received.
+async fn received_by(ben: &App, ann: &App, sid: &TrackSid) -> TrackSid {
+    let expected = [(ann.account, sid.clone())];
+    ben.until_check(
+        &format!("Ben receives the soundboard publication {sid} of Ann"),
+        |check| check.received_tracks == expected,
+    )
+    .await;
+    ben.check().await.received_tracks[0].1.clone()
+}
+
+/// Two full new connections of the call library, the second after the first completed: the
+/// room is connected again, the soundboard track of Ann is published under a new identifier
+/// and Ben received that identifier. Three identifiers of one publication of the same track
+/// object, then a play is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn two_full_new_connections_in_a_row_keep_one_soundboard_track_object() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published", |check| {
+            check.soundboard.len() == 1 && check.track.is_some()
+        })
+        .await;
+        let before = ann.check().await;
+        let (first, track) = before.soundboard[0].clone();
+        assert_eq!(track, before.track, "{before:?}");
+        let mut sids = vec![first.clone()];
+        let mut received = vec![received_by(&ben, &ann, &first).await];
+        let mut restarts = 0;
+        for restart in 1..=2 {
+            ann.engine.simulate_full_reconnect();
+            ann.until_check(
+                &format!("restart {restart}: connected, one soundboard publication under a new identifier"),
+                |check| {
+                    check.connected
+                        && check.soundboard.len() == 1
+                        && !sids.contains(&check.soundboard[0].0)
+                },
+            )
+            .await;
+            let check = ann.check().await;
+            assert_eq!(check.soundboard[0].1, track, "the same track object: {check:?}");
+            assert_eq!(check.track, track, "{check:?}");
+            let current = check.soundboard[0].0.clone();
+            received.push(received_by(&ben, &ann, &current).await);
+            sids.push(current);
+            restarts += 1;
+        }
+        assert_eq!(restarts, 2);
+        let mut distinct = sids.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "{sids:?}");
+        assert_eq!(received, sids, "Ben received the identifier of each stage");
+
+        let (_, opened) = ben.announce(&ann);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ben.until_level_within(
+            SHORT,
+            SOUND_HZ,
+            "Ben hears the sound after two new connections",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the sound after two new connections");
+        let check = ann.check().await;
+        assert_eq!(check.soundboard.len(), 1, "{check:?}");
+        assert_eq!(check.soundboard[0].1, track, "{check:?}");
+        assert_eq!(check.track, track, "{check:?}");
+        let current = check.soundboard[0].0.clone();
+        let heard = ben.check().await;
+        assert_eq!(heard.received_tracks, [(ann.account, current)], "{heard:?}");
+        ann.engine.soundboard(Soundboard::Stop);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_track_is_muted_at_the_end_of_a_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        let played = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(sound(5_000), tokio::time::Instant::now()));
+        // The play starts after the publication, and lasts five seconds.
+        ann.until_check_within(SHORT, "the track is published and unmuted", |check| {
+            soundboard_tracks(check) == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
+        })
+        .await;
+        // The deadline of the play is six seconds after it was asked for; the tick mutes at
+        // most two ticks after it.
+        ann.until_check_within(
+            Duration::from_millis(6_200).saturating_sub(played.elapsed()),
+            "the track is muted after the sound",
+            |check| soundboard_tracks(check) == [&muted_track()],
+        )
+        .await;
+        assert!(played.elapsed() >= Duration::from_secs(5));
+        assert_eq!(ann.check().await.taken, ["play"]);
+    })
+    .await;
+}
+
+/// A listen through the engine plays to this device and ends: the engine drops it at the end
+/// that its task tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_listen_is_heard_on_the_device_and_ends() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        let length = Duration::from_secs(4);
+        let listened = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Listen(sound(length.as_millis() as usize)));
+        assert!(ann.check().await.listening, "the listen started");
+        ann.until_level_within(SHORT, SOUND_HZ, "Ann hears her listen", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        ann.until_check("the listen ended", |check| !check.listening)
+            .await;
+        assert!(listened.elapsed() >= length);
+        // The actor takes the start and the end of the listen. The task gives 415 frames of
+        // 10 ms, the first at its start: the sound and 150 ms of silence, less one frame. The
+        // start of the task and the dispatch of its end take at most 200 ms.
+        let check = ann.check().await;
+        let given = length + Duration::from_millis(140);
+        let [took] = check.listened[..] else {
+            panic!("one listen ended: {check:?}");
+        };
+        assert!(
+            took >= given && took < given + Duration::from_millis(200),
+            "the listen took {took:?}"
+        );
+    })
+    .await;
+}
+
+/// A full new connection of the call library publishes the own track object again under a
+/// new identifier: one soundboard publication stays; a play that runs across the new
+/// connection goes on and is heard on the new publication, and a play after it is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the soundboard track is published and muted", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+                && check.soundboard.len() == 1
+                && check.track.is_some()
+        })
+        .await;
+        let before = ann.check().await;
+        let (old_sid, old_track) = before.soundboard[0].clone();
+        assert_eq!(old_track, before.track, "{before:?}");
+        ben.until_check("Ben receives the soundboard track", |check| {
+            check.received.len() == 1
+        })
+        .await;
+
+        let played = tokio::time::Instant::now();
+        let length = Duration::from_secs(30);
+        ann.engine
+            .soundboard(Soundboard::Play(sound(length.as_millis() as usize), played));
+        ann.until_check_within(SHORT, "the play runs, unmuted", |check| {
+            check.playing
+                && soundboard_tracks(check)
+                    == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
+        })
+        .await;
+        let running = ann.check().await.player;
+        ann.engine.simulate_full_reconnect();
+        ann.until_check_within(
+            REPUBLISH,
+            "one soundboard publication under a new identifier",
+            |check| check.soundboard.len() == 1 && check.soundboard[0].0 != old_sid,
+        )
+        .await;
+        let after = ann.check().await;
+        assert_eq!(
+            after.soundboard[0].1, old_track,
+            "the same track object: {after:?}"
+        );
+        assert_eq!(after.track, old_track, "{after:?}");
+        assert!(
+            after.playing,
+            "the play ran across the new connection: {after:?}"
+        );
+        assert_eq!(after.player, running, "no other order: {after:?}");
+
+        received_by(&ben, &ann, &after.soundboard[0].0).await;
+        let (_, opened) = ben.announce(&ann);
+        ben.until_level_within(
+            SHORT,
+            SOUND_HZ,
+            "Ben hears the running play after the new identifier",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the running play after the new connection");
+        let check = ann.check().await;
+        assert!(check.playing && check.player == running, "{check:?}");
+        assert!(played.elapsed() < length, "the sound ended");
+        ann.engine.soundboard(Soundboard::Stop);
+        ann.until_check("the track is muted after the stop", |check| {
+            !check.playing && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+        let check = ann.check().await;
+        assert_eq!(check.soundboard.len(), 1, "{check:?}");
+        assert_eq!(check.soundboard[0].1, old_track, "{check:?}");
+
+        let (_, opened) = ben.announce(&ann);
+        ann.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 8_000),
+            tokio::time::Instant::now(),
+        ));
+        ben.until_level_within(
+            SHORT,
+            LATER_HZ,
+            "Ben hears a play after the new connection",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+        inside_gate(opened, "the play after the new connection");
+        ann.engine.soundboard(Soundboard::Stop);
+        ann.until_check("the track is muted after the stop", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+    })
+    .await;
+}

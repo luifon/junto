@@ -1,0 +1,2261 @@
+//! The soundboard in a call (ADR 0709): this device plays a sound into an audio track of its
+//! own beside the microphone track, of source Unknown and named `soundboard`, and mixes the
+//! soundboard track of another person only while a play of that person was announced.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use futures_util::{Stream, StreamExt};
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
+use livekit::options::{AudioEncoding, TrackPublishOptions};
+use livekit::prelude::{
+    ConnectionState, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteAudioTrack,
+    RemoteTrack, RemoteTrackPublication, Room, TrackKind, TrackSid, TrackSource,
+};
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::share::Arriving;
+use super::{
+    Actor, Command, Connection, Engine, PUBLISH_LIMIT, Publication, ShareState, account_of,
+};
+use crate::audio::playout::{BLOCK_SAMPLES, SourceHandle};
+use crate::audio::{FRAME_SAMPLES, PLAYOUT_CHANNELS, SAMPLE_RATE};
+use crate::camera::CameraState;
+
+pub const TRACK_NAME: &str = "soundboard";
+/// `TrackSource.UNKNOWN` in the protocol of the media server.
+const UNKNOWN_SOURCE: i32 = 0;
+const BITRATE: u64 = 64_000;
+/// The source holds at most twice this much sound before the encoder.
+const QUEUE_MS: u32 = 50;
+/// Silence after a sound: the queue of the source empties into the encoder, and the queue of
+/// a receiver starts (three blocks) and plays out before the track is muted.
+const TAIL_FRAMES: usize = 15;
+const GATE_MARGIN: Duration = Duration::from_secs(1);
+/// The longest sound of the protocol: no announce keeps a gate or its timer longer.
+const LONGEST_SOUND: Duration =
+    Duration::from_secs(junto_client_core::protocol::soundboard::LONGEST_SECONDS as u64);
+/// How often a track that waits for a picture publication or for the connection checks again,
+/// and how often the mute state is applied again while the publication is gone.
+const WAIT: Duration = Duration::from_millis(100);
+/// The longest wait for a publication: then the next prepare or play tries again.
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+/// The longest time for which the mute state is applied again: a publication that the call
+/// library publishes again is back within it.
+const MUTE_LIMIT: Duration = Duration::from_secs(10);
+const CAPTURE_TRIES: usize = 5;
+/// The longest wait for the source to take one frame; it takes one within about 20 ms.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone)]
+pub enum Soundboard {
+    /// The person opened the soundboard: the track is published, muted.
+    Prepare,
+    /// Plays mono samples at 48 kHz into the track; a running play ends. The time is when the
+    /// media library took the command.
+    Play(Arc<[i16]>, Instant),
+    Stop,
+    /// Plays mono samples at 48 kHz to this device only.
+    Listen(Arc<[i16]>),
+    /// The volume of every soundboard sound for this listener: 0.0 to 1.0.
+    Volume(f32),
+    MutePerson(AccountId, bool),
+    /// A play of a person started, of this length.
+    Announce {
+        person: AccountId,
+        play: SoundPlayId,
+        length: Duration,
+    },
+    Ended {
+        person: AccountId,
+        play: SoundPlayId,
+    },
+}
+
+impl Soundboard {
+    #[cfg(feature = "test-support")]
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Play(..) => "play",
+            Self::Stop => "stop",
+            Self::Listen(_) => "listen",
+            Self::Volume(_) => "volume",
+            Self::MutePerson(..) => "mute person",
+            Self::Announce { .. } => "announce",
+            Self::Ended { .. } => "ended",
+        }
+    }
+}
+
+pub(super) enum Message {
+    Asked(Soundboard),
+    /// The answer to the publication attempt of a number.
+    Published(u64, Result<LocalTrackPublication, String>),
+    /// The play of the order of a number has ended.
+    Played(u64),
+    /// The own track checks a running play, a wait for a publication and a mute again.
+    Tick(Instant),
+    GateDue,
+    /// The listen of a number has given its last frame.
+    Listened(u64),
+    #[cfg(feature = "test-support")]
+    Check(oneshot::Sender<SoundboardCheck>),
+    /// Withdraws the own publication.
+    #[cfg(feature = "test-support")]
+    Withdraw,
+    /// Acts as when the read says lost, whatever the map holds.
+    #[cfg(feature = "test-support")]
+    Lose,
+    /// A running play of this deadline whose end the player never tells: the weak handle of
+    /// its ear is the answer.
+    #[cfg(feature = "test-support")]
+    Unended(Instant, oneshot::Sender<Weak<SourceHandle>>),
+    /// Holds subscribed soundboard tracks before the engine takes them: every one, or the next
+    /// one while none is held.
+    #[cfg(feature = "test-support")]
+    HoldSubscription {
+        every: bool,
+    },
+    /// The engine takes the held subscription of an identifier now, or every held one in its
+    /// order and ends the hold.
+    #[cfg(feature = "test-support")]
+    ReleaseSubscription(Option<TrackSid>),
+    /// The engine drops a received soundboard track of this identifier as at its unsubscribe
+    /// or unpublish event, and leaves the room as it is.
+    #[cfg(feature = "test-support")]
+    DropReceived(TrackSid),
+    /// A prepare whose wait ends after the first duration, and a publication step that holds
+    /// the actor for the second one between its reads of the map and its read of the time.
+    #[cfg(feature = "test-support")]
+    PublishLate(Duration, Duration),
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundboardCheck {
+    /// Every own publication: its name, its source, and whether it is muted.
+    pub own: Vec<(String, TrackSource, bool)>,
+    /// The own publications named as the soundboard track: the identifier of each and the
+    /// identifier of its track object.
+    pub soundboard: Vec<(TrackSid, Option<String>)>,
+    /// The identifier of the track object of the own track while it is published or being
+    /// published.
+    pub track: Option<String>,
+    /// The number of the last order to the player, while the engine has one.
+    pub player: Option<u64>,
+    /// A play runs on the own track.
+    pub playing: bool,
+    /// The sources of the own publications when the soundboard track was published.
+    pub beside: Option<Vec<TrackSource>>,
+    /// For each received soundboard track, by its identifier: the person and the gain that
+    /// its source was given last.
+    pub received: Vec<(AccountId, f32)>,
+    pub taken: Vec<&'static str>,
+    /// Each answer of the guard before a publication: whether a picture publication was
+    /// under way.
+    pub guards: Vec<bool>,
+    /// For each answer to a publication of the own track: whether the publication was muted,
+    /// as the call library sent it to the media server.
+    pub published_muted: Vec<bool>,
+    /// The people whose gate has not been closed, by the end of the play or by its time.
+    pub unclosed: Vec<AccountId>,
+    pub listening: bool,
+    /// Every own publication: its name and its identifier.
+    pub publications: Vec<(String, TrackSid)>,
+    /// The connection holds as the publication step reads it.
+    pub connected: bool,
+    /// The publication attempts of the own track.
+    pub attempts: u64,
+    /// For each received soundboard track, by its identifier: the person and the identifier.
+    pub received_tracks: Vec<(AccountId, TrackSid)>,
+    /// For each received soundboard track, by its identifier: its number of arrival, or none
+    /// while the engine has handled no subscription event of it since it was received.
+    pub arrivals: Vec<Option<u64>>,
+    /// Every audio publication of source Unknown of the other people: its identifier, and
+    /// whether this device subscribes to it.
+    pub remote: Vec<(TrackSid, bool)>,
+    /// The identifiers of the subscriptions that the engine holds before it takes them.
+    pub held_subscriptions: Vec<TrackSid>,
+    /// For each listen that ended, the time from its start to its end as the actor took them.
+    pub listened: Vec<Duration>,
+}
+
+/// A remote audio track of this source is a soundboard track, whatever its name: none
+/// reaches the voice path.
+pub(super) fn takes(source: TrackSource) -> bool {
+    source == TrackSource::Unknown
+}
+
+fn volume_of(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The gain of a received soundboard track: never above 100 %.
+fn gain(volume: f32, muted: bool, open: bool) -> f32 {
+    if muted || !open {
+        0.0
+    } else {
+        volume_of(volume)
+    }
+}
+
+/// A picture publication is under way: the camera starts and is not held, a share starts or
+/// publishes its picture, or the picture track of an ended share has not been answered
+/// (ADR 0737).
+fn picture_under_way(
+    camera: Option<&CameraState>,
+    camera_held: bool,
+    shares: &[ShareState],
+    pictures_publishing: bool,
+    pictures_arriving: bool,
+) -> bool {
+    camera.is_some_and(|state| *state == CameraState::Starting && !camera_held)
+        || shares
+            .iter()
+            .any(|share| matches!(share, ShareState::Starting))
+        || pictures_publishing
+        || pictures_arriving
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Publish,
+    Wait,
+    Nothing,
+}
+
+/// While the call library connects anew it holds a lock in which a publication waits until
+/// it times out: the track waits.
+fn next_step(connection: Connection, joined: bool, under_way: bool, may_send: bool) -> Step {
+    match connection {
+        Connection::Connecting | Connection::Reconnecting => Step::Wait,
+        _ if !joined => Step::Nothing,
+        _ if under_way => Step::Wait,
+        _ if !may_send => Step::Nothing,
+        _ => Step::Publish,
+    }
+}
+
+/// The connection holds only while the engine and the room both say so: the room starts a full
+/// new connection, and takes the publications out to publish them again, before the engine
+/// hears of it.
+fn connection_now(cached: Connection, live: Option<ConnectionState>) -> Connection {
+    match (cached, live) {
+        (Connection::Connected, Some(ConnectionState::Connected)) => Connection::Connected,
+        (Connection::Connected, _) => Connection::Reconnecting,
+        (cached, _) => cached,
+    }
+}
+
+/// The own publication is the one whose track is the own track object, by the identifier that
+/// the object got at its creation, whatever the identifier and the name of the publication.
+fn ours<T>(publications: impl IntoIterator<Item = (T, Option<String>)>, id: &str) -> Option<T> {
+    publications
+        .into_iter()
+        .find(|(_, track)| track.as_deref() == Some(id))
+        .map(|(publication, _)| publication)
+}
+
+/// What the publication step does with the own track while none is published: take the kept
+/// track object when it is in the map, publish it again when it is not, or publish a first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Object {
+    Take,
+    Again,
+    First,
+}
+
+fn object_step(kept: bool, in_map: bool) -> Object {
+    match (kept, in_map) {
+        (true, true) => Object::Take,
+        (true, false) => Object::Again,
+        (false, _) => Object::First,
+    }
+}
+
+/// The own publication is lost only when the five reads, taken in this order with no wait
+/// between them, find it absent between two reads of a connected room and two equal
+/// identifiers of the track, and the engine holds its connection. The call library gives the
+/// track a new identifier when it publishes it again; it changes the map and says the room is
+/// connected also during new connections that overlap.
+fn lost(
+    sid_before: &TrackSid,
+    before: ConnectionState,
+    present: bool,
+    after: ConnectionState,
+    sid_after: &TrackSid,
+    engine: Connection,
+) -> bool {
+    !present
+        && before == ConnectionState::Connected
+        && after == ConnectionState::Connected
+        && sid_before == sid_after
+        && engine == Connection::Connected
+}
+
+/// A publication as the mute reads it: its track, with the mute state of the track. Without
+/// a track a publication reads the mute state of its first metadata.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    track: Option<(TrackSid, bool)>,
+}
+
+impl Seen {
+    fn of(publication: &LocalTrackPublication) -> Self {
+        Self {
+            track: publication
+                .track()
+                .map(|track| (track.sid(), track.is_muted())),
+        }
+    }
+}
+
+/// The mute is settled only on the publication that is in the map after it was given, with
+/// the track that it was given to, and with that state on the track.
+fn mute_settled(before: &Seen, after: Option<&Seen>, muted: bool) -> bool {
+    match (&before.track, after.and_then(|after| after.track.as_ref())) {
+        (Some((looked_up, _)), Some((sid, track_muted))) => {
+            looked_up == sid && *track_muted == muted
+        }
+        _ => false,
+    }
+}
+
+/// The wait for a publication goes on while a prepare or a play waits, until its end.
+fn wait_goes_on(now: Instant, until: Option<Instant>, prepared: bool, pending: bool) -> bool {
+    (prepared || pending) && until.is_none_or(|until| now < until)
+}
+
+fn later(now: Instant, by: Duration) -> Instant {
+    now.checked_add(by).unwrap_or(now)
+}
+
+/// The end of a publication decided at `now`: a publication started in a wait ends with the
+/// wait.
+fn publish_until(now: Instant, until: Option<Instant>) -> Instant {
+    let limit = later(now, PUBLISH_LIMIT);
+    until.map_or(limit, |until| until.min(limit))
+}
+
+/// Makes the publication only before its end, and ends it there.
+async fn publish_by<T, E: Display, F: Future<Output = Result<T, E>>>(
+    until: Instant,
+    make: impl FnOnce() -> F,
+) -> Result<T, String> {
+    if Instant::now() >= until {
+        return Err("the time of the publication had passed".to_owned());
+    }
+    match tokio::time::timeout_at(until, make()).await {
+        Ok(Ok(publication)) => Ok(publication),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("no answer of the media server".to_owned()),
+    }
+}
+
+/// The mute state is applied again while it is not settled, until its end.
+fn mute_again(published: bool, settled: bool, until: Instant, now: Instant) -> bool {
+    published && !settled && now < until
+}
+
+fn sound_length(samples: usize) -> Duration {
+    let samples = u64::try_from(samples).unwrap_or(u64::MAX);
+    Duration::from_micros(samples.saturating_mul(1_000_000) / u64::from(SAMPLE_RATE))
+}
+
+fn own_source() -> NativeAudioSource {
+    NativeAudioSource::new(
+        AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        },
+        SAMPLE_RATE,
+        1,
+        QUEUE_MS,
+    )
+}
+
+/// The own track, muted from its start: the call library sends the mute state of a track
+/// with its publication, and the listeners see that state first.
+fn own_track(source: &NativeAudioSource) -> LocalAudioTrack {
+    let track =
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
+    track.mute();
+    track
+}
+
+/// A play asked for before the track was published. It starts at the latest after its length
+/// and the margin of the gates from the time it was asked for: the listeners heard of it then.
+struct Pending {
+    samples: Arc<[i16]>,
+    latest: Instant,
+}
+
+impl Pending {
+    fn new(samples: Arc<[i16]>, asked: Instant) -> Self {
+        let latest = asked
+            .checked_add(sound_length(samples.len()).saturating_add(GATE_MARGIN))
+            .unwrap_or(asked);
+        Self { samples, latest }
+    }
+}
+
+/// The newest play that each person announced, and while its gate is open the time at which
+/// it closes. The newest play stays after its end for the life of the engine, so that a late
+/// or repeated announce of it or of an older play changes nothing.
+#[derive(Debug, Default)]
+struct Gates(HashMap<AccountId, (SoundPlayId, Option<Instant>)>);
+
+impl Gates {
+    /// Returns whether the gate took the play.
+    fn announce(
+        &mut self,
+        person: AccountId,
+        play: SoundPlayId,
+        length: Duration,
+        now: Instant,
+    ) -> bool {
+        if self.0.get(&person).is_some_and(|(held, _)| *held >= play) {
+            return false;
+        }
+        let Some(until) = now
+            .checked_add(length)
+            .and_then(|until| until.checked_add(GATE_MARGIN))
+        else {
+            return false;
+        };
+        self.0.insert(person, (play, Some(until)));
+        true
+    }
+
+    fn ended(&mut self, person: AccountId, play: SoundPlayId) {
+        if let Some((held, until)) = self.0.get_mut(&person)
+            && *held == play
+        {
+            *until = None;
+        }
+    }
+
+    fn open(&self, person: AccountId, now: Instant) -> bool {
+        self.0
+            .get(&person)
+            .and_then(|(_, until)| *until)
+            .is_some_and(|until| now < until)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn unclosed(&self) -> Vec<AccountId> {
+        let mut unclosed: Vec<AccountId> = self
+            .0
+            .iter()
+            .filter(|(_, (_, until))| until.is_some())
+            .map(|(person, _)| *person)
+            .collect();
+        unclosed.sort();
+        unclosed
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for (_, until) in self.0.values_mut() {
+            if until.is_some_and(|until| now >= until) {
+                *until = None;
+            }
+        }
+    }
+}
+
+/// The rank of a received track among those of its person: the join time of its participant,
+/// the identity of that participant, and its arrival at this device. The track of the greatest
+/// rank is played.
+type Rank = (i64, String, Arrival);
+
+/// A track is numbered when the engine handles its own subscription event. A track without a
+/// number ranks below every numbered one: its event can be still to come, can be older than an
+/// end event of the track, or can never come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Arrival {
+    Seen,
+    Told(u64),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    drop: Vec<TrackSid>,
+    build: Vec<TrackSid>,
+}
+
+/// The received tracks of a person follow the room: those that it no longer holds go, those
+/// that it holds come, and the track of an event that it holds is received anew.
+fn receive_plan(current: &[TrackSid], held: &[TrackSid], event: Option<&TrackSid>) -> Plan {
+    let renewed = event.filter(|sid| current.contains(sid));
+    let mut drop: Vec<TrackSid> = held
+        .iter()
+        .filter(|sid| !current.contains(sid) || renewed == Some(*sid))
+        .cloned()
+        .collect();
+    let mut build: Vec<TrackSid> = current
+        .iter()
+        .filter(|sid| !held.contains(sid) || renewed == Some(*sid))
+        .cloned()
+        .collect();
+    drop.sort();
+    build.sort();
+    build.dedup();
+    Plan { drop, build }
+}
+
+/// The arrival of each track that a plan builds, from the arrivals of the dropped receivers
+/// and the counter, and the counter after them.
+fn arrivals(
+    plan: &Plan,
+    event: Option<&TrackSid>,
+    dropped: &HashMap<TrackSid, Arrival>,
+    counter: u64,
+) -> (HashMap<TrackSid, Arrival>, u64) {
+    let mut counter = counter;
+    let mut given = HashMap::new();
+    for sid in &plan.build {
+        let arrival = if event != Some(sid) {
+            Arrival::Seen
+        } else if let Some(Arrival::Told(number)) = dropped.get(sid) {
+            Arrival::Told(*number)
+        } else {
+            counter += 1;
+            Arrival::Told(counter)
+        };
+        given.insert(sid.clone(), arrival);
+    }
+    (given, counter)
+}
+
+/// The played track of a person: the one of the greatest rank.
+fn played<'a>(ranks: impl IntoIterator<Item = (&'a TrackSid, &'a Rank)>) -> Option<&'a TrackSid> {
+    ranks
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+        .map(|(sid, _)| sid)
+}
+
+struct Received {
+    person: AccountId,
+    rank: Rank,
+    /// The only strong handle of the source: the source leaves the mix when this is dropped.
+    source: Arc<SourceHandle>,
+    task: JoinHandle<()>,
+    /// The gain that the source was given last.
+    gain: f32,
+}
+
+impl Drop for Received {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct Task(Option<JoinHandle<()>>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// A sound on its way to this device only. Its task holds the ear weakly, so the ear leaves
+/// the mix when the listen is dropped.
+struct Play {
+    number: u64,
+    ear: Arc<SourceHandle>,
+}
+
+struct Listening {
+    play: Play,
+    _task: Task,
+}
+
+/// What the player gives the frames of a sound to.
+trait Sink: Clone + Send + Sync + 'static {
+    /// Returns whether the source took the frame.
+    fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static;
+    fn clear(&self);
+    /// The same source object, not a source made for another attempt.
+    fn same(&self, other: &Self) -> bool;
+}
+
+async fn capture(source: &NativeAudioSource, frame: &[i16; FRAME_SAMPLES]) -> bool {
+    let frame = AudioFrame {
+        data: frame[..].into(),
+        sample_rate: SAMPLE_RATE,
+        num_channels: 1,
+        samples_per_channel: FRAME_SAMPLES as u32,
+    };
+    source.capture_frame(&frame).await.is_ok()
+}
+
+impl Sink for Arc<NativeAudioSource> {
+    fn give(&self, frame: [i16; FRAME_SAMPLES]) -> impl Future<Output = bool> + Send + 'static {
+        let source = self.clone();
+        async move { capture(&source, &frame).await }
+    }
+
+    fn clear(&self) {
+        self.clear_buffer();
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+}
+
+#[derive(Clone)]
+enum Job<S> {
+    Play {
+        samples: Arc<[i16]>,
+        source: S,
+        ear: Weak<SourceHandle>,
+        deadline: Instant,
+    },
+    Stop,
+}
+
+/// What the engine asks of the player. Every order ends what runs, and a newer order replaces
+/// one that the player has not read. The generation counts the ends of the connection.
+#[derive(Clone)]
+struct Order<S> {
+    number: u64,
+    generation: u64,
+    job: Job<S>,
+}
+
+enum Ending {
+    Newer,
+    Played,
+    Gone,
+}
+
+fn newer<S>(orders: &watch::Receiver<Order<S>>) -> Option<Ending> {
+    match orders.has_changed() {
+        Ok(false) => None,
+        Ok(true) => Some(Ending::Newer),
+        Err(_) => Some(Ending::Gone),
+    }
+}
+
+fn cut<S: Sink>(source: &S, given: &mut Option<S>) -> Ending {
+    source.clear();
+    *given = None;
+    Ending::Played
+}
+
+/// A capture of one frame: nothing when it did not start.
+type Capture = Pin<Box<dyn Future<Output = Option<bool>> + Send>>;
+
+/// Gives a frame to the source only before the deadline, read at the first poll, right before
+/// the native call.
+fn capture_by<S: Sink>(source: &S, frame: [i16; FRAME_SAMPLES], deadline: Instant) -> Capture {
+    let source = source.clone();
+    Box::pin(async move {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        Some(source.give(frame).await)
+    })
+}
+
+/// A capture that the source took and whose completion did not come in time: the source
+/// refuses every other capture until it comes.
+struct Outstanding<S> {
+    source: S,
+    capture: Capture,
+}
+
+/// Waits for the outstanding completion of a capture on this source, until the capture limit
+/// and the deadline. Returns whether the source can take a frame.
+async fn completed<S: Sink>(
+    outstanding: &mut Option<Outstanding<S>>,
+    source: &S,
+    deadline: Instant,
+) -> bool {
+    let Some(mut held) = outstanding.take() else {
+        return true;
+    };
+    if !held.source.same(source) {
+        return true;
+    }
+    let limit = later(Instant::now(), CAPTURE_LIMIT).min(deadline);
+    if tokio::time::timeout_at(limit, &mut held.capture)
+        .await
+        .is_ok()
+    {
+        return true;
+    }
+    *outstanding = Some(held);
+    false
+}
+
+/// The frames of a sound and the silence after it, into the own ear and the source, each at
+/// the time at which the source takes it.
+async fn play<S: Sink>(
+    orders: &watch::Receiver<Order<S>>,
+    samples: &[i16],
+    source: &S,
+    ear: &Weak<SourceHandle>,
+    deadline: Instant,
+    given: &mut Option<S>,
+    outstanding: &mut Option<Outstanding<S>>,
+) -> Ending {
+    for frame in with_tail(samples) {
+        if Instant::now() >= deadline {
+            return cut(source, given);
+        }
+        if let Some(ending) = newer(orders) {
+            return ending;
+        }
+        if !completed(outstanding, source, deadline).await {
+            tracing::info!("the soundboard source did not complete an earlier frame in time");
+            return cut(source, given);
+        }
+        if let Some(ear) = ear.upgrade() {
+            ear.push(&stereo(&frame));
+        }
+        let mut tries = 0;
+        loop {
+            if let Some(ending) = newer(orders) {
+                return ending;
+            }
+            let now = Instant::now();
+            if given.is_none() {
+                *given = Some(source.clone());
+            }
+            let limit = later(now, CAPTURE_LIMIT).min(deadline);
+            let mut capture = capture_by(source, frame, deadline);
+            match tokio::time::timeout_at(limit, &mut capture).await {
+                Ok(None) => return cut(source, given),
+                Ok(Some(true)) => break,
+                Ok(Some(false)) => {
+                    tries += 1;
+                    if tries == CAPTURE_TRIES {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => {
+                    tracing::info!("the soundboard source took no frame in time");
+                    *outstanding = Some(Outstanding {
+                        source: source.clone(),
+                        capture,
+                    });
+                    return cut(source, given);
+                }
+            }
+        }
+    }
+    Ending::Played
+}
+
+/// The one task that gives frames to the own source and the own ear and empties the source.
+/// At the start of every order it empties the source that it gave frames to since its last
+/// clear, so no frame of an earlier order follows that clear. A capture that timed out is
+/// dropped when its completion comes while the player is idle, and at an order of a newer
+/// generation, with its source.
+async fn player<S: Sink>(
+    mut orders: watch::Receiver<Order<S>>,
+    commands: mpsc::WeakUnboundedSender<Command>,
+) {
+    let mut given: Option<S> = None;
+    let mut outstanding: Option<Outstanding<S>> = None;
+    let mut generation = 0;
+    loop {
+        let changed = match &mut outstanding {
+            Some(held) => tokio::select! {
+                changed = orders.changed() => changed,
+                _ = &mut held.capture => {
+                    outstanding = None;
+                    continue;
+                }
+            },
+            None => orders.changed().await,
+        };
+        if changed.is_err() {
+            return;
+        }
+        loop {
+            let order = orders.borrow_and_update().clone();
+            if order.generation != generation {
+                generation = order.generation;
+                outstanding = None;
+            }
+            if let Some(source) = given.take() {
+                source.clear();
+            }
+            let Job::Play {
+                samples,
+                source,
+                ear,
+                deadline,
+            } = order.job
+            else {
+                break;
+            };
+            let ending = play(
+                &orders,
+                &samples,
+                &source,
+                &ear,
+                deadline,
+                &mut given,
+                &mut outstanding,
+            )
+            .await;
+            match ending {
+                Ending::Newer => {}
+                Ending::Played => {
+                    tell(&commands, Message::Played(order.number));
+                    break;
+                }
+                Ending::Gone => return,
+            }
+        }
+    }
+}
+
+/// A play given to the player, with the only strong handle of its ear.
+struct Running {
+    number: u64,
+    ear: Arc<SourceHandle>,
+    deadline: Instant,
+}
+
+/// The own track: the track object is its identity, and every attempt has a track and a
+/// source of its own.
+enum Track<S> {
+    None,
+    Waiting {
+        until: Instant,
+    },
+    Publishing {
+        attempt: u64,
+        track: LocalAudioTrack,
+        source: S,
+    },
+    Published {
+        track: LocalAudioTrack,
+        source: S,
+        id: String,
+    },
+}
+
+/// The source and the track object of the first answered publication of a connection: the
+/// engine makes no other until the connection ends.
+struct Kept<S> {
+    track: LocalAudioTrack,
+    source: S,
+    id: String,
+}
+
+/// The own track and its player, made at the first prepare or play of the engine.
+struct Own<S = Arc<NativeAudioSource>> {
+    orders: watch::Sender<Order<S>>,
+    /// The number of the last order.
+    number: u64,
+    generation: u64,
+    track: Track<S>,
+    kept: Option<Kept<S>>,
+    /// Counts the publication attempts of the engine.
+    attempt: u64,
+    pending: Option<Pending>,
+    /// A prepare waits for the publication.
+    prepared: bool,
+    play: Option<Running>,
+    /// The mute state is not settled, and is applied again until then.
+    mute_until: Option<Instant>,
+    tick_armed: bool,
+    /// The time at which the tick that is handled now was due.
+    due: Option<Instant>,
+}
+
+impl<S: Sink> Own<S> {
+    fn new(runtime: &tokio::runtime::Handle, commands: mpsc::WeakUnboundedSender<Command>) -> Self {
+        let (orders, taken) = watch::channel(Order {
+            number: 0,
+            generation: 0,
+            job: Job::Stop,
+        });
+        runtime.spawn(player(taken, commands));
+        Self {
+            orders,
+            number: 0,
+            generation: 0,
+            track: Track::None,
+            kept: None,
+            attempt: 0,
+            pending: None,
+            prepared: false,
+            play: None,
+            mute_until: None,
+            tick_armed: false,
+            due: None,
+        }
+    }
+
+    fn order(&mut self, job: Job<S>) -> u64 {
+        self.number += 1;
+        self.orders.send_replace(Order {
+            number: self.number,
+            generation: self.generation,
+            job,
+        });
+        self.number
+    }
+
+    /// The track is to be muted: no play runs.
+    fn muted(&self) -> bool {
+        self.play.is_none()
+    }
+
+    fn published(&self) -> bool {
+        matches!(self.track, Track::Published { .. })
+    }
+
+    #[cfg(feature = "test-support")]
+    fn track_id(&self) -> Option<&str> {
+        match &self.track {
+            Track::Published { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A play is the newest command: what waits or runs ends. Returns false when it passed its
+    /// deadline: then it acted as a stop.
+    fn play_asked(&mut self, pending: Pending, now: Instant) -> bool {
+        self.pending = None;
+        let expired = now > pending.latest;
+        if self.play.take().is_some() || expired {
+            self.order(Job::Stop);
+        }
+        if !expired {
+            self.pending = Some(pending);
+        }
+        !expired
+    }
+
+    fn can_start(&self, now: Instant) -> bool {
+        self.published()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| now <= pending.latest)
+    }
+
+    /// Gives the waiting play to the player; `unmute` applies the mute state of the running
+    /// play before the player can read the order.
+    fn start(&mut self, ear: SourceHandle, now: Instant, unmute: impl FnOnce(&Self)) -> bool {
+        if !self.can_start(now) {
+            return false;
+        }
+        let (Track::Published { source, .. }, Some(Pending { samples, latest })) =
+            (&self.track, self.pending.take())
+        else {
+            return false;
+        };
+        let source = source.clone();
+        let ear = Arc::new(ear);
+        let weak = Arc::downgrade(&ear);
+        self.play = Some(Running {
+            number: self.number + 1,
+            ear,
+            deadline: latest,
+        });
+        unmute(self);
+        self.order(Job::Play {
+            samples,
+            source,
+            ear: weak,
+            deadline: latest,
+        });
+        true
+    }
+
+    fn stop(&mut self) {
+        self.pending = None;
+        self.play = None;
+        self.order(Job::Stop);
+    }
+
+    /// Returns whether the play of the number was the running one.
+    fn played(&mut self, number: u64) -> bool {
+        if self.play.as_ref().is_some_and(|play| play.number == number) {
+            self.play = None;
+            self.orders.send_if_modified(|order| {
+                if order.number == number {
+                    order.job = Job::Stop;
+                }
+                false
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A running play whose end was not told by its deadline and a tick.
+    fn overdue(&self, now: Instant) -> bool {
+        self.play
+            .as_ref()
+            .is_some_and(|play| now > later(play.deadline, WAIT))
+    }
+
+    fn drop_spent(&mut self, now: Instant) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now > pending.latest)
+        {
+            self.pending = None;
+        }
+    }
+
+    fn end_wait(&mut self) {
+        self.track = Track::None;
+        self.pending = None;
+        self.prepared = false;
+    }
+
+    /// The publication is gone: the next publication starts from none, and what waits for it
+    /// stays.
+    fn lose(&mut self) {
+        self.track = Track::None;
+        self.play = None;
+        self.mute_until = None;
+        self.order(Job::Stop);
+    }
+
+    /// The read says lost: the kept track object is muted, so that a publication of it carries
+    /// that state.
+    fn lost_publication(&mut self) {
+        self.lose();
+        if let Some(kept) = &self.kept
+            && !kept.track.is_muted()
+        {
+            kept.track.mute();
+        }
+    }
+
+    /// The kept track object is in the map: it is the own publication, with no request.
+    fn take_kept(&mut self) {
+        if let Some(kept) = &self.kept {
+            self.track = Track::Published {
+                track: kept.track.clone(),
+                source: kept.source.clone(),
+                id: kept.id.clone(),
+            };
+            self.prepared = false;
+        }
+    }
+
+    /// The connection ended: the player stays, and the track, its kept object, what waits and
+    /// a capture that the player keeps go.
+    fn reset(&mut self) {
+        self.generation += 1;
+        self.lose();
+        self.kept = None;
+        self.pending = None;
+        self.prepared = false;
+    }
+
+    /// Starts a publication attempt that ends at `until`, read at `now`: returns its number and
+    /// its track.
+    fn attempt_by(
+        &mut self,
+        until: Instant,
+        now: Instant,
+        make: impl FnOnce() -> (S, LocalAudioTrack),
+    ) -> Option<(u64, LocalAudioTrack)> {
+        if now >= until {
+            self.end_wait();
+            return None;
+        }
+        let (source, track) = self.object(make);
+        self.attempt += 1;
+        self.track = Track::Publishing {
+            attempt: self.attempt,
+            track: track.clone(),
+            source,
+        };
+        self.prepared = false;
+        Some((self.attempt, track))
+    }
+
+    /// The current attempt was answered: its track is the own publication, and every prepare
+    /// that waited, also one that came during the attempt, is satisfied.
+    fn answered(&mut self) {
+        self.prepared = false;
+        if let Track::Publishing { track, source, .. } =
+            std::mem::replace(&mut self.track, Track::None)
+        {
+            let id = track.rtc_track().id();
+            self.track = Track::Published { track, source, id };
+        }
+        self.keep();
+    }
+
+    /// The first answered publication of a connection keeps its object.
+    fn keep(&mut self) {
+        if self.kept.is_some() {
+            return;
+        }
+        if let Track::Published { track, source, id } = &self.track {
+            self.kept = Some(Kept {
+                track: track.clone(),
+                source: source.clone(),
+                id: id.clone(),
+            });
+        }
+    }
+
+    /// The source and the track object of an attempt: the kept ones, muted, or new ones before
+    /// the first answered publication of the connection.
+    fn object(&self, make: impl FnOnce() -> (S, LocalAudioTrack)) -> (S, LocalAudioTrack) {
+        match &self.kept {
+            Some(kept) => {
+                kept.track.mute();
+                (kept.source.clone(), kept.track.clone())
+            }
+            None => make(),
+        }
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.track, Track::Waiting { .. })
+            || self.mute_until.is_some()
+            || self.play.is_some()
+    }
+
+    /// The time of the next tick, when one is to be started: one at a time, while something is
+    /// open.
+    fn arm(&mut self, now: Instant) -> Option<Instant> {
+        let due = self.due.take();
+        if self.tick_armed || !self.open() {
+            return None;
+        }
+        self.tick_armed = true;
+        Some(due.map_or_else(|| later(now, WAIT), |due| later(due, WAIT).max(now)))
+    }
+
+    /// Applies the mute state again with `set` while it is not settled, until its end.
+    fn retry_mute(&mut self, now: Instant, set: impl FnOnce(&Self) -> bool) {
+        let Some(until) = self.mute_until else {
+            return;
+        };
+        if now >= until {
+            self.mute_until = None;
+            return;
+        }
+        let settled = set(self);
+        if !mute_again(self.published(), settled, until, now) {
+            self.mute_until = None;
+        }
+    }
+
+    fn ticked(&mut self, at: Instant) {
+        self.tick_armed = false;
+        self.due = Some(at);
+    }
+}
+
+#[cfg(feature = "test-support")]
+struct Hold {
+    every: bool,
+    held: Vec<(RemoteTrackPublication, String)>,
+}
+
+pub(super) struct State {
+    commands: mpsc::WeakUnboundedSender<Command>,
+    own: Option<Own>,
+    plays: u64,
+    received: HashMap<TrackSid, Received>,
+    arrivals: u64,
+    gates: Gates,
+    volume: f32,
+    muted: HashSet<AccountId>,
+    listen: Option<Listening>,
+    #[cfg(feature = "test-support")]
+    taken: Vec<&'static str>,
+    #[cfg(feature = "test-support")]
+    beside: Option<Vec<TrackSource>>,
+    #[cfg(feature = "test-support")]
+    guards: Vec<bool>,
+    #[cfg(feature = "test-support")]
+    published_muted: Vec<bool>,
+    #[cfg(feature = "test-support")]
+    hold: Option<Hold>,
+    #[cfg(feature = "test-support")]
+    step: Option<Duration>,
+    #[cfg(feature = "test-support")]
+    listen_started: Option<Instant>,
+    #[cfg(feature = "test-support")]
+    listened: Vec<Duration>,
+}
+
+impl State {
+    pub(super) fn new(commands: mpsc::WeakUnboundedSender<Command>) -> Self {
+        Self {
+            commands,
+            own: None,
+            plays: 0,
+            received: HashMap::new(),
+            arrivals: 0,
+            gates: Gates::default(),
+            volume: 1.0,
+            muted: HashSet::new(),
+            listen: None,
+            #[cfg(feature = "test-support")]
+            taken: Vec::new(),
+            #[cfg(feature = "test-support")]
+            beside: None,
+            #[cfg(feature = "test-support")]
+            guards: Vec::new(),
+            #[cfg(feature = "test-support")]
+            published_muted: Vec::new(),
+            #[cfg(feature = "test-support")]
+            hold: None,
+            #[cfg(feature = "test-support")]
+            step: None,
+            #[cfg(feature = "test-support")]
+            listen_started: None,
+            #[cfg(feature = "test-support")]
+            listened: Vec::new(),
+        }
+    }
+
+    /// A received soundboard track was unsubscribed or unpublished: it leaves the mix, and the
+    /// newest track of its person that is left plays.
+    pub(super) fn drop_received(&mut self, sid: &TrackSid) {
+        if self.received.is_empty() {
+            return;
+        }
+        if self.received.remove(sid).is_some() {
+            self.sync_gains();
+        }
+    }
+
+    /// The media connection ended: its own track and its received tracks go.
+    pub(super) fn end_connection(&mut self) {
+        if let Some(own) = &mut self.own {
+            own.reset();
+        }
+        self.received.clear();
+        self.listen = None;
+    }
+
+    fn own_or_new(&mut self, runtime: &tokio::runtime::Handle) -> &mut Own {
+        self.own
+            .get_or_insert_with(|| Own::new(runtime, self.commands.clone()))
+    }
+
+    fn listened(&mut self, number: u64) {
+        if self
+            .listen
+            .as_ref()
+            .is_some_and(|listening| listening.play.number == number)
+        {
+            self.listen = None;
+            #[cfg(feature = "test-support")]
+            if let Some(started) = self.listen_started.take() {
+                self.listened.push(started.elapsed());
+            }
+        }
+    }
+
+    fn gain_of(&self, person: AccountId, now: Instant) -> f32 {
+        gain(
+            self.volume,
+            self.muted.contains(&person),
+            self.gates.open(person, now),
+        )
+    }
+
+    /// Of the received tracks of a person only the played one has the gain of that person:
+    /// the others are set to nothing first, so that two of them are never mixed together.
+    fn sync_gains(&mut self) {
+        let now = Instant::now();
+        let mut people: Vec<AccountId> = self
+            .received
+            .values()
+            .map(|received| received.person)
+            .collect();
+        people.sort();
+        people.dedup();
+        let playing: Vec<(TrackSid, f32)> = people
+            .into_iter()
+            .filter_map(|person| {
+                let of_person = self
+                    .received
+                    .iter()
+                    .filter(|(_, received)| received.person == person)
+                    .map(|(sid, received)| (sid, &received.rank));
+                played(of_person).map(|sid| (sid.clone(), self.gain_of(person, now)))
+            })
+            .collect();
+        for (sid, received) in &mut self.received {
+            if !playing.iter().any(|(played, _)| played == sid) {
+                received.source.set_gain(0.0);
+                received.gain = 0.0;
+            }
+        }
+        for (sid, gain) in playing {
+            if let Some(received) = self.received.get_mut(&sid) {
+                received.source.set_gain(gain);
+                received.gain = gain;
+            }
+        }
+    }
+
+    /// A play of a person started: the gate opens, and closes by itself after the length and
+    /// the margin.
+    fn announce(&mut self, person: AccountId, play: SoundPlayId, length: Duration) {
+        let length = length.min(LONGEST_SOUND);
+        if self.gates.announce(person, play, length, Instant::now()) {
+            self.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
+        }
+        self.sync_gains();
+    }
+
+    fn gate_due(&mut self) {
+        self.gates.expire(Instant::now());
+        self.sync_gains();
+    }
+
+    fn tell_later(&self, after: Duration, message: Message) {
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            tell(&commands, message);
+        });
+    }
+}
+
+fn tell(commands: &mpsc::WeakUnboundedSender<Command>, message: Message) {
+    if let Some(commands) = commands.upgrade() {
+        let _ = commands.send(Command::Soundboard(message));
+    }
+}
+
+fn stereo(frame: &[i16; FRAME_SAMPLES]) -> [i16; BLOCK_SAMPLES] {
+    let mut block = [0i16; BLOCK_SAMPLES];
+    for (pair, sample) in block
+        .as_chunks_mut::<PLAYOUT_CHANNELS>()
+        .0
+        .iter_mut()
+        .zip(frame)
+    {
+        pair.fill(*sample);
+    }
+    block
+}
+
+fn frames(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_ {
+    samples.chunks(FRAME_SAMPLES).map(|part| {
+        let mut frame = [0i16; FRAME_SAMPLES];
+        frame[..part.len()].copy_from_slice(part);
+        frame
+    })
+}
+
+/// The frames of a sound and the silence after it: the mix of this device starts a source
+/// only once it holds three blocks, so a clip of one frame is heard too.
+fn with_tail(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_ {
+    frames(samples).chain(std::iter::repeat_n([0i16; FRAME_SAMPLES], TAIL_FRAMES))
+}
+
+async fn listen(
+    ear: Weak<SourceHandle>,
+    samples: Arc<[i16]>,
+    commands: mpsc::WeakUnboundedSender<Command>,
+    number: u64,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    for frame in with_tail(&samples) {
+        tick.tick().await;
+        let Some(ear) = ear.upgrade() else {
+            return;
+        };
+        ear.push(&stereo(&frame));
+    }
+    tell(&commands, Message::Listened(number));
+}
+
+fn start_listen(
+    number: u64,
+    ear: SourceHandle,
+    samples: Arc<[i16]>,
+    runtime: &tokio::runtime::Handle,
+    commands: mpsc::WeakUnboundedSender<Command>,
+) -> Listening {
+    let ear = Arc::new(ear);
+    let task = runtime.spawn(listen(Arc::downgrade(&ear), samples, commands, number));
+    Listening {
+        play: Play { number, ear },
+        _task: Task(Some(task)),
+    }
+}
+
+/// Carries the frames of a received track into its source, which it holds weakly: the source
+/// leaves the mix when its receiver is dropped, before this task ends.
+async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
+    mut stream: S,
+    source: Weak<SourceHandle>,
+) {
+    while let Some(frame) = stream.next().await {
+        let Some(source) = source.upgrade() else {
+            return;
+        };
+        source.push(&frame.data);
+    }
+}
+
+/// A soundboard track that a participant of a person holds subscribed in the room now.
+struct Current {
+    sid: TrackSid,
+    track: RemoteAudioTrack,
+    joined: i64,
+    identity: String,
+}
+
+fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
+    let Some(room) = room else {
+        return Vec::new();
+    };
+    room.remote_participants()
+        .into_iter()
+        .filter(|(identity, _)| account_of(identity.as_str()) == Some(person))
+        .flat_map(|(identity, participant)| {
+            let joined = participant.joined_at();
+            participant
+                .track_publications()
+                .into_values()
+                .filter_map(move |publication| {
+                    if publication.kind() != TrackKind::Audio || !takes(publication.source()) {
+                        return None;
+                    }
+                    let Some(RemoteTrack::Audio(track)) = publication.track() else {
+                        return None;
+                    };
+                    Some(Current {
+                        sid: publication.sid(),
+                        track,
+                        joined,
+                        identity: identity.as_str().to_owned(),
+                    })
+                })
+        })
+        .collect()
+}
+
+/// The own publication in the map of the participant now.
+fn our_publication(room: &Room, id: &str) -> Option<LocalTrackPublication> {
+    let publications = room.local_participant().track_publications();
+    ours(
+        publications.into_values().map(|publication| {
+            let track = publication.track().map(|track| track.rtc_track().id());
+            (publication, track)
+        }),
+        id,
+    )
+}
+
+/// Gives the own track the intended mute state. Returns whether nothing is left to apply. On
+/// the own publication the state is confirmed; while it is out of the map the track object
+/// takes it, so that a publication of the call library carries it.
+fn set_mute<S: Sink>(own: &Own<S>, room: Option<&Room>) -> bool {
+    let Some(room) = room else {
+        return true;
+    };
+    let Track::Published { track, id, .. } = &own.track else {
+        return true;
+    };
+    let muted = own.muted();
+    let Some(publication) = our_publication(room, id) else {
+        if track.is_muted() != muted {
+            if muted {
+                track.mute();
+            } else {
+                track.unmute();
+            }
+        }
+        return false;
+    };
+    let before = Seen::of(&publication);
+    if publication.is_muted() != muted || own.mute_until.is_some() {
+        if muted {
+            publication.mute();
+        } else {
+            publication.unmute();
+        }
+    }
+    let after = our_publication(room, id).map(|publication| Seen::of(&publication));
+    mute_settled(&before, after.as_ref(), muted)
+}
+
+impl Engine {
+    pub fn soundboard(&self, command: Soundboard) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::Asked(command)));
+    }
+
+    /// The soundboard of this engine now. Nothing when the engine has ended.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_check(
+        &self,
+    ) -> impl Future<Output = Option<SoundboardCheck>> + Send + 'static + use<> {
+        let (reply, check) = oneshot::channel();
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::Check(reply)));
+        async move { check.await.ok() }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_withdraw(&self) {
+        let _ = self.commands.send(Command::Soundboard(Message::Withdraw));
+    }
+
+    /// Gives the actor a running play whose end is never told; the answer holds its ear
+    /// weakly.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_unended(
+        &self,
+        deadline: Instant,
+    ) -> impl Future<Output = Option<Weak<SourceHandle>>> + Send + 'static + use<> {
+        let (reply, ear) = oneshot::channel();
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::Unended(deadline, reply)));
+        async move { ear.await.ok() }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_lose(&self) {
+        let _ = self.commands.send(Command::Soundboard(Message::Lose));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldSubscription {
+                every: false,
+            }));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_every_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldSubscription {
+                every: true,
+            }));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_publish_late(&self, wait: Duration, step: Duration) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::PublishLate(wait, step)));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_release_subscription(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::ReleaseSubscription(None)));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_release_subscription_of(&self, sid: TrackSid) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::ReleaseSubscription(Some(sid))));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_drop_received(&self, sid: TrackSid) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::DropReceived(sid)));
+    }
+}
+
+/// Takes the first held entry that matches out of the hold, and leaves the others held.
+#[cfg(feature = "test-support")]
+fn release_first<T>(held: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Vec<T> {
+    held.iter()
+        .position(matches)
+        .map(|index| held.remove(index))
+        .into_iter()
+        .collect()
+}
+
+impl Actor {
+    pub(super) fn soundboard(&mut self, message: Message) {
+        match message {
+            Message::Asked(asked) => {
+                #[cfg(feature = "test-support")]
+                self.soundboard.taken.push(asked.name());
+                self.soundboard_asked(asked);
+            }
+            Message::Published(attempt, result) => self.soundboard_published(attempt, result),
+            Message::Played(number) => {
+                if let Some(own) = &mut self.soundboard.own
+                    && own.played(number)
+                {
+                    self.apply_soundboard_mute();
+                }
+            }
+            Message::Tick(at) => self.soundboard_tick(at),
+            Message::GateDue => self.soundboard.gate_due(),
+            Message::Listened(number) => self.soundboard.listened(number),
+            #[cfg(feature = "test-support")]
+            Message::Check(reply) => {
+                let _ = reply.send(self.soundboard_check());
+            }
+            #[cfg(feature = "test-support")]
+            Message::Withdraw => {
+                let publication = self.room.as_ref().and_then(|room| {
+                    let id = self.soundboard.own.as_ref()?.track_id()?;
+                    our_publication(room, id)
+                });
+                if let Some(publication) = publication {
+                    self.withdraw(publication);
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Message::Unended(deadline, reply) => {
+                let ear = Arc::new(self.mixer.add(self.soundboard.volume));
+                let _ = reply.send(Arc::downgrade(&ear));
+                let own = self.soundboard.own_or_new(&self.runtime);
+                own.play = Some(Running {
+                    number: own.number,
+                    ear,
+                    deadline,
+                });
+            }
+            #[cfg(feature = "test-support")]
+            Message::Lose => {
+                if let Some(own) = &mut self.soundboard.own {
+                    own.lost_publication();
+                }
+                self.apply_soundboard_mute();
+            }
+            #[cfg(feature = "test-support")]
+            Message::PublishLate(wait, step) => {
+                let own = self.soundboard.own_or_new(&self.runtime);
+                own.prepared = true;
+                own.track = Track::Waiting {
+                    until: later(Instant::now(), wait),
+                };
+                self.soundboard.step = Some(step);
+                self.publish_soundboard();
+            }
+            #[cfg(feature = "test-support")]
+            Message::HoldSubscription { every } => {
+                self.soundboard.hold = Some(Hold {
+                    every,
+                    held: Vec::new(),
+                });
+            }
+            #[cfg(feature = "test-support")]
+            Message::ReleaseSubscription(sid) => {
+                let released = match (sid, &mut self.soundboard.hold) {
+                    (None, hold) => hold.take().map_or_else(Vec::new, |hold| hold.held),
+                    (Some(sid), Some(hold)) => {
+                        release_first(&mut hold.held, |(publication, _)| publication.sid() == sid)
+                    }
+                    (Some(_), None) => Vec::new(),
+                };
+                for (publication, identity) in released {
+                    self.soundboard_take(publication, &identity);
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Message::DropReceived(sid) => self.soundboard.drop_received(&sid),
+        }
+        self.arm_soundboard_tick();
+    }
+
+    fn soundboard_asked(&mut self, asked: Soundboard) {
+        let board = &mut self.soundboard;
+        match asked {
+            Soundboard::Prepare => {
+                board.own_or_new(&self.runtime).prepared = true;
+                self.publish_soundboard();
+            }
+            Soundboard::Play(samples, asked) => {
+                let pending = Pending::new(samples, asked);
+                let own = board.own_or_new(&self.runtime);
+                if !own.play_asked(pending, Instant::now()) {
+                    tracing::info!("a soundboard play passed its time before it started");
+                    self.apply_soundboard_mute();
+                    return;
+                }
+                self.publish_soundboard();
+                if !self.start_soundboard_play() {
+                    self.apply_soundboard_mute();
+                }
+            }
+            Soundboard::Stop => {
+                if let Some(own) = &mut board.own {
+                    own.stop();
+                }
+                board.listen = None;
+                self.apply_soundboard_mute();
+            }
+            Soundboard::Listen(samples) => {
+                if self.joined() {
+                    let board = &mut self.soundboard;
+                    #[cfg(feature = "test-support")]
+                    {
+                        board.listen_started = Some(Instant::now());
+                    }
+                    board.plays += 1;
+                    board.listen = Some(start_listen(
+                        board.plays,
+                        self.mixer.add(board.volume),
+                        samples,
+                        &self.runtime,
+                        board.commands.clone(),
+                    ));
+                }
+            }
+            Soundboard::Volume(volume) => {
+                board.volume = volume_of(volume);
+                let running = board.own.iter().filter_map(|own| own.play.as_ref());
+                let listening = board.listen.iter().map(|listening| &listening.play.ear);
+                for ear in running.map(|play| &play.ear).chain(listening) {
+                    ear.set_gain(board.volume);
+                }
+                board.sync_gains();
+            }
+            Soundboard::MutePerson(person, muted) => {
+                if muted {
+                    board.muted.insert(person);
+                } else {
+                    board.muted.remove(&person);
+                }
+                board.sync_gains();
+            }
+            Soundboard::Announce {
+                person,
+                play,
+                length,
+            } => {
+                board.announce(person, play, length);
+                self.soundboard_settle(person, None);
+            }
+            Soundboard::Ended { person, play } => {
+                board.gates.ended(person, play);
+                board.sync_gains();
+            }
+        }
+    }
+
+    fn arm_soundboard_tick(&mut self) {
+        if let Some(own) = &mut self.soundboard.own
+            && let Some(at) = own.arm(Instant::now())
+        {
+            let commands = self.soundboard.commands.clone();
+            self.runtime.spawn(async move {
+                tokio::time::sleep_until(at).await;
+                tell(&commands, Message::Tick(at));
+            });
+        }
+    }
+
+    fn soundboard_tick(&mut self, at: Instant) {
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        own.ticked(at);
+        if own.overdue(Instant::now()) {
+            tracing::info!("a soundboard play did not end by its deadline");
+            own.stop();
+            self.apply_soundboard_mute();
+        }
+        if self
+            .soundboard
+            .own
+            .as_ref()
+            .is_some_and(|own| matches!(own.track, Track::Waiting { .. }))
+        {
+            self.publish_soundboard();
+        }
+        if self
+            .soundboard
+            .own
+            .as_ref()
+            .is_some_and(|own| own.mute_until.is_some())
+        {
+            self.retry_soundboard_mute();
+        }
+    }
+
+    fn picture_publication_under_way(&self) -> bool {
+        let state = self.state.borrow();
+        let shares: Vec<ShareState> = state.own_shares.values().cloned().collect();
+        let publishing = self
+            .own_shares
+            .values()
+            .any(|share| matches!(share.picture, Publication::Publishing));
+        let arriving = self
+            .arriving
+            .iter()
+            .any(|track| matches!(track, Arriving::Picture(_)));
+        picture_under_way(
+            self.camera.as_ref().map(|_| &state.camera),
+            self.controls.camera_held,
+            &shares,
+            publishing,
+            arriving,
+        )
+    }
+
+    /// Reads, in this order and with no wait between, the identifier of the own track, the
+    /// state of the room, the map of the publications, the state of the room and the
+    /// identifier again.
+    fn soundboard_lost(&self) -> bool {
+        let (Some(room), Some(own)) = (&self.room, &self.soundboard.own) else {
+            return false;
+        };
+        let Track::Published { track, id, .. } = &own.track else {
+            return false;
+        };
+        let sid_before = track.sid();
+        let before = room.connection_state();
+        let present = our_publication(room, id).is_some();
+        let after = room.connection_state();
+        let sid_after = track.sid();
+        lost(
+            &sid_before,
+            before,
+            present,
+            after,
+            &sid_after,
+            self.connection(),
+        )
+    }
+
+    /// Publishes the own track, once a connection holds and no picture publication is
+    /// under way (ADR 0737). It stays until the connection ends or the publication is lost.
+    fn publish_soundboard(&mut self) {
+        let lost = self.soundboard_lost();
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        if lost {
+            tracing::info!("the soundboard track is gone and is published again");
+            own.lost_publication();
+        }
+        let waited = match own.track {
+            Track::None => None,
+            Track::Waiting { until } => Some(until),
+            Track::Published { .. } => {
+                own.prepared = false;
+                return;
+            }
+            Track::Publishing { .. } => return,
+        };
+        let in_map = match (&own.kept, &self.room) {
+            (Some(kept), Some(room)) => our_publication(room, &kept.id).is_some(),
+            _ => false,
+        };
+        if object_step(own.kept.is_some(), in_map) == Object::Take {
+            tracing::info!("the kept soundboard track is published");
+            own.take_kept();
+            if !self.start_soundboard_play() {
+                self.apply_soundboard_mute();
+            }
+            return;
+        }
+        let now = Instant::now();
+        own.drop_spent(now);
+        if !wait_goes_on(now, waited, own.prepared, own.pending.is_some()) {
+            own.end_wait();
+            return;
+        }
+        let connection = connection_now(
+            self.connection(),
+            self.room.as_ref().map(|room| room.connection_state()),
+        );
+        let under_way = self.picture_publication_under_way();
+        #[cfg(feature = "test-support")]
+        self.soundboard.guards.push(under_way);
+        let step = next_step(
+            connection,
+            self.joined(),
+            under_way,
+            self.may_send(UNKNOWN_SOURCE),
+        );
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        match step {
+            Step::Wait => {
+                own.track = Track::Waiting {
+                    until: waited.unwrap_or_else(|| later(now, WAIT_LIMIT)),
+                };
+                return;
+            }
+            Step::Nothing => {
+                own.end_wait();
+                return;
+            }
+            Step::Publish => {}
+        }
+        let until = publish_until(now, waited);
+        if now >= until {
+            own.end_wait();
+            return;
+        }
+        let Some(room) = &self.room else {
+            return;
+        };
+        let participant = room.local_participant();
+        #[cfg(feature = "test-support")]
+        {
+            self.soundboard.beside = Some(
+                participant
+                    .track_publications()
+                    .values()
+                    .map(|publication| publication.source())
+                    .collect(),
+            );
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(step) = self.soundboard.step.take() {
+            std::thread::sleep(step);
+        }
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        let made = own.attempt_by(until, Instant::now(), || {
+            let source = own_source();
+            let track = own_track(&source);
+            (Arc::new(source), track)
+        });
+        let Some((attempt, track)) = made else {
+            return;
+        };
+        let options = TrackPublishOptions {
+            source: TrackSource::Unknown,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: BITRATE,
+            }),
+            dtx: false,
+            red: false,
+            ..TrackPublishOptions::default()
+        };
+        let commands = self.soundboard.commands.clone();
+        self.runtime.spawn(async move {
+            let result = publish_by(until, || {
+                participant.publish_track(LocalTrack::Audio(track), options)
+            })
+            .await;
+            tell(&commands, Message::Published(attempt, result));
+        });
+    }
+
+    fn soundboard_published(
+        &mut self,
+        attempt: u64,
+        result: Result<LocalTrackPublication, String>,
+    ) {
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        let current =
+            matches!(own.track, Track::Publishing { attempt: held, .. } if held == attempt);
+        match result {
+            Ok(publication) if current => {
+                tracing::info!(track = %publication.sid(), "the soundboard track was published");
+                #[cfg(feature = "test-support")]
+                self.soundboard.published_muted.push(publication.is_muted());
+                let Some(own) = &mut self.soundboard.own else {
+                    return;
+                };
+                own.answered();
+                if !self.start_soundboard_play() {
+                    self.apply_soundboard_mute();
+                }
+            }
+            Ok(publication) => {
+                tracing::info!(track = %publication.sid(),
+                    "the answer to a soundboard publication of a closed connection is dropped");
+            }
+            Err(error) if current => {
+                tracing::info!(%error, "the soundboard track was not published");
+                own.end_wait();
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn start_soundboard_play(&mut self) -> bool {
+        let now = Instant::now();
+        let board = &mut self.soundboard;
+        let Some(own) = &mut board.own else {
+            return false;
+        };
+        if !own.can_start(now) {
+            own.drop_spent(now);
+            return false;
+        }
+        let room = self.room.as_ref();
+        let mut settled = true;
+        let started = own.start(self.mixer.add(board.volume), now, |own| {
+            settled = set_mute(own, room);
+        });
+        self.settle_soundboard_mute(settled);
+        started
+    }
+
+    /// Gives the own track the intended mute state. While it is not settled, as while the call
+    /// library publishes the track again, the tick applies it again.
+    fn apply_soundboard_mute(&mut self) {
+        let settled = self.set_soundboard_mute();
+        self.settle_soundboard_mute(settled);
+    }
+
+    fn settle_soundboard_mute(&mut self, settled: bool) {
+        let Some(own) = &mut self.soundboard.own else {
+            return;
+        };
+        if settled {
+            own.mute_until = None;
+        } else if own.mute_until.is_none() {
+            own.mute_until = Some(later(Instant::now(), MUTE_LIMIT));
+        }
+    }
+
+    fn retry_soundboard_mute(&mut self) {
+        let room = self.room.as_ref();
+        if let Some(own) = &mut self.soundboard.own {
+            own.retry_mute(Instant::now(), |own| set_mute(own, room));
+        }
+    }
+
+    fn set_soundboard_mute(&self) -> bool {
+        self.soundboard
+            .own
+            .as_ref()
+            .is_none_or(|own| set_mute(own, self.room.as_ref()))
+    }
+
+    /// A soundboard track of another person was subscribed. The event names the person only:
+    /// the call library can tell a subscription after its publication was removed, or added
+    /// again, and the received tracks of that person follow the room.
+    pub(super) fn soundboard_received(
+        &mut self,
+        track: &RemoteAudioTrack,
+        publication: RemoteTrackPublication,
+        identity: &str,
+    ) {
+        let _ = track;
+        #[cfg(feature = "test-support")]
+        if let Some(hold) = &mut self.soundboard.hold
+            && (hold.every || hold.held.is_empty())
+        {
+            hold.held.push((publication, identity.to_owned()));
+            return;
+        }
+        self.soundboard_take(publication, identity);
+    }
+
+    fn soundboard_take(&mut self, publication: RemoteTrackPublication, identity: &str) {
+        let Some(person) = account_of(identity) else {
+            publication.set_subscribed(false);
+            return;
+        };
+        self.soundboard_settle(person, Some(&publication.sid()));
+    }
+
+    /// Makes the received tracks of a person those that the room holds now, each from the
+    /// track object that the room holds. The track of the event is numbered by it, or keeps
+    /// its number.
+    fn soundboard_settle(&mut self, person: AccountId, event: Option<&TrackSid>) {
+        let current = current_tracks(self.room.as_ref(), person);
+        let board = &mut self.soundboard;
+        let sids: Vec<TrackSid> = current.iter().map(|track| track.sid.clone()).collect();
+        let held: Vec<TrackSid> = board
+            .received
+            .iter()
+            .filter(|(_, received)| received.person == person)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let plan = receive_plan(&sids, &held, event);
+        if plan == Plan::default() {
+            return;
+        }
+        let mut dropped = HashMap::new();
+        for sid in &plan.drop {
+            if let Some(received) = board.received.remove(sid) {
+                dropped.insert(sid.clone(), received.rank.2);
+            }
+        }
+        let (given, counter) = arrivals(&plan, event, &dropped, board.arrivals);
+        board.arrivals = counter;
+        for sid in plan.build {
+            let (Some(current), Some(arrival)) = (
+                current.iter().find(|track| track.sid == sid),
+                given.get(&sid).copied(),
+            ) else {
+                continue;
+            };
+            let source = Arc::new(self.mixer.add(0.0));
+            let stream = NativeAudioStream::new(
+                current.track.rtc_track(),
+                SAMPLE_RATE as i32,
+                PLAYOUT_CHANNELS as i32,
+            );
+            let task = self.runtime.spawn(carry(stream, Arc::downgrade(&source)));
+            board.received.insert(
+                sid,
+                Received {
+                    person,
+                    rank: (current.joined, current.identity.clone(), arrival),
+                    source,
+                    task,
+                    gain: 0.0,
+                },
+            );
+        }
+        board.sync_gains();
+    }
+
+    #[cfg(feature = "test-support")]
+    fn soundboard_check(&self) -> SoundboardCheck {
+        let publications = self.room.as_ref().map_or_else(Vec::new, |room| {
+            room.local_participant()
+                .track_publications()
+                .into_values()
+                .collect()
+        });
+        let mut own: Vec<_> = publications
+            .iter()
+            .map(|publication| {
+                (
+                    publication.name(),
+                    publication.source(),
+                    publication.is_muted(),
+                )
+            })
+            .collect();
+        own.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut soundboard: Vec<_> = publications
+            .iter()
+            .filter(|publication| publication.name() == TRACK_NAME)
+            .map(|publication| {
+                (
+                    publication.sid(),
+                    publication.track().map(|track| track.rtc_track().id()),
+                )
+            })
+            .collect();
+        soundboard.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut sids: Vec<_> = publications
+            .iter()
+            .map(|publication| (publication.name(), publication.sid()))
+            .collect();
+        sids.sort();
+        let connected = connection_now(
+            self.connection(),
+            self.room.as_ref().map(|room| room.connection_state()),
+        ) == Connection::Connected;
+        let held = self.soundboard.own.as_ref();
+        let track = held.and_then(|own| match &own.track {
+            Track::Publishing { track, .. } | Track::Published { track, .. } => {
+                Some(track.rtc_track().id())
+            }
+            Track::None | Track::Waiting { .. } => None,
+        });
+        let mut by_sid: Vec<_> = self.soundboard.received.iter().collect();
+        by_sid.sort_by(|a, b| a.0.cmp(b.0));
+        let received = by_sid
+            .iter()
+            .map(|(_, received)| (received.person, received.gain))
+            .collect();
+        let received_tracks = by_sid
+            .iter()
+            .map(|(sid, received)| (received.person, (*sid).clone()))
+            .collect();
+        let arrivals = by_sid
+            .iter()
+            .map(|(_, received)| match received.rank.2 {
+                Arrival::Seen => None,
+                Arrival::Told(number) => Some(number),
+            })
+            .collect();
+        let mut remote: Vec<_> = self.room.as_ref().map_or_else(Vec::new, |room| {
+            room.remote_participants()
+                .into_values()
+                .flat_map(|participant| participant.track_publications().into_values())
+                .filter(|publication| {
+                    publication.source() == TrackSource::Unknown
+                        && publication.kind() == livekit::prelude::TrackKind::Audio
+                })
+                .map(|publication| (publication.sid(), publication.is_subscribed()))
+                .collect()
+        });
+        remote.sort();
+        SoundboardCheck {
+            own,
+            soundboard,
+            track,
+            player: held.map(|own| own.number),
+            playing: held.is_some_and(|own| own.play.is_some()),
+            beside: self.soundboard.beside.clone(),
+            received,
+            taken: self.soundboard.taken.clone(),
+            guards: self.soundboard.guards.clone(),
+            published_muted: self.soundboard.published_muted.clone(),
+            unclosed: self.soundboard.gates.unclosed(),
+            listening: self.soundboard.listen.is_some(),
+            publications: sids,
+            connected,
+            attempts: held.map_or(0, |own| own.attempt),
+            received_tracks,
+            arrivals,
+            remote,
+            held_subscriptions: self
+                .soundboard
+                .hold
+                .iter()
+                .flat_map(|hold| &hold.held)
+                .map(|(publication, _)| publication.sid())
+                .collect(),
+            listened: self.soundboard.listened.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "soundboard_tests.rs"]
+mod tests;
