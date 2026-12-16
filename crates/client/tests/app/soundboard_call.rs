@@ -871,10 +871,11 @@ fn opening_the_panel_prepares_the_own_track_once_for_each_call(cx: &mut TestAppC
     assert_eq!(prepares(&mut window), 2);
 }
 
-/// S3b C1: a call in which the panel is never opened sends no command of the own track to
-/// the engine: no prepare, play, stop or listen.
+/// S3b C1 and fix round 1, item 7: a call in which the panel is never opened and nobody plays
+/// sends no command to the soundboard of the engine, also with a stored Soundboard volume and
+/// a stored muted person.
 #[gpui::test]
-fn a_call_whose_panel_is_never_opened_sends_no_command_of_the_own_track(cx: &mut TestAppContext) {
+fn a_call_whose_panel_is_never_opened_sends_no_soundboard_command(cx: &mut TestAppContext) {
     let Scene {
         mut window,
         call,
@@ -882,20 +883,28 @@ fn a_call_whose_panel_is_never_opened_sends_no_command_of_the_own_track(cx: &mut
         keep: _keep,
         ..
     } = scene(cx);
+    let server_id = call.target.server_id;
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_soundboard_volume(40, false, cx);
+        state.set_person_sounds_muted(server_id, AccountId::generate(), true, cx);
+    });
     show(&mut window, &call);
     usable(&mut window, &sound);
     window.pass(Duration::from_millis(500));
-    let own: Vec<BoardCommand> = commands(&mut window)
-        .into_iter()
-        .filter(BoardCommand::own_track)
-        .collect();
-    assert_eq!(own.len(), 0, "{own:?}");
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_soundboard_volume(70, false, cx);
+        state.set_person_sounds_muted(server_id, AccountId::generate(), true, cx);
+    });
+    window.pass(Duration::from_millis(300));
+    let sent = commands(&mut window);
+    assert!(sent.is_empty(), "{sent:?}");
 }
 
-/// S3b C4: the engine of a call takes the stored Soundboard volume when the call starts and
-/// each change of the slider.
+/// S3b C4 and fix round 1, item 7: the engine of a call takes the stored Soundboard volume
+/// right before the first command of the soundboard in that call, and each later change of
+/// the slider.
 #[gpui::test]
-fn the_soundboard_volume_reaches_the_engine_at_the_start_of_a_call_and_at_each_change(
+fn the_soundboard_volume_reaches_the_engine_before_the_first_command_and_at_each_change(
     cx: &mut TestAppContext,
 ) {
     let Scene {
@@ -908,23 +917,37 @@ fn the_soundboard_volume_reaches_the_engine_at_the_start_of_a_call_and_at_each_c
     window.state.update(&mut window.cx, |state, cx| {
         state.set_soundboard_volume(40, false, cx);
     });
-    assert!(commands(&mut window).is_empty());
     show(&mut window, &call);
     usable(&mut window, &sound);
-    assert_eq!(commands(&mut window), vec![BoardCommand::Volume(0.4)]);
+    assert!(commands(&mut window).is_empty());
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    assert_eq!(
+        commands(&mut window),
+        vec![BoardCommand::Volume(0.4), BoardCommand::Prepare]
+    );
     window.state.update(&mut window.cx, |state, cx| {
         state.set_soundboard_volume(70, false, cx);
     });
     assert_eq!(
         commands(&mut window),
-        vec![BoardCommand::Volume(0.4), BoardCommand::Volume(0.7)]
+        vec![
+            BoardCommand::Volume(0.4),
+            BoardCommand::Prepare,
+            BoardCommand::Volume(0.7)
+        ]
     );
 }
 
-/// S3b E: the people whose sounds the person muted on the server of a call reach the engine
-/// when the call starts, after the Soundboard volume.
+/// S3b E and fix round 1, item 7: the people whose sounds the person muted on the server of a
+/// call reach the engine after the Soundboard volume, right before the first command of the
+/// soundboard in that call; a later change reaches it at once.
 #[gpui::test]
-fn the_stored_muted_people_reach_the_engine_when_a_call_starts(cx: &mut TestAppContext) {
+fn the_stored_muted_people_reach_the_engine_before_the_first_command_of_a_call(
+    cx: &mut TestAppContext,
+) {
     let Scene {
         mut window,
         call,
@@ -933,30 +956,45 @@ fn the_stored_muted_people_reach_the_engine_when_a_call_starts(cx: &mut TestAppC
         ..
     } = scene(cx);
     let server_id = call.target.server_id;
-    let (muted, other) = (AccountId::generate(), AccountId::generate());
+    let (muted, other, later) = (
+        AccountId::generate(),
+        AccountId::generate(),
+        AccountId::generate(),
+    );
     window.state.update(&mut window.cx, |state, cx| {
         state.set_person_sounds_muted(server_id, muted, true, cx);
         state.set_person_sounds_muted(server_id, other, true, cx);
         state.set_person_sounds_muted(server_id, other, false, cx);
     });
-    let before = commands(&mut window).len();
     show(&mut window, &call);
     usable(&mut window, &sound);
+    assert!(commands(&mut window).is_empty());
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_person_sounds_muted(server_id, later, true, cx);
+    });
     assert_eq!(
-        commands(&mut window)[before..],
+        commands(&mut window),
         [
             BoardCommand::Volume(1.0),
-            BoardCommand::MutePerson(server_id, muted, true)
+            BoardCommand::MutePerson(server_id, muted, true),
+            BoardCommand::Prepare,
+            BoardCommand::MutePerson(server_id, later, true),
         ]
     );
     let data_dir = window
         .state
         .read_with(&window.cx, |state, _| state.client().data_dir().clone());
-    window.until("the muted person is stored", |_| {
+    window.until("the muted people are stored", |_| {
         junto_client_core::soundboard_settings::SoundboardSettingsStore::new(data_dir.clone())
             .load()
             .is_ok_and(|stored| {
-                stored.sounds_muted(server_id, muted) && !stored.sounds_muted(server_id, other)
+                stored.sounds_muted(server_id, muted)
+                    && stored.sounds_muted(server_id, later)
+                    && !stored.sounds_muted(server_id, other)
             })
     });
 }

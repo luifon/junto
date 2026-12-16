@@ -84,17 +84,6 @@ impl std::fmt::Debug for BoardCommand {
     }
 }
 
-impl BoardCommand {
-    /// A command of the own track: only a person who opened the soundboard or listened to a
-    /// sound in this call sends one.
-    pub fn own_track(&self) -> bool {
-        matches!(
-            self,
-            Self::Prepare | Self::Play(_) | Self::Stop | Self::Listen(_)
-        )
-    }
-}
-
 /// A play request of a press, as its answer finds it.
 struct Asked {
     number: u64,
@@ -289,6 +278,8 @@ pub(super) struct SoundboardWork {
     own_ended: Vec<SoundPlayId>,
     /// The call of this device whose soundboard track was prepared.
     prepared: Option<String>,
+    /// The call of this device whose engine took the Soundboard volume and the muted people.
+    configured: Option<String>,
     end: Option<gpui::Task<()>>,
     tick: Option<gpui::Task<()>>,
     #[cfg(feature = "test-support")]
@@ -659,12 +650,12 @@ impl super::AppState {
             self.known.soundboard.refused = None;
             self.known.soundboard.server.clear();
             self.soundboard.prepared = None;
+            self.soundboard.configured = None;
             self.soundboard.pending = None;
             self.soundboard.out = None;
             self.soundboard.own_ended.clear();
             self.soundboard.asks += 1;
             self.known.soundboard.plays.clear();
-            self.soundboard_call_started();
         }
         self.reconcile_sound_plays();
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
@@ -1029,8 +1020,15 @@ impl super::AppState {
         }
     }
 
-    /// Sends a command to the soundboard of the media engine of the call of this device.
+    /// Sends a command to the soundboard of the media engine of the call of this device. The
+    /// first command of a call is preceded by the Soundboard volume and the people whose
+    /// sounds the person muted on its server (ADR 0709).
     pub(super) fn board_engine(&mut self, command: BoardCommand) {
+        self.configure_board();
+        self.send_board(command);
+    }
+
+    fn send_board(&mut self, command: BoardCommand) {
         #[cfg(feature = "test-support")]
         self.soundboard.sent.push(command.clone());
         let calls = &self.calls;
@@ -1059,20 +1057,28 @@ impl super::AppState {
         }
     }
 
-    /// A call of this device starts on a server with a soundboard: its engine takes the
-    /// Soundboard volume and the people whose sounds the person muted on that server.
-    fn soundboard_call_started(&mut self) {
-        let Some(server_id) = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .map(|call| call.target.server_id)
-            .filter(|server_id| self.known.soundboard.supported.contains(server_id))
-        else {
+    /// The server of the call of this device, once its engine took the settings of the
+    /// soundboard.
+    fn configured_board(&self) -> Option<ServerId> {
+        let call = self.known.media.calls.call.as_ref()?;
+        (self.soundboard.configured.as_deref() == Some(call.identity.as_str()))
+            .then_some(call.target.server_id)
+    }
+
+    /// Gives the engine of the call of this device, once, the Soundboard volume and the people
+    /// whose sounds the person muted on the server of the call.
+    fn configure_board(&mut self) {
+        let Some(call) = self.known.media.calls.call.as_ref() else {
             return;
         };
+        if self.soundboard.configured.as_deref() == Some(call.identity.as_str()) {
+            return;
+        }
+        let server_id = call.target.server_id;
+        self.soundboard.configured = Some(call.identity.clone());
+        if !self.known.soundboard.supported.contains(&server_id) {
+            return;
+        }
         let settings = self.soundboard_listening();
         let volume = f32::from(settings.volume_percent) / 100.0;
         let muted: Vec<AccountId> = settings
@@ -1080,25 +1086,34 @@ impl super::AppState {
             .get(&server_id)
             .map(|accounts| accounts.iter().copied().collect())
             .unwrap_or_default();
-        self.board_engine(BoardCommand::Volume(volume));
+        self.send_board(BoardCommand::Volume(volume));
         for person in muted {
-            self.board_engine(BoardCommand::MutePerson(server_id, person, true));
+            self.send_board(BoardCommand::MutePerson(server_id, person, true));
         }
     }
 
     /// The Soundboard volume changed: the call of this device plays the sounds of the others
-    /// at it.
+    /// at it, once its engine took the settings.
     pub(super) fn soundboard_volume_changed(&mut self) {
-        let server_id = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .map(|call| call.target.server_id);
-        if server_id.is_some_and(|server_id| self.known.soundboard.supported.contains(&server_id)) {
+        if self
+            .configured_board()
+            .is_some_and(|server_id| self.known.soundboard.supported.contains(&server_id))
+        {
             let volume = f32::from(self.soundboard_listening().volume_percent) / 100.0;
-            self.board_engine(BoardCommand::Volume(volume));
+            self.send_board(BoardCommand::Volume(volume));
+        }
+    }
+
+    /// The person muted or unmuted the sounds of a person of a server: the call of this device
+    /// on that server follows, once its engine took the settings.
+    pub(super) fn soundboard_mute_changed(
+        &mut self,
+        server_id: ServerId,
+        person: AccountId,
+        muted: bool,
+    ) {
+        if self.configured_board() == Some(server_id) {
+            self.send_board(BoardCommand::MutePerson(server_id, person, muted));
         }
     }
 

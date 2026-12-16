@@ -3001,3 +3001,56 @@ fn an_answer_after_the_length_of_the_sound_plays_nothing(cx: &mut TestAppContext
     proxy.release_events();
     scene.leave();
 }
+
+/// Fix round 1 of S3b, item 7: the stored volume and muted people reach the engine of a call
+/// only right before the first announce of the play of another person, and a later change of
+/// the slider reaches it at once.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_first_announce_of_a_call_comes_after_the_volume_and_the_muted_people(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", None, 900);
+    let server_id = scene.target.server_id;
+    let muted = AccountId::generate();
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.set_soundboard_volume(40, false, cx);
+            state.set_person_sounds_muted(server_id, muted, true, cx);
+        });
+    scene.window.pass(Duration::from_millis(300));
+    assert_eq!(commands(&mut scene.window), Vec::<BoardCommand>::new());
+    let play_id = admin_plays(&mut scene, &fanfare);
+    scene.window.until("the play reaches the engine", |window| {
+        commands(window).iter().any(
+            |command| matches!(command, BoardCommand::Announce { play, .. } if *play == play_id),
+        )
+    });
+    let sent = commands(&mut scene.window);
+    assert_eq!(
+        sent[..2],
+        [
+            BoardCommand::Volume(0.4),
+            BoardCommand::MutePerson(server_id, muted, true)
+        ],
+        "{sent:?}"
+    );
+    assert!(
+        matches!(&sent[2], BoardCommand::Announce { play, .. } if *play == play_id),
+        "{sent:?}"
+    );
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.set_soundboard_volume(70, false, cx);
+        });
+    assert_eq!(
+        commands(&mut scene.window).last(),
+        Some(&BoardCommand::Volume(0.7))
+    );
+    scene.leave();
+}

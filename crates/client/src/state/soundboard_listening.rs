@@ -131,9 +131,7 @@ impl super::AppState {
             cx.notify();
             return;
         }
-        self.board_engine(super::soundboard::BoardCommand::MutePerson(
-            server_id, account_id, muted,
-        ));
+        self.soundboard_mute_changed(server_id, account_id, muted);
         let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
         Self::queue_write(
             cx,
