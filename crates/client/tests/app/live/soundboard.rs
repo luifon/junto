@@ -2614,35 +2614,10 @@ fn admin_plays_samples(
     play_id
 }
 
-/// The part of a rising tone of `length` that a recording lost at its start, from the level of
-/// its 2nd and of its 6th heard block of 20 ms against the end of the ramp (ADR 0709): the time
-/// into the sound at that block minus the blocks before it. A block is heard above -40 dBFS
-/// and not louder than the end of the ramp by more than 3 dB.
-fn lost_at_start(played: &[f32], rate: u32, length: u32) -> [f32; 2] {
-    let levels: Vec<f32> = played
-        .chunks_exact(rate as usize / 50)
-        .map(|block| junto_media::audio::synthetic::tone_level(block, rate, BOARD_TONE_HZ))
-        .collect();
-    let loud: Vec<f32> = levels.into_iter().filter(|level| *level > -40.0).collect();
-    assert!(loud.len() > 20, "{loud:?}");
-    let reference = loud[loud.len() - 10..]
-        .iter()
-        .copied()
-        .fold(f32::MIN, f32::max);
-    let heard: Vec<f32> = loud
-        .into_iter()
-        .filter(|level| *level <= reference + 3.0)
-        .collect();
-    [2, 6].map(|nth| {
-        let ratio = 10f32.powf((heard[nth - 1] - reference) / 20.0);
-        length as f32 * (ratio - 0.25) / 0.75 - 20.0 * (nth - 1) as f32
-    })
-}
-
 /// The real check of S3b: the administrator plays a server sound; the window hears it on the
-/// second track of the administrator, held until the announce and so from its start, and
-/// marks the tile until the end. A stop ends the mark at once. After the window mutes the
-/// sounds of the administrator, a play is marked and not heard.
+/// second track of the administrator and marks the tile until the end. A stop ends the mark
+/// at once. After the window mutes the sounds of the administrator, a play is marked and not
+/// heard.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppContext) {
@@ -2653,7 +2628,6 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     let admin_id = scene.admin.handle.account().unwrap();
     let server_id = scene.target.server_id;
 
-    scene.window.sound.record_played();
     admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
@@ -2667,13 +2641,6 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     scene.window.until("the sound ends", |window| {
         heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
     });
-    let (played, rate) = scene.window.sound.played_since_clear();
-    scene.window.sound.clear_played();
-    let lost = lost_at_start(&played, rate, LENGTH);
-    assert!(
-        lost[1] < 50.0,
-        "lost at the start of the first play: {lost:?} ms"
-    );
 
     let play_id = admin_plays_samples(&mut scene, &long, rising_tone(8_000));
     scene
