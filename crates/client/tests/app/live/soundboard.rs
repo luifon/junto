@@ -9,7 +9,9 @@ use junto_client::text::soundboard as words;
 use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::ids::{AccountId, CallId, ServerRoleId, SoundId, SoundPlayId};
+use junto_client_core::protocol::ids::{
+    AccountId, CallId, ServerId, ServerRoleId, SoundId, SoundPlayId,
+};
 use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::{
     PlaySound, PlayingSound, ServerSound, SoundKind, encode,
@@ -2854,23 +2856,14 @@ fn plays_nothing(window: &mut Window) {
     assert!(!window.shows("soundboard-refused"));
 }
 
-/// Fix round 1 of S3b, item 3: the answer of a play arrives while the window shows that the
-/// call reconnects, with the same identity: nothing plays, and the play is ended on the
-/// server.
-#[gpui::test]
-#[ignore = "needs PostgreSQL and LiveKit"]
-fn an_answer_that_arrives_while_the_call_reconnects_plays_nothing(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let sounds = ready_sounds(&mut scene, &[("Fanfare", 4_000)]);
-    let window = &mut scene.window;
-    let proxy = scene.proxy.as_ref().unwrap();
-    proxy.hold_answer_ending("POST", "/call/sound");
-    window.press_as_drawn(server_key(&sounds[0]));
-    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+/// The window shows that its call reconnects, with the same identity, and returns the view of
+/// the connected call to show again.
+fn show_reconnect(window: &mut Window) -> junto_media::calls::CallsView {
     let calls = window
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
-    let mut view = calls.view();
+    let connected = calls.view();
+    let mut view = connected.clone();
     if let Some(call) = view.call.as_mut() {
         call.phase = Phase::Reconnecting;
         call.interrupted_at = Some(time::OffsetDateTime::now_utc());
@@ -2882,12 +2875,142 @@ fn an_answer_that_arrives_while_the_call_reconnects_plays_nothing(cx: &mut TestA
             .call
             .is_some_and(|call| call.phase == Phase::Reconnecting)
     });
+    connected
+}
+
+/// The window waits until the end of `play_id` succeeded on the server and the end event of
+/// the play reached the window, which must come before the length of its sound has passed
+/// since `started`, so that the server did not end it by its time.
+#[track_caller]
+fn ended_on_the_server(
+    window: &mut Window,
+    proxy: &crate::support::FaultProxy,
+    play_id: SoundPlayId,
+    started: std::time::Instant,
+    length: Duration,
+) {
+    window.until("the end of the play succeeded on the server", |_| {
+        ends_of(proxy, play_id) == [Some(204)]
+    });
+    window.until("the end event of the play reached the window", |window| {
+        own_listed(window) != Some(play_id)
+    });
+    assert!(
+        started.elapsed() < length,
+        "the play ended only {:?} after its start, by its time",
+        started.elapsed()
+    );
+}
+
+/// Fix round 1 of S3b, item 3, and fix round 2, item 3: the answer of a play arrives while the
+/// window shows that the call reconnects, with the same identity: nothing plays, the end of
+/// that play succeeds on the server, and the server announces its end before its length.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_that_arrives_while_the_call_reconnects_plays_nothing(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let length = Duration::from_secs(8);
+    let sounds = ready_sounds(&mut scene, &[("Fanfare", 8_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the start event names the play", |window| {
+        own_listed(window).is_some()
+    });
+    let started = std::time::Instant::now();
+    let listed = own_listed(window).unwrap();
+    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+    show_reconnect(window);
     proxy.release();
     let play_id = the_answered_play(window, proxy);
-    window.until("the play is ended on the server", |_| {
-        !ends_of(proxy, play_id).is_empty()
+    assert_eq!(play_id, listed);
+    ended_on_the_server(window, proxy, play_id, started, length);
+    plays_nothing(window);
+    scene.leave();
+}
+
+/// Fix round 2 of S3b, item 2: a press waits while the request of an earlier press is out,
+/// and the answer of that request arrives while the call reconnects. The waiting press is
+/// dropped; once the call is connected again a fresh press sends its request and plays.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn after_a_reconnect_that_dropped_a_waiting_press_a_fresh_press_plays(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("One", 8_000), ("Two", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+    window.press_as_drawn(server_key(&sounds[1]));
+    let connected = show_reconnect(window);
+    proxy.release();
+    let first = the_answered_play(window, proxy);
+    window.until("the first play is ended on the server", |_| {
+        ends_of(proxy, first) == [Some(204)]
     });
     plays_nothing(window);
+    assert_eq!(play_requests(proxy).len(), 1, "the waiting press was sent");
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_view_for_test(connected);
+    window.until("the window shows the connected call", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Connected)
+    });
+    window.press_as_drawn(server_key(&sounds[1]));
+    window.until("the fresh press plays", |window| {
+        plays(window) == [48 * 3_000]
+    });
+    let sent: Vec<Option<SoundId>> = play_requests(proxy)
+        .iter()
+        .map(|request| request.sound_id)
+        .collect();
+    assert_eq!(sent, [sounds[0].id, sounds[1].id].map(Some));
+    scene.leave();
+}
+
+/// Fix round 2 of S3b, item 1: while a sound plays, the request of A waits for its answer;
+/// Stop, then a press on B. The server took A, and the request of B fails. The end of A
+/// succeeds on the server, and the server announces its end before its length.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fails(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let length = Duration::from_secs(10);
+    let sounds = ready_sounds(&mut scene, &[("Rain", 8_000), ("A", 10_000), ("B", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.click(server_key(&sounds[0]));
+    window.until("the first sound plays", |window| {
+        window.shows("soundboard-stop") && own_listed(window).is_some()
+    });
+    let rain = own_listed(window).unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[1]));
+    window.until("the start event names the play of A", |window| {
+        own_listed(window).is_some_and(|play| play != rain)
+    });
+    let started = std::time::Instant::now();
+    let taken = own_listed(window).unwrap();
+    window.until("the answer of A waits", |_| proxy.answers_waiting() == 1);
+    window.press_as_drawn("soundboard-stop");
+    window.press_as_drawn(server_key(&sounds[2]));
+    proxy.fail(PLAY_PATH, [crate::support::Fault::Refused]);
+    proxy.release();
+    window.until("the press on B is refused", |window| {
+        window.shows("soundboard-refused")
+    });
+    assert_eq!(answered_plays(proxy)[1], taken);
+    ended_on_the_server(window, proxy, taken, started, length);
+    assert_eq!(play_requests(proxy).len(), 3);
+    assert_eq!(plays(window), [48 * 8_000]);
     scene.leave();
 }
 
@@ -2916,8 +3039,8 @@ fn an_answer_that_arrives_after_a_move_to_another_call_plays_nothing(cx: &mut Te
     scene.window.settle();
     proxy.release();
     let play_id = the_answered_play(&mut scene.window, proxy);
-    scene.window.until("the play is ended on the server", |_| {
-        !ends_of(proxy, play_id).is_empty()
+    scene.window.until("the end of the play succeeded", |_| {
+        ends_of(proxy, play_id) == [Some(204)]
     });
     plays_nothing(&mut scene.window);
     let room = scene.window.channel_row("Focus").unwrap();
@@ -2968,8 +3091,10 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 4: the server ends the play by its time, and the start and end
-/// events reach the window before the answer: no progress and no Stop are shown.
+/// Fix round 1 of S3b, item 4, and fix round 2, item 9c: the server ends the play by its time,
+/// and the start and end events reach the window before the answer: no progress and no Stop
+/// are shown. The window does not end an answer by the length of its sound here, so only the
+/// end event ends it.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
@@ -2977,6 +3102,9 @@ fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppCo
     // Long enough that the start is seen before the end under load.
     let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
     let window = &mut scene.window;
+    window.state.update(&mut window.cx, |state, _| {
+        state.ignore_the_length_of_answers_for_test();
+    });
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[0]));
@@ -3143,19 +3271,25 @@ fn stop_ends_the_play_on_the_server_and_silences_it_for_the_others(cx: &mut Test
     }
     let stopped = std::time::Instant::now();
     scene.window.click("soundboard-stop");
-    let proxy = scene.proxy.as_ref().unwrap();
-    scene.window.until("the end of the play succeeded", |_| {
-        ends_of(proxy, play_id) == [Some(204)]
-    });
+    let deadline = Duration::from_secs(3);
     while heard_by_admin(&scene) >= ABSENT_DBFS {
         assert!(
-            stopped.elapsed() < Duration::from_secs(3),
+            stopped.elapsed() < deadline,
             "the sound is still heard {:?} after Stop: {}",
             stopped.elapsed(),
             heard_by_admin(&scene)
         );
         scene.window.pass(Duration::from_millis(20));
     }
+    let silent = stopped.elapsed();
+    assert!(
+        silent < deadline,
+        "the sound went silent {silent:?} after Stop"
+    );
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene.window.until("the end of the play succeeded", |_| {
+        ends_of(proxy, play_id) == [Some(204)]
+    });
     scene.leave();
 }
 
@@ -3294,4 +3428,222 @@ fn without_a_soundboard_the_menus_of_a_person_offer_no_item_for_the_sounds(
     window.press("escape");
     assert!(commands(window).is_empty());
     scene.leave();
+}
+
+/// Fix round 2 of S3b, item 7: with the event stream held, A plays, and its Stop fails only
+/// later; B replaces it and its Stop succeeds. The failure of the Stop of A arrives within the
+/// length of A: the panel shows no Stop for A, which the server has replaced.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_failed_stop_of_a_replaced_play_shows_no_stop(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("A", 10_000), ("B", 8_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_events();
+    window.click(server_key(&sounds[0]));
+    window.until("A plays", |window| window.shows("soundboard-stop"));
+    let first = own_play(window).unwrap().play_id;
+    let started = std::time::Instant::now();
+    let end = format!("{PLAY_PATH}/{first}");
+    proxy.hold_request("DELETE", &format!("/call/sound/{first}"));
+    proxy.fail(&end, [crate::support::Fault::Refused]);
+    window.click("soundboard-stop");
+    window.until("the end of A waits", |_| proxy.seen(&end).len() == 1);
+    window.until("Stop is gone", |window| !window.shows("soundboard-stop"));
+    window.click(server_key(&sounds[1]));
+    window.until("B plays", |window| {
+        window.shows("soundboard-stop")
+            && own_play(window).is_some_and(|play| play.play_id != first)
+    });
+    let second = own_play(window).unwrap().play_id;
+    window.click("soundboard-stop");
+    window.until("the end of B succeeded", |_| {
+        ends_of(proxy, second) == [Some(204)]
+    });
+    window.until("Stop is gone", |window| !window.shows("soundboard-stop"));
+    proxy.release_requests();
+    window.until("the end of A failed", |_| {
+        ends_of(proxy, first) == [Some(400)]
+    });
+    window.pass(Duration::from_millis(500));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the failure of A came after its length"
+    );
+    assert!(!window.shows("soundboard-stop"), "Stop is shown for A");
+    assert_eq!(own_play(window), None);
+    proxy.release_events();
+    scene.leave();
+}
+
+/// A server with a media server, its administrator and the window of a member in a call of
+/// a direct message between them, or of a group of the two and a third person.
+fn place_scene(cx: &mut TestAppContext, group: bool) -> (Scene, AccountId) {
+    use crate::admin_pages::{invite, joined};
+    let world = World::new();
+    let server = world.server_with_media("Acme Studio");
+    let admin = world.owner(&server);
+    let caller = admin.caller(&world);
+    let third = group.then(|| {
+        let code = invite(&world, &admin.handle, Vec::new());
+        joined(&world, &server, &code, "Third")
+    });
+    let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let own = own_account(&mut window);
+    let other = admin.handle.account().unwrap();
+    let (row, place) = match &third {
+        Some((_, third)) => {
+            let created = world
+                .run(
+                    admin
+                        .handle
+                        .api()
+                        .create_group("Project".into(), vec![own, third.account().unwrap()]),
+                )
+                .unwrap();
+            (
+                created.id,
+                CallPlace::Group {
+                    conversation_id: created.id,
+                },
+            )
+        }
+        None => {
+            let pair = world
+                .run(admin.handle.api().open_conversation(own))
+                .unwrap();
+            (pair.id, CallPlace::direct(own, other))
+        }
+    };
+    window.until("the conversation is listed", |window| {
+        window.shows_named(format!("direct-row:{row}"))
+    });
+    window.click_named(format!("direct-row:{row}"));
+    let target = CallTarget {
+        server_id: admin.handle.id(),
+        place,
+    };
+    world.run(caller.calls.join(target)).unwrap();
+    let accept = if group {
+        "invitation-join"
+    } else {
+        "direct-call-accept"
+    };
+    window.until("the invitation", |window| window.shows(accept));
+    window.click(accept);
+    window.until("the call is connected", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Connected)
+            && window.shows_named(format!("call-tile:{other}"))
+    });
+    drop(third);
+    let scene = Scene {
+        world,
+        _server: server,
+        admin,
+        caller,
+        _directory: directory,
+        window,
+        target,
+        proxy: None,
+        roles: Vec::new(),
+    };
+    (scene, other)
+}
+
+/// The labels of the accessibility tree of the frame that the window draws now: a menu item
+/// paints its title outside the record of painted text.
+fn drawn_labels(window: &mut Window) -> Vec<String> {
+    assert!(window.activate_accessibility());
+    window.cx.update(|window, _| window.refresh());
+    window.settle();
+    let json = window
+        .cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|node| node["aria"]["label"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The menu of the tile of `person` offers the item for the sounds with `label`, drawn, right
+/// after the volume and the pin.
+#[track_caller]
+fn sounds_item_reads(window: &mut Window, person: AccountId, label: &str) {
+    window.right_click_named(format!("call-tile:{person}"));
+    window.until("the tile menu offers the item", |window| {
+        window.shows("call-menu-person-sounds")
+    });
+    let other = if label == words::MUTE_PERSON_SOUNDS {
+        words::UNMUTE_PERSON_SOUNDS
+    } else {
+        words::MUTE_PERSON_SOUNDS
+    };
+    let labels = drawn_labels(window);
+    assert!(
+        labels.iter().any(|drawn| drawn == label) && !labels.iter().any(|drawn| drawn == other),
+        "the item does not read {label}: {labels:?}"
+    );
+    let item = top_of(window, "call-menu-person-sounds");
+    assert!(top_of(window, "call-menu-volume") < item);
+    assert!(top_of(window, "call-person-pin") < item);
+}
+
+/// Whether the window holds the sounds of `person` of the server as muted.
+fn sounds_muted(window: &mut Window, server_id: ServerId, person: AccountId) -> bool {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_listening().sounds_muted(server_id, person)
+    })
+}
+
+/// Fix round 2 of S3b, item 10: in a call of a direct message or of a group, the tile menu of
+/// another person offers to mute the sounds of that person, right after the volume and the
+/// pin; choosing it mutes the person on the server of the call and stores it, and the item
+/// then reads "Unmute". The own tile has no such item.
+fn the_sounds_item_in_a_call_place(cx: &mut TestAppContext, group: bool) {
+    let (mut scene, other) = place_scene(cx, group);
+    let server_id = scene.target.server_id;
+    let own = own_account(&mut scene.window);
+    let window = &mut scene.window;
+    sounds_item_reads(window, other, words::MUTE_PERSON_SOUNDS);
+    window.click("call-menu-person-sounds");
+    window.until("the person is muted", |window| {
+        sounds_muted(window, server_id, other)
+    });
+    window.until("the mute is in the file", |window| {
+        junto_client_core::soundboard_settings::SoundboardSettingsStore::new(data_dir(window))
+            .load()
+            .is_ok_and(|stored| stored.sounds_muted(server_id, other))
+    });
+    sounds_item_reads(window, other, words::UNMUTE_PERSON_SOUNDS);
+    window.click("call-menu-person-sounds");
+    window.until("the person is unmuted", |window| {
+        !sounds_muted(window, server_id, other)
+    });
+    window.right_click_named(format!("call-tile:{own}"));
+    window.until("the own tile menu is open", |window| {
+        window.shows("call-person-pin")
+    });
+    assert!(!window.shows("call-menu-person-sounds"));
+    window.press("escape");
+    scene.leave();
+}
+
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_direct_message_call_offers_to_mute_the_sounds_of_the_other_person(cx: &mut TestAppContext) {
+    the_sounds_item_in_a_call_place(cx, false);
+}
+
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_group_call_offers_to_mute_the_sounds_of_another_person(cx: &mut TestAppContext) {
+    the_sounds_item_in_a_call_place(cx, true);
 }

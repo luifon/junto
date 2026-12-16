@@ -481,8 +481,42 @@ fn streamed_sounds(stream: &Stream, account_id: AccountId) -> (usize, Vec<Value>
     (shown.len(), sounds)
 }
 
-/// Review 18 of S3b: the raw JSON of the call of a channel, of the snapshot and of the frames
-/// of the event stream names the participant who plays, and none of them states a sound.
+/// The events of the raw frames of a stream with a `type` among `types`, in the order in which
+/// the server sent them.
+fn typed_events(stream: &Stream, types: &[&str]) -> Vec<(String, Value)> {
+    fn walk(value: &Value, types: &[&str], found: &mut Vec<(String, Value)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(kind) = map.get("type").and_then(Value::as_str)
+                    && types.contains(&kind)
+                {
+                    found.push((kind.to_owned(), value.clone()));
+                }
+                for inner in map.values() {
+                    walk(inner, types, found);
+                }
+            }
+            Value::Array(values) => {
+                for inner in values {
+                    walk(inner, types, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for frame in &stream.raw {
+        if let Ok(frame) = serde_json::from_str::<Value>(frame) {
+            walk(&frame, types, &mut found);
+        }
+    }
+    found
+}
+
+/// Review 18 of S3b, and fix round 2 of S3b, item 9b: the raw JSON of the call of a channel,
+/// of the snapshot and of the frames of the event stream names the participant who plays, and
+/// none of them states a sound. A participant state update arrives between the start and the
+/// end event of the play, and it has no field of a play.
 #[tokio::test]
 async fn no_raw_form_of_a_participant_who_plays_states_a_sound() {
     let board = Board::open().await;
@@ -505,6 +539,46 @@ async fn no_raw_form_of_a_participant_who_plays_states_a_sound() {
     let (named, sounds) = streamed_sounds(&to_ben, ann.account_id);
     assert!(named > 0, "no frame of the stream names the participant");
     assert_eq!(sounds, Vec::<Value>::new());
+    let ordered = typed_events(
+        &to_ben,
+        &[
+            "call_sound_started",
+            "call_participant_updated",
+            "call_sound_ended",
+        ],
+    );
+    let play = json!(play_id);
+    let at = |kind: &str| {
+        ordered.iter().position(|(seen, event)| {
+            seen == kind
+                && (event.get("play_id") == Some(&play)
+                    || event.pointer("/sound/play_id") == Some(&play))
+        })
+    };
+    let (started, ended) = (at("call_sound_started"), at("call_sound_ended"));
+    let (Some(started), Some(ended)) = (started, ended) else {
+        panic!("the stream lacks the start or the end of the play: {ordered:?}");
+    };
+    let account = json!(ann.account_id);
+    let during: Vec<&Value> = ordered[started..ended]
+        .iter()
+        .filter(|(kind, _)| kind == "call_participant_updated")
+        .filter_map(|(_, event)| event.get("participant"))
+        .filter(|participant| participant.get("account_id") == Some(&account))
+        .collect();
+    assert!(
+        !during.is_empty(),
+        "no state update of the participant arrives during the play: {ordered:?}"
+    );
+    for participant in during {
+        let fields = participant.as_object().unwrap();
+        assert!(
+            ["sound", "play", "play_id", "playing"]
+                .iter()
+                .all(|field| !fields.contains_key(*field)),
+            "{participant}"
+        );
+    }
 }
 
 async fn share(server: &TestServer, member: &Member, seat: &Seat) {
