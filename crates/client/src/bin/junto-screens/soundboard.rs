@@ -212,6 +212,17 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         Screen::call("soundboard-disabled-blocked", blocked).servers(players(|_| {})),
         board(filled(), true),
     )?;
+    // A muted person and a person without a microphone play sounds (ADR 0524).
+    let mut muted = connected();
+    muted.calls.muted = true;
+    studio.draw(
+        Screen::call("soundboard-panel-muted", muted).servers(players(|_| {})),
+        board(filled(), true),
+    )?;
+    studio.draw(
+        Screen::call("soundboard-tile-without-mark", connected()).servers(players(|_| {})),
+        board(filled(), false),
+    )?;
     let unsupported = SoundboardKnown {
         supported: Default::default(),
         ..filled()
