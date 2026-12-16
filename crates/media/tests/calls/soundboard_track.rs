@@ -14,7 +14,7 @@ use junto_client_core::protocol::secret::CallToken;
 use junto_media::audio::synthetic::{SyntheticHost, tone_level};
 use junto_media::camera::synthetic::SyntheticCamera;
 use junto_media::engine::soundboard::{Soundboard, SoundboardCheck};
-use junto_media::engine::{Controls, Engine, EngineOptions, MediaJoin, Watching};
+use junto_media::engine::{Controls, Engine, EngineOptions, MediaJoin, Person as Camera, Watching};
 use junto_media::permission::FixedPermission;
 use junto_media::share::synthetic::SyntheticCapture;
 use livekit::prelude::{TrackSid, TrackSource};
@@ -126,6 +126,7 @@ const SECOND_SEAT: &str = "fedcba9876543210fedcba9876543210";
 struct App {
     engine: Engine,
     host: SyntheticHost,
+    camera: SyntheticCamera,
     account: AccountId,
     hz: f32,
 }
@@ -138,11 +139,12 @@ impl App {
     /// A device of this account in this seat.
     fn seat(room: &str, hz: f32, controls: Controls, account: AccountId, seat: &str) -> Self {
         let host = SyntheticHost::with_tone(hz);
+        let camera = SyntheticCamera::new();
         let identity = format!("{account}:{seat}");
         let engine = Engine::start(
             &tokio::runtime::Handle::current(),
             EngineOptions {
-                camera: Arc::new(SyntheticCamera::new()),
+                camera: Arc::new(camera.clone()),
                 host: Arc::new(host.clone()),
                 permission: Arc::new(FixedPermission::allowed()),
                 capture: Arc::new(SyntheticCapture::new()),
@@ -160,6 +162,7 @@ impl App {
         Self {
             engine,
             host,
+            camera,
             account,
             hz,
         }
@@ -1681,6 +1684,293 @@ async fn a_full_new_connection_publishes_the_same_soundboard_track_again() {
             soundboard_tracks(check) == [&muted_track()]
         })
         .await;
+    })
+    .await;
+}
+
+/// The length of the rising tone of the tests of the hold.
+const RISE_MS: u32 = 3_000;
+/// A block of the measures of a heard sound: 20 ms.
+const BLOCK_MS: f32 = 20.0;
+/// A block holds a tone when its level is above this.
+const BLOCK_DBFS: f32 = -40.0;
+/// The onset of a voice with a held sound is within this of its onset alone: one block and the
+/// difference that three runs on the base of the hold measured.
+const VOICE_BOUND_MS: f32 = 40.0;
+
+/// A tone whose amplitude rises from a quarter to the whole over its length, so that the
+/// level of a heard part tells how far into the sound it is.
+fn rising(millis: u32) -> Arc<[i16]> {
+    let count = 48 * millis as usize;
+    (0..count)
+        .map(|index| {
+            let rise = 0.25 + 0.75 * index as f32 / count as f32;
+            let phase = std::f32::consts::TAU * SOUND_HZ * index as f32 / 48_000.0;
+            (phase.sin() * rise * 0.5 * f32::from(i16::MAX)) as i16
+        })
+        .collect()
+}
+
+/// The level of a tone in each block of 20 ms of a recording.
+fn block_levels(samples: &[f32], rate: u32, hz: f32) -> Vec<f32> {
+    samples
+        .chunks_exact(rate as usize / 50)
+        .map(|block| tone_level(block, rate, hz))
+        .collect()
+}
+
+/// What a listener heard of a rising tone of `RISE_MS`.
+#[derive(Debug)]
+struct Heard {
+    /// From the start of the recording to the first heard block.
+    onset_ms: f32,
+    /// The length of the sound minus the length of the heard blocks.
+    lost_by_length_ms: f32,
+    /// From the level of the 2nd and of the 6th heard block against the end of the ramp: the
+    /// time into the sound at that block minus the blocks before it.
+    lost_by_level_ms: [f32; 2],
+}
+
+fn heard_of(levels: &[f32]) -> Heard {
+    let loud: Vec<(usize, f32)> = levels
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, level)| *level > BLOCK_DBFS)
+        .collect();
+    assert!(loud.len() > 20, "{levels:?}");
+    let reference = loud[loud.len() - 10..]
+        .iter()
+        .map(|(_, level)| *level)
+        .fold(f32::MIN, f32::max);
+    let heard: Vec<(usize, f32)> = loud
+        .iter()
+        .copied()
+        .filter(|(_, level)| *level <= reference + 3.0)
+        .collect();
+    let lost_at = |nth: usize| {
+        let ratio = 10f32.powf((heard[nth - 1].1 - reference) / 20.0);
+        RISE_MS as f32 * (ratio - 0.25) / 0.75 - BLOCK_MS * (nth - 1) as f32
+    };
+    Heard {
+        onset_ms: heard[0].0 as f32 * BLOCK_MS,
+        lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
+        lost_by_level_ms: [lost_at(2), lost_at(6)],
+    }
+}
+
+/// Ann plays the rising tone, and Ben is given its announce after `after`. Returns what Ben
+/// heard; the gate of Ann is closed again at the end.
+async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
+    let rise = Duration::from_millis(u64::from(RISE_MS));
+    ben.host.record_played();
+    let started = tokio::time::Instant::now();
+    ann.engine
+        .soundboard(Soundboard::Play(rising(RISE_MS), started));
+    tokio::time::sleep_until(started + after).await;
+    let play = SoundPlayId::generate();
+    ben.engine.soundboard(Soundboard::Announce {
+        person: ann.account,
+        play,
+        length: rise,
+    });
+    tokio::time::sleep_until(started + rise + Duration::from_millis(1_500)).await;
+    ben.engine.soundboard(Soundboard::Ended {
+        person: ann.account,
+        play,
+    });
+    let (played, rate) = ben.host.played_since_clear();
+    ben.host.clear_played();
+    ben.until_check("the gate of Ann is closed", |check| {
+        check.unclosed.is_empty()
+    })
+    .await;
+    heard_of(&block_levels(&played, rate, SOUND_HZ))
+}
+
+/// Ann's track is published and Ben receives it.
+async fn prepared(ann: &App, ben: &App) {
+    ann.engine.soundboard(Soundboard::Prepare);
+    ben.until_check("Ben receives the soundboard track of Ann", |check| {
+        check.received.len() == 1
+    })
+    .await;
+}
+
+/// S3b T3: a sound is held until its announce. Announced 100 ms and 300 ms after the play
+/// started, the rising tone is heard from its start to its end; announced after 700 ms, the
+/// part before the last 500 ms is not heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        prepared(&ann, &ben).await;
+        for after in [100, 300] {
+            let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
+            assert!(heard.onset_ms >= after as f32, "{after} ms: {heard:?}");
+            assert!(heard.lost_by_level_ms[1] < 50.0, "{after} ms: {heard:?}");
+            assert!(heard.lost_by_length_ms < 60.0, "{after} ms: {heard:?}");
+        }
+        let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
+        assert!(heard.onset_ms >= 700.0, "700 ms: {heard:?}");
+        assert!(
+            (100.0..300.0).contains(&heard.lost_by_level_ms[1]),
+            "700 ms: {heard:?}"
+        );
+    })
+    .await;
+}
+
+/// When Ben's recording first holds the voice of Ann.
+fn voice_onset(ann: &App, ben: &App) -> Option<f32> {
+    let (played, rate) = ben.host.played_since_clear();
+    block_levels(&played, rate, ann.hz)
+        .iter()
+        .position(|level| *level > BLOCK_DBFS)
+        .map(|block| block as f32 * BLOCK_MS)
+}
+
+/// Ann's microphone is silent, and Ben hears nothing of it.
+async fn hushed(ann: &App, ben: &App) {
+    ann.host.hush("tone", true);
+    ben.until_level(ann.hz, "Ann's voice is silent", |level| level < ABSENT_DBFS)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// N1 of S3b T3: the voice of a person whose soundboard sound is held is not delayed. Ann's
+/// voice starts together with a sound whose announce comes 400 ms later: Ben hears the voice
+/// before the announce, and its onset is that of a voice without a sound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        prepared(&ann, &ben).await;
+
+        hushed(&ann, &ben).await;
+        ben.host.record_played();
+        ann.host.hush("tone", false);
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let alone = voice_onset(&ann, &ben).expect("Ben hears the voice alone");
+
+        hushed(&ann, &ben).await;
+        ben.host.record_played();
+        let started = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(rising(RISE_MS), started));
+        ann.host.hush("tone", false);
+        tokio::time::sleep_until(started + Duration::from_millis(400)).await;
+        let before_announce = voice_onset(&ann, &ben);
+        let (played, rate) = ben.host.played_since_clear();
+        assert!(
+            played.len() >= rate as usize * 3 / 10,
+            "{} samples",
+            played.len()
+        );
+        let sound_before = tone_level(&played, rate, SOUND_HZ);
+        let play = SoundPlayId::generate();
+        ben.engine.soundboard(Soundboard::Announce {
+            person: ann.account,
+            play,
+            length: Duration::from_millis(u64::from(RISE_MS)),
+        });
+        let with_sound = before_announce.expect("Ben hears the voice before the announce");
+        assert!(
+            sound_before < ABSENT_DBFS,
+            "the sound is held: {sound_before}"
+        );
+        assert!(
+            (with_sound - alone).abs() <= VOICE_BOUND_MS,
+            "the voice starts after {with_sound} ms with the held sound and {alone} ms alone"
+        );
+        ben.until_level_within(SHORT, SOUND_HZ, "the sound after the announce", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play,
+        });
+    })
+    .await;
+}
+
+/// The picture of a person's camera that a listener sees holds these colours on its left and
+/// right.
+async fn sees_picture(ben: &App, of: &App, left: (u8, u8, u8), right: (u8, u8, u8)) {
+    let mut pictures = ben.engine.camera_pictures();
+    tokio::time::timeout(
+        STEP,
+        pictures.wait_for(|pictures| {
+            pictures.get(&Camera::Of(of.account)).is_some_and(|frame| {
+                let near = |seen: Option<(u8, u8, u8)>, wanted: (u8, u8, u8)| {
+                    seen.is_some_and(|seen| {
+                        seen.0.abs_diff(wanted.0) < 45
+                            && seen.1.abs_diff(wanted.1) < 45
+                            && seen.2.abs_diff(wanted.2) < 45
+                    })
+                };
+                near(frame.pixel(frame.width / 4, frame.height / 2), left)
+                    && near(frame.pixel(frame.width * 3 / 4, frame.height / 2), right)
+            })
+        }),
+    )
+    .await
+    .expect("the picture in time")
+    .expect("the engine runs");
+}
+
+/// N2 of S3b T3: the camera of a person whose soundboard sound is held is not delayed. Ann's
+/// picture changes after her sound started; Ben sees the new picture while the sound is still
+/// held, before its announce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_camera_of_a_person_whose_sound_is_held_is_not_delayed() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        prepared(&ann, &ben).await;
+        ann.engine.start_camera(None);
+        sees_picture(&ben, &ann, (200, 30, 30), (30, 30, 200)).await;
+
+        ben.host.record_played();
+        let started = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(rising(RISE_MS), started));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ann.camera.set_colours((30, 160, 60), (210, 190, 40));
+        sees_picture(&ben, &ann, (30, 160, 60), (210, 190, 40)).await;
+        let seen = started.elapsed();
+        let (played, rate) = ben.host.played_since_clear();
+        assert!(
+            played.len() >= rate as usize / 10,
+            "{} samples",
+            played.len()
+        );
+        let sound_before = tone_level(&played, rate, SOUND_HZ);
+        assert!(
+            sound_before < ABSENT_DBFS,
+            "the sound is held while the picture changes: {sound_before} after {seen:?}"
+        );
+        let play = SoundPlayId::generate();
+        ben.engine.soundboard(Soundboard::Announce {
+            person: ann.account,
+            play,
+            length: Duration::from_millis(u64::from(RISE_MS)),
+        });
+        ben.until_level_within(SHORT, SOUND_HZ, "the sound after the announce", |level| {
+            level > HEARD_DBFS
+        })
+        .await;
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play,
+        });
+        ann.engine.stop_camera();
     })
     .await;
 }
