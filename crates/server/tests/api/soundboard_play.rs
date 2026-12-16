@@ -3,21 +3,21 @@
 
 use std::time::{Duration as Wait, Instant};
 
-use junto_protocol::call::{CallJoin, CallParticipant};
+use junto_protocol::call::CallJoin;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
 use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundId, SoundPlayId};
-use junto_protocol::snapshot::Snapshot;
 use junto_protocol::soundboard::{self, ServerSound, SoundPlayed};
 use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::media::{TrackKind, TrackSource};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use time::Duration;
 
 use crate::calls_review2::move_to;
-use crate::calls_support::{Scene, Seat};
+use crate::calls_support::{Scene, Seat, names};
 use crate::soundboard::tone;
+use crate::stream_support::Stream;
 use crate::support::{Member, Reply, Scratch, TestServer};
 
 struct Board {
@@ -97,29 +97,46 @@ async fn report_state(server: &TestServer, member: &Member, muted: bool) {
         .empty(StatusCode::NO_CONTENT);
 }
 
-async fn participant(
-    server: &TestServer,
-    viewer: &Member,
-    channel_id: ChannelId,
-    account_id: AccountId,
-) -> CallParticipant {
-    server
-        .channel_call(viewer, channel_id)
-        .await
-        .call
-        .unwrap()
-        .participants
-        .into_iter()
-        .find(|participant| participant.account_id == account_id)
-        .unwrap()
+/// Every participant object of `account_id` in a JSON document as the server sent it: an
+/// element of a `participants` list or the value of a `participant` field.
+fn wire_participants(document: &Value, account_id: AccountId) -> Vec<Map<String, Value>> {
+    let account = json!(account_id);
+    let mut found = Vec::new();
+    let mut next = vec![document];
+    while let Some(value) = next.pop() {
+        match value {
+            Value::Object(map) => {
+                let listed = map
+                    .get("participants")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(map.get("participant"));
+                for candidate in listed {
+                    if let Some(object) = candidate.as_object()
+                        && object.get("account_id") == Some(&account)
+                    {
+                        found.push(object.clone());
+                    }
+                }
+                next.extend(map.values());
+            }
+            Value::Array(values) => next.extend(values),
+            _ => {}
+        }
+    }
+    found
 }
 
-/// The sound that the wire form of a participant states; the participant has no such field
-/// (ADR 0524).
-fn wire_sound(participant: &CallParticipant) -> Option<serde_json::Value> {
-    serde_json::to_value(participant)
-        .ok()
-        .and_then(|json| json.get("sound").cloned())
+/// The sound that the raw JSON of the participant states in a document that names the
+/// participant; the participant has no such field (ADR 0524).
+#[track_caller]
+fn wire_sound(document: &Value, account_id: AccountId) -> Option<Value> {
+    let found = wire_participants(document, account_id);
+    assert!(!found.is_empty(), "the participant is not in {document}");
+    found
+        .iter()
+        .find_map(|participant| participant.get("sound").cloned())
 }
 
 async fn sound_of(
@@ -127,8 +144,20 @@ async fn sound_of(
     viewer: &Member,
     channel_id: ChannelId,
     account_id: AccountId,
-) -> Option<serde_json::Value> {
-    wire_sound(&participant(server, viewer, channel_id, account_id).await)
+) -> Option<Value> {
+    let call: Value = server
+        .get(viewer, &format!("/api/v1/channels/{channel_id}/call"))
+        .await
+        .ok(StatusCode::OK);
+    wire_sound(&call, account_id)
+}
+
+/// The snapshot of `viewer` as the server sent it.
+async fn raw_snapshot(server: &TestServer, viewer: &Member) -> Value {
+    server
+        .get(viewer, "/api/v1/snapshot")
+        .await
+        .ok(StatusCode::OK)
 }
 
 /// The stored play of each member: account, play, kind, server sound and emoji.
@@ -158,29 +187,18 @@ async fn stored_play(server: &TestServer, account_id: AccountId) -> Option<Sound
         .unwrap()
 }
 
-fn announced(events: &[Event], account_id: AccountId) -> Vec<Option<serde_json::Value>> {
+fn announced(events: &[Event], account_id: AccountId) -> Vec<AccountId> {
     events
         .iter()
         .filter_map(|event| match event {
             Event::CallParticipantUpdated { participant, .. }
                 if participant.account_id == account_id =>
             {
-                Some(wire_sound(participant))
+                Some(participant.account_id)
             }
             _ => None,
         })
         .collect()
-}
-
-fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<serde_json::Value> {
-    snapshot
-        .workspaces
-        .iter()
-        .flat_map(|workspace| &workspace.calls)
-        .filter_map(|call| call.call.as_ref())
-        .flat_map(|call| &call.participants)
-        .find(|participant| participant.account_id == account_id)
-        .and_then(wire_sound)
 }
 
 #[tokio::test]
@@ -212,7 +230,7 @@ async fn a_play_is_stored_apart_from_the_participant_until_it_stops() {
     );
     assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
     assert_eq!(
-        in_snapshot(&server.snapshot(ben).await, ann.account_id),
+        wire_sound(&raw_snapshot(server, ben).await, ann.account_id),
         None
     );
 
@@ -235,7 +253,7 @@ async fn a_play_is_stored_apart_from_the_participant_until_it_stops() {
     assert_eq!(stored_play(server, ann.account_id).await, None);
     stop(server, ann, second).await;
     assert_eq!(
-        in_snapshot(&server.snapshot(ben).await, ann.account_id),
+        wire_sound(&raw_snapshot(server, ben).await, ann.account_id),
         None
     );
 
@@ -442,11 +460,51 @@ async fn a_block_and_meeting_mode_refuse_the_next_play_and_leave_the_stored_one(
         .await
         .error(ErrorCode::Forbidden);
     let events = server.call_events(ben, &mut to_ben).await;
-    let shown = announced(&events, ann.account_id);
-    assert!(
-        !shown.is_empty() && shown.iter().all(Option::is_none),
-        "{shown:?}"
+    assert!(!announced(&events, ann.account_id).is_empty());
+    let (named, sounds) = streamed_sounds(&to_ben, ann.account_id);
+    assert!(named > 0 && sounds.is_empty(), "{sounds:?}");
+}
+
+/// How many participant objects of `account_id` the raw frames of a stream carry, and the
+/// sounds that they state.
+fn streamed_sounds(stream: &Stream, account_id: AccountId) -> (usize, Vec<Value>) {
+    let shown: Vec<Map<String, Value>> = stream
+        .raw
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .flat_map(|frame| wire_participants(&frame, account_id))
+        .collect();
+    let sounds = shown
+        .iter()
+        .filter_map(|participant| participant.get("sound").cloned())
+        .collect();
+    (shown.len(), sounds)
+}
+
+/// Review 18 of S3b: the raw JSON of the call of a channel, of the snapshot and of the frames
+/// of the event stream names the participant who plays, and none of them states a sound.
+#[tokio::test]
+async fn no_raw_form_of_a_participant_who_plays_states_a_sound() {
+    let board = Board::open().await;
+    let scene = &board.scene;
+    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let voice = scene.voice.id;
+    server.enter_call(ben, voice).await;
+    let mut to_ben = server.full_stream(ben).await;
+    server.enter_call(ann, voice).await;
+    let play_id = played(server, ann, user(5_000)).await;
+    assert_eq!(sound_of(server, ben, voice, ann.account_id).await, None);
+    assert_eq!(
+        wire_sound(&raw_snapshot(server, ben).await, ann.account_id),
+        None
     );
+    report_state(server, ann, true).await;
+    stop(server, ann, play_id).await;
+    let events = server.call_events(ben, &mut to_ben).await;
+    assert!(names(&events).contains(&"call_sound_started"), "{events:?}");
+    let (named, sounds) = streamed_sounds(&to_ben, ann.account_id);
+    assert!(named > 0, "no frame of the stream names the participant");
+    assert_eq!(sounds, Vec::<Value>::new());
 }
 
 async fn share(server: &TestServer, member: &Member, seat: &Seat) {
@@ -501,16 +559,9 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
         .error(ErrorCode::NotInCall);
     server.enter_direct(ann, ben).await;
     let play_id = played(server, ann, user(5_000)).await;
-    let shown = |snapshot: Snapshot| {
-        snapshot
-            .direct_calls
-            .iter()
-            .flat_map(|call| &call.participants)
-            .find(|participant| participant.account_id == ann.account_id)
-            .and_then(wire_sound)
-    };
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
-    assert_eq!(shown(server.snapshot(ben).await), None);
+    let snapshot = raw_snapshot(server, ben).await;
+    assert_eq!(wire_sound(&snapshot["direct_calls"], ann.account_id), None);
     report_state(server, ann, true).await;
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     let muted = played(server, ann, user(5_000)).await;

@@ -1278,7 +1278,8 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
         |window| on_screen(window, "soundboard-panel") && on_screen(window, "soundboard-reason"),
     );
     scene.proxy().release_requests();
-    quiet_after_permissions(&mut scene.window, &scene.admin, step, before);
+    // From here no request of the window is held: the step bounds only the hold.
+    quiet_after_permissions(&mut scene.window, &scene.admin, Step::begin(), before);
     assert_eq!(list_requests(scene.proxy()), 1);
     assert_eq!(answered_lists(scene.proxy()), 0);
 
@@ -2491,7 +2492,9 @@ fn tile_mark(window: &mut Window, person: AccountId) -> bool {
 }
 
 /// S3b D: the tile of a person who plays shows the mark from the start event until the end
-/// event; a snapshot that replaces the state of the server drops it.
+/// event; a snapshot that replaces the state of the server drops it. Each end is required
+/// within 3 s of its cause, well before the clock of the device would end the mark of a sound
+/// of 8 s.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
@@ -2535,15 +2538,22 @@ fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
             .unwrap()
             .cursor
     });
+    let reloaded = std::time::Instant::now();
     scene
         .window
         .state
         .update(&mut scene.window.cx, |state, cx| {
             state.notice_fixture(server_id, &Notice::Reloaded { cursor }, cx);
         });
-    scene.window.until("the snapshot drops the mark", |window| {
-        !tile_mark(window, admin_id)
-    });
+    // The sound lasts 8 s: the clock of the device would end the mark only then.
+    while tile_mark(&mut scene.window, admin_id) {
+        assert!(
+            reloaded.elapsed() < Duration::from_secs(3),
+            "the snapshot did not drop the mark within {:?}",
+            reloaded.elapsed()
+        );
+        scene.window.pass(Duration::from_millis(20));
+    }
     scene.leave();
 }
 
@@ -3085,5 +3095,101 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     window.until("Stop and the reason are gone", |window| {
         !window.shows("soundboard-stop") && !window.shows("soundboard-refused")
     });
+    scene.leave();
+}
+
+/// Fix round 1 of S3b, item 10 (review 20): after Stop of the window, the end of the play
+/// succeeds on the server, and the administrator, whose engine was told of the play, hears the
+/// sound of the window go silent within a deadline measured from the Stop.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn stop_ends_the_play_on_the_server_and_silences_it_for_the_others(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let rain =
+        scene
+            .world
+            .run(scene.admin.handle.api().add_server_sound(
+                pitched(8_000, BOARD_TONE_HZ),
+                "Rain",
+                None,
+            ))
+            .unwrap();
+    open_panel(&mut scene.window);
+    ready(&mut scene.window, &rain);
+    scene.window.click(server_key(&rain));
+    scene.window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    let play_id = own_play(&mut scene.window).unwrap().play_id;
+    let call = call_id(&mut scene.window, &scene.target);
+    let member = own_account(&mut scene.window);
+    scene.caller.calls.soundboard_announce(
+        scene.target.server_id,
+        call,
+        member,
+        play_id,
+        Duration::from_secs(8),
+    );
+    let heard_by_admin = |scene: &Scene| heard(&scene.caller.sound, BOARD_TONE_HZ);
+    let started = std::time::Instant::now();
+    while heard_by_admin(&scene) <= HEARD_DBFS {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the administrator does not hear the sound: {}",
+            heard_by_admin(&scene)
+        );
+        scene.window.pass(Duration::from_millis(20));
+    }
+    let stopped = std::time::Instant::now();
+    scene.window.click("soundboard-stop");
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene.window.until("the end of the play succeeded", |_| {
+        ends_of(proxy, play_id) == [Some(204)]
+    });
+    while heard_by_admin(&scene) >= ABSENT_DBFS {
+        assert!(
+            stopped.elapsed() < Duration::from_secs(3),
+            "the sound is still heard {:?} after Stop: {}",
+            stopped.elapsed(),
+            heard_by_admin(&scene)
+        );
+        scene.window.pass(Duration::from_millis(20));
+    }
+    scene.leave();
+}
+
+/// Fix round 1 of S3b, item 10 (review 26): Enter on Stop stops the play, and the focus
+/// returns to the button of the sound after that stop and after the natural end of a play.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn enter_on_stop_stops_and_the_focus_returns_to_the_sound(cx: &mut TestAppContext) {
+    let mut scene = scene(cx, true);
+    let long = add_user_sound(&mut scene.window, "Rain", None, 8_000);
+    let short = add_user_sound(&mut scene.window, "Click", None, 1_500);
+    let window = &mut scene.window;
+    window.tab_to("own-soundboard");
+    window.press("enter");
+    window.until("the panel is open", |window| {
+        window.shows(user_key(&long)) && window.shows(user_key(&short))
+    });
+    for (sound, by_hand) in [(&long, true), (&short, false)] {
+        window.tab_to(user_key(sound));
+        window.press("space");
+        window.until("Stop is shown", |window| window.shows("soundboard-stop"));
+        window.tab_to("soundboard-stop");
+        if by_hand {
+            window.press("enter");
+            window.until("the press stopped the play", |window| {
+                !window.shows("soundboard-stop")
+            });
+            assert_eq!(commands(window).last(), Some(&BoardCommand::Stop));
+        } else {
+            window.until("the play ended", |window| !window.shows("soundboard-stop"));
+        }
+        window.until("the focus is on the sound", |window| {
+            focus_on(window, user_key(sound))
+        });
+    }
+    window.press("escape");
     scene.leave();
 }
