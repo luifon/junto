@@ -2076,6 +2076,9 @@ impl Shell {
             self.state.update(cx, |state, cx| state.close_link_all(cx));
         }
         self.release_share_previews(cx);
+        if matches!(self.layer, Layer::Soundboard) {
+            self.state.update(cx, |state, _| state.close_soundboard());
+        }
         if matches!(self.layer, Layer::Settings | Layer::Prejoin(_)) {
             self.state
                 .update(cx, |state, cx| state.set_device_checks(false, cx));

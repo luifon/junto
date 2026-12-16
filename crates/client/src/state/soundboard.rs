@@ -445,7 +445,7 @@ fn list_view(
     }
 }
 
-/// The panel is open on a call of the server, or read its sounds in this call.
+/// The panel is open on a call of the server.
 fn panel_open(known: &super::view::Known, opened: Option<ServerId>, server_id: ServerId) -> bool {
     let in_call = known
         .media
@@ -453,8 +453,7 @@ fn panel_open(known: &super::view::Known, opened: Option<ServerId>, server_id: S
         .call
         .as_ref()
         .is_some_and(|call| call.target.server_id == server_id);
-    let shown = known.soundboard.server.contains_key(&server_id) || opened == Some(server_id);
-    in_call && shown
+    in_call && opened == Some(server_id)
 }
 
 /// The state of the window tells the window to draw the progress of the play again. The
@@ -760,8 +759,14 @@ impl super::AppState {
         cx.notify();
     }
 
-    /// The sounds of a server, or the permission to use them, may have changed: the panel of
-    /// a call on it, which was opened or read them once, reads them again (ADR 0709). A
+    /// The panel is put away: a later change of the sounds of the server reads nothing until
+    /// the panel opens again.
+    pub fn close_soundboard(&mut self) {
+        self.soundboard.opened = None;
+    }
+
+    /// The sounds of a server, or the permission to use them, may have changed: the open
+    /// panel of a call on it reads them again (ADR 0709). A
     /// notice of changed permissions or a replaced state stops the running fetch, and nothing
     /// is asked until the snapshot is installed and the stream is live (ADR 0524).
     pub(super) fn server_sounds_changed(

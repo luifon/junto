@@ -2671,3 +2671,30 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     assert!(level < ABSENT_DBFS, "{level}");
     scene.leave();
 }
+
+/// S3b H1 and H2: after Escape puts the panel away, a later change of the server sounds reads
+/// no list, although the window holds the list that the panel read; opening the panel again
+/// reads it.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn after_escape_a_later_change_of_the_server_sounds_reads_no_list(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    quiet_now(&mut scene.window, &scene.admin);
+    open_panel(&mut scene.window);
+    scene.window.until("the panel read the list", |window| {
+        window.shows("soundboard-server-empty")
+    });
+    assert_eq!(list_requests(scene.proxy()), 1);
+    scene.window.press("escape");
+    assert!(!scene.window.shows("soundboard-panel"));
+    add_server_sound(&scene.world, &scene.admin, "Gong", None, 300);
+    quiet_after_adds(&mut scene.window, &scene.admin, 1);
+    assert_eq!(list_requests(scene.proxy()), 1);
+    open_panel(&mut scene.window);
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene.window.until("the panel reads the list again", |_| {
+        list_requests(proxy) == 2
+    });
+    scene.window.press("escape");
+    scene.leave();
+}
