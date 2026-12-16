@@ -738,14 +738,51 @@ async fn a_play_dropped_while_its_commit_runs_still_ends_by_its_timer() {
     }
 }
 
+/// The read of the status of a transaction by the timer of a play, by its text as
+/// `pg_stat_statements` keeps it.
+const STATUS_READ: &str = "select pg_xact_status($1::text::xid8)";
+
+/// How many times the connections of the database of `server` read the status of a
+/// transaction.
+async fn status_reads(server: &TestServer) -> i64 {
+    sqlx::query_scalar(
+        "select coalesce(sum(calls), 0)::bigint from pg_stat_statements
+         where dbid = (select oid from pg_database where datname = current_database())
+           and query = $1",
+    )
+    .bind(STATUS_READ)
+    .fetch_one(&server.db)
+    .await
+    .unwrap()
+}
+
 /// A transaction of a play that runs again, after two commits that met a serialization
-/// failure, keeps one timer for its play: one statement of the timer tries to end the play
-/// (a trigger of the test counts the statements that end one play), and one end is told.
+/// failure, keeps one timer for its play: the status of a transaction is read once, by the
+/// one timer, after the last attempt committed (`pg_stat_statements` counts the reads on
+/// every connection of a server process started after the test turned the counts on), one
+/// statement of the timer tries to end the play (a trigger of the test counts the statements
+/// that end one play), and one end is told.
 #[tokio::test]
 async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
     let board = Board::open().await;
     let scene = &board.scene;
-    let (server, ann, ben) = (&scene.server, &scene.ann, &scene.ben);
+    let name: String = sqlx::query_scalar("select current_database()")
+        .fetch_one(&scene.server.db)
+        .await
+        .unwrap();
+    for statement in [
+        "create extension if not exists pg_stat_statements".to_owned(),
+        format!("alter database {name} set pg_stat_statements.track = 'top'"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&scene.server.db)
+            .await
+            .unwrap();
+    }
+    let counted = scene.server.restart().await;
+    counted.check().await;
+    let (server, ann, ben) = (&counted, &scene.ann, &scene.ben);
+    let evictions = server.statement_evictions().await;
     server.enter_call(ann, scene.voice.id).await;
     server.enter_call(ben, scene.voice.id).await;
     let mut to_ben = server.full_stream(ben).await;
@@ -774,6 +811,7 @@ async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
         sqlx::query(statement).execute(&server.db).await.unwrap();
     }
 
+    let reads_before = status_reads(server).await;
     let play_id = played(server, ann, user(1)).await;
     let commits: i64 = sqlx::query_scalar("select last_value from play_commits")
         .fetch_one(&server.db)
@@ -794,6 +832,13 @@ async fn a_play_whose_transaction_ran_again_has_one_timer_and_one_end() {
     .await
     .unwrap();
     assert_eq!(end_statements, 1, "the play had more than one timer");
+    let reads = status_reads(server).await - reads_before;
+    assert_eq!(
+        reads, 1,
+        "the play had more than one timer, or its timer read the status of an attempt before \
+         the last one committed"
+    );
+    server.require_no_statement_eviction(evictions).await;
 }
 
 /// The tries of an end that the test keeps the time of.
