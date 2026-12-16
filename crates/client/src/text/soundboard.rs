@@ -58,6 +58,11 @@ pub fn button_label(unusable: Option<Unusable>) -> String {
     }
 }
 
+/// The accessible label of the Soundboard button of a person without "use soundboard".
+pub fn button_label_without_permission() -> String {
+    format!("{SOUNDBOARD}. {NOT_ALLOWED}")
+}
+
 /// A sound as its button names it: the emoji and the name.
 pub fn sound_label(name: &str, emoji: Option<&str>) -> String {
     match emoji {
@@ -87,6 +92,8 @@ pub fn plays(emoji: Option<&str>) -> String {
 pub const SETTINGS_HELP: &str =
     "Your sounds play in calls on servers where you may use the soundboard.";
 pub const SETTINGS_EMPTY: &str = "You have no sounds yet.";
+pub const VOLUME: &str = "Soundboard volume";
+pub const VOLUME_HELP: &str = "How loud other people's sounds play for you.";
 pub const ADD_SOUND: &str = "Add sound";
 pub const ADD: &str = "Add";
 pub const NEW_SOUND: &str = "New sound";

@@ -5,7 +5,7 @@
 use super::*;
 use crate::support::TestServer;
 use junto_client::state::soundboard::{FetchEnds, HandledNotices, SoundList};
-use junto_client_core::live::StreamStatus;
+use junto_client_core::live::{LiveView, StreamStatus};
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, ServerRoleId};
@@ -106,7 +106,11 @@ fn own_account(window: &mut Window) -> AccountId {
 /// What the server lists as the sound that a person of the call plays, as the administrator
 /// reads it.
 fn listed_sound(caller: &Caller, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
-    caller.handle.live().view().model.and_then(|model| {
+    sound_in(&caller.handle.live().view(), target, account)
+}
+
+fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
+    view.model.as_ref().and_then(|model| {
         model
             .call_at(&target.place)
             .and_then(|call| call.participant(account))
@@ -152,6 +156,13 @@ fn scene_with(
 /// `permissions` by a role of its own.
 fn proxied_scene(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> Scene {
     scene_of(cx, permissions, true, |_| {})
+}
+
+/// The Soundboard button is greyed with the reason of a person without "use soundboard".
+fn greyed(window: &mut Window) -> bool {
+    control(window, "own-soundboard").is_some_and(|(label, disabled)| {
+        disabled && label.contains(junto_client::text::soundboard::NOT_ALLOWED)
+    })
 }
 
 /// Whether the window holds this permission on the server of the scene.
@@ -885,6 +896,9 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     let window = &mut scene.window;
     assert!(not_allowed(window));
+    window.press_as_drawn("own-soundboard");
+    window.pass(Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"));
     window.click("detach-call");
     window.until("the call has its own window", |window| {
         window
@@ -892,6 +906,10 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = window.call_window();
+    assert!(not_allowed(&mut detached));
+    detached.press_as_drawn("own-soundboard");
+    detached.pass(Duration::from_millis(300));
+    assert!(!detached.shows("soundboard-panel"));
     assert!(not_allowed(&mut detached));
     drop(detached);
     window.click("return-call");
@@ -963,7 +981,9 @@ fn a_revoked_use_soundboard_keeps_the_open_panel_with_its_reason_in_both_windows
             .read_with(&window.cx, |state, _| state.is_call_detached())
     });
     let mut detached = scene.window.call_window();
-    detached.until("the button", |window| window.shows("own-soundboard"));
+    detached.until("the button is not greyed", |window| {
+        window.shows("own-soundboard") && !greyed(window)
+    });
     open_panel(&mut detached);
     detached.until("the server sound is listed", |window| {
         window.shows(server_key(&fanfare))

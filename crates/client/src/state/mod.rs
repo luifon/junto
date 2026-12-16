@@ -50,6 +50,7 @@ pub mod recording_language;
 pub mod search;
 mod searching;
 pub mod soundboard;
+mod soundboard_listening;
 pub mod startup;
 pub mod switcher;
 mod target_links;
@@ -465,6 +466,7 @@ pub struct AppState {
     afk: afk::AfkState,
     soundboard: soundboard::SoundboardWork,
     board_work: board::BoardWork,
+    soundboard_listening: soundboard_listening::Listening,
     talking_windows: HashSet<gpui::EntityId>,
     /// The source of the system holds the key of push to talk (ADR 0776).
     talking_globally: bool,
@@ -1111,6 +1113,7 @@ impl AppState {
             talking_windows: HashSet::new(),
             soundboard: soundboard::SoundboardWork::default(),
             board_work: board::BoardWork::default(),
+            soundboard_listening: soundboard_listening::Listening::load(&client),
             talking_globally: false,
             global_keys: junto_client_core::global_keys::GlobalKeys::none(),
             #[cfg(feature = "test-support")]

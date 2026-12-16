@@ -3,13 +3,17 @@
 //! without an open microphone, every other state disables it with its reason, and a play
 //! answers that playing a sound is not available.
 
+use std::time::{Duration, Instant};
+
 use gpui::TestAppContext;
+use junto_client::state::soundboard::{OwnPlay, SoundKey, SoundboardTick};
 use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use junto_media::calls::{ActiveCall, CallsView, Phase};
-use junto_media::engine::MicrophoneState;
+use junto_media::engine::{Levels, MicrophoneState, PersonLevel};
 
 use crate::harness::{Admin, Window, World, member, selector};
 
@@ -94,6 +98,8 @@ struct Scene {
     call: ActiveCall,
     sound: UserSound,
     sounds: Vec<UserSound>,
+    /// The proxy in front of the server, in a scene without "use soundboard".
+    proxy: Option<crate::support::FaultProxy>,
 }
 
 fn scene(cx: &mut TestAppContext) -> Scene {
@@ -102,11 +108,22 @@ fn scene(cx: &mut TestAppContext) -> Scene {
 
 /// A scene whose person has `count` sounds.
 fn scene_with(cx: &mut TestAppContext, count: usize) -> Scene {
+    scene_of(cx, count, true)
+}
+
+/// A scene whose person has `count` sounds, and holds "use soundboard" when `playing`.
+fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
     let world = World::new();
     let server = world.server("Harbor");
     let admin = world.owner(&server);
-    let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Reader");
-    players(&world, &admin, &mut window);
+    let proxy = (!playing).then(|| world.run(crate::support::FaultProxy::start(&server)));
+    let address = proxy
+        .as_ref()
+        .map_or_else(|| server.address(), |proxy| proxy.address());
+    let (directory, mut window) = member(cx, &world, &address, &admin, "Reader");
+    if playing {
+        players(&world, &admin, &mut window);
+    }
     crate::calls::voice_channel(&world, &admin, &mut window, "Daily");
     window.click_channel("Daily");
     let data_dir = window
@@ -128,6 +145,7 @@ fn scene_with(cx: &mut TestAppContext, count: usize) -> Scene {
         call,
         sound,
         sounds,
+        proxy,
     }
 }
 
@@ -460,4 +478,331 @@ fn tab_shows_each_sound_of_a_long_list_and_stays_inside_the_panel(cx: &mut TestA
         !window.shows("soundboard-panel")
     });
     assert!(last.size.height > gpui::px(0.0));
+}
+
+/// Without "use soundboard" the Soundboard button is greyed, in the main window and in the
+/// call window, with the reason in the words of the design, and it opens no panel (an
+/// exception to ADR 0790).
+#[gpui::test]
+fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        proxy,
+        ..
+    } = scene_of(cx, 1, false);
+    let proxy = proxy.expect("the scene has a proxy");
+    let reason = "You do not have the permission to use the soundboard on this server.";
+    assert_eq!(junto_client::text::soundboard::NOT_ALLOWED, reason);
+    show(&mut window, &call);
+    window.until("the button is greyed with its reason", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, disabled)| disabled && label.contains(reason))
+    });
+    window.press_as_drawn("own-soundboard");
+    window.pass(std::time::Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"));
+    window.click("detach-call");
+    window.until("the call has its own window", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.is_call_detached())
+    });
+    let mut detached = window.call_window();
+    detached.until("the button of the call window is greyed", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, disabled)| disabled && label.contains(reason))
+    });
+    assert!(!detached.shows("soundboard-panel"));
+    detached.press_as_drawn("own-soundboard");
+    detached.pass(std::time::Duration::from_millis(300));
+    assert!(!detached.shows("soundboard-panel"));
+    drop(detached);
+    window.click("return-call");
+    window.pass(std::time::Duration::from_secs(1));
+    assert!(!window.shows("soundboard-panel"));
+    let lists = proxy.seen("/api/v1/server/sounds").len();
+    let files = proxy
+        .all()
+        .iter()
+        .filter(|seen| seen.path.starts_with("/api/v1/server/sounds/"))
+        .count();
+    assert_eq!((lists, files), (0, 0));
+}
+
+/// A sound that cannot be played is faded as a whole in the open panel, its emoji with it,
+/// and is drawn plainly again once it can be played.
+#[gpui::test]
+fn a_sound_that_cannot_be_played_is_faded_in_the_panel(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let faded = selector(format!("{}:faded", sound_key(&sound)));
+    show(&mut window, &call);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    usable(&mut window, &sound);
+    assert!(!window.shows(faded));
+    let interrupted = ActiveCall {
+        phase: Phase::Reconnecting,
+        interrupted_at: Some(time::OffsetDateTime::now_utc()),
+        microphone: MicrophoneState::Closed,
+        ..call.clone()
+    };
+    show(&mut window, &interrupted);
+    window.until("the sound is faded", |window| window.shows(faded));
+    let (_, disabled) = control(&mut window, sound_key(&sound)).unwrap();
+    assert!(disabled);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    assert!(!window.shows(faded));
+}
+
+/// Which parts of the soundboard the window has made: the section of the settings, its slider
+/// of the volume and the panel of the call.
+fn made(window: &mut Window) -> [bool; 3] {
+    let parts = window.in_shell(|shell, _, _| shell.soundboard_parts());
+    [parts.section, parts.volume, parts.panel]
+}
+
+/// A whole call in which nobody opens the section "Soundboard" of the settings or the panel,
+/// in the main window and in the call window, makes none of the parts of the soundboard.
+#[gpui::test]
+fn a_call_in_which_nobody_uses_the_soundboard_makes_none_of_its_parts(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    assert_eq!(
+        made(&mut window),
+        [false; 3],
+        "the main window at its start"
+    );
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    assert!(detached.shows("own-soundboard"));
+    assert_eq!(
+        made(&mut detached),
+        [false; 3],
+        "the call window at its start"
+    );
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_levels_for_test(Levels {
+        people: [(
+            AccountId::generate(),
+            PersonLevel {
+                level: 1.0,
+                speaking: true,
+            },
+        )]
+        .into(),
+        ..Default::default()
+    });
+    window.pass(Duration::from_millis(300));
+    detached.settle();
+    assert_eq!(
+        made(&mut detached),
+        [false; 3],
+        "the call window in the call"
+    );
+    assert_eq!(made(&mut window), [false; 3], "the main window in the call");
+    drop(detached);
+    calls.show_view_for_test(CallsView::default());
+    window.run_tasks();
+    window.settle();
+    assert_eq!(
+        made(&mut window),
+        [false; 3],
+        "the main window after the call"
+    );
+}
+
+/// How long a seeded play lasts: no pause of a loaded machine lets it end during a test, so
+/// its drawn progress grows with the time that passed.
+const PLAY: Duration = Duration::from_secs(120);
+
+/// A play of `sound` of this device that started now, as the answer of the server gives it.
+/// Returns when it started.
+fn play_now(window: &mut Window, call: &ActiveCall, sound: &UserSound) -> Instant {
+    let (identity, id) = (call.identity.clone(), sound.id);
+    let started = Instant::now();
+    window.state.update(&mut window.cx, |state, cx| {
+        let mut known = state.known_soundboard().clone();
+        known.play = Some(OwnPlay {
+            key: SoundKey::User(id),
+            play_id: SoundPlayId::generate(),
+            identity,
+            started,
+            duration: PLAY,
+            seen: false,
+        });
+        state.show_soundboard_fixture(known, cx);
+    });
+    started
+}
+
+/// The tick of the progress of a play, as the timer of the state gives it.
+fn tick(window: &mut Window) {
+    window
+        .state
+        .update(&mut window.cx, |_, cx| cx.emit(SoundboardTick));
+}
+
+/// The width of the progress of `sound` as the window drew it last, after its work and
+/// without a frame of the display.
+fn progress_width(window: &mut Window, sound: &UserSound) -> Option<gpui::Pixels> {
+    window.park();
+    window
+        .cx
+        .debug_bounds(selector(format!("soundboard-progress:user:{}", sound.id)))
+        .map(|bounds| bounds.size.width)
+}
+
+/// The progress of the play that started at `started` in the open panel of `window` is
+/// drawn again only at a tick of the state, and wider then. The clock of the test stays
+/// still, so no timer of the application, such as the clock of the call, draws the window;
+/// the wait lets real time pass until a drawing would be two pixels wider.
+#[track_caller]
+fn grows_at_a_tick(window: &mut Window, sound: &UserSound, started: Instant) {
+    window.hold_clock();
+    window.until("the progress is drawn", |window| {
+        window.shows(sound_key(sound)) && progress_width(window, sound).is_some()
+    });
+    let early = progress_width(window, sound).unwrap();
+    let drawn_by = started.elapsed();
+    let width = window
+        .cx
+        .debug_bounds(sound_key(sound))
+        .map(|bounds| f32::from(bounds.size.width))
+        .unwrap();
+    let wider = drawn_by + PLAY.mul_f32(2.0 / width);
+    assert!(wider < PLAY / 2, "the play is not long enough");
+    window.until("two pixels of the play passed", |_| {
+        started.elapsed() >= wider
+    });
+    assert_eq!(
+        progress_width(window, sound).unwrap(),
+        early,
+        "the progress is drawn again without a tick"
+    );
+    tick(window);
+    let later = progress_width(window, sound).unwrap();
+    assert!(later > early, "the progress {early:?} became {later:?}");
+}
+
+/// The progress of a play grows at each tick while the panel is open, also when the play
+/// started before the panel was opened for the first time; a tick before any opening does
+/// nothing.
+#[gpui::test]
+fn the_progress_of_a_play_grows_at_each_tick_of_the_open_panel(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    let started = play_now(&mut window, &call, &sound);
+    tick(&mut window);
+    window.settle();
+    assert_eq!(made(&mut window), [false; 3], "a tick before any opening");
+    assert!(!window.shows("soundboard-panel"));
+    window.click("own-soundboard");
+    grows_at_a_tick(&mut window, &sound, started);
+    window.press("escape");
+    window.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    let started = play_now(&mut window, &call, &sound);
+    grows_at_a_tick(&mut window, &sound, started);
+}
+
+/// In the call window, the progress of a play that started in the main window grows at each
+/// tick of its open panel.
+#[gpui::test]
+fn the_progress_of_a_play_from_the_main_window_grows_in_the_call_window(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    let started = play_now(&mut window, &call, &sound);
+    detached.click("own-soundboard");
+    grows_at_a_tick(&mut detached, &sound, started);
+}
+
+/// With the panel closed, a change of the size of the call window asks for no frame from the
+/// Soundboard button, and the panel opened after it has its height for that size in its first
+/// frame.
+#[gpui::test]
+fn a_resize_with_the_panel_closed_asks_for_no_frame_and_the_panel_opens_at_its_height(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        sounds,
+        keep: _keep,
+        ..
+    } = scene_with(cx, 12);
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(1024.0), gpui::px(900.0))));
+    detached.settle();
+    detached.click("own-soundboard");
+    let first = sound_key(&sounds[0]);
+    detached.until("the panel lists the sounds", |window| window.shows(first));
+    let tall = bounds(&mut detached, "soundboard-panel");
+    assert!(tall.size.height > gpui::px(320.0), "{tall:?}");
+    detached.press("escape");
+    detached.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    detached.settle();
+    detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(480.0), gpui::px(320.0))));
+    detached.park();
+    assert_eq!(
+        detached.frame(),
+        0,
+        "the windows that asked for a frame after the resize"
+    );
+    detached.park();
+    // The panel is drawn at the press, before any other work of the window.
+    detached.press_as_drawn("own-soundboard");
+    let height = detached
+        .cx
+        .update(|window, _| window.viewport_size().height);
+    let panel = detached
+        .cx
+        .debug_bounds("soundboard-panel")
+        .expect("the panel is drawn");
+    assert!(
+        panel.top() >= gpui::px(0.0) && panel.bottom() <= height,
+        "the first frame of the panel {panel:?} is not inside the window of height {height:?}"
+    );
 }

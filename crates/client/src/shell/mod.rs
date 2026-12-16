@@ -847,7 +847,6 @@ impl Shell {
                 this.feed_scrolled(Pane::Thread, cx);
             }));
         let (admin, admin_subscriptions) = admin::AdminUi::new(window, cx);
-        let (board, board_subscriptions) = board::BoardUi::new(window, cx);
         let (transcript_edit, transcript_subscription) =
             transcript_edit::TranscriptEdit::new(window, cx);
         draft_storage::register(cx.entity().downgrade(), cx);
@@ -1076,15 +1075,6 @@ impl Shell {
                     }
                 },
             ),
-            // The progress of a sound of this device is drawn again while its panel is open.
-            cx.subscribe(
-                &state,
-                |this, _, _: &crate::state::soundboard::SoundboardTick, cx| {
-                    if matches!(this.layer, Layer::Soundboard) {
-                        cx.notify();
-                    }
-                },
-            ),
             cx.subscribe(&state, |this, state, _: &LevelsChanged, cx| {
                 if let Some(view) = &mut this.view {
                     view.show_levels(state.read(cx).shown_levels());
@@ -1168,7 +1158,6 @@ impl Shell {
             })
         });
         subscriptions.extend(admin_subscriptions);
-        subscriptions.extend(board_subscriptions);
         subscriptions.push(transcript_subscription);
         subscriptions.extend(account_subscriptions);
         subscriptions.extend(linking_subscriptions);
@@ -1332,7 +1321,7 @@ impl Shell {
             quiet_zone_search,
             quiet_zone_open: false,
             admin,
-            board,
+            board: Default::default(),
             soundboard: Default::default(),
             account,
             linking,

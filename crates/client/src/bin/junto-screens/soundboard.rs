@@ -135,6 +135,29 @@ fn connected() -> MediaSnapshot {
     in_call(Phase::Connected)
 }
 
+/// Rests the pointer on the middle of the drawn control `name`, so that its tooltip opens.
+fn point_at(
+    name: &'static str,
+) -> impl FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) {
+    move |_, window, cx| {
+        let Some(control) = junto_client::ui::take_controls()
+            .into_iter()
+            .rev()
+            .find(|control| control.name.as_ref() == name)
+        else {
+            return;
+        };
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position: control.bounds.center(),
+                pressed_button: None,
+                modifiers: gpui::Modifiers::default(),
+            }),
+            cx,
+        );
+    }
+}
+
 pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
     studio.draw(
         Screen::call("soundboard-panel", connected()).servers(players(|_| {})),
@@ -144,10 +167,36 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         Screen::call("soundboard-panel-empty", connected()).servers(players(|_| {})),
         board(empty(), true),
     )?;
-    // The controls of a person without "use soundboard": no Soundboard button (ADR 0790).
+    // The controls of a person without "use soundboard": the Soundboard button is greyed (an
+    // exception to ADR 0790), and its reason opens under the pointer.
     studio.draw(
         Screen::call("soundboard-without-permission", connected()),
         board(filled(), false),
+    )?;
+    studio.draw_answered(
+        Screen::call("soundboard-without-permission-reason", connected()),
+        |shell, window, cx| {
+            junto_client::ui::record_controls();
+            board(filled(), false)(shell, window, cx);
+        },
+        point_at("own-soundboard"),
+    )?;
+    // The same in the call window.
+    let detached = |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<Shell>| {
+        board(filled(), false)(shell, window, cx);
+        shell.show_cameras_fixture(std::collections::HashMap::new(), false, true, cx);
+    };
+    studio.draw(
+        Screen::call("soundboard-detached-without-permission", connected()),
+        detached,
+    )?;
+    studio.draw_answered(
+        Screen::call("soundboard-detached-without-permission-reason", connected()),
+        move |shell, window, cx| {
+            junto_client::ui::record_controls();
+            detached(shell, window, cx);
+        },
+        point_at("own-soundboard"),
     )?;
     let mut muted = connected();
     muted.calls.muted = true;
@@ -395,6 +444,15 @@ fn draw_settings(studio: &mut Studio) -> Result<(), String> {
     studio.draw(
         Screen::new("settings-soundboard", vec![]),
         settings(filled(), nothing),
+    )?;
+    // The Soundboard volume moved down from full.
+    studio.draw(
+        Screen::new("settings-soundboard-volume", vec![]),
+        settings(filled(), |shell, _, cx| {
+            shell.state().update(cx, |state, cx| {
+                state.set_soundboard_volume(60, false, cx);
+            });
+        }),
     )?;
     for (name, reason) in [
         (

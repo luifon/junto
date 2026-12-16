@@ -4,13 +4,17 @@
 //! Listen that playing a sound is not available, and takes every action from the keyboard.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::{Bounds, Pixels, TestAppContext};
+use junto_client::state::AppState;
+use junto_client::state::admin::{AdminOpen, AdminPage};
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::soundboard::encode;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
+use junto_client_core::soundboard_settings::SoundboardSettingsStore;
 
-use crate::harness::{ABSENT_DBFS, Window, heard, named, open, selector};
+use crate::harness::{ABSENT_DBFS, Window, World, heard, member, named, open, selector};
 
 /// The pitch of the sounds that the tests make.
 const PITCH: f32 = 1_000.0;
@@ -423,4 +427,673 @@ fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAp
     });
     assert!(window.shows(of("row-sign", &plain)));
     assert!(!window.shows(of("row-sign", &bell)));
+}
+
+/// The Soundboard volume that the window shows.
+fn shown_volume(window: &mut Window) -> u8 {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_listening().volume_percent
+    })
+}
+
+/// The Soundboard volume of the file of the data directory.
+fn stored_volume(window: &mut Window) -> u8 {
+    SoundboardSettingsStore::new(data_dir(window))
+        .load()
+        .unwrap()
+        .volume_percent
+}
+
+/// The section has the Soundboard volume with its line: full by default, moved from the
+/// keyboard between none and full and never past them, written to its file and read again
+/// after a restart.
+#[gpui::test]
+fn the_soundboard_volume_is_full_at_first_stays_between_none_and_full_and_after_a_restart(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    assert!(window.shows("soundboard-volume-help"));
+    assert_eq!(junto_client::text::soundboard::VOLUME, "Soundboard volume");
+    assert_eq!(
+        junto_client::text::soundboard::VOLUME_HELP,
+        "How loud other people's sounds play for you."
+    );
+    assert_eq!(shown_volume(&mut window), 100);
+    assert_eq!(stored_volume(&mut window), 100);
+
+    window.tab_to("soundboard-volume-slider");
+    window.press("right right right");
+    assert_eq!(shown_volume(&mut window), 100);
+    window.press(&["left"; 110].join(" "));
+    window.until("the volume is none, also in its file", |window| {
+        shown_volume(window) == 0 && stored_volume(window) == 0
+    });
+    window.press(&["right"; 35].join(" "));
+    window.until("the volume is 35 %, also in its file", |window| {
+        shown_volume(window) == 35 && stored_volume(window) == 35
+    });
+    window.close();
+
+    let mut window = open(cx, directory.path());
+    assert_eq!(shown_volume(&mut window), 35);
+    open_section(&mut window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+    assert_eq!(shown_volume(&mut window), 35);
+}
+
+/// Presses the track of the Soundboard volume at `share` of its length and keeps the button
+/// of the pointer pressed. Returns the point of the press.
+fn press_volume_at(window: &mut Window, share: f32) -> gpui::Point<Pixels> {
+    let point = volume_point(window, share);
+    window.press_down_at(point, gpui::MouseButton::Left);
+    point
+}
+
+/// The point of the track of the Soundboard volume at `share` of its length.
+fn volume_point(window: &mut Window, share: f32) -> gpui::Point<Pixels> {
+    let slider = bounds(window, "soundboard-volume-slider");
+    // The value is written right of the track, in 52 pixels after a gap of 8.
+    let track = slider.size.width - gpui::px(60.0);
+    gpui::point(slider.left() + track * share, slider.center().y)
+}
+
+/// Moves the pointer with its button held to `share` of the track of the Soundboard volume,
+/// and returns the volume that the window then shows. The first move starts the drag of
+/// gpui, the second moves it.
+fn drag_volume_to(window: &mut Window, share: f32) -> u8 {
+    let point = volume_point(window, share);
+    for x in [point.x - gpui::px(4.0), point.x] {
+        window.move_pointer_pressed(gpui::point(x, point.y), gpui::MouseButton::Left);
+    }
+    shown_volume(window)
+}
+
+/// Moves the slider one step as its accessibility actions Increment and Decrement do: the
+/// value changes without an event of the slider (`gpui_base::slider`). The test platform has
+/// no way to send the action of a screen reader itself.
+fn step_as_accessibility(window: &mut Window, by: f32) {
+    let slider = window
+        .in_shell(|shell, _, _| shell.soundboard_volume_slider())
+        .expect("the slider is drawn");
+    window.in_shell(move |_, w, cx| {
+        slider.update(cx, |slider, cx| {
+            let value = (slider.value().end() + by * slider.step_value())
+                .clamp(slider.min_value(), slider.max_value());
+            slider.set_value(value, w, cx);
+        });
+    });
+}
+
+/// Decrement and Increment of the accessibility change the volume of the window and of its
+/// file by one step each, and a later drawing keeps the value.
+#[gpui::test]
+fn the_accessibility_actions_of_the_slider_change_and_store_the_volume(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    step_as_accessibility(&mut window, -1.0);
+    window.until_read(
+        "the volume of the window and of its file",
+        |window| (shown_volume(window), stored_volume(window)),
+        |volumes| *volumes == (99, 99),
+    );
+    window.in_shell(|_, w, _| w.refresh());
+    let slider = window
+        .in_shell(|shell, _, _| shell.soundboard_volume_slider())
+        .expect("the slider is drawn");
+    assert_eq!(
+        window.cx.read(|cx| slider.read(cx).value().end()),
+        99.0,
+        "a drawing keeps the value"
+    );
+    step_as_accessibility(&mut window, 1.0);
+    window.until_read(
+        "the volume of the window and of its file",
+        |window| (shown_volume(window), stored_volume(window)),
+        |volumes| *volumes == (100, 100),
+    );
+}
+
+/// Tab brings the Soundboard volume into view below a list of sounds longer than the page of
+/// a small window.
+#[gpui::test]
+fn tab_brings_the_soundboard_volume_into_view(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(600.0))));
+    let board = UserSoundboard::new(data_dir(&mut window));
+    for index in 1..=14 {
+        board
+            .add(&wav(100), &format!("Sound {index}"), None)
+            .unwrap();
+    }
+    open_section(&mut window);
+    window.until("the sounds are listed", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            matches!(&state.known_soundboard().user, Some(Ok(sounds)) if sounds.len() == 14)
+        })
+    });
+    let scroll = window.in_shell(|shell, _, _| shell.settings_scroll_handle());
+    let inside = |window: &mut Window| {
+        let view = scroll.bounds();
+        let slider = bounds(window, "soundboard-volume-slider");
+        (
+            view,
+            slider,
+            slider.top() >= view.top() && slider.bottom() <= view.bottom(),
+        )
+    };
+    let (view, slider, shown) = inside(&mut window);
+    assert!(
+        !shown,
+        "the slider starts below the view: {slider:?} {view:?}"
+    );
+    window.tab_to("soundboard-volume-slider");
+    window.until_read(
+        "the slider is in the view",
+        |window| inside(window),
+        |(_, _, shown)| *shown,
+    );
+}
+
+/// A settings file that cannot be read stays as it is at quit when the person did not change
+/// the volume: the window shows the defaults and writes nothing.
+#[gpui::test]
+fn a_settings_file_that_cannot_be_read_is_not_written_at_quit_without_a_change(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    let data = data_dir(&mut window);
+    window.close();
+    let file = data
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    std::fs::write(&file, b"not the settings").unwrap();
+    assert!(SoundboardSettingsStore::new(data).load().is_err());
+
+    let mut window = open(cx, directory.path());
+    window.cx.update(|window, _| window.activate_window());
+    assert_eq!(shown_volume(&mut window), 100);
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(std::fs::read(&file).unwrap(), b"not the settings");
+
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    window.press("right");
+    window.press("escape");
+    assert!(!window.shows("settings-dialog"));
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(shown_volume(&mut window), 100);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not the settings");
+
+    open_section(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    window.press("left");
+    window.until("a change is written", |window| {
+        SoundboardSettingsStore::new(data_dir(window))
+            .load()
+            .is_ok_and(|stored| stored.volume_percent == 99)
+    });
+}
+
+/// Drags a finger on the track of the Soundboard volume from `from` to `to` of its length,
+/// without its end: gpui gives the slider the change without the keyboard focus.
+fn touch_volume(window: &mut Window, from: f32, to: f32) {
+    let slider = bounds(window, "soundboard-volume-slider");
+    let track = slider.size.width - gpui::px(60.0);
+    let at = |share: f32| gpui::point(slider.left() + track * share, slider.center().y);
+    window.move_pointer(at(from));
+    for (phase, share) in [
+        (gpui::TouchPhase::Started, from),
+        (gpui::TouchPhase::Moved, to),
+    ] {
+        window.dispatch(gpui::TouchDragEvent {
+            phase,
+            start_position: at(from),
+            position: at(share),
+        });
+    }
+}
+
+/// The volumes that the writes of the Soundboard volume took, in their order.
+fn record_writes(window: &mut Window) -> Arc<Mutex<Vec<u8>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    window.state.update(&mut window.cx, |state, _| {
+        state.before_soundboard_volume_write(move |percent| {
+            kept.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(percent);
+        });
+    });
+    seen
+}
+
+fn writes(seen: &Mutex<Vec<u8>>) -> Vec<u8> {
+    seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Holds the writes of the ordered background queue that are queued after this call, until
+/// the returned value is dropped.
+fn hold_writes(window: &mut Window) -> impl Sized + use<> {
+    window.cx.update(|_, cx| AppState::hold_writes(cx))
+}
+
+/// Opens the section and waits for its Soundboard volume.
+fn open_volume(window: &mut Window) {
+    open_section(window);
+    window.until("the volume is drawn", |window| {
+        window.shows("soundboard-volume-slider")
+    });
+}
+
+/// A drag of many moves while the first write of the volume waits on the queue: no other
+/// write is queued, and that write takes the last volume of the drag, before its release.
+#[gpui::test]
+fn a_drag_while_the_first_write_waits_queues_no_other_and_ends_at_its_last_volume(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    open_volume(&mut window);
+    let seen = record_writes(&mut window);
+    let hold = hold_writes(&mut window);
+    let pressed = press_volume_at(&mut window, 0.2);
+    let mut shown = Vec::new();
+    for step in 0..14 {
+        shown.push(drag_volume_to(&mut window, 0.25 + 0.05 * step as f32));
+    }
+    let last = shown_volume(&mut window);
+    assert!(last > 60 && last < 100, "{shown:?}");
+    assert_eq!(stored_volume(&mut window), 100, "the write is held");
+    drop(hold);
+    window.run_tasks();
+    assert_eq!(
+        writes(&seen),
+        vec![last],
+        "the writes of a drag of {shown:?}"
+    );
+    assert_eq!(stored_volume(&mut window), last);
+    window.release_at(pressed, gpui::MouseButton::Left);
+    window.run_tasks();
+    assert_eq!(stored_volume(&mut window), shown_volume(&mut window));
+}
+
+/// Stored 100, a change to 30 whose write waits on the queue, and a change back to 100: that
+/// one write takes 100, and the file is made with 100.
+#[gpui::test]
+fn a_volume_changed_back_to_the_stored_one_while_a_write_waits_is_written(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    open_volume(&mut window);
+    let file = data_dir(&mut window)
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    assert!(!file.exists());
+    assert_eq!(stored_volume(&mut window), 100);
+    let seen = record_writes(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    let hold = hold_writes(&mut window);
+    window.press(&["left"; 70].join(" "));
+    assert_eq!(shown_volume(&mut window), 30);
+    window.press(&["right"; 70].join(" "));
+    assert_eq!(shown_volume(&mut window), 100);
+    assert!(writes(&seen).is_empty(), "the write is held");
+    drop(hold);
+    window.run_tasks();
+    assert_eq!(writes(&seen), vec![100]);
+    assert!(file.exists());
+    assert_eq!(stored_volume(&mut window), 100);
+}
+
+/// Closes every layer that a case of the test left open.
+fn close_layers(window: &mut Window) {
+    for _ in 0..3 {
+        if window.shows("settings-dialog")
+            || window.shows("quick-switcher")
+            || window.shows("admin")
+        {
+            window.press("escape");
+        }
+    }
+    assert!(!window.shows("settings-dialog"));
+}
+
+/// A volume changed by a touch drag, which does not focus the slider, is written however the
+/// settings go away while its write waits on the queue: Escape, the administration that
+/// takes the place of the settings, the Quick Switcher and another section.
+#[gpui::test]
+fn a_volume_changed_without_the_focus_is_written_however_the_section_goes_away(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    let server_id = window.view().selected.as_ref().unwrap().id;
+    let mut results = Vec::new();
+    for leave in [
+        "escape",
+        "administration",
+        "quick switcher",
+        "another section",
+    ] {
+        open_volume(&mut window);
+        let before = stored_volume(&mut window);
+        let (from, to) = if before > 50 { (0.9, 0.2) } else { (0.2, 0.9) };
+        let hold = hold_writes(&mut window);
+        touch_volume(&mut window, from, to);
+        let moved = shown_volume(&mut window);
+        assert!(moved.abs_diff(before) > 30, "{leave}: {before} to {moved}");
+        let focused =
+            window.in_shell(|shell, window, cx| shell.soundboard_volume_slider_focused(window, cx));
+        assert!(!focused, "{leave}: the slider is not focused");
+        match leave {
+            "escape" => window.press("escape"),
+            "administration" => window.in_shell(|shell, window, cx| {
+                shell.open_admin(
+                    AdminOpen::Server {
+                        server_id,
+                        page: AdminPage::JoinRequests,
+                    },
+                    window,
+                    cx,
+                )
+            }),
+            "quick switcher" => {
+                window.press("secondary-k");
+                assert!(window.shows("quick-switcher"), "{leave}");
+            }
+            _ => window.click_in_settings("settings-section-appearance"),
+        }
+        if leave != "another section" {
+            assert!(!window.shows("settings-dialog"), "{leave}");
+        }
+        assert_eq!(
+            stored_volume(&mut window),
+            before,
+            "{leave}: the write is held"
+        );
+        drop(hold);
+        window.run_tasks();
+        results.push((leave, moved, stored_volume(&mut window)));
+        close_layers(&mut window);
+    }
+    for (leave, moved, stored) in &results {
+        assert_eq!(stored, moved, "{leave}: {results:?}");
+    }
+}
+
+/// A changed volume whose write waits on the queue is in its file after a quit at once, and
+/// after the main window closes with "Keep running after close" off.
+#[gpui::test]
+fn a_changed_volume_is_written_at_a_quit_at_once_and_when_the_last_window_closes(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    let data = data_dir(&mut window);
+    let stored = || {
+        SoundboardSettingsStore::new(data.clone())
+            .load()
+            .unwrap()
+            .volume_percent
+    };
+    open_volume(&mut window);
+    let hold = hold_writes(&mut window);
+    touch_volume(&mut window, 0.9, 0.3);
+    let moved = shown_volume(&mut window);
+    assert!(moved < 60, "{moved}");
+    assert_eq!(stored(), 100);
+    drop(hold);
+    window
+        .cx
+        .update(|_, cx| junto_client::app::save_drafts_at_quit(cx));
+    assert_eq!(stored(), moved, "after a quit at once");
+
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_keep_running_after_close(false, cx)
+    });
+    window.run_tasks();
+    let hold = hold_writes(&mut window);
+    touch_volume(&mut window, 0.3, 0.8);
+    let again = shown_volume(&mut window);
+    assert!(again > 60, "{again}");
+    let state = window.state.downgrade();
+    window.simulate(|cx| cx.simulate_keystrokes("secondary-w"));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    drop(window);
+    // The entities of a removed window are released when the application has handled the
+    // removal, as `Window::close` waits for it.
+    for _ in 0..3 {
+        cx.update(|_| {});
+    }
+    assert!(state.upgrade().is_none(), "the state ends with its window");
+    assert_eq!(stored(), moved, "the write is held");
+    drop(hold);
+    cx.update(junto_client::app::save_drafts_at_quit);
+    assert_eq!(stored(), again, "after the last window closed");
+}
+
+/// A single click on the track and a single key press each write the volume once.
+#[gpui::test]
+fn a_single_click_and_a_single_key_each_write_the_volume_once(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.cx.update(|window, _| window.activate_window());
+    open_volume(&mut window);
+    let seen = record_writes(&mut window);
+    let pressed = press_volume_at(&mut window, 0.5);
+    window.release_at(pressed, gpui::MouseButton::Left);
+    window.run_tasks();
+    let clicked = shown_volume(&mut window);
+    assert_ne!(clicked, 100);
+    assert_eq!(writes(&seen), vec![clicked]);
+    assert_eq!(stored_volume(&mut window), clicked);
+    window.tab_to("soundboard-volume-slider");
+    window.press("left");
+    window.run_tasks();
+    assert_eq!(writes(&seen), vec![clicked, clicked - 1]);
+    assert_eq!(stored_volume(&mut window), clicked - 1);
+}
+
+/// After a settings file that could not be read, a change away from 100 and back to 100
+/// writes 100.
+#[gpui::test]
+fn after_a_settings_file_that_cannot_be_read_a_change_back_to_full_is_written(
+    cx: &mut TestAppContext,
+) {
+    let (directory, mut window) = named(cx, "Luca");
+    let data = data_dir(&mut window);
+    window.close();
+    let file = data
+        .root()
+        .join(junto_client_core::soundboard_settings::SOUNDBOARD_SETTINGS_FILE);
+    std::fs::write(&file, b"not the settings").unwrap();
+
+    let mut window = open(cx, directory.path());
+    assert_eq!(shown_volume(&mut window), 100);
+    open_volume(&mut window);
+    window.tab_to("soundboard-volume-slider");
+    let hold = hold_writes(&mut window);
+    window.press("left right");
+    assert_eq!(shown_volume(&mut window), 100);
+    drop(hold);
+    window.run_tasks();
+    assert_eq!(
+        SoundboardSettingsStore::new(data)
+            .load()
+            .unwrap()
+            .volume_percent,
+        100
+    );
+}
+
+/// The field of the name of the new sound, once the window made the section.
+fn name_field(window: &mut Window) -> Option<gpui::EntityId> {
+    window.in_shell(|shell, _, _| shell.board_name_field())
+}
+
+/// The first drawing of the section makes its parts, and the section opened again keeps them.
+#[gpui::test]
+fn the_first_drawing_of_the_section_makes_its_parts_once(cx: &mut TestAppContext) {
+    let (_directory, mut window) = named(cx, "Luca");
+    window.settle();
+    assert_eq!(name_field(&mut window), None);
+    open_volume(&mut window);
+    let first = name_field(&mut window);
+    assert!(first.is_some());
+    window.until("the settings are closed", |window| {
+        if window.shows("settings-dialog") {
+            window.press("escape");
+        }
+        !window.shows("settings-dialog")
+    });
+    open_volume(&mut window);
+    assert_eq!(name_field(&mut window), first);
+}
+
+/// Before any drawing of the section the name of the new sound is empty, and a chosen file
+/// with a typed name holds that name.
+#[gpui::test]
+fn the_name_of_a_new_sound_is_kept_before_the_section_is_drawn(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    assert_eq!(window.in_shell(|shell, _, cx| shell.board_new_name(cx)), "");
+    assert_eq!(name_field(&mut window), None);
+    let file = write(files.path(), "Gong.wav", &wav(400));
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(file, cx));
+    type_new_name(&mut window, "Bell");
+    window.run_tasks();
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Bell"
+    );
+}
+
+fn file_ready(window: &mut Window) -> bool {
+    window.state.read_with(&window.cx, |state, _| {
+        matches!(
+            state.known_soundboard().board.import,
+            Some(junto_client::state::board::Import::Ready(_))
+        )
+    })
+}
+
+/// Chooses Gong.wav, types Bell before the section is drawn, while the file is read or after
+/// it was read, and draws the section with the file read; then chooses Horn.wav.
+fn type_before_the_first_drawing(cx: &mut TestAppContext, typed_when_read: bool) {
+    let files = tempfile::tempdir().unwrap();
+    let (_directory, mut window) = named(cx, "Luca");
+    let gong = write(files.path(), "Gong.wav", &wav(400));
+    window.in_shell(move |shell, _, cx| shell.use_soundboard_file(gong, cx));
+    if typed_when_read {
+        window.until("the file is read", file_ready);
+    }
+    type_new_name(&mut window, "Bell");
+    window.until("the file is read", file_ready);
+    assert!(!window.shows("soundboard-new"));
+    open_section(&mut window);
+    window.until("the form of the new sound", |window| {
+        window.shows("soundboard-new")
+    });
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Bell"
+    );
+    choose(&mut window, write(files.path(), "Horn.wav", &wav(400)));
+    window.until("the form of the new file", |window| {
+        window.shows("soundboard-new")
+    });
+    assert_eq!(
+        window.in_shell(|shell, _, cx| shell.board_new_name(cx)),
+        "Horn"
+    );
+}
+
+/// A name typed while the chosen file is read, before any drawing of the section, stays in
+/// the field when the section draws the file; a file chosen after it brings its own name.
+#[gpui::test]
+fn a_name_typed_while_the_file_is_read_stays_at_the_first_drawing(cx: &mut TestAppContext) {
+    type_before_the_first_drawing(cx, false);
+}
+
+/// A name typed after the chosen file was read, before any drawing of the section, stays in
+/// the field when the section draws the file; a file chosen after it brings its own name.
+#[gpui::test]
+fn a_name_typed_after_the_file_was_read_stays_at_the_first_drawing(cx: &mut TestAppContext) {
+    type_before_the_first_drawing(cx, true);
+}
+
+/// The page "Soundboard" of the administration, used alone to add a sound with an emoji and
+/// to rename it, makes no part of the section "Soundboard" of the settings.
+#[gpui::test]
+fn the_sounds_page_of_the_administration_makes_no_part_of_the_section(cx: &mut TestAppContext) {
+    use junto_client_core::protocol::ServerPermission;
+
+    use crate::admin_pages::{click_in_page, grant_server, open_page};
+
+    let files = tempfile::tempdir().unwrap();
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    let account = window.view().person.account_id.unwrap();
+    grant_server(
+        &world,
+        &admin.handle,
+        account,
+        ServerPermission::ManageSoundboard,
+    );
+    let server_id = admin.handle.id();
+    window.until("the member holds the permission", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            state
+                .server(server_id)
+                .and_then(|server| server.live().view().model)
+                .is_some_and(|model| {
+                    model
+                        .account
+                        .server_permissions
+                        .contains(&ServerPermission::ManageSoundboard)
+                })
+        })
+    });
+    window.open_administration();
+    open_page(&mut window, "admin-nav-soundboard", |window| {
+        window.shows("admin-sounds-empty")
+    });
+    let file = write(files.path(), "Fanfare.wav", &wav(800));
+    window.in_shell(move |shell, _, cx| shell.use_server_sound_file(file, cx));
+    window.until("the form of the new sound", |window| {
+        window.shows("admin-sound-name")
+    });
+    click_in_page(&mut window, "admin-sound-new-emoji");
+    window.type_into("find-emoji", "trumpet");
+    click_in_page(&mut window, "emoji:🎺");
+    window.until("the form is back", |window| {
+        window.shows("admin-sound-name")
+    });
+    click_in_page(&mut window, "admin-form-send");
+    let listed = || world.run(admin.handle.api().server_sounds()).unwrap();
+    window.until("the server holds the sound", |_| listed().len() == 1);
+    let fanfare = listed().remove(0);
+    assert_eq!(fanfare.emoji.as_deref(), Some("🎺"));
+    click_in_page(
+        &mut window,
+        selector(format!("admin-sound-rename:{}", fanfare.id)),
+    );
+    window.in_shell(|shell, w, cx| shell.type_admin_name("Trumpet", w, cx));
+    click_in_page(&mut window, "admin-form-send");
+    window.until("renamed on the server", |_| listed()[0].name == "Trumpet");
+    let parts = window.in_shell(|shell, _, _| shell.soundboard_parts());
+    assert!(!parts.section && !parts.volume, "{parts:?}");
 }

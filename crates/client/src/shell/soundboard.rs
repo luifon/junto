@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, canvas, div,
-    prelude::FluentBuilder, px,
+    Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    canvas, div, prelude::FluentBuilder, px,
 };
 use gpui_base::FocusTrapElement as _;
 
@@ -37,17 +37,35 @@ const LIST_HEIGHT: f32 = 360.0;
 const LEAST_LIST: f32 = 64.0;
 
 /// What the panel of the soundboard keeps between drawings: the call of this device that it
-/// was opened for, the scroll of its list with the control that it showed last, and where its
-/// button lies in the window.
+/// was opened for, the parts of the panel from its first drawing, and where its button lies
+/// in the window.
 #[derive(Default)]
 pub(crate) struct SoundboardUi {
     /// The panel belongs to the call and the seat of this device that it was opened in.
     pub(crate) seat: Option<junto_media::calls::Seat>,
-    scroll: ScrollHandle,
-    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
+    panel: Option<Panel>,
     /// The highest panel and its highest list for the room above the button in the window,
     /// from the last drawing of the button.
-    heights: Rc<Cell<Option<(Pixels, Pixels)>>>,
+    heights: Option<Heights>,
+}
+
+/// The highest panel and its highest list, as the button measured them last.
+type Heights = Rc<Cell<Option<(Pixels, Pixels)>>>;
+
+impl SoundboardUi {
+    /// True once the panel was drawn open.
+    #[cfg(feature = "test-support")]
+    pub(super) fn panel_made(&self) -> bool {
+        self.panel.is_some()
+    }
+}
+
+/// The scroll of the list of the panel with the control that it showed last, and the
+/// progress of a play, which is drawn again while the panel is open.
+struct Panel {
+    scroll: ScrollHandle,
+    revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
+    _tick: Subscription,
 }
 
 /// The highest panel and its highest list above a button with these bounds, in pixels, after
@@ -62,12 +80,13 @@ fn heights(button: Bounds<Pixels>, rem: Pixels) -> (Pixels, Pixels) {
 }
 
 /// How the Soundboard button is offered: disabled with its reason while the state refuses a
-/// play, also without "use soundboard" on a server that has a soundboard (ADR 0790).
+/// play, also without "use soundboard" on a server that has a soundboard (ADR 0790). A call
+/// state without a soundboard draws the same greyed button with that reason.
 pub(crate) fn soundboard_offer(board: Option<&SoundboardView>) -> Offer {
-    Offer::permitted_now(
-        board.is_some(),
-        board.and_then(|board| board.unusable).map(words::reason),
-    )
+    match board {
+        Some(board) => Offer::now(board.unusable.map(words::reason)),
+        None => Offer::Unavailable(Some(words::NOT_ALLOWED.into())),
+    }
 }
 
 impl Shell {
@@ -79,8 +98,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let offer = soundboard_offer(strip.soundboard.as_ref());
-        let board = strip.soundboard.clone().filter(|_| offer.shown())?;
-        let open = matches!(self.layer, Layer::Soundboard);
+        let board = strip.soundboard.clone();
+        let open = board.is_some() && matches!(self.layer, Layer::Soundboard);
         let button = Button::new("own-soundboard")
             .kind(if open {
                 ButtonKind::CallOn
@@ -89,7 +108,10 @@ impl Shell {
             })
             .icon(Icon::Speaker)
             .tooltip(words::SOUNDBOARD)
-            .accessible_label(words::button_label(board.unusable))
+            .accessible_label(match &board {
+                Some(board) => words::button_label(board.unusable),
+                None => words::button_label_without_permission(),
+            })
             .selector("own-soundboard")
             .offer(&offer)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -102,12 +124,19 @@ impl Shell {
                 this.state.update(cx, |state, cx| state.open_soundboard(cx));
                 this.open_layer(Layer::Soundboard, window, cx);
             }));
-        let panel = open.then(|| self.render_soundboard_panel(&board, theme, cx));
-        let placed = self.soundboard.heights.clone();
+        let panel = board.filter(|_| open).map(|board| {
+            let (scroll, revealed) = self.soundboard_panel(cx);
+            self.render_soundboard_panel(&board, scroll, revealed, theme, cx)
+        });
+        let placed = self
+            .soundboard
+            .heights
+            .get_or_insert_with(Rc::default)
+            .clone();
         let measure = canvas(
             move |bounds, window, _| {
                 let now = Some(heights(bounds, window.rem_size()));
-                if placed.replace(now) != now {
+                if placed.replace(now) != now && open {
                     window.on_next_frame(|window, _| window.refresh());
                 }
             },
@@ -126,19 +155,41 @@ impl Shell {
         )
     }
 
+    /// The scroll and the revealed control of the panel, made at its first drawing with the
+    /// subscription that draws the progress of a play again.
+    fn soundboard_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (ScrollHandle, Rc<RefCell<crate::ui::reveal::Revealed>>) {
+        let state = self.state.clone();
+        let panel = self.soundboard.panel.get_or_insert_with(|| Panel {
+            scroll: ScrollHandle::default(),
+            revealed: Rc::default(),
+            _tick: cx.subscribe(
+                &state,
+                |this, _, _: &crate::state::soundboard::SoundboardTick, cx| {
+                    if matches!(this.layer, Layer::Soundboard) {
+                        cx.notify();
+                    }
+                },
+            ),
+        });
+        (panel.scroll.clone(), panel.revealed.clone())
+    }
+
     fn render_soundboard_panel(
         &mut self,
         board: &SoundboardView,
+        scroll: ScrollHandle,
+        revealed: Rc<RefCell<crate::ui::reveal::Revealed>>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = theme.colors;
-        let (room, list_height) = match self.soundboard.heights.get() {
+        let (room, list_height) = match self.soundboard.heights.as_ref().and_then(|h| h.get()) {
             Some((room, list)) => (Some(room), gpui::DefiniteLength::from(list)),
             None => (None, u(LIST_HEIGHT).into()),
         };
-        let scroll = self.soundboard.scroll.clone();
-        let revealed = self.soundboard.revealed.clone();
         let close = cx.listener(|this, _: &(), window, cx| {
             this.own_menu_closed_by_press = !window.last_input_was_keyboard();
             this.close_layer(window, cx);
@@ -363,7 +414,12 @@ mod tests {
     #[test]
     fn the_soundboard_button_follows_the_permission_and_the_state_of_the_call() {
         let offered = |soundboard: Option<SoundboardView>| soundboard_offer(soundboard.as_ref());
-        assert!(!offered(None).shown());
+        let refused = offered(None);
+        assert!(refused.shown() && refused.disabled());
+        assert_eq!(
+            refused.reason().as_deref(),
+            Some("You do not have the permission to use the soundboard on this server.")
+        );
         let free = offered(Some(board(None)));
         assert!(free.shown() && !free.disabled());
         for unusable in [
