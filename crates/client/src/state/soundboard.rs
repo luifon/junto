@@ -274,7 +274,8 @@ pub(super) struct SoundboardWork {
     out: Option<u64>,
     /// The newest press made while a request waited, sent after its answer.
     pending: Option<SoundKey>,
-    /// The own plays whose end event came while a request waited for its answer.
+    /// The newest end events of own plays that the window did not hold as its play: a play
+    /// whose answer, or whose failed stop, comes later.
     own_ended: Vec<SoundPlayId>,
     /// The call of this device whose soundboard track was prepared.
     prepared: Option<String>,
@@ -760,7 +761,7 @@ impl super::AppState {
                 self.soundboard.end = None;
                 self.soundboard.tick = None;
             }
-            (None, true) if self.soundboard.out.is_some() => {
+            (None, true) => {
                 let kept = &mut self.soundboard.own_ended;
                 if kept.len() == OWN_ENDED_KEPT {
                     kept.remove(0);
@@ -1363,6 +1364,7 @@ impl super::AppState {
     /// stops. A play request that is still out stays the one request out: its play is ended
     /// when its answer comes, and a later press is sent after that answer.
     pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
+        self.known.soundboard.refused = None;
         self.soundboard.asks += 1;
         self.soundboard.pending = None;
         self.soundboard.end = None;
@@ -1377,11 +1379,42 @@ impl super::AppState {
             .and_then(|call| self.client.server(call.target.server_id));
         if let (Some(play), Some(server)) = (play, server) {
             let api = server.api();
-            self.client.runtime().handle().spawn(async move {
-                let _ = api.stop_sound(play.play_id).await;
-            });
+            let play_id = play.play_id;
+            let work = self
+                .client
+                .runtime()
+                .handle()
+                .spawn(async move { api.stop_sound(play_id).await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(error)) = work.await {
+                    let _ = this.update(cx, |this, cx| this.stop_failed(play, &error, cx));
+                }
+            })
+            .detach();
         }
         self.board_engine(BoardCommand::Stop);
+        cx.notify();
+    }
+
+    /// The server did not end a play that this device stopped: the others still hear its mark
+    /// and gate, so Stop stays for that play until it ends, with the reason.
+    fn stop_failed(&mut self, play: OwnPlay, error: &ApiError, cx: &mut Context<Self>) {
+        let remaining = play.duration.saturating_sub(play.started.elapsed());
+        let same_call = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .is_some_and(|call| call.identity == play.identity);
+        let ended = self.soundboard.own_ended.contains(&play.play_id)
+            || (play.seen && self.own_listed_play() != Some(play.play_id));
+        if !same_call || ended || remaining.is_zero() || self.known.soundboard.play.is_some() {
+            return;
+        }
+        self.known.soundboard.refused = Some(text::flow_error(&FlowError::from(error)));
+        self.known.soundboard.play = Some(play);
+        self.follow_own_play(remaining, cx);
         cx.notify();
     }
 

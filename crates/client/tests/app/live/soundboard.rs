@@ -3054,3 +3054,36 @@ fn the_first_announce_of_a_call_comes_after_the_volume_and_the_muted_people(
     );
     scene.leave();
 }
+
+/// Fix round 1 of S3b, item 8: the request that ends the play fails. The own track stops at
+/// once, the panel states the reason, and Stop stays for that play: a second Stop sends the
+/// end again.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.click(server_key(&sounds[0]));
+    window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    let play_id = own_play(window).unwrap().play_id;
+    let end = format!("{PLAY_PATH}/{play_id}");
+    proxy.fail(&end, [crate::support::Fault::Cut; 3]);
+    window.click("soundboard-stop");
+    window.until("the reason and Stop are shown", |window| {
+        window.shows("soundboard-refused") && window.shows("soundboard-stop")
+    });
+    assert_eq!(commands(window).last(), Some(&BoardCommand::Stop));
+    proxy.clear_faults(&end);
+    window.click("soundboard-stop");
+    window.until("the second Stop ends the play", |_| {
+        ends_of(proxy, play_id).contains(&Some(204))
+    });
+    window.until("Stop and the reason are gone", |window| {
+        !window.shows("soundboard-stop") && !window.shows("soundboard-refused")
+    });
+    scene.leave();
+}
