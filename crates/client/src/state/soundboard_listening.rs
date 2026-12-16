@@ -104,6 +104,9 @@ impl super::AppState {
         settings.set_volume(percent);
         let changed = settings.volume_percent != before;
         cx.notify();
+        if changed {
+            self.soundboard_volume_changed();
+        }
         if changed && store {
             self.write_soundboard_volume(cx);
         }

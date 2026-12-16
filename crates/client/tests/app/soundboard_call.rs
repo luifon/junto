@@ -1,12 +1,12 @@
 //! The soundboard of a call whose state the test gives to the window without a media
 //! server (ADR 0524): it can be used while the call is admitted and connected, also muted and
-//! without an open microphone, every other state disables it with its reason, and a play
-//! answers that playing a sound is not available.
+//! without an open microphone, every other state disables it with its reason, and a press
+//! in a call that the server does not list plays nothing.
 
 use std::time::{Duration, Instant};
 
 use gpui::TestAppContext;
-use junto_client::state::soundboard::{OwnPlay, SoundKey, SoundboardTick};
+use junto_client::state::soundboard::{BoardCommand, OwnPlay, SoundKey, SoundboardTick};
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
@@ -284,10 +284,10 @@ fn a_muted_person_and_one_without_an_open_microphone_may_use_the_soundboard(
     }
 }
 
-/// A press on a sound of an admitted, connected call answers in the panel that playing a
-/// sound is not available, and starts no play.
+/// A press on a sound of a connected call that the server does not list sends no play,
+/// plays nothing and moves no control.
 #[gpui::test]
-fn a_play_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext) {
+fn a_press_in_a_call_that_the_server_does_not_list_plays_nothing(cx: &mut TestAppContext) {
     let Scene {
         mut window,
         call,
@@ -311,14 +311,13 @@ fn a_play_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext)
     };
     let before = placed(&mut window);
     window.click(sound_key(&sound));
-    window.until("the panel states the answer", |window| {
-        window.shows("soundboard-refused")
-    });
+    window.pass(Duration::from_millis(300));
     assert_eq!(placed(&mut window), before);
+    assert!(!window.shows("soundboard-refused"));
     assert!(
-        crate::admin_pages::drawn_text(&mut window)
+        !commands(&mut window)
             .iter()
-            .any(|painted| painted.text == junto_client::state::soundboard::NOT_AVAILABLE)
+            .any(|command| matches!(command, BoardCommand::Play(_)))
     );
     assert!(window.shows(sound_key(&sound)));
     assert!(!window.shows("soundboard-stop"));
@@ -804,5 +803,108 @@ fn a_resize_with_the_panel_closed_asks_for_no_frame_and_the_panel_opens_at_its_h
     assert!(
         panel.top() >= gpui::px(0.0) && panel.bottom() <= height,
         "the first frame of the panel {panel:?} is not inside the window of height {height:?}"
+    );
+}
+
+fn commands(window: &mut Window) -> Vec<BoardCommand> {
+    window
+        .state
+        .read_with(&window.cx, |state, _| state.soundboard_commands_for_test())
+}
+
+/// S3b C1: the panel opened in a call in which the person may play publishes the own track
+/// once for that call; a new call publishes it again at its first opening.
+#[gpui::test]
+fn opening_the_panel_prepares_the_own_track_once_for_each_call(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let prepares = |window: &mut Window| {
+        commands(window)
+            .iter()
+            .filter(|command| **command == BoardCommand::Prepare)
+            .count()
+    };
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    assert_eq!(prepares(&mut window), 0);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    assert_eq!(prepares(&mut window), 1);
+    window.press("escape");
+    window.until("the panel is closed", |window| {
+        !window.shows("soundboard-panel")
+    });
+    window.click("own-soundboard");
+    window.until("the panel is open again", |window| {
+        window.shows("soundboard-panel")
+    });
+    assert_eq!(prepares(&mut window), 1);
+    window.press("escape");
+    let next = ActiveCall {
+        identity: "seat-2".to_owned(),
+        ..call.clone()
+    };
+    show(&mut window, &next);
+    window.click("own-soundboard");
+    window.until("the panel is open in the new call", |window| {
+        window.shows("soundboard-panel")
+    });
+    assert_eq!(prepares(&mut window), 2);
+}
+
+/// S3b C1: a call in which the panel is never opened sends no command of the own track to
+/// the engine: no prepare, play, stop or listen.
+#[gpui::test]
+fn a_call_whose_panel_is_never_opened_sends_no_command_of_the_own_track(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    window.pass(Duration::from_millis(500));
+    let own: Vec<BoardCommand> = commands(&mut window)
+        .into_iter()
+        .filter(BoardCommand::own_track)
+        .collect();
+    assert_eq!(own.len(), 0, "{own:?}");
+}
+
+/// S3b C4: the engine of a call takes the stored Soundboard volume when the call starts and
+/// each change of the slider.
+#[gpui::test]
+fn the_soundboard_volume_reaches_the_engine_at_the_start_of_a_call_and_at_each_change(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_soundboard_volume(40, false, cx);
+    });
+    assert!(commands(&mut window).is_empty());
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    assert_eq!(commands(&mut window), vec![BoardCommand::Volume(0.4)]);
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_soundboard_volume(70, false, cx);
+    });
+    assert_eq!(
+        commands(&mut window),
+        vec![BoardCommand::Volume(0.4), BoardCommand::Volume(0.7)]
     );
 }

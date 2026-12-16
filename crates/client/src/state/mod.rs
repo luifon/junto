@@ -49,6 +49,7 @@ pub mod recording;
 pub mod recording_language;
 pub mod search;
 mod searching;
+mod sound_plays;
 pub mod soundboard;
 mod soundboard_listening;
 pub mod startup;
@@ -2470,6 +2471,7 @@ impl AppState {
         self.linking_noticed(server_id, notice, cx);
         self.recordings_noticed(server_id, Some(notice), cx);
         self.soundboard_noticed(server_id, Some(notice), cx);
+        self.sound_plays_noticed(server_id, notice, cx);
         let event = match notice {
             Notice::Event { event, .. } => event,
             // The state was replaced: every message can have changed meanwhile, and the

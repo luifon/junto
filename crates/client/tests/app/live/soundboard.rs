@@ -4,13 +4,16 @@
 
 use super::*;
 use crate::support::TestServer;
-use junto_client::state::soundboard::{FetchEnds, HandledNotices, SoundList};
+use junto_client::state::soundboard::{BoardCommand, FetchEnds, HandledNotices, SoundList};
+use junto_client::text::soundboard as words;
 use junto_client_core::live::{LiveView, StreamStatus};
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::ids::{AccountId, ServerRoleId};
+use junto_client_core::protocol::ids::{AccountId, CallId, ServerRoleId, SoundId, SoundPlayId};
 use junto_client_core::protocol::roles::CreateServerRole;
-use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, encode};
+use junto_client_core::protocol::soundboard::{
+    PlaySound, PlayingSound, ServerSound, SoundKind, encode,
+};
 use junto_client_core::sound_cache::SoundCache;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 
@@ -564,8 +567,8 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// Test 6: the panel opens by keyboard, Tab reaches the button of a sound, and Escape closes
-/// the panel.
+/// Test 6: the panel opens by keyboard, Tab reaches the button of a sound, Space plays it, and
+/// Escape closes the panel.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_soundboard_opens_and_closes_by_keyboard(cx: &mut TestAppContext) {
@@ -585,13 +588,7 @@ fn the_soundboard_opens_and_closes_by_keyboard(cx: &mut TestAppContext) {
     scene.window.press("space");
     scene
         .window
-        .until("the panel states that playing is not available", |window| {
-            window.shows("soundboard-refused")
-        });
-    assert!(draws(
-        &mut scene.window,
-        junto_client::state::soundboard::NOT_AVAILABLE
-    ));
+        .until("the sound plays", |window| !plays(window).is_empty());
     scene.window.press("escape");
     scene.window.until("the panel is closed", |window| {
         !window.shows("soundboard-panel")
@@ -2178,5 +2175,323 @@ fn a_sound_notice_that_replaces_a_running_fetch_draws_no_sound_of_the_earlier_li
         },
     );
     scene.window.press("escape");
+    scene.leave();
+}
+
+/// The commands that the window sent to the soundboard of its media engine.
+fn commands(window: &mut Window) -> Vec<BoardCommand> {
+    window
+        .state
+        .read_with(&window.cx, |state, _| state.soundboard_commands_for_test())
+}
+
+fn plays(window: &mut Window) -> Vec<usize> {
+    commands(window)
+        .into_iter()
+        .filter_map(|command| match command {
+            BoardCommand::Play(samples) => Some(samples.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The play requests that reached the proxy.
+fn play_requests(proxy: &crate::support::FaultProxy) -> Vec<PlaySound> {
+    proxy
+        .seen(PLAY_PATH)
+        .into_iter()
+        .filter(|seen| seen.method == "POST")
+        .map(|seen| serde_json::from_slice(&seen.body).unwrap())
+        .collect()
+}
+
+const PLAY_PATH: &str = "/api/v1/call/sound";
+
+/// The call of the scene as the server of the window lists it.
+fn call_id(window: &mut Window, target: &CallTarget) -> CallId {
+    window.state.read_with(&window.cx, |state, _| {
+        state
+            .server(target.server_id)
+            .and_then(|server| server.live().view().model)
+            .and_then(|model| model.call_at(&target.place).map(|call| call.id))
+            .unwrap()
+    })
+}
+
+fn ready(window: &mut Window, sound: &ServerSound) {
+    let key = server_key(sound);
+    window.until("the sound is ready", |window| {
+        control(window, key).is_some_and(|(_, disabled)| !disabled)
+    });
+}
+
+/// The member presses a server sound in a call in which the window's microphone is in the
+/// state that `before_join` set: the play request reaches the server.
+fn press_sends_a_play(cx: &mut TestAppContext, before_join: impl FnOnce(&mut Window)) {
+    let mut scene = scene_of(cx, &[ServerPermission::UseSoundboard], true, before_join);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    let window = &mut scene.window;
+    open_panel(window);
+    ready(window, &fanfare);
+    assert!(!window.shows("soundboard-reason"));
+    window.click(server_key(&fanfare));
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.until("the play request was sent", |_| {
+        play_requests(proxy).len() == 1
+    });
+    assert_eq!(play_requests(proxy)[0].sound_id, Some(fanfare.id));
+    scene.window.permission.release();
+    scene.leave();
+}
+
+/// S3b B: a muted person may play.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_muted_person_sees_the_soundboard_enabled_and_a_press_sends_the_play(cx: &mut TestAppContext) {
+    press_sends_a_play(cx, |window| {
+        let calls = window
+            .state
+            .read_with(&window.cx, |state, _| state.calls().clone());
+        calls.set_muted(true);
+    });
+}
+
+/// S3b B: a person whose system gives no microphone may play.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_person_without_a_microphone_sees_the_soundboard_enabled_and_a_press_sends_the_play(
+    cx: &mut TestAppContext,
+) {
+    press_sends_a_play(cx, |window| {
+        window
+            .permission
+            .set(junto_media::permission::MicrophoneAccess::Refused);
+    });
+}
+
+/// S3b B: a person at the permission prompt of the system may play.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sends_the_play(
+    cx: &mut TestAppContext,
+) {
+    press_sends_a_play(cx, |window| {
+        window
+            .permission
+            .set(junto_media::permission::MicrophoneAccess::NotAsked);
+        window.permission.hold();
+    });
+}
+
+/// S3b C2: a press sends one play request, and after its answer the samples of the sound
+/// play on the own track once.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    let window = &mut scene.window;
+    open_panel(window);
+    ready(window, &fanfare);
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&fanfare));
+    window.until("the play request waits for its answer", |_| {
+        proxy.answers_waiting() == 1
+    });
+    window.pass(Duration::from_millis(300));
+    assert!(plays(window).is_empty(), "a sound played before the answer");
+    proxy.release();
+    window.until("the sound plays", |window| !plays(window).is_empty());
+    window.pass(Duration::from_millis(300));
+    assert_eq!(plays(window), vec![48 * 600]);
+    assert_eq!(play_requests(proxy).len(), 1);
+    let request = play_requests(proxy).remove(0);
+    assert_eq!(request.call_id, call_id(window, &scene.target));
+    assert_eq!(request.kind, SoundKind::Server);
+    window.until("the button shows the progress and Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    scene.leave();
+}
+
+/// S3b C2: of quick presses one request is sent at a time, and only the newest press plays.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn quick_presses_send_one_request_at_a_time_and_play_the_newest(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds: Vec<ServerSound> = [("One", 400), ("Two", 500), ("Three", 700)]
+        .into_iter()
+        .map(|(name, millis)| add_server_sound(&scene.world, &scene.admin, name, None, millis))
+        .collect();
+    let window = &mut scene.window;
+    open_panel(window);
+    for sound in &sounds {
+        ready(window, sound);
+    }
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the first request waits for its answer", |_| {
+        proxy.answers_waiting() == 1
+    });
+    window.press_as_drawn(server_key(&sounds[1]));
+    window.press_as_drawn(server_key(&sounds[2]));
+    window.pass(Duration::from_millis(300));
+    assert_eq!(
+        play_requests(proxy).len(),
+        1,
+        "a second request was sent at once"
+    );
+    proxy.release();
+    window.until("a sound plays", |window| !plays(window).is_empty());
+    window.until("both requests were sent", |_| {
+        play_requests(proxy).len() == 2
+    });
+    window.pass(Duration::from_millis(500));
+    let sent: Vec<Option<SoundId>> = play_requests(proxy)
+        .iter()
+        .map(|request| request.sound_id)
+        .collect();
+    assert_eq!(sent, vec![Some(sounds[0].id), Some(sounds[2].id)]);
+    assert_eq!(plays(window), vec![48 * 700]);
+    scene.leave();
+}
+
+/// S3b C2: a refused play states the reason of the server in the panel, plays nothing and
+/// moves no control.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_refused_press_plays_nothing_and_states_the_reason(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
+    let window = &mut scene.window;
+    open_panel(window);
+    ready(window, &fanfare);
+    let placed = |window: &mut Window| {
+        window.settle();
+        [server_key(&fanfare), "own-soundboard", "own-leave"].map(|name| {
+            window
+                .cx
+                .debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} is not drawn"))
+        })
+    };
+    let before = placed(window);
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.fail(PLAY_PATH, [crate::support::Fault::Refused]);
+    window.click(server_key(&fanfare));
+    window.until("the panel states the refusal", |window| {
+        window.shows("soundboard-refused")
+    });
+    window.pass(Duration::from_millis(300));
+    assert!(plays(window).is_empty());
+    assert_eq!(placed(window), before);
+    let refused = window
+        .state
+        .read_with(&window.cx, |state, _| {
+            state.known_soundboard().refused.clone()
+        })
+        .unwrap();
+    assert!(
+        !refused.is_empty() && refused != words::NOT_ALLOWED,
+        "{refused}"
+    );
+    scene.leave();
+}
+
+/// S3b C3: Stop ends the play on the server and stops the own track.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 8_000);
+    let window = &mut scene.window;
+    open_panel(window);
+    ready(window, &fanfare);
+    window.click(server_key(&fanfare));
+    window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    let play_id = window
+        .state
+        .read_with(&window.cx, |state, _| state.known_soundboard().play.clone())
+        .unwrap()
+        .play_id;
+    window.click("soundboard-stop");
+    let proxy = scene.proxy.as_ref().unwrap();
+    let end = format!("{PLAY_PATH}/{play_id}");
+    window.until("the end of the play was sent", |_| {
+        proxy.seen(&end).iter().any(|seen| seen.method == "DELETE")
+    });
+    assert_eq!(commands(window).last(), Some(&BoardCommand::Stop));
+    assert!(!window.shows("soundboard-stop"));
+    scene.leave();
+}
+
+/// S3b C5: a play of another person in the call of this device reaches the gate of the
+/// engine with its call; a play of another call does not.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_play_of_the_own_call_reaches_the_engine_and_one_of_another_call_does_not(
+    cx: &mut TestAppContext,
+) {
+    use junto_client_core::live::Notice;
+    use junto_client_core::protocol::events::Event;
+    let mut scene = scene(cx, true);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 900);
+    let call = call_id(&mut scene.window, &scene.target);
+    let admin_id = scene.admin.handle.account().unwrap();
+    let played = scene
+        .world
+        .run(scene.admin.handle.api().play_sound(&PlaySound {
+            call_id: call,
+            kind: SoundKind::Server,
+            sound_id: Some(fanfare.id),
+            emoji: None,
+            duration_ms: None,
+        }))
+        .unwrap();
+    let announce = BoardCommand::Announce {
+        server_id: scene.target.server_id,
+        call_id: call,
+        person: admin_id,
+        play: played.play_id,
+        length: Duration::from_millis(900),
+    };
+    scene.window.until("the play reaches the engine", |window| {
+        commands(window).contains(&announce)
+    });
+    scene.window.until("its end reaches the engine", |window| {
+        commands(window).iter().any(|command| {
+            matches!(command, BoardCommand::Ended { play, .. } if *play == played.play_id)
+        })
+    });
+    let before = commands(&mut scene.window).len();
+    let other = Notice::Event {
+        id: 0,
+        at: time::OffsetDateTime::now_utc(),
+        event: std::sync::Arc::new(Event::CallSoundStarted {
+            call_id: CallId::generate(),
+            place: scene.target.place,
+            account_id: admin_id,
+            sound: PlayingSound {
+                play_id: SoundPlayId::generate(),
+                kind: SoundKind::Server,
+                sound_id: Some(fanfare.id),
+                emoji: None,
+            },
+            duration_ms: 900,
+        }),
+    };
+    let server_id = scene.target.server_id;
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.notice_fixture(server_id, &other, cx);
+        });
+    scene.window.pass(Duration::from_millis(200));
+    assert_eq!(commands(&mut scene.window).len(), before);
     scene.leave();
 }

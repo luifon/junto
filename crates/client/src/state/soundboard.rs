@@ -7,15 +7,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, WeakEntity};
+use junto_client_core::api::ApiError;
 use junto_client_core::flow::FlowError;
 use junto_client_core::live::{Notice, StreamStatus};
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::Event;
-use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
-use junto_client_core::protocol::soundboard::ServerSound;
+use junto_client_core::protocol::ids::{AccountId, CallId, ServerId, SoundId, SoundPlayId};
+use junto_client_core::protocol::soundboard::{PlaySound, ServerSound, SoundKind};
 use junto_client_core::sound_cache::{CacheError, SoundCache};
-use junto_client_core::soundboard::UserSound;
+use junto_client_core::soundboard::{UserSound, UserSoundboard};
+use junto_media::audio::sound_samples::SoundToPlay;
 use junto_media::calls::{ActiveCall, Phase};
 
 use super::admin::view::holds_server;
@@ -24,6 +27,89 @@ use crate::text;
 /// How long after the end of its sound a play is shown when the state of the call does not
 /// tell its end, such as while the event stream is interrupted.
 const END_GRACE: Duration = Duration::from_secs(3);
+/// How often the progress of the own play is drawn again.
+const TICK: Duration = Duration::from_millis(100);
+
+/// What the window asks of the soundboard of the media engine (ADR 0709).
+#[derive(Clone, PartialEq)]
+pub enum BoardCommand {
+    Prepare,
+    Play(Arc<[i16]>),
+    Stop,
+    Listen(Arc<[i16]>),
+    Volume(f32),
+    MutePerson(ServerId, AccountId, bool),
+    Announce {
+        server_id: ServerId,
+        call_id: CallId,
+        person: AccountId,
+        play: SoundPlayId,
+        length: Duration,
+    },
+    Ended {
+        server_id: ServerId,
+        call_id: CallId,
+        person: AccountId,
+        play: SoundPlayId,
+    },
+}
+
+impl std::fmt::Debug for BoardCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prepare => write!(f, "Prepare"),
+            Self::Play(samples) => write!(f, "Play({} samples)", samples.len()),
+            Self::Stop => write!(f, "Stop"),
+            Self::Listen(samples) => write!(f, "Listen({} samples)", samples.len()),
+            Self::Volume(volume) => write!(f, "Volume({volume})"),
+            Self::MutePerson(server_id, person, muted) => {
+                write!(f, "MutePerson({server_id}, {person}, {muted})")
+            }
+            Self::Announce {
+                call_id,
+                person,
+                play,
+                length,
+                ..
+            } => write!(f, "Announce({call_id}, {person}, {play}, {length:?})"),
+            Self::Ended {
+                call_id,
+                person,
+                play,
+                ..
+            } => write!(f, "Ended({call_id}, {person}, {play})"),
+        }
+    }
+}
+
+impl BoardCommand {
+    /// A command of the own track: only a person who opened the soundboard or listened to a
+    /// sound in this call sends one.
+    pub fn own_track(&self) -> bool {
+        matches!(
+            self,
+            Self::Prepare | Self::Play(_) | Self::Stop | Self::Listen(_)
+        )
+    }
+}
+
+/// Why a press played nothing.
+enum Unplayed {
+    Refused(ApiError),
+    Unreadable,
+}
+
+/// Why the server refused a play: a removed sound has its own reason; every other refusal
+/// states the reason of the server (ADR 0524).
+fn refusal(error: &FlowError) -> String {
+    match error {
+        FlowError::Refused {
+            code: ErrorCode::NotFound,
+            ..
+        } => text::soundboard::REMOVED.to_owned(),
+        _ => text::flow_error(error),
+    }
+}
 
 /// The answer to a play and to Listen until the second audio track of a sound is written
 /// (ADR 0524).
@@ -180,6 +266,18 @@ pub(super) struct SoundboardWork {
     /// The window and its context, for a read of the list that a change of the state
     /// starts, which comes without a context.
     app: Option<(WeakEntity<super::AppState>, AsyncApp)>,
+    /// The number of the newest press or stop: an answer to an older one plays nothing.
+    asks: u64,
+    /// A play request waits for its answer: one is sent at a time.
+    asking: bool,
+    /// The newest press made while a request waited, sent after its answer.
+    pending: Option<SoundKey>,
+    /// The call of this device whose soundboard track was prepared.
+    prepared: Option<String>,
+    end: Option<gpui::Task<()>>,
+    tick: Option<gpui::Task<()>>,
+    #[cfg(feature = "test-support")]
+    pub(super) sent: Vec<BoardCommand>,
     #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
     #[cfg(feature = "test-support")]
@@ -546,6 +644,11 @@ impl super::AppState {
             self.soundboard.reads.clear();
             self.known.soundboard.refused = None;
             self.known.soundboard.server.clear();
+            self.soundboard.prepared = None;
+            self.soundboard.pending = None;
+            self.soundboard.asking = false;
+            self.soundboard.asks += 1;
+            self.soundboard_call_started();
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
@@ -661,6 +764,7 @@ impl super::AppState {
         }
         self.read_user_sounds(cx);
         self.fetch_server_sounds(cx);
+        self.prepare_soundboard();
         cx.notify();
     }
 
@@ -882,10 +986,106 @@ impl super::AppState {
         }
     }
 
-    /// A press on a sound in the call of this device: playing a sound is not available until
-    /// its second audio track is written (ADR 0524), so the panel states it and nothing is
-    /// sent or played.
-    pub fn play_board_sound(&mut self, _key: SoundKey, cx: &mut Context<Self>) {
+    /// Sends a command to the soundboard of the media engine of the call of this device.
+    pub(super) fn board_engine(&mut self, command: BoardCommand) {
+        #[cfg(feature = "test-support")]
+        self.soundboard.sent.push(command.clone());
+        let calls = &self.calls;
+        match command {
+            BoardCommand::Prepare => calls.soundboard_prepare(),
+            BoardCommand::Play(samples) => calls.soundboard_play(samples),
+            BoardCommand::Stop => calls.soundboard_stop(),
+            BoardCommand::Listen(samples) => calls.soundboard_listen(samples),
+            BoardCommand::Volume(volume) => calls.soundboard_volume(volume),
+            BoardCommand::MutePerson(server_id, person, muted) => {
+                calls.soundboard_mute_person(server_id, person, muted);
+            }
+            BoardCommand::Announce {
+                server_id,
+                call_id,
+                person,
+                play,
+                length,
+            } => calls.soundboard_announce(server_id, call_id, person, play, length),
+            BoardCommand::Ended {
+                server_id,
+                call_id,
+                person,
+                play,
+            } => calls.soundboard_ended(server_id, call_id, person, play),
+        }
+    }
+
+    /// A call of this device starts on a server with a soundboard: its engine takes the
+    /// Soundboard volume and the people whose sounds the person muted on that server.
+    fn soundboard_call_started(&mut self) {
+        let Some(server_id) = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .map(|call| call.target.server_id)
+            .filter(|server_id| self.known.soundboard.supported.contains(server_id))
+        else {
+            return;
+        };
+        let settings = self.soundboard_listening();
+        let volume = f32::from(settings.volume_percent) / 100.0;
+        let muted: Vec<AccountId> = settings
+            .muted
+            .get(&server_id)
+            .map(|accounts| accounts.iter().copied().collect())
+            .unwrap_or_default();
+        self.board_engine(BoardCommand::Volume(volume));
+        for person in muted {
+            self.board_engine(BoardCommand::MutePerson(server_id, person, true));
+        }
+    }
+
+    /// The Soundboard volume changed: the call of this device plays the sounds of the others
+    /// at it.
+    pub(super) fn soundboard_volume_changed(&mut self) {
+        let server_id = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .map(|call| call.target.server_id);
+        if server_id.is_some_and(|server_id| self.known.soundboard.supported.contains(&server_id)) {
+            let volume = f32::from(self.soundboard_listening().volume_percent) / 100.0;
+            self.board_engine(BoardCommand::Volume(volume));
+        }
+    }
+
+    /// The panel opened in a call in which the person may play: the own track is published
+    /// once for the call, so that the first play does not wait for it (ADR 0709).
+    fn prepare_soundboard(&mut self) {
+        let Some(call) = self.known.media.calls.call.as_ref() else {
+            return;
+        };
+        if self.soundboard.prepared.as_deref() == Some(call.identity.as_str()) {
+            return;
+        }
+        let model = self
+            .client
+            .server(call.target.server_id)
+            .and_then(|server| server.live().view().model);
+        let usable = derive(&self.known.soundboard, call, model.as_deref())
+            .is_some_and(|board| board.unusable.is_none());
+        if !usable {
+            return;
+        }
+        self.soundboard.prepared = Some(call.identity.clone());
+        self.board_engine(BoardCommand::Prepare);
+    }
+
+    /// A press on a sound in the call of this device. The play request goes to the server,
+    /// one at a time: a press while a request waits replaces any earlier waiting press and is
+    /// sent after the answer. After the answer the samples play on the own track; a refusal
+    /// states the reason of the server in the panel and plays nothing (ADR 0524).
+    pub fn play_board_sound(&mut self, key: SoundKey, cx: &mut Context<Self>) {
         let connected = self
             .known
             .media
@@ -896,14 +1096,237 @@ impl super::AppState {
         if !connected {
             return;
         }
-        self.known.soundboard.refused = Some(NOT_AVAILABLE.to_owned());
+        self.known.soundboard.refused = None;
+        if self.soundboard.asking {
+            self.soundboard.pending = Some(key);
+            cx.notify();
+            return;
+        }
+        self.send_play(key, cx);
         cx.notify();
     }
 
-    /// Stops the sound that this device plays.
-    pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
-        self.known.soundboard.play = None;
+    fn send_play(&mut self, key: SoundKey, cx: &mut Context<Self>) {
+        let Some(call) = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .filter(|call| call.phase == Phase::Connected)
+        else {
+            return;
+        };
+        let (identity, server_id) = (call.identity.clone(), call.target.server_id);
+        let Some(server) = self.client.server(server_id) else {
+            return;
+        };
+        let Some(call_id) = server
+            .live()
+            .view()
+            .model
+            .and_then(|model| model.call_at(&call.target.place).map(|held| held.id))
+        else {
+            return;
+        };
+        let data_dir = self.client.data_dir().clone();
+        let found = match key {
+            SoundKey::User(id) => match &self.known.soundboard.user {
+                Some(Ok(sounds)) => sounds.iter().find(|sound| sound.id == id).map(|sound| {
+                    (
+                        PlaySound {
+                            call_id,
+                            kind: SoundKind::User,
+                            sound_id: None,
+                            emoji: sound.emoji.clone(),
+                            duration_ms: Some(sound.duration_ms),
+                        },
+                        sound.duration_ms,
+                        SoundToPlay::User {
+                            board: UserSoundboard::new(data_dir),
+                            sound: sound.clone(),
+                        },
+                    )
+                }),
+                _ => None,
+            },
+            SoundKey::Server(id) => match self.known.soundboard.server.get(&server_id) {
+                Some(ServerSounds::Read { sounds, .. }) => {
+                    sounds.iter().find(|sound| sound.id == id).map(|sound| {
+                        (
+                            PlaySound {
+                                call_id,
+                                kind: SoundKind::Server,
+                                sound_id: Some(id),
+                                emoji: None,
+                                duration_ms: None,
+                            },
+                            sound.duration_ms,
+                            SoundToPlay::Server {
+                                cache: SoundCache::new(data_dir),
+                                sound: sound.clone(),
+                            },
+                        )
+                    })
+                }
+                _ => None,
+            },
+        };
+        let Some((request, duration_ms, sound)) = found else {
+            return;
+        };
+        self.soundboard.asks += 1;
+        self.soundboard.asking = true;
+        let number = self.soundboard.asks;
+        let api = server.api();
+        let work = self.client.runtime().handle().spawn(async move {
+            let samples = tokio::task::spawn_blocking(move || sound.samples(server_id))
+                .await
+                .ok()
+                .flatten();
+            let Some(samples) = samples else {
+                return Err(Unplayed::Unreadable);
+            };
+            match api.play_sound(&request).await {
+                Ok(played) => Ok((played.play_id, samples)),
+                Err(error) => Err(Unplayed::Refused(error)),
+            }
+        });
+        let duration = Duration::from_millis(u64::from(duration_ms));
+        cx.spawn(async move |this, cx| {
+            let answer = work.await.unwrap_or(Err(Unplayed::Unreadable));
+            let _ = this.update(cx, |this, cx| {
+                this.play_answered(number, identity, key, duration, answer, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn play_answered(
+        &mut self,
+        number: u64,
+        identity: String,
+        key: SoundKey,
+        duration: Duration,
+        answer: Result<(SoundPlayId, Arc<[i16]>), Unplayed>,
+        cx: &mut Context<Self>,
+    ) {
+        if number != self.soundboard.asks {
+            // A stop or a change of the call came first: the play that the server took
+            // meanwhile is ended.
+            if let Ok((play_id, _)) = answer {
+                self.stop_stale_play(&identity, play_id);
+            }
+            return;
+        }
+        self.soundboard.asking = false;
+        if self.call_identity().as_deref() != Some(identity.as_str()) {
+            return;
+        }
+        // A newer press waits: it replaces this play on the server, and this one plays
+        // nothing.
+        if let Some(next) = self.soundboard.pending.take() {
+            self.send_play(next, cx);
+            cx.notify();
+            return;
+        }
+        match answer {
+            Ok((play_id, samples)) => {
+                self.known.soundboard.play = Some(OwnPlay {
+                    key,
+                    play_id,
+                    identity,
+                    started: Instant::now(),
+                    duration,
+                    seen: false,
+                });
+                self.board_engine(BoardCommand::Play(samples));
+                self.follow_own_play(duration, cx);
+            }
+            Err(Unplayed::Refused(error)) => {
+                self.known.soundboard.refused = Some(refusal(&FlowError::from(&error)));
+            }
+            Err(Unplayed::Unreadable) => {
+                self.known.soundboard.refused = Some(text::soundboard::UNREADABLE.to_owned());
+            }
+        }
         cx.notify();
+    }
+
+    /// Draws the progress of the own play again while it runs, and puts it away after its
+    /// time and a margin when the state of the call does not tell its end.
+    fn follow_own_play(&mut self, duration: Duration, cx: &mut Context<Self>) {
+        let end = cx.background_executor().timer(duration + END_GRACE);
+        self.soundboard.end = Some(cx.spawn(async move |this, cx| {
+            end.await;
+            let _ = this.update(cx, |this, cx| {
+                this.end_own_play();
+                cx.notify();
+            });
+        }));
+        self.soundboard.tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let running = this.update(cx, |this, cx| {
+                    cx.emit(SoundboardTick);
+                    this.known.soundboard.play.is_some()
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Stops the sound that this device plays: the server ends the play, and the own track
+    /// stops.
+    pub fn stop_board_sound(&mut self, cx: &mut Context<Self>) {
+        self.soundboard.asks += 1;
+        self.soundboard.asking = false;
+        self.soundboard.pending = None;
+        self.soundboard.end = None;
+        self.soundboard.tick = None;
+        let play = self.known.soundboard.play.take();
+        let server = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .and_then(|call| self.client.server(call.target.server_id));
+        if let (Some(play), Some(server)) = (play, server) {
+            let api = server.api();
+            self.client.runtime().handle().spawn(async move {
+                let _ = api.stop_sound(play.play_id).await;
+            });
+        }
+        self.board_engine(BoardCommand::Stop);
+        cx.notify();
+    }
+
+    fn stop_stale_play(&self, identity: &str, play_id: SoundPlayId) {
+        let Some(server) = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .filter(|call| call.identity == identity)
+            .and_then(|call| self.client.server(call.target.server_id))
+        else {
+            return;
+        };
+        let api = server.api();
+        self.client.runtime().handle().spawn(async move {
+            let _ = api.stop_sound(play_id).await;
+        });
+    }
+
+    /// A window test: the commands that the window sent to the soundboard of the media
+    /// engine, in their order.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_commands_for_test(&self) -> Vec<BoardCommand> {
+        self.soundboard.sent.clone()
     }
 
     /// A window test: the window takes the server for one without a soundboard.
