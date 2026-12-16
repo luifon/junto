@@ -2020,6 +2020,9 @@ impl Shell {
             self.state
                 .update(cx, |state, cx| state.show_forward_threads(None, cx));
         }
+        if matches!(self.layer, Layer::Soundboard) && !matches!(layer, Layer::Soundboard) {
+            self.state.update(cx, |state, _| state.close_soundboard());
+        }
         self.layer = layer;
         self.layer_focus.focus(window, cx);
         cx.notify();

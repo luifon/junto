@@ -805,9 +805,10 @@ impl super::AppState {
     }
 
     /// The panel is put away: a later change of the sounds of the server reads nothing until
-    /// the panel opens again.
+    /// the panel opens again, and the read that runs for the panel asks for nothing more.
     pub fn close_soundboard(&mut self) {
         self.soundboard.opened = None;
+        self.stop_server_refresh();
     }
 
     /// The sounds of a server, or the permission to use them, may have changed: the open

@@ -186,6 +186,7 @@ impl AppState {
     }
 
     fn call_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.close_soundboard();
         self.call_window = None;
         self.call_window_active = false;
         self.call_window_notices = false;

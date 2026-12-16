@@ -94,11 +94,13 @@ fn players(world: &World, admin: &Admin, window: &mut Window) {
 /// The world, the server and the data directory of the window live as long as `keep`.
 struct Scene {
     keep: (World, crate::support::TestServer, tempfile::TempDir),
+    admin: Admin,
     window: Window,
     call: ActiveCall,
     sound: UserSound,
     sounds: Vec<UserSound>,
-    /// The proxy in front of the server, in a scene without "use soundboard".
+    /// The proxy in front of the server, in a scene without "use soundboard" or one that asks
+    /// for it.
     proxy: Option<crate::support::FaultProxy>,
 }
 
@@ -113,10 +115,19 @@ fn scene_with(cx: &mut TestAppContext, count: usize) -> Scene {
 
 /// A scene whose person has `count` sounds, and holds "use soundboard" when `playing`.
 fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
+    scene_through(cx, count, playing, !playing)
+}
+
+/// A scene whose person holds "use soundboard" and reaches the server through a proxy.
+fn proxied_scene(cx: &mut TestAppContext) -> Scene {
+    scene_through(cx, 1, true, true)
+}
+
+fn scene_through(cx: &mut TestAppContext, count: usize, playing: bool, proxied: bool) -> Scene {
     let world = World::new();
     let server = world.server("Harbor");
     let admin = world.owner(&server);
-    let proxy = (!playing).then(|| world.run(crate::support::FaultProxy::start(&server)));
+    let proxy = proxied.then(|| world.run(crate::support::FaultProxy::start(&server)));
     let address = proxy
         .as_ref()
         .map_or_else(|| server.address(), |proxy| proxy.address());
@@ -141,6 +152,7 @@ fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
     let call = crate::calls::connected_call(&mut window, "Daily");
     Scene {
         keep: (world, server, directory),
+        admin,
         window,
         call,
         sound,
@@ -1106,4 +1118,143 @@ fn of_two_listen_reads_that_end_out_of_order_only_the_newest_plays(cx: &mut Test
     let _ = older.send(());
     window.pass(Duration::from_millis(300));
     assert_eq!(listened(&mut window), [48 * 500]);
+}
+
+/// The fetches of the server sounds that the window started.
+fn fetches(window: &mut Window) -> u64 {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_fetches_started_for_test()
+    })
+}
+
+/// A notice of a changed list of sounds of the server of the call, as the event stream gives
+/// it.
+fn sound_notice(window: &mut Window, call: &ActiveCall) {
+    let server_id = call.target.server_id;
+    window.state.update(&mut window.cx, |state, cx| {
+        state.soundboard_notice_for_test(
+            server_id,
+            junto_client_core::protocol::events::Event::ServerSoundRemoved {
+                sound_id: junto_client_core::protocol::ids::SoundId::generate(),
+            },
+            cx,
+        );
+    });
+    window.pass(Duration::from_millis(300));
+}
+
+/// Opens the panel and waits until it read the list of the server.
+fn open_and_read(window: &mut Window, call: &ActiveCall) {
+    let server_id = call.target.server_id;
+    window.click("own-soundboard");
+    window.until("the panel read the list of the server", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            state.soundboard_fetch_ends_for_test(server_id).read == 1
+        })
+    });
+}
+
+/// Fix round 1 of S3b, item 6: another layer replaces the open panel. A later notice of the
+/// sounds of the server reads no list.
+#[gpui::test]
+fn a_layer_that_replaces_the_panel_puts_it_away(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    open_and_read(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+    window.in_shell(|shell, window, cx| {
+        shell.open(junto_client::shell::Open::Settings, window, cx);
+    });
+    window.until("the settings replace the panel", |window| {
+        !window.shows("soundboard-panel") && window.shows("settings-dialog")
+    });
+    sound_notice(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+}
+
+/// Fix round 1 of S3b, item 6: the call window is closed by the system with the panel open in
+/// it. A later notice of the sounds of the server reads no list.
+#[gpui::test]
+fn closing_the_call_window_with_the_panel_open_puts_it_away(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    open_and_read(&mut detached, &call);
+    assert_eq!(fetches(&mut window), 1);
+    assert!(detached.simulate(|cx| cx.simulate_close()));
+    drop(detached);
+    window.until("the call window is closed", |window| {
+        !window
+            .state
+            .read_with(&window.cx, |state, _| state.is_call_detached())
+    });
+    sound_notice(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+}
+
+/// The requests of the window for the list of the sounds of the server.
+const LIST_PATH: &str = "/api/v1/server/sounds";
+
+/// Fix round 1 of S3b, item 6: the panel is put away while its read of the list of the server
+/// waits for its answer. The read asks for no file after that, and a later notice of the
+/// sounds of the server reads no list.
+#[gpui::test]
+fn a_read_that_waits_when_the_panel_is_put_away_asks_for_nothing_more(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        admin,
+        keep,
+        proxy,
+        ..
+    } = proxied_scene(cx);
+    let proxy = proxy.expect("the scene has a proxy");
+    let server_id = call.target.server_id;
+    keep.0
+        .run(
+            admin
+                .handle
+                .api()
+                .add_server_sound(tone(500), "Chime", None),
+        )
+        .unwrap();
+    window.until("the window handled the added sound", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            state.soundboard_notices_for_test(server_id).sounds >= 1
+        })
+    });
+    show(&mut window, &call);
+    proxy.hold_request("GET", LIST_PATH);
+    window.click("own-soundboard");
+    window.until("the read of the list waits", |_| {
+        proxy.seen(LIST_PATH).len() == 1
+    });
+    window.press("escape");
+    window.until("the panel is put away", |window| {
+        !window.shows("soundboard-panel")
+    });
+    proxy.release();
+    window.pass(Duration::from_secs(1));
+    sound_notice(&mut window, &call);
+    let files = proxy
+        .all()
+        .iter()
+        .filter(|seen| {
+            let path = seen.path.split('?').next().unwrap_or_default();
+            path.starts_with(LIST_PATH) && path.ends_with("/file")
+        })
+        .count();
+    assert_eq!((proxy.seen(LIST_PATH).len(), files), (1, 0));
+    assert_eq!(fetches(&mut window), 1);
 }
