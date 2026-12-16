@@ -2565,3 +2565,109 @@ fn the_own_tile_shows_the_own_play_and_a_sound_without_an_emoji_shows_the_sound_
     });
     scene.leave();
 }
+
+/// The tone of the sound that the administrator plays in the real check, apart from the
+/// tones of the two microphones.
+const BOARD_TONE_HZ: f32 = 1_000.0;
+
+/// A tone whose amplitude rises from a quarter to the whole over its length, so that the
+/// level of the first part that arrives tells how far into the sound it is.
+fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
+    let count = 48 * millis as usize;
+    (0..count)
+        .map(|index| {
+            let rise = 0.25 + 0.75 * index as f32 / count as f32;
+            let phase = std::f32::consts::TAU * BOARD_TONE_HZ * index as f32 / 48_000.0;
+            (phase.sin() * rise * 0.5 * f32::from(i16::MAX)) as i16
+        })
+        .collect()
+}
+
+/// The administrator plays a server sound as a client does: the request, then the samples
+/// into the second track of its call.
+fn admin_plays_samples(
+    scene: &mut Scene,
+    sound: &ServerSound,
+    samples: std::sync::Arc<[i16]>,
+) -> SoundPlayId {
+    let play_id = admin_plays(scene, sound);
+    scene.caller.calls.soundboard_play(samples);
+    play_id
+}
+
+/// The real check of S3b: the administrator plays a server sound; the window hears it on the
+/// second track of the administrator and marks the tile until the end. A stop ends the mark
+/// at once. After the window mutes the sounds of the administrator, a play is marked and not
+/// heard.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppContext) {
+    const LENGTH: u32 = 3_000;
+    let mut scene = scene(cx, true);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), LENGTH);
+    let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 8_000);
+    let admin_id = scene.admin.handle.account().unwrap();
+    let server_id = scene.target.server_id;
+
+    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    scene.window.until("the tile shows the mark", |window| {
+        tile_mark(window, admin_id)
+    });
+    scene.window.until("the window hears the sound", |window| {
+        heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+    });
+    scene.window.until("the mark ends with the play", |window| {
+        !tile_mark(window, admin_id)
+    });
+    scene.window.until("the sound ends", |window| {
+        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+    });
+
+    let play_id = admin_plays_samples(&mut scene, &long, rising_tone(8_000));
+    scene
+        .window
+        .until("the tile shows the mark of the long play", |window| {
+            tile_mark(window, admin_id) && heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+        });
+    let stopped = std::time::Instant::now();
+    scene
+        .world
+        .run(scene.admin.handle.api().stop_sound(play_id))
+        .unwrap();
+    scene.caller.calls.soundboard_stop();
+    scene.window.until("the stop ends the mark", |window| {
+        !tile_mark(window, admin_id)
+    });
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        stopped.elapsed()
+    );
+    scene.window.until("the sound stops", |window| {
+        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+    });
+
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.set_person_sounds_muted(server_id, admin_id, true, cx);
+        });
+    scene.window.sound.record_played();
+    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    scene.window.until("the muted play is marked", |window| {
+        tile_mark(window, admin_id)
+    });
+    let mut loudest = f32::MIN;
+    while tile_mark(&mut scene.window, admin_id) {
+        loudest = loudest.max(heard(&scene.window.sound, BOARD_TONE_HZ));
+        scene
+            .world
+            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }
+    assert!(loudest < ABSENT_DBFS, "{loudest}");
+    let (played, rate) = scene.window.sound.played_since_clear();
+    let level = junto_media::audio::synthetic::tone_level(&played, rate, BOARD_TONE_HZ);
+    assert!(level < ABSENT_DBFS, "{level}");
+    scene.leave();
+}
