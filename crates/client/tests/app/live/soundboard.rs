@@ -2558,7 +2558,6 @@ fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
             .and_then(|server| server.live().view().model)
             .unwrap()
             .cursor
-            .clone()
     });
     scene
         .window

@@ -29,6 +29,17 @@ pub const STATE_NOT_TOLD: &str =
 pub const NOT_READ: &str = "Your sounds could not be read from this computer.";
 pub const NOT_STORED: &str = "The sounds of this server could not be stored on this computer.";
 pub const PLAYS_A_SOUND: &str = "Playing a sound";
+pub const MUTE_PERSON_SOUNDS: &str = "Mute this person's sounds";
+pub const UNMUTE_PERSON_SOUNDS: &str = "Unmute this person's sounds";
+
+/// The item of the menu of a person that mutes or unmutes the sounds the person plays.
+pub const fn person_sounds_item(muted: bool) -> &'static str {
+    if muted {
+        UNMUTE_PERSON_SOUNDS
+    } else {
+        MUTE_PERSON_SOUNDS
+    }
+}
 
 /// Why the soundboard cannot play a sound now.
 pub const fn reason(unusable: Unusable) -> &'static str {

@@ -908,3 +908,43 @@ fn the_soundboard_volume_reaches_the_engine_at_the_start_of_a_call_and_at_each_c
         vec![BoardCommand::Volume(0.4), BoardCommand::Volume(0.7)]
     );
 }
+
+/// S3b E: the people whose sounds the person muted on the server of a call reach the engine
+/// when the call starts, after the Soundboard volume.
+#[gpui::test]
+fn the_stored_muted_people_reach_the_engine_when_a_call_starts(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let server_id = call.target.server_id;
+    let (muted, other) = (AccountId::generate(), AccountId::generate());
+    window.state.update(&mut window.cx, |state, cx| {
+        state.set_person_sounds_muted(server_id, muted, true, cx);
+        state.set_person_sounds_muted(server_id, other, true, cx);
+        state.set_person_sounds_muted(server_id, other, false, cx);
+    });
+    let before = commands(&mut window).len();
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    assert_eq!(
+        commands(&mut window)[before..],
+        [
+            BoardCommand::Volume(1.0),
+            BoardCommand::MutePerson(server_id, muted, true)
+        ]
+    );
+    let data_dir = window
+        .state
+        .read_with(&window.cx, |state, _| state.client().data_dir().clone());
+    window.until("the muted person is stored", |_| {
+        junto_client_core::soundboard_settings::SoundboardSettingsStore::new(data_dir.clone())
+            .load()
+            .is_ok_and(|stored| {
+                stored.sounds_muted(server_id, muted) && !stored.sounds_muted(server_id, other)
+            })
+    });
+}

@@ -9,6 +9,7 @@ use gpui::App;
 use gpui::Context;
 use junto_client_core::Client;
 use junto_client_core::flow::FlowError;
+use junto_client_core::protocol::ids::{AccountId, ServerId};
 use junto_client_core::soundboard_settings::{SoundboardSettings, SoundboardSettingsStore};
 
 use crate::text;
@@ -110,6 +111,50 @@ impl super::AppState {
         if changed && store {
             self.write_soundboard_volume(cx);
         }
+    }
+
+    /// Mutes or unmutes the sounds that a person of a server plays: the call of this device
+    /// follows at once, and the change is written on the ordered background queue.
+    pub fn set_person_sounds_muted(
+        &mut self,
+        server_id: ServerId,
+        account_id: AccountId,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let listening = &mut self.soundboard_listening;
+        if let Err(full) = listening
+            .settings
+            .set_sounds_muted(server_id, account_id, muted)
+        {
+            listening.failed = Some(text::flow_error(&FlowError::Storage(full.to_string())));
+            cx.notify();
+            return;
+        }
+        self.board_engine(super::soundboard::BoardCommand::MutePerson(
+            server_id, account_id, muted,
+        ));
+        let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
+        Self::queue_write(
+            cx,
+            move || {
+                store
+                    .update(|stored| {
+                        let _ = stored.set_sounds_muted(server_id, account_id, muted);
+                    })
+                    .err()
+                    .map(|error| error.to_string())
+            },
+            |this, refused, cx| {
+                if let Some(error) = refused {
+                    tracing::warn!(%error, "a muted person of the soundboard was not written");
+                    this.soundboard_listening.failed =
+                        Some(text::flow_error(&FlowError::Storage(error)));
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
     }
 
     /// Runs `before` on the queue just before each write of the Soundboard volume, with the
