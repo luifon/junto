@@ -637,7 +637,7 @@ async fn requested_sound(
 /// meeting mode, and the permission to speak in the channel); the sound; and at most 5 play
 /// requests of the account in 10 seconds. A person who reported the microphone muted, or whose
 /// device has no microphone, may play. The play is stored apart from the participant: no read
-/// or snapshot of the call shows it, and `CallParticipant.sound` stays absent. The event
+/// or snapshot of the call shows it, and no participant of the call states it. The event
 /// `call_sound_started` announces it to the people who are told of the participants of the
 /// call, and `call_sound_ended` its end when it is stopped or its time ends; a play that
 /// replaces another, and the end of a play when the account leaves the call or the server

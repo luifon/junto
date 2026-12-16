@@ -642,7 +642,6 @@ impl super::AppState {
         if known.supported != supported {
             known.supported = supported;
         }
-        // The last refusal belongs to the call in which it was made.
         let identity = self.call_identity();
         if self.soundboard.call != identity {
             self.soundboard.call.clone_from(&identity);
@@ -713,8 +712,6 @@ impl super::AppState {
         }
     }
 
-    /// Puts away the play of this device when the state of its call tells that it ended,
-    /// when the device left the call, or when its time and a margin have passed.
     /// The play of the person of this device that the events of the call announced and did
     /// not end.
     fn own_listed_play(&self) -> Option<SoundPlayId> {
@@ -723,6 +720,8 @@ impl super::AppState {
         self.known.soundboard.plays.of(own).map(|play| play.play_id)
     }
 
+    /// Puts away the play of this device when the state of its call tells that it ended,
+    /// when the device left the call, or when its time and a margin have passed.
     fn end_own_play(&mut self) {
         let Some(play) = self.known.soundboard.play.clone() else {
             return;
@@ -1284,7 +1283,6 @@ impl super::AppState {
         if answered {
             self.soundboard.out = None;
         }
-        // The press that waited for this answer is sent now.
         let next = answered.then(|| self.soundboard.pending.take()).flatten();
         // A stop, a newer press, a change of the call or a call that is not connected came
         // first: the play that the server took meanwhile plays nothing and is ended, also when
