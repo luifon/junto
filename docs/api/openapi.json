@@ -23971,17 +23971,6 @@
             },
             "description": "Every share of the person, in the order of their slots. A server from before several\nshares sends none; [`CallParticipant::shares`] then reads `screen_share`."
           },
-          "sound": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/PlayingSound",
-                "description": "The sound that the person plays now (ADR 0524). The server of this release leaves it\nabsent: a play is not shown on the participant. A later release fills it."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "sound_block": {
             "oneOf": [
               {
@@ -27164,39 +27153,6 @@
           }
         },
         "additionalProperties": false
-      },
-      "PlayingSound": {
-        "type": "object",
-        "description": "The sound that a person in a call plays now.",
-        "required": [
-          "play_id",
-          "kind"
-        ],
-        "properties": {
-          "emoji": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "kind": {
-            "$ref": "#/components/schemas/SoundKind"
-          },
-          "play_id": {
-            "$ref": "#/components/schemas/SoundPlayId"
-          },
-          "sound_id": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/SoundId",
-                "description": "The sound of the server soundboard; absent for a sound of the person."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        }
       },
       "Presence": {
         "type": "string",

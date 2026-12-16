@@ -235,7 +235,6 @@ fn participant(name: &str) -> CallParticipant {
         watching: None,
         screen_share: None,
         screen_shares: Vec::new(),
-        sound: None,
     }
 }
 

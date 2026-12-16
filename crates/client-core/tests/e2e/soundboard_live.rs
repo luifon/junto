@@ -178,9 +178,6 @@ async fn the_other_device_in_the_call_is_told_the_start_and_the_end_of_a_play() 
                 },
             ]
         );
-        let after = ben.live().view().model.unwrap();
-        let shown_ann = after.call_at(&place).unwrap().participant(ann_id).unwrap();
-        assert_eq!(shown_ann.sound, None);
 
         let mut told_to_ben = ben.live().notices();
         let asked = tokio::time::Instant::now();

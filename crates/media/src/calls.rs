@@ -5143,7 +5143,6 @@ mod tests {
             watching: None,
             screen_share: None,
             screen_shares: Vec::new(),
-            sound: None,
         };
         let call = |hides_occupants, participants| Call {
             id: junto_client_core::protocol::ids::CallId::generate(),

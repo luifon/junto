@@ -6,7 +6,7 @@ use super::*;
 use crate::support::TestServer;
 use junto_client::state::soundboard::{BoardCommand, FetchEnds, HandledNotices, SoundList};
 use junto_client::text::soundboard as words;
-use junto_client_core::live::{LiveView, StreamStatus};
+use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, CallId, ServerRoleId, SoundId, SoundPlayId};
@@ -104,21 +104,6 @@ fn draws(window: &mut Window, text: &str) -> bool {
 
 fn own_account(window: &mut Window) -> AccountId {
     window.view().person.account_id.unwrap()
-}
-
-/// What the server lists as the sound that a person of the call plays, as the administrator
-/// reads it.
-fn listed_sound(caller: &Caller, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
-    sound_in(&caller.handle.live().view(), target, account)
-}
-
-fn sound_in(view: &LiveView, target: &CallTarget, account: AccountId) -> Option<PlayingSound> {
-    view.model.as_ref().and_then(|model| {
-        model
-            .call_at(&target.place)
-            .and_then(|call| call.participant(account))
-            .and_then(|participant| participant.sound.clone())
-    })
 }
 
 /// A server with a media server, its administrator in the call of the voice channel, and the
@@ -705,23 +690,14 @@ fn the_panel_follows_the_changes_of_the_server_sounds_through_events(cx: &mut Te
 /// The time in which a play that a press started would be listed.
 const NO_PLAY_WAIT: Duration = Duration::from_secs(2);
 
-/// Requires that the server lists no sound of `account` in the call of `target` for a while.
+/// Requires that the window plays no sound for a while.
 #[track_caller]
-fn no_play_listed(
-    world: &World,
-    window: &mut Window,
-    caller: &Caller,
-    target: &CallTarget,
-    account: AccountId,
-) {
+fn no_play_listed(world: &World, window: &mut Window) {
+    let before = plays(window);
     let started = std::time::Instant::now();
     while started.elapsed() < NO_PLAY_WAIT {
         window.run_tasks();
-        assert!(
-            listed_sound(caller, target, account).is_none(),
-            "the server lists a play: {:?}",
-            listed_sound(caller, target, account)
-        );
+        assert_eq!(plays(window), before, "the window plays a sound");
         world.run(async { tokio::time::sleep(Duration::from_millis(20)).await });
     }
 }
@@ -736,7 +712,6 @@ fn a_move_to_another_call_puts_the_panel_away_and_a_press_drawn_before_plays_not
     cx: &mut TestAppContext,
 ) {
     let mut scene = scene(cx, true);
-    let member_id = own_account(&mut scene.window);
     let focus = second_room(&scene.world, &scene.admin, &mut scene.window, "Focus");
     let applause = add_user_sound(&mut scene.window, "Applause", Some("👏"), 3_000);
     let broken = add_user_sound(&mut scene.window, "Broken", None, 3_000);
@@ -764,13 +739,7 @@ fn a_move_to_another_call_puts_the_panel_away_and_a_press_drawn_before_plays_not
         &focus,
     );
     scene.window.press_as_drawn(user_key(&applause));
-    no_play_listed(
-        &scene.world,
-        &mut scene.window,
-        &scene.caller,
-        &focus,
-        member_id,
-    );
+    no_play_listed(&scene.world, &mut scene.window);
     scene
         .window
         .until("the panel of the first call is put away", |window| {

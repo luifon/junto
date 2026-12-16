@@ -292,7 +292,7 @@ impl CloseCode {
 /// document of each revision, and the generator of the documents refuses a changed document
 /// under a revision that has a digest. A server states it in `hello`, so that a client of an
 /// older build knows that the server sends what the client does not read.
-pub const EVENT_REVISION: u32 = 28;
+pub const EVENT_REVISION: u32 = 29;
 
 /// One change of the state of a server. New events are added; the fields of an existing event
 /// are not changed or removed within one API version (ADR 0206).
@@ -1182,12 +1182,6 @@ mod tests {
             watching: None,
             screen_share: None,
             screen_shares: Vec::new(),
-            sound: Some(crate::soundboard::PlayingSound {
-                play_id: crate::ids::SoundPlayId::generate(),
-                kind: crate::soundboard::SoundKind::Server,
-                sound_id: Some(crate::ids::SoundId::generate()),
-                emoji: Some("🎺".to_owned()),
-            }),
         };
         let workspace = Workspace {
             id: workspace_id,
@@ -2048,7 +2042,7 @@ mod tests {
 
     #[test]
     fn the_events_of_a_play_round_trip_with_their_names_and_every_field() {
-        assert_eq!(EVENT_REVISION, 28);
+        assert_eq!(EVENT_REVISION, 29);
         let call_id = CallId::generate();
         let account_id = AccountId::generate();
         let workspace_id = WorkspaceId::generate();

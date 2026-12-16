@@ -8,7 +8,7 @@ use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
 use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundId, SoundPlayId};
 use junto_protocol::snapshot::Snapshot;
-use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundPlayed};
+use junto_protocol::soundboard::{self, ServerSound, SoundPlayed};
 use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::media::{TrackKind, TrackSource};
 use reqwest::StatusCode;
@@ -114,15 +114,21 @@ async fn participant(
         .unwrap()
 }
 
+/// The sound that the wire form of a participant states; the participant has no such field
+/// (ADR 0524).
+fn wire_sound(participant: &CallParticipant) -> Option<serde_json::Value> {
+    serde_json::to_value(participant)
+        .ok()
+        .and_then(|json| json.get("sound").cloned())
+}
+
 async fn sound_of(
     server: &TestServer,
     viewer: &Member,
     channel_id: ChannelId,
     account_id: AccountId,
-) -> Option<PlayingSound> {
-    participant(server, viewer, channel_id, account_id)
-        .await
-        .sound
+) -> Option<serde_json::Value> {
+    wire_sound(&participant(server, viewer, channel_id, account_id).await)
 }
 
 /// The stored play of each member: account, play, kind, server sound and emoji.
@@ -152,21 +158,21 @@ async fn stored_play(server: &TestServer, account_id: AccountId) -> Option<Sound
         .unwrap()
 }
 
-fn announced(events: &[Event], account_id: AccountId) -> Vec<Option<PlayingSound>> {
+fn announced(events: &[Event], account_id: AccountId) -> Vec<Option<serde_json::Value>> {
     events
         .iter()
         .filter_map(|event| match event {
             Event::CallParticipantUpdated { participant, .. }
                 if participant.account_id == account_id =>
             {
-                Some(participant.sound.clone())
+                Some(wire_sound(participant))
             }
             _ => None,
         })
         .collect()
 }
 
-fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<PlayingSound> {
+fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<serde_json::Value> {
     snapshot
         .workspaces
         .iter()
@@ -174,7 +180,7 @@ fn in_snapshot(snapshot: &Snapshot, account_id: AccountId) -> Option<PlayingSoun
         .filter_map(|call| call.call.as_ref())
         .flat_map(|call| &call.participants)
         .find(|participant| participant.account_id == account_id)
-        .and_then(|participant| participant.sound.clone())
+        .and_then(wire_sound)
 }
 
 #[tokio::test]
@@ -501,7 +507,7 @@ async fn a_play_in_a_direct_message_call_is_the_same() {
             .iter()
             .flat_map(|call| &call.participants)
             .find(|participant| participant.account_id == ann.account_id)
-            .and_then(|participant| participant.sound.clone())
+            .and_then(wire_sound)
     };
     assert_eq!(stored_play(server, ann.account_id).await, Some(play_id));
     assert_eq!(shown(server.snapshot(ben).await), None);

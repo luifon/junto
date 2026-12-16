@@ -423,7 +423,6 @@ mod tests {
             watching: None,
             screen_share: shares.first().cloned(),
             screen_shares: shares,
-            sound: None,
         }
     }
 

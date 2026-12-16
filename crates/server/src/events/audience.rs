@@ -2358,7 +2358,6 @@ fn the_events_of_a_play_have_the_class_and_the_audience_of_a_participant_update(
                 watching: None,
                 screen_share: None,
                 screen_shares: Vec::new(),
-                sound: None,
             },
         };
         let started = Event::CallSoundStarted {
