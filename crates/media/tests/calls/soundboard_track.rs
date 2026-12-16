@@ -1694,6 +1694,10 @@ const RISE_MS: u32 = 3_000;
 const BLOCK_MS: f32 = 20.0;
 /// A block holds a tone when its level is above this.
 const BLOCK_DBFS: f32 = -40.0;
+/// The latest first block of a held sound after its announce: the next received frame (10 ms),
+/// the start queue of the mix (up to three blocks of 10 ms) and one block of the measure. The
+/// live tests measured 20 to 40 ms.
+const RELEASE_BOUND_MS: f32 = 60.0;
 /// The onset of a voice with a held sound is within this of its onset alone: one block and the
 /// difference that three runs on the base of the hold measured.
 const VOICE_BOUND_MS: f32 = 40.0;
@@ -1722,6 +1726,8 @@ fn block_levels(samples: &[f32], rate: u32, hz: f32) -> Vec<f32> {
 /// What a listener heard of a rising tone of `RISE_MS`.
 #[derive(Debug)]
 struct Heard {
+    /// From the start of the recording to the first block that holds the tone at any level.
+    first_loud_ms: f32,
     /// From the start of the recording to the first heard block.
     onset_ms: f32,
     /// The length of the sound minus the length of the heard blocks.
@@ -1753,6 +1759,7 @@ fn heard_of(levels: &[f32]) -> Heard {
         RISE_MS as f32 * (ratio - 0.25) / 0.75 - BLOCK_MS * (nth - 1) as f32
     };
     Heard {
+        first_loud_ms: loud[0].0 as f32 * BLOCK_MS,
         onset_ms: heard[0].0 as f32 * BLOCK_MS,
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
         lost_by_level_ms: [lost_at(2), lost_at(6)],
@@ -1797,9 +1804,10 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// S3b T3: a sound is held until its announce. Announced 100 ms and 300 ms after the play
-/// started, the rising tone is heard from its start to its end; announced after 700 ms, only
-/// the part before the last 500 ms can be lost.
+/// S3b T3: a sound is held until its announce. Nothing of it is heard before its announce, and
+/// its first block comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
+/// the play started, the rising tone is heard from its start to its end; announced after
+/// 700 ms, only the part before the last 500 ms can be lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -1809,6 +1817,11 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         prepared(&ann, &ben).await;
         for after in [100, 300] {
             let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
+            assert!(heard.first_loud_ms >= after as f32, "{after} ms: {heard:?}");
+            assert!(
+                heard.first_loud_ms <= after as f32 + RELEASE_BOUND_MS,
+                "{after} ms: {heard:?}"
+            );
             assert!(heard.onset_ms >= after as f32, "{after} ms: {heard:?}");
             assert!(heard.lost_by_level_ms[1] < 150.0, "{after} ms: {heard:?}");
             assert!(heard.lost_by_length_ms < 60.0, "{after} ms: {heard:?}");
@@ -1816,9 +1829,97 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         // At most the 200 ms before the last 500 ms are lost; less when the sound reached Ben
         // later after its play, as it does under load.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
+        assert!(heard.first_loud_ms >= 700.0, "700 ms: {heard:?}");
+        assert!(
+            heard.first_loud_ms <= 700.0 + RELEASE_BOUND_MS,
+            "700 ms: {heard:?}"
+        );
         assert!(heard.onset_ms >= 700.0, "700 ms: {heard:?}");
         assert!(heard.lost_by_level_ms[1] < 250.0, "700 ms: {heard:?}");
         assert!(heard.lost_by_length_ms < 260.0, "700 ms: {heard:?}");
+    })
+    .await;
+}
+
+/// The start of the first and the end of the last block of a recording that hold a tone, 10 dB
+/// above another one, in milliseconds.
+fn span_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Option<(f32, f32)> {
+    let holds: Vec<bool> = block_levels(samples, rate, hz)
+        .into_iter()
+        .zip(block_levels(samples, rate, other))
+        .map(|(level, other)| level > BLOCK_DBFS && level > other + 10.0)
+        .collect();
+    let first = holds.iter().position(|holds| *holds)?;
+    let last = holds.iter().rposition(|holds| *holds)?;
+    Some((first as f32 * BLOCK_MS, (last + 1) as f32 * BLOCK_MS))
+}
+
+/// F2 of the review of the hold: Ann stops a sound that Ben holds, and plays another one
+/// 200 ms later. Ben hears the delayed end of the first sound whole, and nothing of the second
+/// before its own announce, after which he hears it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_announce() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        prepared(&ann, &ben).await;
+        hushed(&ann, &ben).await;
+        let at = |millis: u64| Duration::from_millis(millis);
+        let (stop, replay, announced) = (1_500.0, 1_700.0, 2_100.0);
+        ben.host.record_played();
+        let started = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(rising(RISE_MS), started));
+        tokio::time::sleep_until(started + at(300)).await;
+        let first = SoundPlayId::generate();
+        ben.engine.soundboard(Soundboard::Announce {
+            person: ann.account,
+            play: first,
+            length: at(u64::from(RISE_MS)),
+        });
+        tokio::time::sleep_until(started + at(1_500)).await;
+        ann.engine.soundboard(Soundboard::Stop);
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play: first,
+        });
+        tokio::time::sleep_until(started + at(1_700)).await;
+        ann.engine.soundboard(Soundboard::Play(
+            tone(LATER_HZ, 1_000),
+            tokio::time::Instant::now(),
+        ));
+        tokio::time::sleep_until(started + at(2_100)).await;
+        let second = SoundPlayId::generate();
+        ben.engine.soundboard(Soundboard::Announce {
+            person: ann.account,
+            play: second,
+            length: at(1_000),
+        });
+        tokio::time::sleep_until(started + at(3_600)).await;
+        ben.engine.soundboard(Soundboard::Ended {
+            person: ann.account,
+            play: second,
+        });
+        let (played, rate) = ben.host.played_since_clear();
+        ben.host.clear_played();
+        let held = span_of(&played, rate, SOUND_HZ, LATER_HZ).expect("Ben hears the first sound");
+        let again = span_of(&played, rate, LATER_HZ, SOUND_HZ).expect("Ben hears the second sound");
+        assert!(held.0 >= 300.0, "not before its announce: {held:?}");
+        assert!(
+            held.1 - held.0 > stop - 60.0,
+            "the end held at the stop is heard: {held:?}"
+        );
+        assert!(held.1 > stop, "its end comes after the stop: {held:?}");
+        assert!(
+            again.0 >= announced,
+            "the replay of {replay} ms waits for its announce: {again:?}"
+        );
+        assert!(again.1 - again.0 > 940.0, "the replay is whole: {again:?}");
+        ben.until_check("the gates of Ann are closed", |check| {
+            check.unclosed.is_empty()
+        })
+        .await;
     })
     .await;
 }
@@ -1971,6 +2072,58 @@ async fn the_camera_of_a_person_whose_sound_is_held_is_not_delayed() {
             play,
         });
         ann.engine.stop_camera();
+    })
+    .await;
+}
+
+/// The quiet runs that Ben received on the soundboard track of Ann, in order.
+async fn quiet_runs(ben: &App) -> Vec<usize> {
+    ben.check().await.quiet_runs.concat()
+}
+
+/// Waits until Ann's play has ended, checking every 5 ms.
+async fn play_ended(ann: &App) {
+    let started = tokio::time::Instant::now();
+    while ann.check().await.playing {
+        assert!(started.elapsed() < SHORT, "the play of Ann ends");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Ann plays a sound, and another one as soon as the engine has ended the first: the quiet
+/// runs that Ben received from the start of the first to the end of the second.
+async fn two_plays(ann: &App, ben: &App) -> Vec<usize> {
+    let from = quiet_runs(ben).await.len();
+    ann.engine
+        .soundboard(Soundboard::Play(sound(300), tokio::time::Instant::now()));
+    ann.until_check("Ann plays", |check| check.playing).await;
+    play_ended(ann).await;
+    ann.engine.soundboard(Soundboard::Play(
+        tone(LATER_HZ, 300),
+        tokio::time::Instant::now(),
+    ));
+    ann.until_check("Ann plays again", |check| check.playing)
+        .await;
+    play_ended(ann).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    quiet_runs(ben).await[from..].to_vec()
+}
+
+/// The quiet run that a listener receives between two plays in a row is a play boundary: the
+/// second play starts as soon as the engine has ended the first. The live tests measured 10 to
+/// 14 frames; a stop with a replay right after it gave 1 to 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn two_plays_in_a_row_are_parted_by_a_play_boundary() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two(Controls::default()).await;
+        prepared(&ann, &ben).await;
+        for _ in 0..10 {
+            let runs = two_plays(&ann, &ben).await;
+            assert_eq!(runs.len(), 2, "{runs:?}");
+            assert!(runs[1] >= 8, "{runs:?}");
+        }
     })
     .await;
 }
