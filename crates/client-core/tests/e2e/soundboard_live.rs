@@ -92,8 +92,9 @@ fn ends(notices: &[Notice], play_id: SoundPlayId) -> bool {
 
 /// One device plays a sound; the other device in the call is told its start and, by the
 /// timer of the server, its end, with the same play. A second play of 10 s that the player
-/// stops is told as a start and an end within 10 s of its request: its timer ends it no
-/// earlier than 10.25 s after the request, so only the stop can end it in that wait.
+/// stops is told as a start and an end, read while the stop runs, within 10 s of its request,
+/// and the stop answers within that time: its timer ends it no earlier than 10.25 s after the
+/// request, so only the stop can end it in that wait.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_other_device_in_the_call_is_told_the_start_and_the_end_of_a_play() {
@@ -194,17 +195,32 @@ async fn the_other_device_in_the_call_is_told_the_start_and_the_end_of_a_play() 
             })
             .await
             .unwrap();
-        ann.api().stop_sound(stopped.play_id).await.unwrap();
-        let told = tokio::time::timeout_at(
-            asked + std::time::Duration::from_secs(10),
-            told_until(
+        let reading = async {
+            let told = told_until(
                 &mut told_to_ben,
                 "the start and the stop of the play",
                 |told| ends(told, stopped.play_id),
-            ),
-        )
-        .await
-        .expect("the end of the stopped play was told before its timer could end it");
+            )
+            .await;
+            (told, tokio::time::Instant::now())
+        };
+        let stopping = async {
+            ann.api().stop_sound(stopped.play_id).await.unwrap();
+            tokio::time::Instant::now()
+        };
+        let ((told, read_at), answered_at) = tokio::join!(reading, stopping);
+        let before_the_timer = asked + std::time::Duration::from_secs(10);
+        assert!(
+            read_at < before_the_timer,
+            "the end of the stopped play was read {:?} after the play request, when its timer \
+             could have ended it",
+            read_at - asked
+        );
+        assert!(
+            answered_at < before_the_timer,
+            "the stop answered {:?} after the play request",
+            answered_at - asked
+        );
         let shown = sound_events(&told);
         eprintln!("told to Ben for the stopped play: {shown:?}");
         assert_eq!(shown.len(), 2, "{shown:?}");
