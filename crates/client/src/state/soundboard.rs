@@ -93,6 +93,16 @@ impl BoardCommand {
     }
 }
 
+/// A play request of a press, as its answer finds it.
+struct Asked {
+    number: u64,
+    /// The identity of the device in the call of the press.
+    identity: String,
+    server_id: ServerId,
+    key: SoundKey,
+    duration: Duration,
+}
+
 /// Why a press played nothing.
 enum Unplayed {
     Refused(ApiError),
@@ -1190,39 +1200,53 @@ impl super::AppState {
                 Err(error) => Err(Unplayed::Refused(error)),
             }
         });
-        let duration = Duration::from_millis(u64::from(duration_ms));
+        let asked = Asked {
+            number,
+            identity,
+            server_id,
+            key,
+            duration: Duration::from_millis(u64::from(duration_ms)),
+        };
         cx.spawn(async move |this, cx| {
             let answer = work.await.unwrap_or(Err(Unplayed::Unreadable));
-            let _ = this.update(cx, |this, cx| {
-                this.play_answered(number, identity, key, duration, answer, cx);
-            });
+            let _ = this.update(cx, |this, cx| this.play_answered(asked, answer, cx));
         })
         .detach();
     }
 
     fn play_answered(
         &mut self,
-        number: u64,
-        identity: String,
-        key: SoundKey,
-        duration: Duration,
+        asked: Asked,
         answer: Result<(SoundPlayId, Arc<[i16]>), Unplayed>,
         cx: &mut Context<Self>,
     ) {
+        let Asked {
+            number,
+            identity,
+            server_id,
+            key,
+            duration,
+        } = asked;
         let answered = self.soundboard.out == Some(number);
         if answered {
             self.soundboard.out = None;
         }
         // The press that waited for this answer is sent now.
         let next = answered.then(|| self.soundboard.pending.take()).flatten();
-        // A stop, a newer press or a change of the call came first: the play that the server
-        // took meanwhile plays nothing and is ended, also when a newer request fails.
-        let stale = number != self.soundboard.asks
-            || next.is_some()
-            || self.call_identity().as_deref() != Some(identity.as_str());
+        // A stop, a newer press, a change of the call or a call that is not connected came
+        // first: the play that the server took meanwhile plays nothing and is ended, also when
+        // a newer request fails.
+        let connected = self
+            .known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .is_some_and(|call| call.identity == identity && call.phase == Phase::Connected);
+        let stale = number != self.soundboard.asks || next.is_some() || !connected;
         if stale {
             if let Ok((play_id, _)) = answer {
-                self.stop_stale_play(&identity, play_id);
+                self.stop_stale_play(server_id, play_id);
             }
             if let Some(next) = next {
                 self.send_play(next, cx);
@@ -1304,16 +1328,9 @@ impl super::AppState {
         cx.notify();
     }
 
-    fn stop_stale_play(&self, identity: &str, play_id: SoundPlayId) {
-        let Some(server) = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .filter(|call| call.identity == identity)
-            .and_then(|call| self.client.server(call.target.server_id))
-        else {
+    /// Ends on the server of the press a play that plays nothing on this device.
+    fn stop_stale_play(&self, server_id: ServerId, play_id: SoundPlayId) {
+        let Some(server) = self.client.server(server_id) else {
             return;
         };
         let api = server.api();

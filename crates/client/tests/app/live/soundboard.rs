@@ -2826,3 +2826,91 @@ fn a_press_after_stop_waits_for_the_request_that_stop_found_out(cx: &mut TestApp
     assert_eq!(plays(window), [48 * 8_000, 48 * 700]);
     scene.leave();
 }
+
+fn own_play(window: &mut Window) -> Option<junto_client::state::soundboard::OwnPlay> {
+    window
+        .state
+        .read_with(&window.cx, |state, _| state.known_soundboard().play.clone())
+}
+
+/// The window shows no play of its own: no progress, no Stop and no refusal, and no sound was
+/// given to the own track.
+#[track_caller]
+fn plays_nothing(window: &mut Window) {
+    window.pass(Duration::from_millis(500));
+    assert!(plays(window).is_empty(), "{:?}", plays(window));
+    assert_eq!(own_play(window), None);
+    assert!(!window.shows("soundboard-stop"));
+    assert!(!window.shows("soundboard-refused"));
+}
+
+/// Fix round 1 of S3b, item 3: the answer of a play arrives while the window shows that the
+/// call reconnects, with the same identity: nothing plays, and the play is ended on the
+/// server.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_that_arrives_while_the_call_reconnects_plays_nothing(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Fanfare", 4_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let mut view = calls.view();
+    if let Some(call) = view.call.as_mut() {
+        call.phase = Phase::Reconnecting;
+        call.interrupted_at = Some(time::OffsetDateTime::now_utc());
+    }
+    calls.show_view_for_test(view);
+    window.until("the window shows the reconnect", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Reconnecting)
+    });
+    proxy.release();
+    let play_id = the_answered_play(window, proxy);
+    window.until("the play is ended on the server", |_| {
+        !ends_of(proxy, play_id).is_empty()
+    });
+    plays_nothing(window);
+    scene.leave();
+}
+
+/// Fix round 1 of S3b, item 3: the answer of a play arrives after a moderator moved the
+/// person to another call: nothing plays in the new call, and the play is ended on the
+/// server.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn an_answer_that_arrives_after_a_move_to_another_call_plays_nothing(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let focus = second_room(&scene.world, &scene.admin, &mut scene.window, "Focus");
+    let sounds = ready_sounds(&mut scene, &[("Fanfare", 4_000)]);
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    scene.window.press_as_drawn(server_key(&sounds[0]));
+    scene
+        .window
+        .until("the answer waits", |_| proxy.answers_waiting() == 1);
+    moved_without_a_drawing(
+        &scene.world,
+        &scene.admin,
+        &scene.window,
+        &scene.target,
+        &focus,
+    );
+    scene.window.settle();
+    proxy.release();
+    let play_id = the_answered_play(&mut scene.window, proxy);
+    scene.window.until("the play is ended on the server", |_| {
+        !ends_of(proxy, play_id).is_empty()
+    });
+    plays_nothing(&mut scene.window);
+    let room = scene.window.channel_row("Focus").unwrap();
+    scene.window.click(room);
+    scene.leave();
+}
