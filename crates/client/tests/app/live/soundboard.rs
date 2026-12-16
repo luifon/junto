@@ -3193,3 +3193,103 @@ fn enter_on_stop_stops_and_the_focus_returns_to_the_sound(cx: &mut TestAppContex
     window.press("escape");
     scene.leave();
 }
+
+/// The top of a drawn element of the window.
+fn top_of(window: &mut Window, selector: &'static str) -> gpui::Pixels {
+    window.settle();
+    window.cx.debug_bounds(selector).unwrap().origin.y
+}
+
+/// Item E of S3b: the tile menu of another person in a call with the soundboard offers to
+/// mute the sounds of that person, below the volume and the pin. Choosing it stores the mute
+/// and passes it to the engine of the call; the menu of the person's row in the channel list
+/// offers the same item, which then unmutes.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_tile_menu_mutes_the_sounds_of_a_person_and_the_engine_follows(cx: &mut TestAppContext) {
+    let mut scene = scene(cx, true);
+    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", None, 900);
+    let admin_id = scene.admin.handle.account().unwrap();
+    let server_id = scene.target.server_id;
+    let play_id = admin_plays(&mut scene, &fanfare);
+    scene.window.until("the play reaches the engine", |window| {
+        commands(window).iter().any(
+            |command| matches!(command, BoardCommand::Announce { play, .. } if *play == play_id),
+        )
+    });
+    scene
+        .window
+        .until("the play ends", |window| !tile_mark(window, admin_id));
+
+    let window = &mut scene.window;
+    window.right_click_named(format!("call-tile:{admin_id}"));
+    window.until("the tile menu offers the item", |window| {
+        window.shows("call-menu-person-sounds")
+    });
+    let item = top_of(window, "call-menu-person-sounds");
+    assert!(top_of(window, "call-menu-volume") < item);
+    assert!(top_of(window, "call-person-pin") < item);
+    window.click("call-menu-person-sounds");
+    window.until("the engine mutes the person", |window| {
+        commands(window).last() == Some(&BoardCommand::MutePerson(server_id, admin_id, true))
+    });
+    assert!(window.state.read_with(&window.cx, |state, _| {
+        state
+            .soundboard_listening()
+            .sounds_muted(server_id, admin_id)
+    }));
+    window.until("the mute is in the file", |window| {
+        junto_client_core::soundboard_settings::SoundboardSettingsStore::new(data_dir(window))
+            .load()
+            .is_ok_and(|stored| stored.sounds_muted(server_id, admin_id))
+    });
+
+    window.right_click_named(format!("occupant:{admin_id}"));
+    window.until("the row menu offers the item", |window| {
+        window.shows("call-menu-person-sounds")
+    });
+    window.click("call-menu-person-sounds");
+    window.until("the engine unmutes the person", |window| {
+        commands(window).last() == Some(&BoardCommand::MutePerson(server_id, admin_id, false))
+    });
+    window.until("the unmute is in the file", |window| {
+        junto_client_core::soundboard_settings::SoundboardSettingsStore::new(data_dir(window))
+            .load()
+            .is_ok_and(|stored| !stored.sounds_muted(server_id, admin_id))
+    });
+    scene.leave();
+}
+
+/// Item E of S3b: in a call on a server without a soundboard, the menus of another person
+/// offer no item for the sounds of that person.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn without_a_soundboard_the_menus_of_a_person_offer_no_item_for_the_sounds(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let admin_id = scene.admin.handle.account().unwrap();
+    let server_id = scene.admin.handle.id();
+    let window = &mut scene.window;
+    window.state.update(&mut window.cx, |state, cx| {
+        state.forget_soundboard_support_for_test(server_id, cx);
+    });
+    window.until("the soundboard states the server", |window| {
+        control(window, "own-soundboard")
+            .is_some_and(|(label, _)| label.contains(words::UNSUPPORTED))
+    });
+    window.right_click_named(format!("call-tile:{admin_id}"));
+    window.until("the tile menu is open", |window| {
+        window.shows("call-menu-volume")
+    });
+    assert!(!window.shows("call-menu-person-sounds"));
+    window.press("escape");
+    window.right_click_named(format!("occupant:{admin_id}"));
+    window.until("the row menu is open", |window| {
+        window.shows("call-menu-volume")
+    });
+    assert!(!window.shows("call-menu-person-sounds"));
+    window.press("escape");
+    assert!(commands(window).is_empty());
+    scene.leave();
+}

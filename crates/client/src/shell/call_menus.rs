@@ -215,6 +215,7 @@ enum ParticipantAction {
     Withdraw(junto_client_core::protocol::ids::CallInvitationId),
     Microphone(bool),
     Sound(bool),
+    SoundsMuted(bool),
     LowerHand,
     Disconnect,
     Move,
@@ -557,6 +558,8 @@ impl Shell {
                                         ParticipantAction::Sound(block) => {
                                             state.set_sound_block(room, account, *block, cx)
                                         }
+                                        ParticipantAction::SoundsMuted(muted) => state
+                                            .set_person_sounds_muted(room.0, account, *muted, cx),
                                         ParticipantAction::LowerHand => {
                                             state.lower_hand_of(room, account, cx)
                                         }
@@ -658,6 +661,22 @@ impl Shell {
         // The moderation group in the order of every menu of a person (ADR 0735): speech,
         // the hand, sound, the move, the disconnection.
         let mut items = Vec::new();
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.person_sounds_offered(channel_id, *account_id))
+        {
+            let muted = self
+                .state
+                .read(cx)
+                .soundboard_listening()
+                .sounds_muted(menu.server_id, *account_id);
+            items.push(make(
+                "call-menu-person-sounds",
+                text::soundboard::person_sounds_item(muted),
+                ParticipantAction::SoundsMuted(!muted),
+            ));
+        }
         if menu.allow_to_speak {
             items.push(make(
                 "call-menu-allow-speak",

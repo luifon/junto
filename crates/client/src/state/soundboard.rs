@@ -14,7 +14,9 @@ use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::Event;
-use junto_client_core::protocol::ids::{AccountId, CallId, ServerId, SoundId, SoundPlayId};
+use junto_client_core::protocol::ids::{
+    AccountId, CallId, ChannelId, ServerId, SoundId, SoundPlayId,
+};
 use junto_client_core::protocol::soundboard::{PlaySound, ServerSound, SoundKind};
 use junto_client_core::sound_cache::{CacheError, SoundCache};
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
@@ -533,6 +535,26 @@ pub struct SoundboardView {
     pub server: SoundList,
     pub running: Option<Running>,
     pub refused: Option<String>,
+}
+
+impl super::view::ShellView {
+    /// Whether the menu of a person offers to mute the sounds that the person plays: another
+    /// person in the channel of the call of this device, on a server with a soundboard.
+    pub fn person_sounds_offered(&self, channel_id: ChannelId, account_id: AccountId) -> bool {
+        let Some(call) = self.call.as_ref() else {
+            return false;
+        };
+        let own = self
+            .selected
+            .as_ref()
+            .is_some_and(|server| server.id == call.server_id)
+            && call.channel_id == Some(channel_id);
+        let available = call
+            .soundboard
+            .as_ref()
+            .is_some_and(|board| board.unusable != Some(Unusable::Unsupported));
+        own && available && self.person.account_id != Some(account_id)
+    }
 }
 
 /// The soundboard of the call of this device. A person who does not hold "use soundboard"
