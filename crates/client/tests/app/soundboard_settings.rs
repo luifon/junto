@@ -1,7 +1,7 @@
 //! The section "Soundboard" of the settings (ADR 0709): it works without a server and
 //! without a call, adds a WAV and an MP3 file, states each refusal under the control that
-//! caused it, changes a name and an emoji in the row of the sound, removes a sound, answers
-//! Listen that playing a sound is not available, and takes every action from the keyboard.
+//! caused it, changes a name and an emoji in the row of the sound, removes a sound, disables
+//! Listen outside a call, and takes every action from the keyboard.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -317,24 +317,26 @@ fn escape_puts_away_the_emoji_form_of_a_row_and_keeps_the_settings(cx: &mut Test
     assert_eq!(sound_named(&mut window, "Applause").emoji, None);
 }
 
-/// Listen answers in the row of the sound that playing a sound is not available, and plays
-/// nothing.
+/// Outside a call Listen is disabled and a press plays nothing (ADR 0524).
 #[gpui::test]
-fn listen_answers_that_playing_a_sound_is_not_available(cx: &mut TestAppContext) {
+fn outside_a_call_listen_is_disabled_and_plays_nothing(cx: &mut TestAppContext) {
     let (_directory, mut window) = named(cx, "Luca");
     let board = UserSoundboard::new(data_dir(&mut window));
     board.add(&wav(2_000), "Tone", None).unwrap();
     open_section(&mut window);
     let tone = sound_named(&mut window, "Tone");
     window.until("listed", |window| window.shows(of("listen", &tone)));
+    assert_eq!(listen_disabled(&mut window, &tone), Some(true));
     window.click(of("listen", &tone));
-    window.until("the answer is stated", |window| {
-        refusal(window).as_deref() == Some(junto_client::state::soundboard::NOT_AVAILABLE)
-    });
-    window.until("the row draws the answer", |window| {
-        window.shows("soundboard-row-refused")
-    });
     window.pass(std::time::Duration::from_millis(500));
+    assert_eq!(refusal(&mut window), None);
+    assert!(!window.shows("soundboard-row-refused"));
+    assert!(
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.soundboard_commands_for_test())
+            .is_empty()
+    );
     assert!(heard(&window.sound, PITCH) < ABSENT_DBFS);
     assert!(window.view().servers.is_empty());
 }
@@ -379,13 +381,24 @@ fn every_action_of_the_section_is_taken_from_the_keyboard(cx: &mut TestAppContex
     window.until("the row is back", |window| {
         window.shows(of("listen", &bell))
     });
-    window.tab_to(of("listen", &bell));
-    window.press("enter");
     window.tab_to(of("remove", &bell));
     window.press("enter");
     window.tab_to("soundboard-remove-confirm");
     window.press("enter");
     window.until("removed", |window| stored(window).is_empty());
+}
+
+/// Whether the drawn Listen of a sound is disabled.
+fn listen_disabled(window: &mut Window, sound: &UserSound) -> Option<bool> {
+    window.settle();
+    junto_client::ui::record_controls();
+    window.in_shell(|_, window, _| window.refresh());
+    window.settle();
+    let name = format!("board-listen-{}", sound.id);
+    junto_client::ui::take_controls()
+        .into_iter()
+        .find(|control| control.name.as_ref() == name)
+        .map(|control| control.disabled)
 }
 
 fn sound_named_opt(window: &mut Window, name: &str) -> bool {

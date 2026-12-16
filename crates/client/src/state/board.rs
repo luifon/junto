@@ -10,6 +10,7 @@ use junto_client_core::protocol::ids::SoundId;
 use junto_client_core::protocol::soundboard::LONGEST_NAME_CHARACTERS;
 use junto_client_core::soundboard::{SoundboardError, UserSound, UserSoundboard};
 use junto_media::audio::import::{LARGEST_INPUT_BYTES, import_sound};
+use junto_media::calls::Phase;
 
 use crate::text;
 
@@ -268,14 +269,60 @@ impl super::AppState {
         cx.notify();
     }
 
-    /// Listen to a sound of the person: playing a sound is not available until its second
-    /// audio track is written (ADR 0524), so the row of the sound states it.
+    /// Listen plays a sound only for the person, through the call of this device: without a
+    /// connected call the buttons are disabled (ADR 0524).
+    pub fn may_listen(&self) -> bool {
+        self.known
+            .media
+            .calls
+            .call
+            .as_ref()
+            .is_some_and(|call| call.phase == Phase::Connected)
+    }
+
+    /// Listen to a sound of the person in the call of this device; a file that cannot be read
+    /// is stated on the row of the sound.
     pub fn listen_to_user_sound(&mut self, id: SoundId, cx: &mut Context<Self>) {
-        self.known.soundboard.board.refused = Some((
-            BoardPlace::Sound(id),
-            super::soundboard::NOT_AVAILABLE.to_owned(),
-        ));
-        cx.notify();
+        if !self.may_listen() {
+            return;
+        }
+        let Some(Ok(sounds)) = &self.known.soundboard.user else {
+            return;
+        };
+        let Some(sound) = sounds.iter().find(|sound| sound.id == id).cloned() else {
+            return;
+        };
+        let board = UserSoundboard::new(self.client.data_dir().clone());
+        let read = self
+            .client
+            .runtime()
+            .handle()
+            .spawn_blocking(move || board.samples(sound.id).ok());
+        cx.spawn(async move |this, cx| {
+            let samples = read
+                .await
+                .ok()
+                .flatten()
+                .filter(|samples| !samples.is_empty());
+            let _ = this.update(cx, |this, cx| {
+                match samples {
+                    Some(samples) if this.may_listen() => {
+                        this.board_engine(super::soundboard::BoardCommand::Listen(Arc::from(
+                            samples,
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        this.known.soundboard.board.refused = Some((
+                            BoardPlace::Sound(id),
+                            text::soundboard::UNREADABLE.to_owned(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

@@ -926,13 +926,21 @@ impl Shell {
                                 })),
                         )
                     };
-                    let listen = action(
-                        "listen",
-                        txt::LISTEN,
-                        Box::new(move |this, _, cx| {
+                    let offer = crate::ui::Offer::now(
+                        (!self.state.read(cx).may_listen()).then_some(txt::LISTEN_IN_A_CALL),
+                    );
+                    let listen = named(
+                        format!("soundboard-listen:{key}"),
+                        small_button(
+                            SharedString::from(format!("board-listen-{key}")),
+                            txt::LISTEN,
+                        )
+                        .accessible_label(txt::action_label(txt::LISTEN, &name))
+                        .offer(&offer)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.state
                                 .update(cx, |state, cx| state.listen_to_user_sound(id, cx));
-                        }),
+                        })),
                     );
                     let rename = action(
                         "rename",

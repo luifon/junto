@@ -111,10 +111,6 @@ fn refusal(error: &FlowError) -> String {
     }
 }
 
-/// The answer to a play and to Listen until the second audio track of a sound is written
-/// (ADR 0524).
-pub const NOT_AVAILABLE: &str = "Playing a sound is not available in this version.";
-
 /// One sound of one of the two parts of the soundboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SoundKey {

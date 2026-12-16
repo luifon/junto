@@ -948,3 +948,42 @@ fn the_stored_muted_people_reach_the_engine_when_a_call_starts(cx: &mut TestAppC
             })
     });
 }
+
+/// S3b G: in a call Listen of the settings plays the sound of the person through the call,
+/// and leaving the call disables it again.
+#[gpui::test]
+fn in_a_call_listen_plays_the_sound_through_the_call(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+    let listen = crate::harness::selector(format!("soundboard-listen:{}", sound.id));
+    window.until("the sound is listed", |window| window.shows(listen));
+    window.click(listen);
+    window.until("the sound plays through the call", |window| {
+        commands(window)
+            .iter()
+            .any(|command| matches!(command, BoardCommand::Listen(samples) if samples.len() == 48 * 2_000))
+    });
+    assert!(
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.may_listen())
+    );
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.show_view_for_test(CallsView::default());
+    window.run_tasks();
+    assert!(
+        !window
+            .state
+            .read_with(&window.cx, |state, _| state.may_listen())
+    );
+}

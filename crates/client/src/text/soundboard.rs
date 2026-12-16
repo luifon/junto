@@ -103,6 +103,7 @@ pub const NEW_SOUND: &str = "New sound";
 pub const NAME_FIELD: &str = "Name";
 pub const NAME_HELP: &str = "1 to 32 characters. Each name is used once.";
 pub const LISTEN: &str = "Listen";
+pub const LISTEN_IN_A_CALL: &str = "Join a call to listen to a sound.";
 pub const RENAME: &str = "Rename";
 pub const EMOJI: &str = "Emoji";
 pub const CHOOSE_EMOJI: &str = "Choose emoji";
