@@ -2506,6 +2506,7 @@ fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
     });
+    let stopped = std::time::Instant::now();
     scene
         .world
         .run(scene.admin.handle.api().stop_sound(play_id))
@@ -2513,6 +2514,12 @@ fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
     scene.window.until("the end event ends the mark", |window| {
         !tile_mark(window, admin_id)
     });
+    // The sound lasts 8 s: a mark that only the clock of the device ended would last longer.
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        stopped.elapsed()
+    );
 
     admin_plays(&mut scene, &fanfare);
     scene
