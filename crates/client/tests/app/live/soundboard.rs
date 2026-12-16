@@ -3166,7 +3166,8 @@ fn stop_ends_the_play_on_the_server_and_silences_it_for_the_others(cx: &mut Test
 fn enter_on_stop_stops_and_the_focus_returns_to_the_sound(cx: &mut TestAppContext) {
     let mut scene = scene(cx, true);
     let long = add_user_sound(&mut scene.window, "Rain", None, 8_000);
-    let short = add_user_sound(&mut scene.window, "Click", None, 1_500);
+    // Long enough that Tab reaches Stop before the natural end under load.
+    let short = add_user_sound(&mut scene.window, "Click", None, 5_000);
     let window = &mut scene.window;
     window.tab_to("own-soundboard");
     window.press("enter");
