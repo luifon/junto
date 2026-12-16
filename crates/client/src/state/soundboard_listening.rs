@@ -68,6 +68,10 @@ pub(super) struct Listening {
 #[cfg(test)]
 type Deferred = Box<dyn FnOnce(&mut super::AppState, &mut Context<super::AppState>)>;
 
+/// What a write of the changes of muted people did: the changes it wrote with their numbers,
+/// and why the file refused one.
+type MuteWrite = Result<(Vec<((ServerId, AccountId), u64)>, Option<String>), String>;
+
 impl Listening {
     pub(super) fn load(client: &Client) -> Self {
         match SoundboardSettingsStore::new(client.data_dir().clone()).load() {
@@ -152,15 +156,19 @@ impl super::AppState {
         listening
             .unwritten
             .insert((server_id, account_id), (number, muted));
-        let changes: Vec<_> = listening
+        // An unmute is written before a mute, so that the room that it makes is there.
+        let mut changes: Vec<_> = listening
             .unwritten
             .iter()
             .map(|(key, change)| (*key, *change))
             .collect();
+        changes.sort_by_key(|(_, (_, muted))| *muted);
         self.soundboard_mute_changed(server_id, account_id, muted);
         let store = SoundboardSettingsStore::new(self.client.data_dir().clone());
         #[cfg(test)]
         let fails = self.soundboard_listening.take_failure();
+        #[cfg(test)]
+        let queued = self.soundboard_listening.queued;
         Self::queue_write(
             cx,
             move || {
@@ -182,32 +190,49 @@ impl super::AppState {
                     .map_err(|error| error.to_string())?;
                 Ok((written, full))
             },
-            |this, outcome, cx| {
-                let listening = &mut this.soundboard_listening;
-                let refused = match outcome {
-                    Ok((written, full)) => {
-                        listening.load_failed = None;
-                        for (key, number) in written {
-                            if listening
-                                .unwritten
-                                .get(&key)
-                                .is_some_and(|(held, _)| *held == number)
-                            {
-                                listening.unwritten.remove(&key);
-                            }
-                        }
-                        full
-                    }
-                    Err(error) => Some(error),
-                };
-                if let Some(error) = &refused {
-                    tracing::warn!(%error, "a muted person of the soundboard was not written");
+            move |this, outcome, cx| {
+                #[cfg(test)]
+                if let Some(deferred) = &mut this.soundboard_listening.deferred {
+                    deferred.push((
+                        queued,
+                        Box::new(move |this, cx| this.show_mute_written(number, outcome, cx)),
+                    ));
+                    return;
                 }
-                listening.mute_failed =
-                    refused.map(|error| text::flow_error(&FlowError::Storage(error)));
-                cx.notify();
+                this.show_mute_written(number, outcome, cx);
             },
         );
+        cx.notify();
+    }
+
+    /// Takes the outcome of the write of the change of a muted person with this number: the
+    /// changes that it wrote are known to be in the file, and its error is shown only when no
+    /// newer change was made.
+    fn show_mute_written(&mut self, number: u64, outcome: MuteWrite, cx: &mut Context<Self>) {
+        let listening = &mut self.soundboard_listening;
+        let refused = match outcome {
+            Ok((written, full)) => {
+                listening.load_failed = None;
+                for (key, change) in written {
+                    if listening
+                        .unwritten
+                        .get(&key)
+                        .is_some_and(|(held, _)| *held == change)
+                    {
+                        listening.unwritten.remove(&key);
+                    }
+                }
+                full
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = &refused {
+            tracing::warn!(%error, "a muted person of the soundboard was not written");
+        }
+        if number == listening.mute_changes {
+            listening.mute_failed =
+                refused.map(|error| text::flow_error(&FlowError::Storage(error)));
+        }
         cx.notify();
     }
 
@@ -647,5 +672,61 @@ mod tests {
         finish(cx);
         assert!(error(&state, cx).is_some());
         assert!(!store.load().unwrap().sounds_muted(server_id, newest));
+    }
+
+    /// Fix round 2 of S3b, item 8: the file holds the most muted people, and the unmute of one
+    /// of them was not written. A new mute of a person who sorts before that one is written
+    /// with it: the unmute first, so that the mute finds room.
+    #[gpui::test]
+    fn an_unmute_that_waits_makes_room_for_a_new_mute_in_a_full_file(cx: &mut TestAppContext) {
+        use junto_client_core::soundboard_settings::SOUND_MUTES_STORED;
+        let (_directory, state, store) = open(cx);
+        let server_id = ServerId::generate();
+        let (first, second) = (AccountId::generate(), AccountId::generate());
+        let (newer, held) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        store
+            .update(|stored| {
+                stored.set_sounds_muted(server_id, held, true).unwrap();
+                for _ in 1..SOUND_MUTES_STORED {
+                    stored
+                        .set_sounds_muted(server_id, AccountId::generate(), true)
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        state.update(cx, |state, cx| {
+            state.set_person_sounds_muted(server_id, held, false, cx);
+        });
+        finish(cx);
+        assert!(error(&state, cx).is_some());
+        mute(&state, server_id, newer, cx);
+        finish(cx);
+        assert_eq!(error(&state, cx), None);
+        let stored = store.load().unwrap();
+        assert!(stored.sounds_muted(server_id, newer));
+        assert!(!stored.sounds_muted(server_id, held));
+    }
+
+    /// Fix round 2 of S3b, item 8: the write of a first muted person fails, the write of a
+    /// second one succeeds, and the result of the first reaches the window last: no error.
+    #[gpui::test]
+    fn a_late_result_of_an_older_failed_mute_write_shows_no_error(cx: &mut TestAppContext) {
+        let (_directory, state, store) = open(cx);
+        let server_id = ServerId::generate();
+        let (first, second) = (AccountId::generate(), AccountId::generate());
+        defer_results(&state, cx);
+        state.update(cx, |state, _| state.soundboard_listening.fail_writes = 1);
+        mute(&state, server_id, first, cx);
+        mute(&state, server_id, second, cx);
+        finish(cx);
+        show_results_newest_first(&state, 2, cx);
+        assert_eq!(error(&state, cx), None);
+        let stored = store.load().unwrap();
+        assert!(stored.sounds_muted(server_id, first) && stored.sounds_muted(server_id, second));
     }
 }
