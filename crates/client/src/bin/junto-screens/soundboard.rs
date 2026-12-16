@@ -198,12 +198,6 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         },
         point_at("own-soundboard"),
     )?;
-    let mut muted = connected();
-    muted.calls.muted = true;
-    studio.draw(
-        Screen::call("soundboard-disabled-muted", muted).servers(players(|_| {})),
-        board(filled(), true),
-    )?;
     let blocked = with_call(connected(), |call| {
         call.microphone_block = Some(MicrophoneBlock {
             by: person("Ana"),
@@ -213,13 +207,6 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
     });
     studio.draw(
         Screen::call("soundboard-disabled-blocked", blocked).servers(players(|_| {})),
-        board(filled(), true),
-    )?;
-    let no_microphone = with_call(connected(), |call| {
-        call.microphone = MicrophoneState::NoPermission;
-    });
-    studio.draw(
-        Screen::call("soundboard-disabled-no-microphone", no_microphone).servers(players(|_| {})),
         board(filled(), true),
     )?;
     let unsupported = SoundboardKnown {
@@ -336,16 +323,12 @@ fn draw_fixes(studio: &mut Studio) -> Result<(), String> {
             .size(480.0, 320.0),
         detached(refused_twelve),
     )?;
-    let asking = with_call(connected(), |call| {
-        call.microphone = MicrophoneState::Asking;
-    });
     for (name, media) in [
         ("soundboard-disabled-joining", in_call(Phase::Connecting)),
         (
             "soundboard-disabled-reconnecting",
             in_call(Phase::Reconnecting),
         ),
-        ("soundboard-disabled-asking", asking),
     ] {
         studio.draw(
             Screen::call(name, media).servers(players(|_| {})),

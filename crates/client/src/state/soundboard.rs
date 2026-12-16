@@ -379,14 +379,9 @@ pub enum Unusable {
     Joining,
     /// The media connection of the call is interrupted, and the client restores it.
     Reconnecting,
-    Muted,
     /// A moderator or meeting mode blocks the microphone, or the voice channel does not let
     /// the person speak.
     Blocked,
-    /// The system asks the person for the permission to use the microphone.
-    Asking,
-    /// The system gives no microphone, or does not let the application use it.
-    NoMicrophone,
 }
 
 /// One sound as its button shows it.

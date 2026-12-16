@@ -427,10 +427,7 @@ mod tests {
             Unusable::NotAllowed,
             Unusable::Joining,
             Unusable::Reconnecting,
-            Unusable::Muted,
             Unusable::Blocked,
-            Unusable::Asking,
-            Unusable::NoMicrophone,
         ] {
             let offer = offered(Some(board(Some(unusable))));
             assert!(offer.shown() && offer.disabled());
