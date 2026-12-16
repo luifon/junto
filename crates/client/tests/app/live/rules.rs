@@ -3337,12 +3337,14 @@ fn an_early_entry_answer_still_notifies_after_the_request_response(cx: &mut Test
 
 /// Chooses an item of the open menu of a person with the keyboard: the menu of a channel row
 /// (`menu-…`) or the menu of a person in the call (`call-menu-…`), whose order is the same.
-/// The volume comes first, then the pin of a person in the call, the moderation items that
-/// the person may use, "Move to" and the invitation (ADR 0735).
+/// The volume comes first, then the pin of a person in the call, the item for the sounds of
+/// the person, the moderation items that the person may use, "Move to" and the invitation
+/// (ADR 0735, ADR 0524).
 fn choose_in_person_menu(window: &mut crate::harness::Window, item: &'static str) {
-    let order: [&[&'static str]; 10] = [
+    let order: [&[&'static str]; 11] = [
         &["menu-volume", "call-menu-volume"],
         &["call-person-pin", "call-person-unpin"],
+        &["call-menu-person-sounds"],
         &["menu-allow-speak", "call-menu-allow-speak"],
         &["menu-mute", "call-menu-block-microphone"],
         &["menu-lower-hand", "call-menu-lower-hand"],
