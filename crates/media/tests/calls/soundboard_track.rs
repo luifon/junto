@@ -1871,7 +1871,7 @@ async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_ann
         let started = tokio::time::Instant::now();
         ann.engine
             .soundboard(Soundboard::Play(rising(RISE_MS), started));
-        tokio::time::sleep_until(started + at(300)).await;
+        tokio::time::sleep_until(started + at(200)).await;
         let first = SoundPlayId::generate();
         ben.engine.soundboard(Soundboard::Announce {
             person: ann.account,
@@ -1905,7 +1905,7 @@ async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_ann
         ben.host.clear_played();
         let held = span_of(&played, rate, SOUND_HZ, LATER_HZ).expect("Ben hears the first sound");
         let again = span_of(&played, rate, LATER_HZ, SOUND_HZ).expect("Ben hears the second sound");
-        assert!(held.0 >= 300.0, "not before its announce: {held:?}");
+        assert!(held.0 >= 200.0, "not before its announce: {held:?}");
         assert!(
             held.1 - held.0 > stop - 60.0,
             "the end held at the stop is heard: {held:?}"
