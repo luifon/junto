@@ -453,7 +453,8 @@ impl Bench {
 }
 
 #[test]
-fn the_gate_opens_at_an_announce_and_closes_at_its_end_or_after_its_length_and_a_margin() {
+fn the_gate_opens_at_an_announce_and_closes_a_margin_after_its_end_or_after_its_length_and_a_margin()
+ {
     let (ann, ben) = (AccountId::generate(), AccountId::generate());
     let now = Instant::now();
     let mut gates = Gates::default();
@@ -462,11 +463,24 @@ fn the_gate_opens_at_an_announce_and_closes_at_its_end_or_after_its_length_and_a
     assert!(gates.announce(ann, first, Duration::from_secs(2), now));
     assert!(gates.open(ann, now));
     assert!(!gates.open(ben, now), "a gate is of one person");
-    // The end of another play changes nothing; the end of this one closes it.
-    gates.ended(ann, SoundPlayId::generate());
-    assert!(gates.open(ann, now));
-    gates.ended(ann, first);
-    assert!(!gates.open(ann, now));
+    // The end of another play changes nothing; the end of this one closes it after the
+    // margin, so that the held end of the sound is heard.
+    assert!(!gates.ended(ann, SoundPlayId::generate(), now));
+    assert!(gates.open(ann, now + Duration::from_millis(2_900)));
+    assert!(gates.ended(ann, first, now));
+    assert!(gates.open(ann, now + GATE_MARGIN - Duration::from_millis(1)));
+    assert!(!gates.open(ann, now + GATE_MARGIN));
+    // An end after the close changes nothing.
+    gates.expire(now + GATE_MARGIN);
+    assert!(!gates.ended(ann, first, now + GATE_MARGIN));
+    assert!(!gates.open(ann, now + GATE_MARGIN));
+
+    // An end never moves the close later than the length and the margin.
+    let short = SoundPlayId::generate();
+    gates.announce(ann, short, Duration::from_millis(200), now);
+    assert!(gates.ended(ann, short, now + Duration::from_millis(500)));
+    assert!(gates.open(ann, now + Duration::from_millis(1_199)));
+    assert!(!gates.open(ann, now + Duration::from_millis(1_200)));
 
     // Without an end, the gate closes after the length and a margin of one second.
     let second = SoundPlayId::generate();
@@ -485,9 +499,9 @@ fn a_late_older_announce_after_the_end_of_a_newer_play_changes_nothing() {
     let mut gates = Gates::default();
     let (older, newer) = (SoundPlayId::generate(), SoundPlayId::generate());
     gates.announce(ann, newer, Duration::from_secs(2), now);
-    gates.ended(ann, newer);
+    gates.ended(ann, newer, now);
     assert!(!gates.announce(ann, older, Duration::from_secs(2), now));
-    assert!(!gates.open(ann, now));
+    assert!(!gates.open(ann, now + GATE_MARGIN));
 }
 
 #[test]
@@ -526,13 +540,13 @@ fn a_newer_play_replaces_an_older_one_and_an_older_one_changes_nothing() {
     gates.announce(ann, older, Duration::from_secs(1), now);
     assert!(gates.announce(ann, newer, Duration::from_secs(5), now));
     // The end of the older play does not close the gate of the newer one.
-    gates.ended(ann, older);
+    assert!(!gates.ended(ann, older, now));
     assert!(gates.open(ann, now + Duration::from_secs(4)));
     // An older play that is told late does not replace the newer one.
     assert!(!gates.announce(ann, older, Duration::from_secs(1), now));
     assert!(gates.open(ann, now + Duration::from_secs(4)));
-    gates.ended(ann, newer);
-    assert!(!gates.open(ann, now));
+    gates.ended(ann, newer, now);
+    assert!(!gates.open(ann, now + GATE_MARGIN));
 }
 
 #[test]
@@ -961,6 +975,7 @@ fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
         source: Arc::new(mixer.add(0.0)),
         task: tokio::spawn(async {}),
         gain: 0.0,
+        passes: Arc::default(),
     }
 }
 
@@ -1034,9 +1049,11 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
     let mut state = State::new(commands.downgrade());
     let mixer = Mixer::shared();
     let source = Arc::new(mixer.add(0.0));
+    let passes = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(carry(
         futures_util::stream::pending::<AudioFrame<'static>>(),
         Arc::downgrade(&source),
+        passes.clone(),
     ));
     let first = sid("TR_first");
     state.received.insert(
@@ -1047,6 +1064,7 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
             source,
             task,
             gain: 0.0,
+            passes,
         },
     );
     tokio::task::yield_now().await;
@@ -2678,4 +2696,283 @@ fn the_change_to_not_passing_empties_the_hold() {
     assert_eq!(given(&mut hold, 400, false), 0);
     assert_eq!(held(&hold), [400]);
     assert_eq!(given(&mut hold, 401, true), 400);
+}
+
+/// The listening side of an engine without a room: its state, its mix, and what it tells
+/// itself.
+struct Listener {
+    state: State,
+    mixer: Arc<Mixer>,
+    told: mpsc::UnboundedReceiver<Command>,
+    _commands: mpsc::UnboundedSender<Command>,
+}
+
+/// A received soundboard track of a test: its task carries the frames that the test sends.
+struct Fed {
+    sid: TrackSid,
+    frames: mpsc::UnboundedSender<AudioFrame<'static>>,
+}
+
+impl Listener {
+    fn new() -> Self {
+        Self::on(Mixer::shared())
+    }
+
+    fn on(mixer: Arc<Mixer>) -> Self {
+        let (commands, told) = mpsc::unbounded_channel();
+        Self {
+            state: State::new(commands.downgrade()),
+            mixer,
+            told,
+            _commands: commands,
+        }
+    }
+
+    /// A received track of a person, with its task, as the engine makes one.
+    fn receive(&mut self, person: AccountId, rank: Rank, name: &str) -> Fed {
+        let (frames, read) = mpsc::unbounded_channel::<AudioFrame<'static>>();
+        let stream = Box::pin(futures_util::stream::unfold(read, |mut read| async move {
+            read.recv().await.map(|frame| (frame, read))
+        }));
+        let source = Arc::new(self.mixer.add(0.0));
+        let passes = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(carry(stream, Arc::downgrade(&source), passes.clone()));
+        self.state.received.insert(
+            sid(name),
+            Received {
+                person,
+                rank,
+                source,
+                task,
+                gain: 0.0,
+                passes,
+            },
+        );
+        self.state.sync_gains();
+        Fed {
+            sid: sid(name),
+            frames,
+        }
+    }
+
+    /// Sends a frame of 10 ms every sample of which is `value`, and waits until its task gave
+    /// the source a frame for it.
+    async fn feed(&self, fed: &Fed, value: i16) {
+        let source = &self.state.received[&fed.sid].source;
+        let before = self.mixer.waiting(source);
+        fed.frames
+            .send(AudioFrame {
+                data: vec![value; BLOCK_SAMPLES].into(),
+                sample_rate: SAMPLE_RATE,
+                num_channels: PLAYOUT_CHANNELS as u32,
+                samples_per_channel: FRAME_SAMPLES as u32,
+            })
+            .unwrap();
+        let started = Instant::now();
+        while self.mixer.waiting(source) == before {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the frame was not given"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(self.mixer.waiting(source), before + 1);
+    }
+
+    /// Feeds each value and mixes one frame after each: the first sample of each mix. A track
+    /// is played once three frames of it wait, so each mix holds the frame fed two before.
+    async fn step(&self, fed: &Fed, values: impl IntoIterator<Item = i16>) -> Vec<i16> {
+        let mut mixed = Vec::new();
+        for value in values {
+            self.feed(fed, value).await;
+            let mut block = [0i16; BLOCK_SAMPLES];
+            self.mixer.mix(&mut block);
+            mixed.push(block[0]);
+        }
+        mixed
+    }
+
+    fn announce(&mut self, person: AccountId) -> SoundPlayId {
+        let play = SoundPlayId::generate();
+        self.state.announce(person, play, Duration::from_secs(10));
+        play
+    }
+
+    fn passes(&self, fed: &Fed) -> bool {
+        self.state.received[&fed.sid].passes.load(Ordering::Relaxed)
+    }
+}
+
+fn values(range: std::ops::Range<i16>) -> Vec<i16> {
+    range.collect()
+}
+
+fn rank(joined: i64) -> Rank {
+    (
+        joined,
+        format!("person:{joined}"),
+        Arrival::Told(joined as u64),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_received_up_to_500_ms_before_an_announce_are_mixed_after_it_whole_and_in_order() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    let before = listener.step(&fed, [0; 10]).await;
+    let held = listener.step(&fed, values(1_000..1_030)).await;
+    assert!(before.iter().chain(&held).all(|value| *value == 0));
+    listener.announce(ann);
+    assert!(listener.passes(&fed));
+    let mixed = listener.step(&fed, values(2_000..2_060)).await;
+    let expected: Vec<i16> = [0, 0]
+        .into_iter()
+        .chain(1_000..1_030)
+        .chain(2_000..2_028)
+        .collect();
+    assert_eq!(mixed, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_received_more_than_500_ms_before_an_announce_are_not_mixed() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_080)).await;
+    listener.announce(ann);
+    let mixed = listener.step(&fed, values(2_000..2_060)).await;
+    let expected: Vec<i16> = [0, 0]
+        .into_iter()
+        .chain(1_030..1_080)
+        .chain(2_000..2_008)
+        .collect();
+    assert_eq!(mixed, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_an_announce_only_quiet_frames_reach_the_source() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    // The gain is forced up, so that the mix shows every frame that reached the source.
+    listener.state.received[&fed.sid].source.set_gain(1.0);
+    let mixed = listener.step(&fed, values(1_000..1_100)).await;
+    assert!(!listener.passes(&fed));
+    assert!(mixed.iter().all(|value| *value == 0), "{mixed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_cuts_nothing_in_the_mix() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_050)).await;
+    listener.announce(ann);
+    let mixed = listener.step(&fed, values(2_000..2_100)).await;
+    assert_eq!(mixed[2..52], values(1_000..1_050));
+    assert_eq!(listener.mixer.passed.cut.load(Ordering::Relaxed), 0);
+    assert!(
+        listener
+            .mixer
+            .queues()
+            .iter()
+            .all(|(_, waiting)| *waiting <= 3)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_frames_of_a_muted_person_pass_at_gain_zero() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    listener.state.muted.insert(ann);
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_020)).await;
+    listener.announce(ann);
+    assert!(listener.passes(&fed));
+    assert_eq!(listener.state.received[&fed.sid].gain, 0.0);
+    let muted = listener.step(&fed, values(2_000..2_010)).await;
+    assert!(muted.iter().all(|value| *value == 0));
+    listener.state.muted.remove(&ann);
+    listener.state.sync_gains();
+    let mixed = listener.step(&fed, values(3_000..3_020)).await;
+    let expected: Vec<i16> = (1_008..1_020).chain(2_000..2_008).collect();
+    assert_eq!(mixed, expected, "the muted frames left the hold");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_track_of_the_person_is_not_released() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let older = listener.receive(ann, rank(1), "TR_older");
+    let newer = listener.receive(ann, rank(2), "TR_newer");
+    listener.step(&older, values(1_000..1_020)).await;
+    listener.announce(ann);
+    assert!(listener.passes(&newer));
+    assert!(!listener.passes(&older));
+    listener.state.received[&older.sid].source.set_gain(1.0);
+    let mixed = listener.step(&older, values(2_000..2_060)).await;
+    assert!(mixed.iter().all(|value| *value == 0), "{mixed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_hold_is_empty_then() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_030)).await;
+    let play = listener.announce(ann);
+    listener.step(&fed, values(2_000..2_010)).await;
+    let ended = Instant::now();
+    listener.state.ended(ann, play);
+    assert!(listener.passes(&fed), "the gate stays open for the margin");
+    let after_end = listener.step(&fed, values(3_000..3_010)).await;
+    assert_eq!(after_end, values(1_008..1_018), "the held sound goes on");
+    let told = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(Command::Soundboard(Message::GateDue)) = listener.told.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(told.is_ok(), "the close was told");
+    assert!(ended.elapsed() >= GATE_MARGIN, "{:?}", ended.elapsed());
+    listener.state.gate_due();
+    assert!(!listener.passes(&fed));
+    // The muted track gives zeros; they empty the queue of the mix, not the hold.
+    listener.step(&fed, [0; 3]).await;
+    listener.step(&fed, [5_000]).await;
+    listener.announce(ann);
+    let mixed = listener.step(&fed, values(6_000..6_010)).await;
+    let heard: Vec<i16> = mixed.into_iter().filter(|value| *value != 0).collect();
+    assert_eq!(heard[0], 5_000, "nothing held before the close: {heard:?}");
+    assert_eq!(heard[1..], values(6_000..6_007));
+}
+
+/// N3: while another person's sound is held, the first frame of an own play reaches the own
+/// ear in the same step as the source: the own ear never passes through a hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_is_held() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let mut listener = Listener::on(probed.mixer.clone());
+    let ben = AccountId::generate();
+    let fed = listener.receive(ben, rank(1), "TR_ben");
+    listener.step(&fed, values(1_000..1_040)).await;
+    assert!(!listener.passes(&fed));
+    let gate = probe.hold_next();
+    probed.play(constant(1_234, 100));
+    assert!(gate.reached_within(Duration::from_secs(1)).await);
+    let queues = probed.mixer.queues();
+    assert_eq!(queues.len(), 2, "the received source and the own ear");
+    assert_eq!(queues[1].1, 1, "the first frame is in the ear: {queues:?}");
+    assert_eq!(probe.record.started.load(Ordering::SeqCst), 1);
+    gate.open();
+    probe
+        .until("the first frame", |heard| {
+            heard.first() == Some(&Heard::Frame(1_234))
+        })
+        .await;
+    probed.played().await;
 }

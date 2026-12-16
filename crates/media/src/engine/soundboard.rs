@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -448,12 +449,16 @@ impl Gates {
         true
     }
 
-    fn ended(&mut self, person: AccountId, play: SoundPlayId) {
-        if let Some((held, until)) = self.0.get_mut(&person)
+    /// The end of the open play closes its gate within the margin, so that the held end of
+    /// the sound is heard. Returns whether the close time changed.
+    fn ended(&mut self, person: AccountId, play: SoundPlayId, now: Instant) -> bool {
+        if let Some((held, Some(until))) = self.0.get_mut(&person)
             && *held == play
         {
-            *until = None;
+            *until = (*until).min(later(now, GATE_MARGIN));
+            return true;
         }
+        false
     }
 
     fn open(&self, person: AccountId, now: Instant) -> bool {
@@ -564,6 +569,9 @@ struct Received {
     task: JoinHandle<()>,
     /// The gain that the source was given last.
     gain: f32,
+    /// The track is the played one of its person and the gate of that person is open: its
+    /// task gives the source the held frames.
+    passes: Arc<AtomicBool>,
 }
 
 impl Drop for Received {
@@ -1308,7 +1316,7 @@ impl State {
             .collect();
         people.sort();
         people.dedup();
-        let playing: Vec<(TrackSid, f32)> = people
+        let playing: Vec<(TrackSid, f32, bool)> = people
             .into_iter()
             .filter_map(|person| {
                 let of_person = self
@@ -1316,19 +1324,27 @@ impl State {
                     .iter()
                     .filter(|(_, received)| received.person == person)
                     .map(|(sid, received)| (sid, &received.rank));
-                played(of_person).map(|sid| (sid.clone(), self.gain_of(person, now)))
+                played(of_person).map(|sid| {
+                    (
+                        sid.clone(),
+                        self.gain_of(person, now),
+                        self.gates.open(person, now),
+                    )
+                })
             })
             .collect();
         for (sid, received) in &mut self.received {
-            if !playing.iter().any(|(played, _)| played == sid) {
+            if !playing.iter().any(|(played, _, _)| played == sid) {
+                received.passes.store(false, Ordering::Relaxed);
                 received.source.set_gain(0.0);
                 received.gain = 0.0;
             }
         }
-        for (sid, gain) in playing {
+        for (sid, gain, open) in playing {
             if let Some(received) = self.received.get_mut(&sid) {
                 received.source.set_gain(gain);
                 received.gain = gain;
+                received.passes.store(open, Ordering::Relaxed);
             }
         }
     }
@@ -1339,6 +1355,14 @@ impl State {
         let length = length.min(LONGEST_SOUND);
         if self.gates.announce(person, play, length, Instant::now()) {
             self.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
+        }
+        self.sync_gains();
+    }
+
+    /// A play of a person ended: its gate closes after the margin at the latest.
+    fn ended(&mut self, person: AccountId, play: SoundPlayId) {
+        if self.gates.ended(person, play, Instant::now()) {
+            self.tell_later(GATE_MARGIN, Message::GateDue);
         }
         self.sync_gains();
     }
@@ -1467,12 +1491,15 @@ impl SoundHold {
 async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
     mut stream: S,
     source: Weak<SourceHandle>,
+    passes: Arc<AtomicBool>,
 ) {
+    let mut hold = SoundHold::default();
     while let Some(frame) = stream.next().await {
         let Some(source) = source.upgrade() else {
             return;
         };
-        source.push(&frame.data);
+        let frame = hold.next(frame.data.into_owned(), passes.load(Ordering::Relaxed));
+        source.push(&frame);
     }
 }
 
@@ -1815,10 +1842,7 @@ impl Actor {
                 board.announce(person, play, length);
                 self.soundboard_settle(person, None);
             }
-            Soundboard::Ended { person, play } => {
-                board.gates.ended(person, play);
-                board.sync_gains();
-            }
+            Soundboard::Ended { person, play } => board.ended(person, play),
         }
     }
 
@@ -2179,7 +2203,10 @@ impl Actor {
                 SAMPLE_RATE as i32,
                 PLAYOUT_CHANNELS as i32,
             );
-            let task = self.runtime.spawn(carry(stream, Arc::downgrade(&source)));
+            let passes = Arc::new(AtomicBool::new(false));
+            let task = self
+                .runtime
+                .spawn(carry(stream, Arc::downgrade(&source), passes.clone()));
             board.received.insert(
                 sid,
                 Received {
@@ -2188,6 +2215,7 @@ impl Actor {
                     source,
                     task,
                     gain: 0.0,
+                    passes,
                 },
             );
         }
