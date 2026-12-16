@@ -51,6 +51,9 @@ impl Shell {
             self.close_profile(window, cx);
         }
         if !matches!(self.layer, Layer::QuickSwitcher) {
+            if matches!(self.layer, Layer::Soundboard) {
+                self.state.update(cx, |state, _| state.close_soundboard());
+            }
             self.close_hover_menu(cx);
             self.switcher.previous = Some(std::mem::replace(&mut self.layer, Layer::QuickSwitcher));
             self.switcher.return_focus = window.focused(cx).map(|focus| focus.downgrade());
@@ -70,6 +73,9 @@ impl Shell {
 
     pub(crate) fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.layer = self.switcher.previous.take().unwrap_or(Layer::None);
+        if matches!(self.layer, Layer::Soundboard) {
+            self.state.update(cx, |state, cx| state.open_soundboard(cx));
+        }
         let owner = cx.entity_id();
         self.state
             .update(cx, |state, cx| state.close_switcher(owner, cx));

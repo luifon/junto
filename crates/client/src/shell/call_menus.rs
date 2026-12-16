@@ -542,6 +542,19 @@ impl Shell {
                             CallMenuAction::StopWatching(id) => state.stop_watching_share(*id),
                             CallMenuAction::MuteShare(id) => state.toggle_share_sound(*id, cx),
                             CallMenuAction::StopShare(slot) => state.stop_share(Some(*slot)),
+                            CallMenuAction::Participant(ParticipantAction::SoundsMuted(muted)) => {
+                                if let Some(AccountSource::CallOccupant {
+                                    seat, account_id, ..
+                                }) = &context.source
+                                {
+                                    state.set_person_sounds_muted(
+                                        seat.target.server_id,
+                                        *account_id,
+                                        *muted,
+                                        cx,
+                                    );
+                                }
+                            }
                             CallMenuAction::Participant(action) => {
                                 if let Some((room, account)) = participant {
                                     match action {
@@ -558,12 +571,11 @@ impl Shell {
                                         ParticipantAction::Sound(block) => {
                                             state.set_sound_block(room, account, *block, cx)
                                         }
-                                        ParticipantAction::SoundsMuted(muted) => state
-                                            .set_person_sounds_muted(room.0, account, *muted, cx),
                                         ParticipantAction::LowerHand => {
                                             state.lower_hand_of(room, account, cx)
                                         }
-                                        ParticipantAction::Move => {}
+                                        ParticipantAction::Move
+                                        | ParticipantAction::SoundsMuted(_) => {}
                                         ParticipantAction::Disconnect => {
                                             state.disconnect(room, account, cx)
                                         }
@@ -594,8 +606,32 @@ impl Shell {
         if *account_id == open.owner.account_id || !self.call_menu_current(open, cx) {
             return Vec::new();
         }
+        let sounds = self
+            .view
+            .as_ref()
+            .is_some_and(|view| {
+                view.person_sounds_offered(
+                    seat.target.server_id,
+                    *account_id,
+                    open.owner.account_id,
+                )
+            })
+            .then(|| {
+                let muted = self
+                    .state
+                    .read(cx)
+                    .soundboard_listening()
+                    .sounds_muted(seat.target.server_id, *account_id);
+                CallControl {
+                    id: "call-menu-person-sounds",
+                    label: text::soundboard::person_sounds_item(muted),
+                    action: CallMenuAction::Participant(ParticipantAction::SoundsMuted(!muted)),
+                    disabled: false,
+                    detail: None,
+                }
+            });
         let CallPlace::Channel { channel_id, .. } = seat.target.place else {
-            return Vec::new();
+            return self.call_controls(open, sounds.into_iter().collect(), cx);
         };
         if matches!(
             &open.source,
@@ -660,23 +696,7 @@ impl Shell {
         };
         // The moderation group in the order of every menu of a person (ADR 0735): speech,
         // the hand, sound, the move, the disconnection.
-        let mut items = Vec::new();
-        if self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.person_sounds_offered(channel_id, *account_id))
-        {
-            let muted = self
-                .state
-                .read(cx)
-                .soundboard_listening()
-                .sounds_muted(menu.server_id, *account_id);
-            items.push(make(
-                "call-menu-person-sounds",
-                text::soundboard::person_sounds_item(muted),
-                ParticipantAction::SoundsMuted(!muted),
-            ));
-        }
+        let mut items: Vec<CallControl> = sounds.into_iter().collect();
         if menu.allow_to_speak {
             items.push(make(
                 "call-menu-allow-speak",

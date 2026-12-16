@@ -1059,6 +1059,16 @@ fn listened(window: &mut Window) -> Vec<usize> {
         .collect()
 }
 
+/// Waits until the window has dropped this many results of Listen reads at its last guard.
+fn dropped(window: &mut Window, count: usize) {
+    window.until("the window dropped the read", |window| {
+        window
+            .state
+            .read_with(&window.cx, |state, _| state.listen_reads_dropped_for_test())
+            == count
+    });
+}
+
 /// Holds the result of the next read of Listen until the returned sender is used.
 fn hold_listen(window: &mut Window) -> futures_channel::oneshot::Sender<()> {
     window.state.update(&mut window.cx, |state, _| {
@@ -1066,9 +1076,10 @@ fn hold_listen(window: &mut Window) -> futures_channel::oneshot::Sender<()> {
     })
 }
 
-/// Fix round 1 of S3b, item 5: the read of a Listen ends after the person moved to another
-/// call, and the read of an unreadable file ends after the person left the call. Neither
-/// plays in the next call nor states a refusal there.
+/// Fix round 1 of S3b, item 5, and fix round 2, item 9d: the read of a Listen ends after the
+/// person moved to another call, and the read of an unreadable file ends after the person left
+/// the call. The window drops each result at its last guard: neither plays in the next call
+/// nor states a refusal there.
 #[gpui::test]
 fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &mut TestAppContext) {
     let Scene {
@@ -1094,7 +1105,7 @@ fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &m
             .is_some_and(|shown| shown.identity == "seat-2")
     });
     let _ = hold.send(());
-    window.pass(Duration::from_millis(300));
+    dropped(&mut window, 1);
     assert_eq!(listened(&mut window), Vec::<usize>::new());
 
     let data_dir = window
@@ -1116,7 +1127,7 @@ fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &m
     calls.show_view_for_test(CallsView::default());
     window.run_tasks();
     let _ = hold.send(());
-    window.pass(Duration::from_millis(300));
+    dropped(&mut window, 2);
     let refused = window.state.read_with(&window.cx, |state, _| {
         state.known_soundboard().board.refused.clone()
     });
@@ -1124,8 +1135,9 @@ fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &m
     assert_eq!(listened(&mut window), Vec::<usize>::new());
 }
 
-/// Fix round 1 of S3b, item 5: two Listen presses whose reads end in the other order: only
-/// the newest press plays.
+/// Fix round 1 of S3b, item 5, and fix round 2, item 9d: two Listen presses whose reads end in
+/// the other order: only the newest press plays, and the window drops the older read at its
+/// last guard.
 #[gpui::test]
 fn of_two_listen_reads_that_end_out_of_order_only_the_newest_plays(cx: &mut TestAppContext) {
     let Scene {
@@ -1154,8 +1166,42 @@ fn of_two_listen_reads_that_end_out_of_order_only_the_newest_plays(cx: &mut Test
         listened(window) == [48 * 500]
     });
     let _ = older.send(());
-    window.pass(Duration::from_millis(300));
+    dropped(&mut window, 1);
     assert_eq!(listened(&mut window), [48 * 500]);
+}
+
+/// Fix round 2 of S3b, item 6: on a server without a soundboard, Listen still plays through
+/// the call, and the stored Soundboard volume reaches the engine before it; the muted people
+/// of the server do not.
+#[gpui::test]
+fn on_a_server_without_a_soundboard_the_volume_reaches_the_engine_before_listen(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let server_id = call.target.server_id;
+    window.state.update(&mut window.cx, |state, cx| {
+        state.forget_soundboard_support_for_test(server_id, cx);
+        state.set_soundboard_volume(40, false, cx);
+        state.set_person_sounds_muted(server_id, AccountId::generate(), true, cx);
+    });
+    show(&mut window, &call);
+    let listen = open_listen(&mut window, &sound);
+    window.click(listen);
+    window.until("the sound plays through the call", |window| {
+        !listened(window).is_empty()
+    });
+    let sent = commands(&mut window);
+    assert_eq!(sent.first(), Some(&BoardCommand::Volume(0.4)), "{sent:?}");
+    assert!(
+        matches!(&sent[1..], [BoardCommand::Listen(samples)] if samples.len() == 48 * 2_000),
+        "{sent:?}"
+    );
 }
 
 /// The fetches of the server sounds that the window started.
@@ -1236,6 +1282,75 @@ fn closing_the_call_window_with_the_panel_open_puts_it_away(cx: &mut TestAppCont
         !window
             .state
             .read_with(&window.cx, |state, _| state.is_call_detached())
+    });
+    sound_notice(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+}
+
+/// The default keys of the Quick Switcher.
+const SWITCHER_KEYS: &str = "secondary-k";
+
+/// Fix round 2 of S3b, item 5: the Quick Switcher opened by its keys over the open panel puts
+/// the panel away: a notice of the sounds of the server reads no list. Closing the switcher
+/// returns to the panel, which reads the list again as when it opens.
+#[gpui::test]
+fn the_quick_switcher_over_the_panel_puts_it_away_and_its_close_opens_it_again(
+    cx: &mut TestAppContext,
+) {
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    open_and_read(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+    window.press(SWITCHER_KEYS);
+    window.until("the switcher replaces the panel", |window| {
+        !window.shows("soundboard-panel") && window.shows("switcher-results")
+    });
+    sound_notice(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+    window.press("escape");
+    window.until("the panel is shown again", |window| {
+        window.shows("soundboard-panel") && !window.shows("switcher-results")
+    });
+    let server_id = call.target.server_id;
+    window.until("the panel read the list again", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            state.soundboard_fetch_ends_for_test(server_id).read == 2
+        })
+    });
+    assert_eq!(fetches(&mut window), 2);
+    sound_notice(&mut window, &call);
+    assert_eq!(fetches(&mut window), 3);
+}
+
+/// Fix round 2 of S3b, item 5: the administration, opened by the event of the state that a
+/// notification of the system sends, replaces the open panel and puts it away: a notice of the
+/// sounds of the server reads no list.
+#[gpui::test]
+fn the_administration_that_replaces_the_panel_puts_it_away(cx: &mut TestAppContext) {
+    use junto_client::state::admin::{AdminOpen, AdminPage};
+    let Scene {
+        mut window,
+        call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    open_and_read(&mut window, &call);
+    assert_eq!(fetches(&mut window), 1);
+    let server_id = call.target.server_id;
+    window.state.update(&mut window.cx, |_, cx| {
+        cx.emit(junto_client::state::OpenAdmin(AdminOpen::Server {
+            server_id,
+            page: AdminPage::Server,
+        }));
+    });
+    window.until("the administration replaces the panel", |window| {
+        !window.shows("soundboard-panel") && window.shows("admin")
     });
     sound_notice(&mut window, &call);
     assert_eq!(fetches(&mut window), 1);

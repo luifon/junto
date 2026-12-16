@@ -114,6 +114,9 @@ pub(super) struct BoardWork {
     /// A window test: the next reads of Listen wait for these after the read.
     #[cfg(feature = "test-support")]
     listen_holds: std::collections::VecDeque<futures_channel::oneshot::Receiver<()>>,
+    /// A window test: how many results of Listen reads the window dropped.
+    #[cfg(feature = "test-support")]
+    listens_dropped: usize,
 }
 
 impl super::AppState {
@@ -324,6 +327,10 @@ impl super::AppState {
                     || !this.may_listen()
                     || this.call_identity() != identity
                 {
+                    #[cfg(feature = "test-support")]
+                    {
+                        this.board_work.listens_dropped += 1;
+                    }
                     return;
                 }
                 match samples {
@@ -343,6 +350,12 @@ impl super::AppState {
             });
         })
         .detach();
+    }
+
+    /// A window test: how many results of Listen reads the window dropped.
+    #[cfg(feature = "test-support")]
+    pub fn listen_reads_dropped_for_test(&self) -> usize {
+        self.board_work.listens_dropped
     }
 
     /// A window test: the result of the next read of Listen reaches the window only after the

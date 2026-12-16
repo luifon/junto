@@ -500,6 +500,9 @@ impl Shell {
             // The layer takes the place of the menu that opened it; the focus returns
             // to where it was before that menu.
             _ => {
+                if matches!(self.layer, Layer::Soundboard) {
+                    self.state.update(cx, |state, _| state.close_soundboard());
+                }
                 self.layer = Layer::Admin;
                 self.layer_focus().clone().focus(window, cx);
             }
