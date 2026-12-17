@@ -465,10 +465,12 @@ def sweep(directory, prefix, days):
             if left:
                 which = f"its volume {left[0]} is" if len(left) == 1 else f"its volumes {' and '.join(left)} are"
                 say(f"Prefix {owner}: {which} left; its images and its file stay")
-        if left or not still_unused("its images and its file stay"):
+        if left:
             continue
         status, images, error = docker("image", "ls", "-a", "-q", "--no-trunc", "--filter", f"label={IMAGE_LABEL}={owner}")
         if status == 0 and images.split():
+            if not still_unused("its images and its file stay"):
+                continue
             status, _, error = docker("image", "rm", "--no-prune", *images.split())
             if status == 0:
                 say(f"Prefix {owner}: removed its image chain of {len(images.split())} images")

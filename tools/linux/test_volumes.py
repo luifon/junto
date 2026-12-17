@@ -880,7 +880,32 @@ class UnusedPrefixes(unittest.TestCase):
                       result.stderr)
         self.assertEqual(len(self.machine.state()["images"]), 2)
 
-    WAITING = "Unused prefixes: waiting until the sweep of another run has ended"
+    def test_a_run_that_starts_while_the_images_are_listed_keeps_the_images_and_the_file(self):
+        for volumes in ("none left", "removed in the sweep"):
+            with self.subTest(volumes=volumes):
+                root = Path(self.directory.name) / volumes.replace(" ", "-")
+                root.mkdir()
+                machine = Machine(root)
+                machine.prefix("junto-linux-old", 30, last_run_days=8)
+                if volumes == "none left":
+                    machine.change(lambda state: state["volumes"].clear())
+                sweep = machine.start_sweep("junto-linux", {"FAKE_HOLD": "image ls"})
+                self.addCleanup(sweep.kill)
+                waited(machine.root / "held")
+                os.utime(machine.last_runs / "junto-linux-old")
+                (machine.root / "release").touch()
+                stderr = sweep.stderr.read()
+                sweep.stderr.close()
+                self.assertEqual(sweep.wait(timeout=60), 0, stderr)
+                removed = [command[2] for command in machine.commands() if command[:2] == ["volume", "rm"]]
+                self.assertEqual(removed, [] if volumes == "none left" else
+                                 ["junto-linux-old-cargo", "junto-linux-old-target"], stderr)
+                self.assertEqual(len(machine.state()["images"]), 2, stderr)
+                self.assertTrue((machine.last_runs / "junto-linux-old").exists(), stderr)
+                self.assertIn("Prefix junto-linux-old: its last run changed during the look; its images and its file "
+                              "stay", stderr)
+
+    WAITING ="Unused prefixes: waiting until the sweep of another run has ended"
 
     def concurrent(self, hold, second_prefix):
         """A sweep held at the first command that starts with `hold`, and a second sweep started then."""
