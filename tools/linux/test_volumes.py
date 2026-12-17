@@ -327,10 +327,14 @@ class Lock(Case):
         first = self.volumes.start(self.command(), limits=(2, 8, 20),
                                    extra={"FAKE_RUN": "first", "FAKE_REMOVAL_RELEASE": str(release)})
         waited(self.volumes.marks / "removing")
-        second = self.volumes.start(["sh", "-c", f'[ -e "{self.volumes.marks}/removed-first" ] && '
+        started = self.volumes.marks / "started"
+        second = self.volumes.start(["sh", "-c", f'touch "{started}"; [ -e "{self.volumes.marks}/removed-first" ] && '
                                                  f'touch "{self.volumes.marks}/after"'], extra={"FAKE_RUN": "second"})
         waiting = "Volumes junto-linux-target and junto-linux-cargo: waiting until the removal of another run has ended"
         stderr = read_until(second, waiting)
+        time.sleep(1)
+        self.assertFalse(started.exists(), stderr)
+        self.assertIsNone(second.poll(), stderr)
         release.touch()
         stderr += second.stderr.read()
         self.assertEqual(second.wait(timeout=60), 0, stderr)
