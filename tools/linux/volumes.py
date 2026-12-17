@@ -16,16 +16,23 @@ before the look at the other containers of the volumes, and starts only when the
 run that finds such a container of another run waits until it has ended before its build starts.
 `before` lets the build start only when the marking container exists and a successful look has
 shown no container that may remove files from the volumes, its own included; a failed look, or its
-own such container, is retried for RETRY_SECONDS. Once run.sh has ended (JUNTO_LINUX_RUNNER_PID),
-whose watcher then removes the containers of the run, this program creates no container, and it
-removes again one whose creation that end overtook.
+own such container, is retried for RETRY_SECONDS, and one Docker command in it can take up to 5
+minutes more. A failed measurement or sweep, also a fault that this program did not foresee, gives
+a warning, and that look decides. Once the run ends, by a TERM, INT or HUP, which this program
+notes, or because run.sh has ended (JUNTO_LINUX_RUNNER_PID), this program lets its open Docker
+command end, creates no other container, removes again one whose creation was open, whatever
+Docker answered, and ends; run.sh or its watcher removes the rest. Its Docker commands keep the
+lock of the run.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
 measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
 record, which a file added, removed or renamed in it makes, or when the record is older than
 MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
 or a change deeper below without one in such a directory, is measured at the latest after
-MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. Above
+MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. A
+record or a stamp that cannot be written, as on a full disk, gives a warning, and the check goes on
+with the values that it read; a record written in part is no valid record, and the volume is
+measured again. Above
 its limit, the target volume first loses its directories of incremental compilation and is emptied
 when it is still above; the Cargo volume is emptied. Each entry that goes is first renamed to a
 name of REMOVING, the renames are made durable, and only then is it removed: Cargo and rustc see it
@@ -33,14 +40,16 @@ complete or not at all, and the next check removes what an interruption left.
 
 `before` also stops the build when the disk of the volumes has less than <free GiB> free after the
 target volume of the prefix was emptied: the file system of the volume then writes its state, and
-the free space is read again until it reaches the level, at most SETTLE_SECONDS. It removes the
+the free space is read again until it reaches the level, for SETTLE_SECONDS; a slow write of the
+state can make that longer. It removes the
 labelled volumes and the image chain of another prefix that had no run for <unused days> days. The
 last run of a prefix is the newest of the stamps .junto-linux-run that each `before` writes into
 its volumes and of their creation.
 
 Exit status: 0, the run goes on; 3, the build does not start: the disk has too little free space,
-a removal of another run did not end within WAIT_SECONDS, or a removal could not be ruled out;
-another status, the check failed and the run goes on.
+a removal of another run did not end within WAIT_SECONDS, a removal could not be ruled out, or the
+run ends. run.sh starts the build only at status 0 of `before`; after the command, another status
+gives a warning.
 """
 import datetime
 import json
