@@ -43,6 +43,8 @@ const QUEUE_MS: u32 = 50;
 /// Silence after a sound: the queue of the source empties into the encoder, and the queue of
 /// a receiver starts (three blocks) and plays out before the track is muted.
 const TAIL_FRAMES: usize = 15;
+/// The zeros that a publication asked for by a prepare carries first, unmuted: 150 ms.
+const PRIMING_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
 /// A received frame holds no sound when no sample is above this in absolute value.
 const QUIET_SAMPLE: u16 = 16;
@@ -167,6 +169,8 @@ pub struct SoundboardCheck {
     pub player: Option<u64>,
     /// A play runs on the own track.
     pub playing: bool,
+    /// The priming of the own track runs.
+    pub priming: bool,
     /// The sources of the own publications when the soundboard track was published.
     pub beside: Option<Vec<TrackSource>>,
     /// For each received soundboard track, by its identifier: the person and the gain that
@@ -995,6 +999,12 @@ struct Running {
     deadline: Instant,
 }
 
+/// The zeros given to a track that a prepare published: an order with no ear.
+struct Priming {
+    number: u64,
+    deadline: Instant,
+}
+
 /// The own track: the track object is its identity, and every attempt has a track and a
 /// source of its own.
 enum Track<S> {
@@ -1035,7 +1045,10 @@ struct Own<S = Arc<NativeAudioSource>> {
     pending: Option<Pending>,
     /// A prepare waits for the publication.
     prepared: bool,
+    /// A prepare asked for the current attempt.
+    primes: bool,
     play: Option<Running>,
+    priming: Option<Priming>,
     /// The mute state is not settled, and is applied again until then.
     mute_until: Option<Instant>,
     tick_armed: bool,
@@ -1060,7 +1073,9 @@ impl<S: Sink> Own<S> {
             attempt: 0,
             pending: None,
             prepared: false,
+            primes: false,
             play: None,
+            priming: None,
             mute_until: None,
             tick_armed: false,
             due: None,
@@ -1077,9 +1092,9 @@ impl<S: Sink> Own<S> {
         self.number
     }
 
-    /// The track is to be muted: no play runs.
+    /// The track is to be muted: no play and no priming runs.
     fn muted(&self) -> bool {
-        self.play.is_none()
+        self.play.is_none() && self.priming.is_none()
     }
 
     fn published(&self) -> bool {
@@ -1099,7 +1114,8 @@ impl<S: Sink> Own<S> {
     fn play_asked(&mut self, pending: Pending, now: Instant) -> bool {
         self.pending = None;
         let expired = now > pending.latest;
-        if self.play.take().is_some() || expired {
+        let primed = self.priming.take().is_some();
+        if self.play.take().is_some() || primed || expired {
             self.order(Job::Stop);
         }
         if !expired {
@@ -1145,15 +1161,55 @@ impl<S: Sink> Own<S> {
         true
     }
 
+    /// Gives the zeros of the priming to the player, with no ear, after a publication that a
+    /// prepare asked for while no play waits or runs; `unmute` as for a play.
+    fn prime(&mut self, now: Instant, unmute: impl FnOnce(&Self)) -> bool {
+        if self.play.is_some() || self.pending.is_some() || self.priming.is_some() {
+            return false;
+        }
+        let Track::Published { source, .. } = &self.track else {
+            return false;
+        };
+        let source = source.clone();
+        let samples: Arc<[i16]> = vec![0; PRIMING_FRAMES * FRAME_SAMPLES].into();
+        let deadline = Pending::new(samples.clone(), now).latest;
+        self.priming = Some(Priming {
+            number: self.number + 1,
+            deadline,
+        });
+        unmute(self);
+        self.order(Job::Play {
+            samples,
+            source,
+            ear: Weak::new(),
+            deadline,
+        });
+        true
+    }
+
     fn stop(&mut self) {
         self.pending = None;
         self.play = None;
+        self.priming = None;
         self.order(Job::Stop);
     }
 
-    /// Returns whether the play of the number was the running one.
+    /// Returns whether the play or the priming of the number was the running one.
     fn played(&mut self, number: u64) -> bool {
-        if self.play.as_ref().is_some_and(|play| play.number == number) {
+        if self
+            .priming
+            .as_ref()
+            .is_some_and(|priming| priming.number == number)
+        {
+            self.priming = None;
+            self.orders.send_if_modified(|order| {
+                if order.number == number {
+                    order.job = Job::Stop;
+                }
+                false
+            });
+            true
+        } else if self.play.as_ref().is_some_and(|play| play.number == number) {
             self.play = None;
             self.orders.send_if_modified(|order| {
                 if order.number == number {
@@ -1167,11 +1223,14 @@ impl<S: Sink> Own<S> {
         }
     }
 
-    /// A running play whose end was not told by its deadline and a tick.
+    /// A running play or priming whose end was not told by its deadline and a tick.
     fn overdue(&self, now: Instant) -> bool {
-        self.play
+        let deadline = self
+            .play
             .as_ref()
-            .is_some_and(|play| now > later(play.deadline, WAIT))
+            .map(|play| play.deadline)
+            .or(self.priming.as_ref().map(|priming| priming.deadline));
+        deadline.is_some_and(|deadline| now > later(deadline, WAIT))
     }
 
     fn drop_spent(&mut self, now: Instant) {
@@ -1188,6 +1247,7 @@ impl<S: Sink> Own<S> {
         self.track = Track::None;
         self.pending = None;
         self.prepared = false;
+        self.primes = false;
     }
 
     /// The publication is gone: the next publication starts from none, and what waits for it
@@ -1195,6 +1255,8 @@ impl<S: Sink> Own<S> {
     fn lose(&mut self) {
         self.track = Track::None;
         self.play = None;
+        self.priming = None;
+        self.primes = false;
         self.mute_until = None;
         self.order(Job::Stop);
     }
@@ -1251,13 +1313,16 @@ impl<S: Sink> Own<S> {
             track: track.clone(),
             source,
         };
+        self.primes = self.prepared;
         self.prepared = false;
         Some((self.attempt, track))
     }
 
     /// The current attempt was answered: its track is the own publication, and every prepare
-    /// that waited, also one that came during the attempt, is satisfied.
-    fn answered(&mut self) {
+    /// that waited, also one that came during the attempt, is satisfied. Returns whether a
+    /// prepare asked for it.
+    fn answered(&mut self) -> bool {
+        let primes = std::mem::take(&mut self.primes) || self.prepared;
         self.prepared = false;
         if let Track::Publishing { track, source, .. } =
             std::mem::replace(&mut self.track, Track::None)
@@ -1266,6 +1331,7 @@ impl<S: Sink> Own<S> {
             self.track = Track::Published { track, source, id };
         }
         self.keep();
+        primes
     }
 
     /// The first answered publication of a connection keeps its object.
@@ -1298,6 +1364,7 @@ impl<S: Sink> Own<S> {
         matches!(self.track, Track::Waiting { .. })
             || self.mute_until.is_some()
             || self.play.is_some()
+            || self.priming.is_some()
     }
 
     /// The time of the next tick, when one is to be started: one at a time, while something is
@@ -2294,8 +2361,8 @@ impl Actor {
                 let Some(own) = &mut self.soundboard.own else {
                     return;
                 };
-                own.answered();
-                if !self.start_soundboard_play() {
+                let primes = own.answered();
+                if !self.start_soundboard_play() && !(primes && self.prime_soundboard()) {
                     self.apply_soundboard_mute();
                 }
             }
@@ -2328,6 +2395,22 @@ impl Actor {
         });
         self.settle_soundboard_mute(settled);
         started
+    }
+
+    fn prime_soundboard(&mut self) -> bool {
+        let room = self.room.as_ref();
+        let Some(own) = &mut self.soundboard.own else {
+            return false;
+        };
+        let mut settled = true;
+        let primed = own.prime(Instant::now(), |own| {
+            settled = set_mute(own, room);
+        });
+        if primed {
+            tracing::info!("the soundboard track is primed");
+            self.settle_soundboard_mute(settled);
+        }
+        primed
     }
 
     /// Gives the own track the intended mute state. While it is not settled, as while the call
@@ -2531,6 +2614,7 @@ impl Actor {
             track,
             player: held.map(|own| own.number),
             playing: held.is_some_and(|own| own.play.is_some()),
+            priming: held.is_some_and(|own| own.priming.is_some()),
             beside: self.soundboard.beside.clone(),
             received,
             taken: self.soundboard.taken.clone(),

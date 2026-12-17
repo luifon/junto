@@ -80,7 +80,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
 }
 
 /// A join token of the LiveKit server of the test run for one room, with every source.
-fn token(room: &str, identity: &str) -> CallToken {
+pub(super) fn token(room: &str, identity: &str) -> CallToken {
     let key = std::env::var("JUNTO_TEST_LIVEKIT_API_KEY").expect("the key of the media server");
     let secret = std::env::var("JUNTO_TEST_LIVEKIT_API_SECRET").expect("its secret");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -123,16 +123,16 @@ const FIRST_SEAT: &str = "0123456789abcdef0123456789abcdef";
 const SECOND_SEAT: &str = "fedcba9876543210fedcba9876543210";
 
 /// One device in the room: an engine with a tone as its microphone and a sink that measures.
-struct App {
-    engine: Engine,
-    host: SyntheticHost,
+pub(super) struct App {
+    pub(super) engine: Engine,
+    pub(super) host: SyntheticHost,
     camera: SyntheticCamera,
-    account: AccountId,
+    pub(super) account: AccountId,
     hz: f32,
 }
 
 impl App {
-    fn new(room: &str, hz: f32, controls: Controls) -> Self {
+    pub(super) fn new(room: &str, hz: f32, controls: Controls) -> Self {
         Self::seat(room, hz, controls, AccountId::generate(), FIRST_SEAT)
     }
 
@@ -173,7 +173,7 @@ impl App {
         tone_level(&played, rate, hz)
     }
 
-    async fn check(&self) -> SoundboardCheck {
+    pub(super) async fn check(&self) -> SoundboardCheck {
         self.engine
             .soundboard_check()
             .await
@@ -212,7 +212,7 @@ impl App {
         }
     }
 
-    async fn until_check(&self, what: &str, holds: impl Fn(&SoundboardCheck) -> bool) {
+    pub(super) async fn until_check(&self, what: &str, holds: impl Fn(&SoundboardCheck) -> bool) {
         self.until_check_within(STEP, what, holds).await;
     }
 
@@ -253,7 +253,7 @@ impl App {
     }
 
     /// Opens the gate of a person: the play and the time at which the gate opened.
-    fn announce(&self, of: &App) -> (SoundPlayId, tokio::time::Instant) {
+    pub(super) fn announce(&self, of: &App) -> (SoundPlayId, tokio::time::Instant) {
         let play = SoundPlayId::generate();
         let opened = tokio::time::Instant::now();
         self.engine.soundboard(Soundboard::Announce {
@@ -274,7 +274,7 @@ fn inside_gate(opened: tokio::time::Instant, what: &str) {
     );
 }
 
-fn muted_track() -> (String, TrackSource, bool) {
+pub(super) fn muted_track() -> (String, TrackSource, bool) {
     ("soundboard".to_owned(), TrackSource::Unknown, true)
 }
 
@@ -299,7 +299,7 @@ async fn two_in(room: &str, controls: Controls) -> (App, App) {
     (ann, ben)
 }
 
-fn soundboard_tracks(check: &SoundboardCheck) -> Vec<&(String, TrackSource, bool)> {
+pub(super) fn soundboard_tracks(check: &SoundboardCheck) -> Vec<&(String, TrackSource, bool)> {
     check
         .own
         .iter()
@@ -660,8 +660,8 @@ async fn first_sight(
 }
 
 /// The soundboard track is muted when the call library publishes it, at a prepare and at a
-/// first play; a play unmutes it after the answer. After a prepare a listener sees the
-/// publication muted first; after a play the first sight is muted or unmuted.
+/// first play; the priming of a prepare and a play unmute it after the answer, so the first
+/// sight of a listener is muted or unmuted (ADR 0709).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_soundboard_track_is_published_muted() {
@@ -678,10 +678,7 @@ async fn the_soundboard_track_is_published_muted() {
             } else {
                 Soundboard::Play(sound(5_000), tokio::time::Instant::now())
             });
-            let first = first_sight(&mut events, &ann, "soundboard").await;
-            if prepare {
-                assert!(first, "the first sight after a prepare is unmuted");
-            }
+            first_sight(&mut events, &ann, "soundboard").await;
             ann.until_check("the answer to the publication", |check| {
                 !check.published_muted.is_empty()
             })

@@ -3382,3 +3382,188 @@ async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_i
         .await;
     probed.played().await;
 }
+
+/// The own track of a test is published again through an attempt, asked for by a prepare or
+/// not: whether its answer primes.
+fn answered_after(own: &mut Own<Probe>, prepared: bool) -> bool {
+    let (source, track) = match std::mem::replace(&mut own.track, Track::None) {
+        Track::Published { track, source, .. } => (source, track),
+        _ => {
+            let kept = own.kept.as_ref().unwrap();
+            (kept.source.clone(), kept.track.clone())
+        }
+    };
+    own.prepared = prepared;
+    let now = Instant::now();
+    assert!(
+        own.attempt_by(later(now, WAIT_LIMIT), now, || (source, track))
+            .is_some()
+    );
+    own.answered()
+}
+
+/// Primes the own track as the actor does: returns the number of the order and whether the
+/// mute state was applied unmuted.
+fn primed(own: &mut Own<Probe>) -> u64 {
+    let mut unmuted = false;
+    assert!(own.prime(Instant::now(), |own| unmuted = !own.muted()));
+    assert!(unmuted, "the priming runs unmuted");
+    own.number
+}
+
+fn frames_given(heard: &[Heard]) -> usize {
+    heard
+        .iter()
+        .filter(|heard| matches!(heard, Heard::Frame(_)))
+        .count()
+}
+
+/// The priming gives the source 15 frames of zeros and the tail, unmuted, and then the track is
+/// muted; it has no play, no ear and tells nothing but its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_asked_for_by_a_prepare_is_primed_with_zeros_and_the_tail() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    assert!(answered_after(&mut probed.own, true));
+    let number = primed(&mut probed.own);
+    assert!(probed.own.play.is_none() && !probed.own.muted());
+    probe
+        .until("a frame of the priming", |heard| frames_given(heard) > 0)
+        .await;
+    assert!(probed.mixer.queues().is_empty(), "the own ear got a source");
+    probe
+        .until("the zeros and the tail", |heard| {
+            frames_given(heard) == PRIMING_FRAMES + TAIL_FRAMES
+        })
+        .await;
+    assert!(!probed.own.muted(), "unmuted until its end is told");
+    assert_eq!(probed.played().await, number);
+    assert_eq!(
+        probe.heard(),
+        vec![Heard::Frame(0); PRIMING_FRAMES + TAIL_FRAMES]
+    );
+    assert!(probed.mixer.queues().is_empty(), "the own ear got a source");
+    assert!(probed.own.played(number));
+    assert!(probed.own.muted() && probed.own.priming.is_none());
+    assert!(probed.own.play.is_none());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(probed.told.try_recv().is_err(), "the priming told more");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_publication_of_a_prepared_track_is_primed_again() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    assert!(answered_after(&mut probed.own, true));
+    let first = primed(&mut probed.own);
+    assert_eq!(probed.played().await, first);
+    assert!(probed.own.played(first));
+    probed.own.lost_publication();
+    assert!(answered_after(&mut probed.own, true));
+    let second = primed(&mut probed.own);
+    assert_ne!(first, second);
+    assert_eq!(probed.played().await, second);
+    assert!(probed.own.played(second) && probed.own.muted());
+    assert_eq!(
+        frames_given(&probe.heard()),
+        2 * (PRIMING_FRAMES + TAIL_FRAMES)
+    );
+}
+
+/// A play publishes the track with no prepare: its answer does not prime, also when the play
+/// was dropped before the answer, and the play is the first that the source is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_of_a_play_with_no_prepare_is_not_primed() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    let now = Instant::now();
+    assert!(
+        probed
+            .own
+            .play_asked(Pending::new(constant(1_000, 30), now), now)
+    );
+    assert!(!answered_after(&mut probed.own, false));
+    assert!(probed.own.start(probed.mixer.add(1.0), now, |_| {}));
+    let number = probed.own.number;
+    assert!(!probed.own.prime(Instant::now(), |_| {}));
+    assert_eq!(probed.played().await, number);
+    assert_eq!(probe.heard()[0], Heard::Frame(1_000));
+    assert!(probed.own.played(number));
+
+    probed.own.lost_publication();
+    let now = Instant::now();
+    assert!(
+        probed
+            .own
+            .play_asked(Pending::new(constant(2_000, 30), now), now)
+    );
+    probed.own.stop();
+    assert!(!answered_after(&mut probed.own, false));
+}
+
+/// A play asked during the priming starts at once: after the clear its frames reach the source
+/// whole and in order, and the end that is told and mutes is the end of that play.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_play_during_the_priming_starts_at_once_and_its_end_mutes() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    assert!(answered_after(&mut probed.own, true));
+    let priming = primed(&mut probed.own);
+    probe
+        .until("three frames of the priming", |heard| {
+            frames_given(heard) >= 3
+        })
+        .await;
+    let clip: Arc<[i16]> = (1..=10)
+        .flat_map(|value| std::iter::repeat_n(value, FRAME_SAMPLES))
+        .collect();
+    let now = Instant::now();
+    assert!(probed.own.play_asked(Pending::new(clip, now), now));
+    let mut unmuted = false;
+    assert!(
+        probed
+            .own
+            .start(probed.mixer.add(1.0), now, |own| unmuted = !own.muted())
+    );
+    assert!(unmuted && probed.own.priming.is_none());
+    let number = probed.own.number;
+    assert_eq!(probed.played().await, number);
+    assert!(!probed.own.played(priming));
+    assert!(!probed.own.muted());
+    assert!(probed.own.played(number));
+    assert!(probed.own.muted());
+    let heard = probe.heard();
+    let clear = heard.iter().position(|heard| *heard == Heard::Clear);
+    let Some(clear) = clear else {
+        panic!("no clear: {heard:?}");
+    };
+    assert!(heard[..clear].iter().all(|heard| *heard == Heard::Frame(0)));
+    let expected: Vec<Heard> = (1..=10)
+        .map(Heard::Frame)
+        .chain(std::iter::repeat_n(Heard::Frame(0), TAIL_FRAMES))
+        .collect();
+    assert_eq!(heard[clear + 1..], expected);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(probed.told.try_recv().is_err(), "the priming told its end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_the_priming_mutes_and_empties_the_source() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    assert!(answered_after(&mut probed.own, true));
+    primed(&mut probed.own);
+    probe
+        .until("a frame of the priming", |heard| frames_given(heard) > 0)
+        .await;
+    probed.own.stop();
+    assert!(probed.own.muted() && probed.own.priming.is_none());
+    probe
+        .until("the clear", |heard| heard.contains(&Heard::Clear))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let heard = probe.heard();
+    let clear = heard.iter().position(|heard| *heard == Heard::Clear);
+    assert_eq!(clear, Some(heard.len() - 1), "{heard:?}");
+    assert!(probed.told.try_recv().is_err(), "the priming told its end");
+}
