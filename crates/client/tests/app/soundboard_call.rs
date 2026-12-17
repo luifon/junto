@@ -445,6 +445,52 @@ fn the_soundboard_waits_until_the_media_server_allows_its_track(cx: &mut TestApp
     usable(&mut window, &sound);
 }
 
+/// A panel that opened while the media server did not allow the soundboard track, as the
+/// close of the Quick Switcher opens it again, prepares nothing then, and prepares the own
+/// track once when the soundboard can be used, also after the grant is taken and given again.
+#[gpui::test]
+fn a_panel_open_before_the_grant_prepares_once_when_it_comes(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let prepares = |window: &mut Window| {
+        commands(window)
+            .iter()
+            .filter(|command| **command == BoardCommand::Prepare)
+            .count()
+    };
+    let waiting = not_granted(&call);
+    show(&mut window, &waiting);
+    refuses(&mut window, &sound, NOT_GRANTED);
+    window
+        .state
+        .update(&mut window.cx, |state, cx| state.open_soundboard(cx));
+    window.pass(Duration::from_millis(300));
+    assert_eq!(prepares(&mut window), 0);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    window.until("the open panel prepares the own track", |window| {
+        prepares(window) == 1
+    });
+    show(&mut window, &waiting);
+    refuses(&mut window, &sound, NOT_GRANTED);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    window.pass(Duration::from_millis(300));
+    assert_eq!(prepares(&mut window), 1);
+    let sent = commands(&mut window);
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, BoardCommand::Play(_))),
+        "{sent:?}"
+    );
+}
+
 fn bounds(window: &mut Window, name: &'static str) -> gpui::Bounds<gpui::Pixels> {
     window.settle();
     window

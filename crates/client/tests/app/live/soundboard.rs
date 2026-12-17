@@ -3058,6 +3058,45 @@ fn after_a_reconnect_that_dropped_a_waiting_press_a_fresh_press_plays(cx: &mut T
     scene.leave();
 }
 
+/// A press waits while the request of an earlier press is out, and the media server takes
+/// the grant of the soundboard track away before that answer comes: the waiting press is
+/// dropped and asks for no play.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_press_that_waited_asks_for_no_play_once_the_grant_is_taken(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("One", 8_000), ("Two", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the answer waits", |_| proxy.answers_waiting() == 1);
+    window.press_as_drawn(server_key(&sounds[1]));
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let mut view = calls.view();
+    if let Some(call) = view.call.as_mut() {
+        call.withheld.soundboard = true;
+    }
+    calls.show_view_for_test(view);
+    window.until("the soundboard states the reason of the grant", |window| {
+        drawn_unusable(window) == Some(Some(NOT_GRANTED))
+    });
+    proxy.release();
+    window.until("the answer of the first press passed the proxy", |_| {
+        !answered_plays(proxy).is_empty()
+    });
+    window.pass(Duration::from_secs(1));
+    assert_eq!(play_requests(proxy).len(), 1, "the waiting press was sent");
+    let first = the_answered_play(window, proxy);
+    window.until("the first play is ended on the server", |_| {
+        ends_of(proxy, first) == [Some(204)]
+    });
+    plays_nothing(window);
+    scene.leave();
+}
+
 /// Fix round 2 of S3b, item 1, and fix round 3, items 6 and 7: while a sound plays, the
 /// request of A waits for its answer; Stop ends the shown play on the server and stops the own
 /// track, then a press on B. The server took A, and the request of B fails. The end of A
@@ -4616,12 +4655,12 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
     }
 }
 
-/// A grant that a block of a moderator took away: after the end of the block, while the
-/// engine of the member has not taken the new grant of the media server (its task is held),
-/// the open panel and the Soundboard button state the reason of the grant, a press asks for
-/// no play, and that holds past a room check. Once the engine takes the grant, the button is
-/// usable by itself and a press asks for the play and plays it. Whether the other person
-/// hears it is not checked: the media server ended the track at the withdrawal (ADR 0709).
+/// A grant that a block of a moderator took away, with the panel opened before the block:
+/// after the end of the block, while the engine of the member has not taken the new grant of
+/// the media server (its task is held), the open panel and the Soundboard button state the
+/// reason of the grant, a press asks for no play, and that holds past a room check. Once the
+/// engine takes the grant, the button is usable by itself, the panel prepares no second time,
+/// and the other person hears the first press and the second (ADR 0709).
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one(
@@ -4681,10 +4720,34 @@ fn a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one(
         drawn_unusable(window) == Some(None)
     });
     prepared_once(window);
-    window.click(server_key(&rain));
+    let first = sound_heard_at(&mut scene, &rain);
     let proxy = scene.proxy.as_ref().unwrap();
-    window.until("the press asks for one play and plays it", |window| {
-        play_requests(proxy).len() == 1 && plays(window).len() == 1
+    assert_eq!(play_requests(proxy).len(), 1);
+    scene.window.until("the first play ends", |window| {
+        !window.shows("soundboard-stop")
     });
+    let started = std::time::Instant::now();
+    while heard(&scene.caller.sound, BOARD_TONE_HZ) > ABSENT_DBFS {
+        assert!(started.elapsed() < PATIENCE, "the first sound does not end");
+        scene.window.pass(Duration::from_millis(20));
+    }
+    let second = sound_heard_at(&mut scene, &rain);
+    eprintln!(
+        "the other person hears the first press at {first} dBFS and the second at {second} dBFS"
+    );
+    assert_eq!(play_requests(scene.proxy.as_ref().unwrap()).len(), 2);
     scene.leave();
+}
+
+/// As `sound_heard`: the highest level of the sound at the other person over a second from
+/// when it is first heard.
+fn sound_heard_at(scene: &mut Scene, sound: &ServerSound) -> f32 {
+    sound_heard(scene, sound);
+    let started = std::time::Instant::now();
+    let mut level = heard(&scene.caller.sound, BOARD_TONE_HZ);
+    while started.elapsed() < Duration::from_secs(1) {
+        level = level.max(heard(&scene.caller.sound, BOARD_TONE_HZ));
+        scene.window.pass(Duration::from_millis(20));
+    }
+    level
 }

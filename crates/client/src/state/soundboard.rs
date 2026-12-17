@@ -591,15 +591,13 @@ impl super::view::ShellView {
     }
 }
 
-/// The soundboard of the call of this device. A person who does not hold "use soundboard"
-/// on a server with a soundboard sees it disabled with that reason (ADR 0790).
-pub(super) fn derive(
+/// Why the soundboard of the call of this device cannot be used now, or nothing.
+fn unusable(
     known: &SoundboardKnown,
     active: &ActiveCall,
     model: Option<&ServerModel>,
-) -> Option<SoundboardView> {
-    let server_id = active.target.server_id;
-    let supported = known.supported.contains(&server_id);
+) -> Option<Unusable> {
+    let supported = known.supported.contains(&active.target.server_id);
     let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
     let listed_block = model
         .and_then(|model| {
@@ -608,7 +606,7 @@ pub(super) fn derive(
                 .and_then(|call| call.participant(model.account.id))
         })
         .is_some_and(|own| own.microphone_block.is_some());
-    let unusable = if !supported {
+    if !supported {
         Some(Unusable::Unsupported)
     } else if allowed == Some(false) {
         Some(Unusable::NotAllowed)
@@ -622,7 +620,20 @@ pub(super) fn derive(
         Some(Unusable::NotGranted)
     } else {
         None
-    };
+    }
+}
+
+/// The soundboard of the call of this device. A person who does not hold "use soundboard"
+/// on a server with a soundboard sees it disabled with that reason (ADR 0790).
+pub(super) fn derive(
+    known: &SoundboardKnown,
+    active: &ActiveCall,
+    model: Option<&ServerModel>,
+) -> Option<SoundboardView> {
+    let server_id = active.target.server_id;
+    let supported = known.supported.contains(&server_id);
+    let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
+    let unusable = unusable(known, active, model);
     let user = match &known.user {
         None => SoundList::Reading,
         Some(Ok(sounds)) => SoundList::Sounds(
@@ -716,6 +727,16 @@ impl super::AppState {
             self.known.soundboard.plays.clear();
         }
         self.reconcile_sound_plays();
+        if self.soundboard.opened.is_some_and(|opened| {
+            self.known
+                .media
+                .calls
+                .call
+                .as_ref()
+                .is_some_and(|call| call.target.server_id == opened)
+        }) {
+            self.prepare_soundboard();
+        }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
                 && self.holds_use_soundboard(refresh.server_id)
@@ -1191,8 +1212,9 @@ impl super::AppState {
         }
     }
 
-    /// The panel opened in a call in which the person may play: the own track is published
-    /// once for the call, so that the first play does not wait for it (ADR 0709).
+    /// The panel is open in a call in which the person may play: the own track is published
+    /// once for the call, so that the first play does not wait for it (ADR 0709). A panel
+    /// that opened while the soundboard could not be used prepares when it can.
     fn prepare_soundboard(&mut self) {
         let Some(call) = self.known.media.calls.call.as_ref() else {
             return;
@@ -1200,17 +1222,24 @@ impl super::AppState {
         if self.soundboard.prepared.as_deref() == Some(call.identity.as_str()) {
             return;
         }
+        if !self.board_usable() {
+            return;
+        }
+        let identity = call.identity.clone();
+        self.soundboard.prepared = Some(identity);
+        self.board_engine(BoardCommand::Prepare);
+    }
+
+    /// The soundboard of the call of this device can be used now.
+    fn board_usable(&self) -> bool {
+        let Some(call) = self.known.media.calls.call.as_ref() else {
+            return false;
+        };
         let model = self
             .client
             .server(call.target.server_id)
             .and_then(|server| server.live().view().model);
-        let usable = derive(&self.known.soundboard, call, model.as_deref())
-            .is_some_and(|board| board.unusable.is_none());
-        if !usable {
-            return;
-        }
-        self.soundboard.prepared = Some(call.identity.clone());
-        self.board_engine(BoardCommand::Prepare);
+        unusable(&self.known.soundboard, call, model.as_deref()).is_none()
     }
 
     /// A press on a sound in the call of this device. The play request goes to the server,
@@ -1225,7 +1254,7 @@ impl super::AppState {
             .call
             .as_ref()
             .is_some_and(|call| call.phase == Phase::Connected);
-        if !connected {
+        if !connected || !self.board_usable() {
             return;
         }
         self.known.soundboard.refused = None;
@@ -1239,6 +1268,9 @@ impl super::AppState {
     }
 
     fn send_play(&mut self, key: SoundKey, cx: &mut Context<Self>) {
+        if !self.board_usable() {
+            return;
+        }
         let Some(call) = self
             .known
             .media
