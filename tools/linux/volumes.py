@@ -16,8 +16,8 @@ value that was read decides: below the level the build does not start; a free sp
 read gives a warning, and the build starts. When the build starts, its last step starts a process
 `sleep infinity` that holds the shared lock on <descriptor> until the container ends; when that
 process cannot start, the build does not start. A fault while the volumes are measured, trimmed or
-emptied, also one that this program did not foresee, gives a warning, and the lock and the reading
-of the free space follow.
+emptied, also one that this program did not foresee, gives a warning, and the next of the three
+steps follows: the target volume, the Cargo volume, the free space, then the lock.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
 measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
@@ -324,9 +324,8 @@ def check(descriptor, target, target_name, target_limit, cargo, cargo_name, carg
         owner = False
         warn(f"the lock of the volumes {names} was not taken: {error}")
     if owner:
-        try:
-            keep_within(target, target_name, target_limit * GIB, True)
-            keep_within(cargo, cargo_name, cargo_limit * GIB, False)
+        def low():
+            nonlocal free
             free = free_space(target)
             if free is not None and free < level:
                 say(f"Free space of the Docker volumes: {gib(free)}, below the level of {gib(level)}; "
@@ -335,8 +334,13 @@ def check(descriptor, target, target_name, target_limit, cargo, cargo_name, carg
                 reading = settled(target, level)
                 if reading is not None:
                     free = reading
-        except Exception as error:
-            warn(f"the volumes {names} were not kept within their limits: {type(error).__name__}: {error}")
+
+        for step in (lambda: keep_within(target, target_name, target_limit * GIB, True),
+                     lambda: keep_within(cargo, cargo_name, cargo_limit * GIB, False), low):
+            try:
+                step()
+            except Exception as error:
+                warn(f"the volumes {names} were not kept within their limits: {type(error).__name__}: {error}")
     shared(descriptor, names)
     reading = free_space(target)
     if reading is not None:

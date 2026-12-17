@@ -29,7 +29,8 @@ DAY = 86400
 # Runs volumes.py as python3 does in the build container. Its disk has FAKE_DISK_GIB less the files
 # of both volume directories free, or an error when it is "unreadable" or after FAKE_FREE_FAILS_AFTER
 # readings. FAKE_RENAME_FAILS makes each rename fail as on a full disk, FAKE_UNFORESEEN makes the
-# reading of a record raise an error that volumes.py does not expect, FAKE_REMOVAL_SECONDS makes each
+# reading of a record raise an error that volumes.py does not expect, FAKE_MEASURE_FAILS makes the
+# measurement of the directory that it names fail, FAKE_REMOVAL_SECONDS makes each
 # removal wait after its renames, and FAKE_KILLED kills the program there. FAKE_MARKS/removing marks
 # the start of a removal and FAKE_MARKS/removed its end.
 LAUNCHER = r'''import errno, os, signal, sys, time
@@ -56,6 +57,12 @@ if os.environ.get("FAKE_UNFORESEEN"):
     def recorded(top):
         return 1 // 0
     volumes.recorded = recorded
+if os.environ.get("FAKE_MEASURE_FAILS"):
+    def size_kib(top):
+        if top == os.environ["FAKE_MEASURE_FAILS"]:
+            raise OSError(errno.EIO, "Input/output error", top)
+        return measured(top)
+    volumes.size_kib = size_kib
 durable = volumes.durable
 marks = os.environ.get("FAKE_MARKS", "")
 def slow(directory):
@@ -375,6 +382,19 @@ class FreeSpace(Case):
                                         r"within their limits: OSError: \[Errno 28\] No space left on device")
         self.assertIn("The build does not start: the disk of the Docker volumes has 15.0 GiB free", result.stderr)
         self.assertFalse(self.ran.exists())
+
+    def test_a_fault_while_the_cargo_volume_is_measured_still_empties_the_target_on_too_little_free_space(self):
+        self.volumes.files(self.volumes.target, TARGET)
+        result = self.volumes.run(self.command(), extra={"FAKE_DISK_GIB": "25",
+                                                         "FAKE_MEASURE_FAILS": str(self.volumes.cargo)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stderr, r"warning: the volumes junto-linux-target and junto-linux-cargo were not kept "
+                                        r"within their limits: OSError: \[Errno 5\] Input/output error")
+        self.assertIn("Free space of the Docker volumes: 15.0 GiB, below the level of 20.0 GiB; emptying the volume "
+                      "junto-linux-target", result.stderr)
+        self.assertIn("Free space of the Docker volumes: 25.0 GiB; the build needs 20.0 GiB", result.stderr)
+        self.assertEqual(files(self.volumes.target), [".junto-linux-size"])
+        self.assertTrue(self.ran.exists())
 
     def test_a_low_reading_that_cannot_be_read_again_does_not_start_the_build(self):
         self.volumes.files(self.volumes.target, TARGET)
