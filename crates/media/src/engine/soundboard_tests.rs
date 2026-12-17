@@ -3810,3 +3810,160 @@ async fn a_stop_during_the_priming_mutes_and_empties_the_source() {
     assert_eq!(clear, Some(heard.len() - 1), "{heard:?}");
     assert!(probed.told.try_recv().is_err(), "the priming told its end");
 }
+
+/// The actor of an engine with no connection and no task of its own, as `Engine::start` makes
+/// it, for a test of one of its steps.
+fn bare_actor() -> super::super::Actor {
+    use super::super as engine;
+    let runtime = tokio::runtime::Handle::current();
+    let options = engine::EngineOptions {
+        camera: Arc::new(crate::camera::synthetic::SyntheticCamera::new()),
+        host: Arc::new(crate::audio::synthetic::SyntheticHost::with_tone(440.0)),
+        permission: Arc::new(crate::permission::FixedPermission::allowed()),
+        capture: Arc::new(crate::share::synthetic::SyntheticCapture::new()),
+    };
+    let access = options.permission.state();
+    let state = watch::Sender::new(engine::EngineState {
+        camera: crate::camera::CameraState::Off,
+        cameras: Vec::new(),
+        connection: engine::Connection::Connecting,
+        attempt: 0,
+        microphone: engine::MicrophoneState::Closed,
+        access,
+        published: false,
+        input_device: None,
+        input_replaced: false,
+        strong_paused: false,
+        output: engine::OutputState::Closed,
+        output_device: None,
+        own_shares: std::collections::BTreeMap::new(),
+        share_limit: 1,
+        share_ended: None,
+        shares: Vec::new(),
+        share_sounds: HashMap::new(),
+        watched: None,
+    });
+    let (commands, _) = mpsc::unbounded_channel();
+    let (internal, _) = mpsc::unbounded_channel();
+    let (frames, _) = mpsc::channel(1);
+    let config = engine::VoiceConfig::default();
+    engine::Actor {
+        id: 0,
+        camera: None,
+        camera_generation: 0,
+        camera_views: None,
+        remote_cameras: HashMap::new(),
+        camera_pictures: watch::Sender::new(HashMap::new()),
+        runtime: runtime.clone(),
+        options,
+        processor: Arc::new(Processor::new(config.processing)),
+        config,
+        controls: engine::Controls::default(),
+        talking: false,
+        volumes: HashMap::new(),
+        state,
+        levels: watch::Sender::new(engine::Levels::default()),
+        internal,
+        mixer: Mixer::shared(),
+        link: Arc::new(CaptureLink::default()),
+        stops: Arc::default(),
+        input_held: false,
+        #[cfg(feature = "test-support")]
+        replacement_hold: (None, None),
+        input_used: None,
+        camera_wait: (0, false),
+        #[cfg(feature = "test-support")]
+        camera_answers: 0,
+        frames,
+        source: Arc::default(),
+        pump: runtime.spawn(async {}),
+        room: None,
+        connected_at: None,
+        attempt: 0,
+        capture: None,
+        capture_generation: 0,
+        capture_recovered: None,
+        capture_stopped: false,
+        asking: false,
+        playout: None,
+        playout_generation: 0,
+        playout_recovered: None,
+        publication: engine::Publication::None,
+        publish_generation: 0,
+        microphone_returns: None,
+        remotes: HashMap::new(),
+        own_shares: std::collections::BTreeMap::new(),
+        share_limit: 1,
+        share_ended: None,
+        share_generation: 0,
+        replacements: 0,
+        permissions: None,
+        permissions_told: None,
+        permissions_sent: 0,
+        permissions_applied: 0,
+        permissions_held: Arc::new(watch::Sender::new(false)),
+        encoder_rule: Arc::default(),
+        arriving: HashSet::new(),
+        remote_pictures: HashMap::new(),
+        remote_sounds: HashMap::new(),
+        share_order: 0,
+        watch_choice: None,
+        watch_stopped: false,
+        share_volume: 1.0,
+        share_sounds: HashMap::new(),
+        share_sound_defaults: HashMap::new(),
+        view_size: engine::DEFAULT_VIEW,
+        view: watch::Sender::new(engine::View {
+            watched: None,
+            size: engine::DEFAULT_VIEW,
+        }),
+        pictures: engine::Pictures {
+            receiving: Arc::new(AtomicBool::new(true)),
+            main: Arc::new(watch::Sender::new(None)),
+            small: Arc::new(watch::Sender::new(HashMap::new())),
+        },
+        soundboard: State::new(commands.downgrade()),
+    }
+}
+
+/// Fix round 2 of the lead-in, item B1: the priming of the actor, on a published own track
+/// with no room, starts no listen and gives the device mix nothing, while it runs and after
+/// its zeros were given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_priming_of_the_actor_starts_no_listen_and_adds_nothing_to_the_device_mix() {
+    let mut actor = bare_actor();
+    let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    let track =
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(native.clone()));
+    let id = track.rtc_track().id();
+    let runtime = actor.runtime.clone();
+    let own = actor.soundboard.own_or_new(&runtime);
+    own.prepared = true;
+    own.track = Track::Published {
+        track,
+        source: Arc::new(native),
+        id,
+    };
+    assert!(actor.prime_soundboard());
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(own.priming.is_some() && !own.muted());
+    assert!(
+        actor.soundboard.listen.is_none(),
+        "the priming started a listen"
+    );
+    assert!(
+        actor.mixer.queues().is_empty(),
+        "{:?}",
+        actor.mixer.queues()
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        actor.soundboard.listen.is_none(),
+        "the priming started a listen"
+    );
+    assert!(
+        actor.mixer.queues().is_empty(),
+        "{:?}",
+        actor.mixer.queues()
+    );
+}

@@ -447,6 +447,38 @@ async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
     .await;
 }
 
+/// Fix round 2 of the lead-in, item B1: after a real prepare the priming runs, and the snapshot
+/// in which it runs shows no listen: the priming adds no sound of this device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_priming_of_a_prepare_runs_with_no_listen() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        step("the priming runs");
+        let started = tokio::time::Instant::now();
+        let check = loop {
+            let check = ann.check().await;
+            if check.priming {
+                break check;
+            }
+            assert!(started.elapsed() < STEP, "no priming: {check:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            !check.listening,
+            "the priming runs with a listen: {check:?}"
+        );
+        ann.until_check("the priming ended and the track is muted", |check| {
+            !check.priming && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+        assert!(!ann.check().await.listening);
+    })
+    .await;
+}
+
 /// The listener hears a sound only while the gate of the player is open, the player is not
 /// muted for it and its volume is above 0; a stop silences it, and the end of the connection
 /// of the player drops the track. A listen is heard on this device only.
