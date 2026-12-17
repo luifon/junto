@@ -1587,8 +1587,8 @@ impl Actor {
                         permission.can_publish_sources.as_slice(),
                     )
                 });
-                self.soundboard_permission(soundboard::permits(sends, soundboard::UNKNOWN_SOURCE));
                 self.sync_microphone();
+                self.soundboard_permission(soundboard::permits(sends, soundboard::UNKNOWN_SOURCE));
                 self.sync_share_sound();
                 if self.camera.is_some() && !self.may_send(1) {
                     self.end_camera(Some(crate::camera::CameraError::Blocked));

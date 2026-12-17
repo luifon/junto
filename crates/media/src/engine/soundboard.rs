@@ -2505,7 +2505,8 @@ impl Actor {
             self.connection(),
             self.room.as_ref().map(|room| room.connection_state()),
         );
-        let under_way = self.picture_publication_under_way();
+        let under_way = self.picture_publication_under_way()
+            || matches!(self.publication, Publication::Publishing);
         #[cfg(feature = "test-support")]
         self.soundboard.guards.push(under_way);
         let step = next_step(

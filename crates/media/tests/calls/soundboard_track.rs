@@ -2779,6 +2779,33 @@ async fn a_source_taken_away_and_given_back_is_heard_at_the_first_sound() {
     .await;
 }
 
+/// The microphone and the source Unknown taken away and given back together, as a block of a
+/// moderator and its end do: the microphone is published again first and the soundboard
+/// track after its answer, and the listener hears the first sound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_block_and_its_end_are_heard_at_the_first_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        set_sources(&room, &identity, &["CAMERA"]).await;
+        until_allowed(&ann, false, "the block takes the source away").await;
+        ben.until_level(ann.hz, "Ben no longer hears Ann", |level| {
+            level < ABSENT_DBFS
+        })
+        .await;
+        set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+        until_allowed(&ann, true, "the end of the block gives it back").await;
+        heard_after_the_return(&ann, &ben, &old).await;
+        ben.until_level(ann.hz, "Ben hears Ann again", |level| level > HEARD_DBFS)
+            .await;
+    })
+    .await;
+}
+
 /// A withdrawal and a return that the engine handles one after the other: the engine is held
 /// while the media server applies both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
