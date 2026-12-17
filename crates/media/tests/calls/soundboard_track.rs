@@ -130,13 +130,6 @@ fn signed(identity: &str, video: serde_json::Value) -> String {
 /// Sets the sources that a participant may publish, with the call of the API of the media
 /// server that the room check of the server of this repository makes.
 async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let api = std::env::var("JUNTO_TEST_LIVEKIT_API_URL").expect("the API of the media server");
-    let api = url::Url::parse(&api).unwrap();
-    let (host, port) = (
-        api.host_str().unwrap(),
-        api.port_or_known_default().unwrap(),
-    );
     let body = serde_json::json!({
         "room": room,
         "identity": identity,
@@ -146,14 +139,40 @@ async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
             "can_publish_data": false,
             "can_publish_sources": sources,
         },
-    })
-    .to_string();
+    });
+    room_service(room, "UpdateParticipant", body).await;
+}
+
+/// The media server lets the participant send the source Unknown now, by its own record.
+async fn server_allows_unknown(room: &str, identity: &str) -> bool {
+    let body = serde_json::json!({ "room": room, "identity": identity });
+    let participant = room_service(room, "GetParticipant", body).await;
+    let permission = &participant["permission"];
+    let sources = permission
+        .get("canPublishSources")
+        .or_else(|| permission.get("can_publish_sources"))
+        .and_then(|sources| sources.as_array())
+        .cloned()
+        .unwrap_or_default();
+    sources.is_empty() || sources.iter().any(|source| source == "UNKNOWN")
+}
+
+/// One call of the room service of the media server, as an administrator of the room.
+async fn room_service(room: &str, method: &str, body: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let api = std::env::var("JUNTO_TEST_LIVEKIT_API_URL").expect("the API of the media server");
+    let api = url::Url::parse(&api).unwrap();
+    let (host, port) = (
+        api.host_str().unwrap(),
+        api.port_or_known_default().unwrap(),
+    );
+    let body = body.to_string();
     let admin = signed(
         "test-admin",
         serde_json::json!({ "room": room, "roomAdmin": true }),
     );
     let request = format!(
-        "POST /twirp/livekit.RoomService/UpdateParticipant HTTP/1.1\r\nHost: {host}:{port}\r\n\
+        "POST /twirp/livekit.RoomService/{method} HTTP/1.1\r\nHost: {host}:{port}\r\n\
          Authorization: Bearer {admin}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -163,6 +182,8 @@ async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_, content) = answer.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(content).unwrap()
 }
 
 /// A sound of the soundboard: a tone, `millis` long.
@@ -2374,6 +2395,16 @@ async fn until_allowed(app: &App, allowed: bool, what: &str) {
     );
 }
 
+/// The fact of the engine after a full new connection is the permission that the media
+/// server holds for the participant: the rejoin takes the token that the media server last
+/// refreshed, which can come from before the last update of the permission.
+async fn as_the_server_states(app: &App, room: &str, identity: &str) -> bool {
+    let server = server_allows_unknown(room, identity).await;
+    let now = app.engine.state().borrow().clone();
+    assert_eq!(now.soundboard_allowed, server, "{now:?}");
+    server
+}
+
 /// A full new connection of the call library has started and ended.
 async fn reconnected(app: &App) {
     step("the full new connection ends");
@@ -2398,9 +2429,10 @@ async fn reconnected(app: &App) {
 /// The fact of the engine that the media server allows the soundboard track (ADR 0709): not
 /// before the connection, not after a join whose permission lists only the microphone, from
 /// the update that adds the source Unknown until the one that removes it, and not after the
-/// connection ended. A full new connection keeps the permission that the media server last
-/// gave, through the token that it refreshed with it, and the fact with it. A prepare
-/// publishes the track only while the fact holds.
+/// connection ended. After a full new connection the fact is the permission that the media
+/// server then holds, which follows the last update or, when the rejoin came before the token
+/// that the media server refreshed after it, the one before; the test then makes the update
+/// again in the new session. A prepare publishes the track only while the fact holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_engine_states_whether_the_media_server_allows_the_soundboard_track() {
@@ -2454,8 +2486,10 @@ async fn the_engine_states_whether_the_media_server_allows_the_soundboard_track(
 
         ann.engine.simulate_full_reconnect();
         reconnected(&ann).await;
-        let now = ann.engine.state().borrow().clone();
-        assert!(!now.soundboard_allowed, "{now:?}");
+        if as_the_server_states(&ann, &room, &identity).await {
+            set_sources(&room, &identity, &["MICROPHONE"]).await;
+            until_allowed(&ann, false, "Unknown is removed again in the new session").await;
+        }
 
         set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
         until_allowed(&ann, true, "Unknown is added in the new session").await;
@@ -2466,22 +2500,26 @@ async fn the_engine_states_whether_the_media_server_allows_the_soundboard_track(
         .await;
         ann.engine.simulate_full_reconnect();
         reconnected(&ann).await;
-        let now = ann.engine.state().borrow().clone();
-        assert!(
-            now.soundboard_allowed,
-            "the refreshed token keeps Unknown: {now:?}"
-        );
+        if !as_the_server_states(&ann, &room, &identity).await {
+            set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+            until_allowed(&ann, true, "Unknown is added again in the new session").await;
+            ann.engine.soundboard(Soundboard::Prepare);
+        }
         ann.until_check("the track is published again", |check| {
             soundboard_tracks(check) == [&muted_track()]
         })
         .await;
 
         ann.engine.simulate_connection_loss();
-        until_allowed(&ann, false, "the connection ended").await;
-        assert!(matches!(
-            ann.engine.state().borrow().connection,
-            Connection::Lost(_)
-        ));
+        step("the connection is lost");
+        let mut state = ann.engine.state();
+        let lost = tokio::time::timeout(
+            STEP,
+            state.wait_for(|state| matches!(state.connection, Connection::Lost(_))),
+        )
+        .await;
+        assert!(lost.is_ok_and(|seen| seen.is_ok()));
+        assert!(!ann.engine.state().borrow().soundboard_allowed);
     })
     .await;
 }
