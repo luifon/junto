@@ -3,7 +3,7 @@
 //! library without an engine, subscribes at the prepare; Ben, an engine, receives the track
 //! gated; Cal, a second participant without an engine, joins and subscribes about 1 s before
 //! the play. A run clicks for a listener when one of its first 10 frames after the play that are
-//! not quiet has a peak of at least 30,000.
+//! not quiet, wherever quiet frames fall among them, has a peak of at least 30,000.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +27,11 @@ const QUIET: i32 = 16;
 const FULL: i32 = 30_000;
 /// The frames read after a play: the first ones that are not quiet.
 const ROWS: usize = 10;
+/// The sign changes of the first channel of a frame of 10 ms of the tone of 1,000 Hz: 20, and
+/// the bounds of a frame that holds the tone.
+const TONE_CHANGES: std::ops::RangeInclusive<usize> = 17..=23;
+/// The peak of a frame that holds the tone of 8,000 after its rise.
+const TONE_PEAK: std::ops::RangeInclusive<i32> = 6_000..=10_000;
 /// When Ben is given the announce of a play, after the play.
 const ANNOUNCE_AFTER: Duration = Duration::from_millis(100);
 /// From a play to the end of its gate at Ben.
@@ -162,20 +167,30 @@ fn peak(frame: &[i16]) -> i32 {
         .unwrap_or(0)
 }
 
+/// The sign changes of the first channel of a frame.
+fn sign_changes(frame: &[i16]) -> usize {
+    let first: Vec<i16> = frame.iter().step_by(2).copied().collect();
+    first
+        .windows(2)
+        .filter(|pair| (pair[0] < 0) != (pair[1] < 0))
+        .count()
+}
+
 /// What a listener received after a play: the peaks of its first frames that are not quiet,
-/// and the first 8 samples of the first channel of each.
+/// the first 8 samples of the first channel of each, and the sign changes of the last.
 #[derive(Debug)]
 struct Heard {
     frames: usize,
     peaks: Vec<i32>,
     first8: Vec<Vec<i16>>,
+    last_changes: usize,
 }
 
 impl Heard {
     fn of(frames: &[Vec<i16>]) -> Self {
         let loud: Vec<&Vec<i16>> = frames
             .iter()
-            .skip_while(|frame| peak(frame) <= QUIET)
+            .filter(|frame| peak(frame) > QUIET)
             .take(ROWS)
             .collect();
         Self {
@@ -185,11 +200,22 @@ impl Heard {
                 .iter()
                 .map(|frame| frame.iter().step_by(2).take(8).copied().collect())
                 .collect(),
+            last_changes: loud.last().map_or(0, |frame| sign_changes(frame)),
         }
     }
 
     fn clicks(&self) -> bool {
         self.peaks.iter().any(|peak| *peak >= FULL)
+    }
+
+    /// The last of the rows holds the tone: its frequency and its level after the rise.
+    fn holds_the_tone(&self) -> bool {
+        self.peaks.len() == ROWS
+            && TONE_CHANGES.contains(&self.last_changes)
+            && self
+                .peaks
+                .last()
+                .is_some_and(|peak| TONE_PEAK.contains(peak))
     }
 }
 
@@ -299,7 +325,12 @@ async fn a_first_play_after_a_prepare_does_not_click() {
                 run.one_before.1,
                 run.ben_before
             );
-            assert!(run.one.peaks.len() == ROWS && run.cal.peaks.len() == ROWS);
+            assert!(
+                run.one.holds_the_tone() && run.cal.holds_the_tone(),
+                "run {number}: One {:?}, Cal {:?}",
+                run.one,
+                run.cal
+            );
             assert!(run.ben_before <= QUIET, "Ben played the priming");
             if run.one.clicks() {
                 println!("run {number}: One clicks, {:?}", run.one.first8);
@@ -322,4 +353,35 @@ async fn a_first_play_after_a_prepare_does_not_click() {
         assert!(clicks.1.len() <= CAL_CLICKS, "Cal clicked: {clicks:?}");
     })
     .await;
+}
+
+/// The frames of 10 ms of the test sound, with two channels, from its start.
+fn tone_frames(count: usize) -> Vec<Vec<i16>> {
+    sound()
+        .chunks(480)
+        .take(count)
+        .map(|frame| frame.iter().flat_map(|sample| [*sample, *sample]).collect())
+        .collect()
+}
+
+#[test]
+fn a_click_after_a_low_frame_and_nine_quiet_frames_is_found() {
+    let mut frames = vec![vec![0i16; 960]; 3];
+    frames.push(vec![100; 960]);
+    frames.extend(vec![vec![5i16; 960]; 9]);
+    frames.push(vec![32_000; 960]);
+    frames.extend(tone_frames(20));
+    let heard = Heard::of(&frames);
+    assert_eq!(heard.peaks[..2], [100, 32_000], "{heard:?}");
+    assert!(heard.clicks(), "{heard:?}");
+}
+
+#[test]
+fn a_clean_tone_does_not_click_and_holds_the_tone() {
+    let mut frames = vec![vec![0i16; 960]; 12];
+    frames.extend(tone_frames(20));
+    let heard = Heard::of(&frames);
+    assert!(!heard.clicks(), "{heard:?}");
+    assert!(heard.holds_the_tone(), "{heard:?}");
+    assert!(!Heard::of(&frames[..15]).holds_the_tone(), "too few rows");
 }
