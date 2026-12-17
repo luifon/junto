@@ -4028,19 +4028,20 @@ fn the_permission_of_the_source_unknown_is_judged_from_its_value() {
 }
 
 #[test]
-fn the_stale_entry_is_unpublished_in_a_settled_room_and_never_taken() {
-    let (stale, other) = (sid("TR_stale"), sid("TR_other"));
+fn an_entry_of_a_dead_object_is_found_whatever_its_identifier() {
+    let dead: HashSet<String> = ["dead-one".to_owned(), "dead-two".to_owned()].into();
+    let entries = [
+        (sid("TR_first"), Some("dead-one".to_owned())),
+        (sid("TR_live"), Some("live".to_owned())),
+        (sid("TR_again"), Some("dead-one".to_owned())),
+        (sid("TR_detached"), None),
+        (sid("TR_second"), Some("dead-two".to_owned())),
+    ];
     assert_eq!(
-        entry_step(Some(&stale), Some(&stale), true),
-        Entry::Unpublish
+        dead_entries(&dead, entries.clone()),
+        [sid("TR_first"), sid("TR_again"), sid("TR_second")]
     );
-    assert_eq!(entry_step(Some(&stale), Some(&stale), false), Entry::Wait);
-    assert_eq!(entry_step(Some(&stale), Some(&other), true), Entry::Take);
-    assert_eq!(entry_step(Some(&stale), Some(&other), false), Entry::Take);
-    assert_eq!(entry_step(Some(&stale), None, true), Entry::Publish);
-    assert_eq!(entry_step(Some(&stale), None, false), Entry::Publish);
-    assert_eq!(entry_step(None, Some(&other), true), Entry::Take);
-    assert_eq!(entry_step(None, None, false), Entry::Publish);
+    assert!(dead_entries(&HashSet::new(), entries).is_empty());
 }
 
 #[test]
@@ -4055,23 +4056,53 @@ fn a_read_settles_only_in_a_connected_room_with_the_same_identifier() {
     assert!(!settled(&old, held, held, &old, Connection::Reconnecting));
 }
 
+/// A new source and track object, as the actor makes them for an attempt.
+fn new_object(probe: &Probe) -> (Probe, LocalAudioTrack) {
+    let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    (
+        probe.clone(),
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(native)),
+    )
+}
+
+/// An attempt of the track that `make` gives, answered.
+fn answered_with(own: &mut Own<Probe>, make: impl FnOnce() -> (Probe, LocalAudioTrack)) -> String {
+    let now = Instant::now();
+    let (_, track) = own
+        .attempt_by(later(now, PUBLISH_LIMIT), now, make)
+        .unwrap();
+    own.answered();
+    track.rtc_track().id()
+}
+
 #[tokio::test]
-async fn a_withdrawal_loses_the_publication_and_marks_its_entry_stale() {
+async fn a_withdrawal_loses_the_publication_and_makes_its_object_dead() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
     probed.own.keep();
     unmuted(&probed.own);
-    let withdrawn = sid("TR_withdrawn");
-    assert!(probed.own.withdraw(Some(withdrawn.clone())));
+    let kept = probed.own.kept.as_ref().unwrap();
+    let (id, track) = (kept.id.clone(), kept.track.clone());
+    assert!(probed.own.withdraw());
     assert!(matches!(probed.own.track, Track::None));
-    assert_eq!(probed.own.stale, Some(withdrawn));
+    assert!(probed.own.kept.is_none(), "a dead object is not kept");
+    assert_eq!(probed.own.dead, HashSet::from([id.clone()]));
     assert!(probed.own.withdrawn);
-    assert!(probed.own.kept.as_ref().unwrap().track.is_muted());
-    assert!(probed.own.open(), "a tick runs while the entry is stale");
+    assert!(track.is_muted());
+    assert!(
+        probed.own.open(),
+        "a tick runs while a dead entry can be in the map"
+    );
     assert!(probed.own.allow_again());
     assert!(probed.own.prepared);
     assert!(!probed.own.withdrawn);
     assert!(!probed.own.allow_again(), "one publication again");
+    let new = answered_with(&mut probed.own, || new_object(&probe));
+    assert_ne!(new, id, "the return publishes a new track object");
+    assert_eq!(
+        probed.own.kept.as_ref().map(|kept| kept.id.clone()),
+        Some(new)
+    );
 }
 
 #[tokio::test]
@@ -4079,39 +4110,82 @@ async fn a_withdrawal_ends_a_running_play() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
     probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
     let number = probed.play(constant(1_000, 2_000));
     assert!(probed.own.play.is_some());
-    probed.own.withdraw(None);
+    probed.own.withdraw();
     assert!(probed.own.play.is_none());
     assert!(probed.own.muted());
     assert!(!probed.own.played(number));
-    assert_eq!(probed.own.stale, None);
+    assert!(probed.own.dead.contains(&id));
 }
 
 #[tokio::test]
 async fn a_withdrawal_while_a_request_runs_makes_its_answer_dead() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
-    probed.own.keep();
-    let kept = probed.own.kept.as_ref().unwrap();
+    let (source, track) = new_object(&probe);
+    let id = track.rtc_track().id();
     probed.own.track = Track::Publishing {
         attempt: 4,
-        track: kept.track.clone(),
-        source: kept.source.clone(),
+        track,
+        source,
     };
-    assert!(!probed.own.withdraw(Some(sid("TR_any"))));
+    assert!(probed.own.withdraw());
     assert_eq!(probed.own.refused, Some(4));
-    assert_eq!(probed.own.stale, None);
+    assert_eq!(probed.own.dead, HashSet::from([id.clone()]));
     assert!(probed.own.withdrawn);
     assert!(
         !probed.own.allow_again(),
         "the return waits for the answer of the request"
     );
-    probed.own.answered();
-    let late = sid("TR_late");
-    assert!(probed.own.withdraw(Some(late.clone())));
-    assert_eq!(probed.own.stale, Some(late));
+    probed.own.refused_answer(true);
+    assert!(matches!(probed.own.track, Track::None));
+    assert!(probed.own.kept.is_none(), "the dead answer is not kept");
+    assert_eq!(probed.own.refused, None);
     assert!(probed.own.allow_again());
+    let new = answered_with(&mut probed.own, || new_object(&probe));
+    assert_ne!(new, id);
+}
+
+#[tokio::test]
+async fn a_withdrawal_with_no_publication_makes_the_kept_object_dead() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let id = probed.own.kept.as_ref().unwrap().id.clone();
+    probed.own.lose();
+    assert!(matches!(probed.own.track, Track::None));
+    assert!(probed.own.withdraw(), "the kept object dies");
+    assert!(probed.own.kept.is_none());
+    assert_eq!(probed.own.dead, HashSet::from([id.clone()]));
+    assert!(probed.own.dead_seen, "the map is read for its entry");
+    assert!(!probed.own.withdrawn, "nothing waited to be published");
+    let (_, track) = probed.own.object(|| new_object(&probe));
+    assert_ne!(
+        track.rtc_track().id(),
+        id,
+        "the dead object is never used again"
+    );
+}
+
+#[tokio::test]
+async fn two_withdrawals_leave_both_objects_dead_and_publish_a_third() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let first = probed.own.kept.as_ref().unwrap().id.clone();
+    assert!(probed.own.withdraw());
+    assert!(probed.own.allow_again());
+    let second = answered_with(&mut probed.own, || new_object(&probe));
+    assert!(probed.own.withdraw());
+    assert!(probed.own.allow_again());
+    assert_eq!(
+        probed.own.dead,
+        HashSet::from([first.clone(), second.clone()])
+    );
+    let third = answered_with(&mut probed.own, || new_object(&probe));
+    assert!(third != first && third != second);
 }
 
 #[tokio::test]
@@ -4122,7 +4196,7 @@ async fn a_withdrawal_of_a_waiting_prepare_is_published_at_the_return() {
         until: later(Instant::now(), WAIT_LIMIT),
     };
     probed.own.prepared = true;
-    assert!(!probed.own.withdraw(None));
+    assert!(!probed.own.withdraw());
     assert!(matches!(probed.own.track, Track::None));
     assert!(probed.own.allow_again());
     assert!(probed.own.prepared);
@@ -4133,10 +4207,44 @@ async fn the_end_of_a_connection_forgets_a_withdrawal() {
     let probe = Probe::new();
     let mut probed = Probed::of(&probe);
     probed.own.keep();
-    probed.own.withdraw(Some(sid("TR_gone")));
+    assert!(probed.own.withdraw());
+    assert!(!probed.own.dead.is_empty());
     probed.own.reset();
-    assert_eq!(probed.own.stale, None);
+    assert!(probed.own.dead.is_empty() && !probed.own.dead_seen);
     assert!(!probed.own.withdrawn);
     assert_eq!(probed.own.refused, None);
     assert!(!probed.own.allow_again());
+}
+
+/// The answer of a request whose source was taken away, through the handler of the actor: its
+/// object is not kept and the try ends; the answer of another attempt is not taken as it.
+#[tokio::test]
+async fn the_answer_after_a_withdrawal_is_handled_as_dead_by_the_actor() {
+    let probe = Probe::new();
+    let mut actor = bare_actor();
+    let runtime = actor.runtime.clone();
+    let own = actor.soundboard.own_or_new(&runtime);
+    let (_, track) = new_object(&probe);
+    let source = Arc::new(NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS));
+    own.track = Track::Publishing {
+        attempt: 4,
+        track,
+        source,
+    };
+    own.prepared = true;
+    assert!(own.withdraw());
+    actor.soundboard_published(3, Err("an earlier attempt".to_owned()));
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert_eq!(own.refused, Some(4), "another attempt is not the dead one");
+    assert!(matches!(own.track, Track::Publishing { attempt: 4, .. }));
+    actor.soundboard_published(4, Err("no answer of the media server".to_owned()));
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert_eq!(own.refused, None);
+    assert!(matches!(own.track, Track::None));
+    assert!(own.kept.is_none());
+    assert!(own.withdrawn, "the return publishes again");
+    assert!(
+        actor.soundboard.published_muted.is_empty(),
+        "taken as a publication"
+    );
 }

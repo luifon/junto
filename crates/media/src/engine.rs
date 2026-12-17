@@ -1421,6 +1421,7 @@ impl Actor {
                 self.change(|state| state.connection = Connection::Connected);
                 self.sync_publication();
                 self.subscribe_remote_tracks();
+                self.soundboard_room_changed();
             }
             RoomEvent::Disconnected { reason } => {
                 let lost = match reason {
@@ -1576,7 +1577,9 @@ impl Actor {
                         self.share_track_republished(&previous_sid, publication);
                     }
                 }
+                self.soundboard_room_changed();
             }
+            RoomEvent::LocalTrackPublished { .. } => self.soundboard_room_changed(),
             RoomEvent::ParticipantPermissionChanged {
                 participant: Participant::Local(_),
                 permission,

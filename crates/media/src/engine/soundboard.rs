@@ -160,6 +160,17 @@ pub(super) enum Message {
     /// the actor for the second one between its reads of the map and its read of the time.
     #[cfg(feature = "test-support")]
     PublishLate(Duration, Duration),
+    /// The next publication of the own track gives a release when its request starts, and
+    /// tells its answer only once the release is sent or dropped.
+    #[cfg(feature = "test-support")]
+    HoldAnswer(oneshot::Sender<oneshot::Sender<()>>),
+    /// While set, the check of dead entries unpublishes nothing and finds each one staying.
+    #[cfg(feature = "test-support")]
+    HoldDead(bool),
+    /// Publishes the track object that died last again, as a full new connection of the call
+    /// library can.
+    #[cfg(feature = "test-support")]
+    PublishDead,
 }
 
 #[cfg(feature = "test-support")]
@@ -215,6 +226,14 @@ pub struct SoundboardCheck {
     /// For each received soundboard track, by its identifier: the length in frames of each
     /// run of quiet frames that its task received and that a frame that is not quiet ended.
     pub quiet_runs: Vec<Vec<usize>>,
+    /// For each answer to a publication of the own track: whether the microphone publication
+    /// started after its request, while no microphone publication ran at the request.
+    pub microphone_during: Vec<bool>,
+    /// For each priming that the actor started: the identifier of its track object, and
+    /// whether its end was told.
+    pub primings: Vec<(String, bool)>,
+    /// The identifiers of the entries of dead track objects that the engine unpublished.
+    pub dead_unpublished: Vec<TrackSid>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -358,26 +377,17 @@ pub(super) fn permits(permission: Option<(bool, &[i32])>, source: i32) -> bool {
     })
 }
 
-/// What the publication step does with the entry of the kept track object in the map, by the
-/// identifier that the entry had when the permission took the source away (ADR 0709).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Entry {
-    /// The withdrawn entry is still in the map of a settled room: it is unpublished.
-    Unpublish,
-    /// The withdrawn entry is still in the map, and the room is not settled.
-    Wait,
-    /// Another entry: the call library published the object again after the withdrawal.
-    Take,
-    Publish,
-}
-
-fn entry_step(stale: Option<&TrackSid>, entry: Option<&TrackSid>, settled: bool) -> Entry {
-    match entry {
-        None => Entry::Publish,
-        Some(sid) if stale == Some(sid) && settled => Entry::Unpublish,
-        Some(sid) if stale == Some(sid) => Entry::Wait,
-        Some(_) => Entry::Take,
-    }
+/// The entries of the map whose track is a dead object, by the identifier of the track object,
+/// whatever the identifier of the publication (ADR 0709).
+fn dead_entries<T>(
+    dead: &HashSet<String>,
+    entries: impl IntoIterator<Item = (T, Option<String>)>,
+) -> Vec<T> {
+    entries
+        .into_iter()
+        .filter(|(_, track)| track.as_ref().is_some_and(|id| dead.contains(id)))
+        .map(|(entry, _)| entry)
+        .collect()
 }
 
 /// A publication as the mute reads it: its track, with the mute state of the track. Without
@@ -1083,8 +1093,9 @@ enum Track<S> {
     },
 }
 
-/// The source and the track object of the first answered publication of a connection: the
-/// engine makes no other until the connection ends.
+/// The source and the track object of the first answered publication of a connection, or of
+/// the first after a withdrawal: the engine makes no other until the connection ends or the
+/// permission takes the source away.
 struct Kept<S> {
     track: LocalAudioTrack,
     source: S,
@@ -1113,9 +1124,13 @@ struct Own<S = Arc<NativeAudioSource>> {
     tick_armed: bool,
     /// The time at which the tick that is handled now was due.
     due: Option<Instant>,
-    /// The identifier of the entry of the own track in the map when the permission took the
-    /// source away: the entry is dead and is unpublished, never taken.
-    stale: Option<TrackSid>,
+    /// The identifiers of the track objects that the permission took: never taken or published
+    /// again, and their entries in the map are unpublished. Kept until the connection ends.
+    dead: HashSet<String>,
+    /// An entry of a dead object was seen in the map and is to be read again.
+    dead_seen: bool,
+    #[cfg(feature = "test-support")]
+    dead_tracks: Vec<LocalAudioTrack>,
     /// The permission took the own publication or its request: it is published again, as a
     /// prepare, when the source is allowed again.
     withdrawn: bool,
@@ -1147,7 +1162,10 @@ impl<S: Sink> Own<S> {
             mute_until: None,
             tick_armed: false,
             due: None,
-            stale: None,
+            dead: HashSet::new(),
+            dead_seen: false,
+            #[cfg(feature = "test-support")]
+            dead_tracks: Vec::new(),
             withdrawn: false,
             refused: None,
         }
@@ -1363,33 +1381,68 @@ impl<S: Sink> Own<S> {
         self.kept = None;
         self.pending = None;
         self.prepared = false;
-        self.stale = None;
+        self.dead.clear();
+        self.dead_seen = false;
         self.withdrawn = false;
         self.refused = None;
     }
 
-    /// The permission took the source away. A publication is lost at once, and its entry in
-    /// the map is stale; the answer of a request that runs is dead. Returns whether a stale
-    /// entry is to be unpublished.
-    fn withdraw(&mut self, entry: Option<TrackSid>) -> bool {
-        match &self.track {
-            Track::None => return false,
+    /// The permission took the source away: every track object that the engine holds is dead,
+    /// the kept one, the published one and that of a request that runs. A publication is lost
+    /// at once; the answer of a request is dead. Returns whether an object died, so that the map
+    /// is to be read for its entries.
+    fn withdraw(&mut self) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            let tracks = match &self.track {
+                Track::Publishing { track, .. } | Track::Published { track, .. } => {
+                    Some(track.clone())
+                }
+                Track::None | Track::Waiting { .. } => None,
+            };
+            self.dead_tracks
+                .extend(self.kept.as_ref().map(|kept| kept.track.clone()));
+            self.dead_tracks.extend(tracks);
+        }
+        let kept = self.kept.take().map(|kept| kept.id);
+        let held = match &self.track {
+            Track::None => None,
             Track::Waiting { .. } => {
                 self.withdrawn = self.prepared || self.pending.is_some();
                 self.end_wait();
-                return false;
+                None
             }
-            Track::Publishing { attempt, .. } => {
+            Track::Publishing { attempt, track, .. } => {
                 self.refused = Some(*attempt);
                 self.withdrawn = true;
-                return false;
+                Some(track.rtc_track().id())
             }
-            Track::Published { .. } => {}
+            Track::Published { track, id, .. } => {
+                if !track.is_muted() {
+                    track.mute();
+                }
+                let id = id.clone();
+                self.withdrawn = true;
+                self.lose();
+                Some(id)
+            }
+        };
+        let died = kept.is_some() || held.is_some();
+        self.dead.extend(kept);
+        self.dead.extend(held);
+        self.dead_seen |= died;
+        died
+    }
+
+    /// The answer of a request that the permission took: its object is dead and is not kept.
+    fn refused_answer(&mut self, published: bool) {
+        self.refused = None;
+        if published {
+            self.track = Track::None;
+            self.primes = false;
+        } else {
+            self.end_wait();
         }
-        self.withdrawn = true;
-        self.lost_publication();
-        self.stale = entry;
-        self.stale.is_some()
     }
 
     /// The source is allowed again: what the permission took is published again as a prepare
@@ -1471,7 +1524,7 @@ impl<S: Sink> Own<S> {
 
     fn open(&self) -> bool {
         matches!(self.track, Track::Waiting { .. })
-            || self.stale.is_some()
+            || self.dead_seen
             || self.mute_until.is_some()
             || self.play.is_some()
             || self.priming.is_some()
@@ -1541,6 +1594,22 @@ pub(super) struct State {
     listen_started: Option<Instant>,
     #[cfg(feature = "test-support")]
     listened: Vec<Duration>,
+    #[cfg(feature = "test-support")]
+    answer_hold: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    /// The generation of the microphone publication at the request of the own track, while no
+    /// microphone publication ran then.
+    #[cfg(feature = "test-support")]
+    microphone_at_request: Option<u64>,
+    #[cfg(feature = "test-support")]
+    microphone_during: Vec<bool>,
+    /// Each priming started: its track object, its order number and whether it ended.
+    #[cfg(feature = "test-support")]
+    primings: Vec<(String, u64, bool)>,
+    #[cfg(feature = "test-support")]
+    dead_held: bool,
+    /// The identifiers of the dead entries that the check unpublished.
+    #[cfg(feature = "test-support")]
+    dead_unpublished: Vec<TrackSid>,
 }
 
 impl State {
@@ -1571,6 +1640,18 @@ impl State {
             listen_started: None,
             #[cfg(feature = "test-support")]
             listened: Vec::new(),
+            #[cfg(feature = "test-support")]
+            answer_hold: None,
+            #[cfg(feature = "test-support")]
+            microphone_at_request: None,
+            #[cfg(feature = "test-support")]
+            microphone_during: Vec::new(),
+            #[cfg(feature = "test-support")]
+            primings: Vec::new(),
+            #[cfg(feature = "test-support")]
+            dead_held: false,
+            #[cfg(feature = "test-support")]
+            dead_unpublished: Vec::new(),
         }
     }
 
@@ -2081,6 +2162,33 @@ impl Engine {
             .send(Command::Soundboard(Message::ReleaseSubscription(Some(sid))));
     }
 
+    /// Holds the answer of the next publication of the own track: the release comes when its
+    /// request starts.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_answer(
+        &self,
+    ) -> impl Future<Output = Option<oneshot::Sender<()>>> + Send + 'static + use<> {
+        let (told, release) = oneshot::channel();
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldAnswer(told)));
+        async move { release.await.ok() }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_hold_dead(&self, held: bool) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::HoldDead(held)));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_publish_dead(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::PublishDead));
+    }
+
     #[cfg(feature = "test-support")]
     pub fn soundboard_drop_received(&self, sid: TrackSid) {
         let _ = self
@@ -2121,23 +2229,21 @@ impl Actor {
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
-        if matches!(own.track, Track::None) && !own.withdrawn && own.stale.is_none() {
+        if matches!(own.track, Track::None)
+            && !own.withdrawn
+            && own.kept.is_none()
+            && !own.dead_seen
+        {
             return;
         }
         if may_send {
             if own.allow_again() {
-                tracing::info!("the soundboard source is allowed again: the track is published");
+                tracing::info!("the soundboard source is allowed again: a new track is published");
                 self.publish_soundboard();
             }
         } else {
-            let entry = match (&own.track, &self.room) {
-                (Track::Published { id, .. }, Some(room)) => {
-                    our_publication(room, id).map(|publication| publication.sid())
-                }
-                _ => None,
-            };
             tracing::info!("the soundboard source was taken away: the track is withdrawn");
-            if own.withdraw(entry) {
+            if own.withdraw() {
                 self.publish_soundboard();
             }
             self.apply_soundboard_mute();
@@ -2145,54 +2251,87 @@ impl Actor {
         self.arm_soundboard_tick();
     }
 
-    /// Reads the entry of the kept track object in the map, and unpublishes it while it is the
-    /// stale one and the read is settled: the read and the unpublish run with no wait between
-    /// them, so that a full new connection of the call library does not copy the entry while
-    /// it is unpublished.
-    fn soundboard_entry(&mut self) -> Entry {
+    /// A room event after which the call library can hold an entry of a dead object again
+    /// (ADR 0709): with no dead object it reads nothing.
+    pub(super) fn soundboard_room_changed(&mut self) {
+        if self
+            .soundboard
+            .own
+            .as_ref()
+            .is_none_or(|own| own.dead.is_empty())
+        {
+            return;
+        }
+        self.publish_soundboard();
+        self.arm_soundboard_tick();
+    }
+
+    /// Unpublishes every entry of the map whose track is a dead object. Each is read in a
+    /// settled read and unpublished with no wait between the read and
+    /// `LocalParticipant::unpublish_track`, so that a full new connection of the call library
+    /// does not copy the entry while it is unpublished. Returns whether such an entry stays.
+    fn soundboard_dead(&mut self) -> bool {
         let engine = self.connection();
         let (Some(room), Some(own)) = (&self.room, &mut self.soundboard.own) else {
-            return Entry::Publish;
+            return false;
         };
-        let Some(kept) = &own.kept else {
-            own.stale = None;
-            return Entry::Publish;
-        };
-        let sid_before = kept.track.sid();
-        let before = room.connection_state();
-        let entry = our_publication(room, &kept.id).map(|publication| publication.sid());
-        let after = room.connection_state();
-        let sid_after = kept.track.sid();
-        let settled = settled(&sid_before, before, after, &sid_after, engine);
-        let step = entry_step(own.stale.as_ref(), entry.as_ref(), settled);
-        match (step, entry) {
-            (Entry::Unpublish, Some(sid)) => {
-                let participant = room.local_participant();
-                let mut unpublish =
-                    Box::pin(async move { participant.unpublish_track(&sid).await.map(|_| ()) });
-                match (&mut unpublish).now_or_never() {
-                    Some(result) => {
-                        if let Err(error) = result {
-                            tracing::debug!(%error, "the stale soundboard entry was not unpublished");
-                        }
-                        tracing::info!("the stale soundboard publication was unpublished");
-                        own.stale = None;
-                        Entry::Publish
+        if own.dead.is_empty() {
+            return false;
+        }
+        let participant = room.local_participant();
+        let found = dead_entries(
+            &own.dead,
+            participant
+                .track_publications()
+                .into_values()
+                .filter_map(|publication| publication.track())
+                .map(|track| {
+                    let id = track.rtc_track().id();
+                    (track, Some(id))
+                }),
+        );
+        let mut stays = false;
+        for track in found {
+            let sid_before = track.sid();
+            let before = room.connection_state();
+            let entry =
+                our_publication(room, &track.rtc_track().id()).map(|publication| publication.sid());
+            let after = room.connection_state();
+            let sid_after = track.sid();
+            let Some(entry) = entry else {
+                continue;
+            };
+            #[cfg(feature = "test-support")]
+            if self.soundboard.dead_held {
+                stays = true;
+                continue;
+            }
+            if entry != sid_before || !settled(&sid_before, before, after, &sid_after, engine) {
+                stays = true;
+                continue;
+            }
+            #[cfg(feature = "test-support")]
+            self.soundboard.dead_unpublished.push(entry.clone());
+            let participant = participant.clone();
+            let mut unpublish =
+                Box::pin(async move { participant.unpublish_track(&entry).await.map(|_| ()) });
+            match (&mut unpublish).now_or_never() {
+                Some(result) => {
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "a dead soundboard entry was not unpublished");
                     }
-                    None => {
-                        self.runtime.spawn(async move {
-                            let _ = unpublish.await;
-                        });
-                        Entry::Wait
-                    }
+                    tracing::info!("a dead soundboard publication was unpublished");
+                }
+                None => {
+                    self.runtime.spawn(async move {
+                        let _ = unpublish.await;
+                    });
+                    stays = true;
                 }
             }
-            (Entry::Take | Entry::Publish, _) => {
-                own.stale = None;
-                step
-            }
-            (step, _) => step,
         }
+        own.dead_seen = stays;
+        stays
     }
 
     pub(super) fn soundboard(&mut self, message: Message) {
@@ -2204,6 +2343,18 @@ impl Actor {
             }
             Message::Published(attempt, result) => self.soundboard_published(attempt, result),
             Message::Played(number) => {
+                #[cfg(feature = "test-support")]
+                for priming in &mut self.soundboard.primings {
+                    if priming.1 == number
+                        && self.soundboard.own.as_ref().is_some_and(|own| {
+                            own.priming
+                                .as_ref()
+                                .is_some_and(|priming| priming.number == number)
+                        })
+                    {
+                        priming.2 = true;
+                    }
+                }
                 if let Some(own) = &mut self.soundboard.own
                     && own.played(number)
                 {
@@ -2277,6 +2428,39 @@ impl Actor {
             }
             #[cfg(feature = "test-support")]
             Message::DropReceived(sid) => self.soundboard.drop_received(&sid),
+            #[cfg(feature = "test-support")]
+            Message::HoldAnswer(told) => self.soundboard.answer_hold = Some(told),
+            #[cfg(feature = "test-support")]
+            Message::HoldDead(held) => {
+                self.soundboard.dead_held = held;
+                if !held {
+                    self.publish_soundboard();
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Message::PublishDead => {
+                let track = self
+                    .soundboard
+                    .own
+                    .as_ref()
+                    .and_then(|own| own.dead_tracks.last().cloned());
+                if let (Some(track), Some(room)) = (track, &self.room) {
+                    let participant = room.local_participant();
+                    let options = TrackPublishOptions {
+                        source: TrackSource::Unknown,
+                        ..TrackPublishOptions::default()
+                    };
+                    self.runtime.spawn(async move {
+                        let result = participant
+                            .publish_track(LocalTrack::Audio(track), options)
+                            .await;
+                        tracing::info!(
+                            published = result.is_ok(),
+                            "a dead soundboard object was published again"
+                        );
+                    });
+                }
+            }
         }
         self.arm_soundboard_tick();
     }
@@ -2386,7 +2570,7 @@ impl Actor {
             .soundboard
             .own
             .as_ref()
-            .is_some_and(|own| matches!(own.track, Track::Waiting { .. }) || own.stale.is_some())
+            .is_some_and(|own| matches!(own.track, Track::Waiting { .. }) || own.dead_seen)
         {
             self.publish_soundboard();
         }
@@ -2449,6 +2633,7 @@ impl Actor {
     /// under way (ADR 0737). It stays until the connection ends or the publication is lost.
     fn publish_soundboard(&mut self) {
         let lost = self.soundboard_lost();
+        let dead = self.soundboard_dead();
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
@@ -2465,27 +2650,21 @@ impl Actor {
             }
             Track::Publishing { .. } => return,
         };
-        let kept = own.kept.is_some();
-        let in_map = match self.soundboard_entry() {
-            Entry::Take => true,
-            Entry::Publish => false,
-            Entry::Unpublish | Entry::Wait => {
-                let Some(own) = &mut self.soundboard.own else {
-                    return;
+        if dead {
+            let now = Instant::now();
+            if wait_goes_on(now, waited, own.prepared, own.pending.is_some()) {
+                own.track = Track::Waiting {
+                    until: waited.unwrap_or_else(|| later(now, WAIT_LIMIT)),
                 };
-                let now = Instant::now();
-                if wait_goes_on(now, waited, own.prepared, own.pending.is_some()) {
-                    own.track = Track::Waiting {
-                        until: waited.unwrap_or_else(|| later(now, WAIT_LIMIT)),
-                    };
-                } else {
-                    own.end_wait();
-                }
-                return;
+            } else {
+                own.end_wait();
             }
-        };
-        let Some(own) = &mut self.soundboard.own else {
             return;
+        }
+        let kept = own.kept.is_some();
+        let in_map = match (&own.kept, &self.room) {
+            (Some(kept), Some(room)) => our_publication(room, &kept.id).is_some(),
+            _ => false,
         };
         if object_step(kept, in_map) == Object::Take {
             tracing::info!("the kept soundboard track is published");
@@ -2505,8 +2684,7 @@ impl Actor {
             self.connection(),
             self.room.as_ref().map(|room| room.connection_state()),
         );
-        let under_way = self.picture_publication_under_way()
-            || matches!(self.publication, Publication::Publishing);
+        let under_way = self.picture_publication_under_way();
         #[cfg(feature = "test-support")]
         self.soundboard.guards.push(under_way);
         let step = next_step(
@@ -2575,11 +2753,28 @@ impl Actor {
             ..TrackPublishOptions::default()
         };
         let commands = self.soundboard.commands.clone();
+        #[cfg(feature = "test-support")]
+        let held = self.soundboard.answer_hold.take();
+        #[cfg(feature = "test-support")]
+        {
+            self.soundboard.microphone_at_request =
+                matches!(self.publication, Publication::None).then_some(self.publish_generation);
+        }
         self.runtime.spawn(async move {
+            #[cfg(feature = "test-support")]
+            let released = held.map(|told| {
+                let (release, released) = oneshot::channel::<()>();
+                let _ = told.send(release);
+                released
+            });
             let result = publish_by(until, || {
                 participant.publish_track(LocalTrack::Audio(track), options)
             })
             .await;
+            #[cfg(feature = "test-support")]
+            if let Some(released) = released {
+                let _ = released.await;
+            }
             tell(&commands, Message::Published(attempt, result));
         });
     }
@@ -2589,22 +2784,29 @@ impl Actor {
         attempt: u64,
         result: Result<LocalTrackPublication, String>,
     ) {
+        #[cfg(feature = "test-support")]
+        {
+            let during = self
+                .soundboard
+                .microphone_at_request
+                .take()
+                .is_some_and(|generation| {
+                    generation != self.publish_generation
+                        && !matches!(self.publication, Publication::None)
+                });
+            self.soundboard.microphone_during.push(during);
+        }
         let Some(own) = &mut self.soundboard.own else {
             return;
         };
         let current =
             matches!(own.track, Track::Publishing { attempt: held, .. } if held == attempt);
         if current && own.refused == Some(attempt) {
-            own.refused = None;
-            match result {
-                Ok(publication) => {
-                    tracing::info!(track = %publication.sid(),
-                        "the answer to a soundboard publication came after its source was taken away");
-                    own.answered();
-                    own.withdraw(Some(publication.sid()));
-                }
-                Err(_) => own.end_wait(),
+            if let Ok(publication) = &result {
+                tracing::info!(track = %publication.sid(),
+                    "the answer to a soundboard publication came after its source was taken away");
             }
+            own.refused_answer(result.is_ok());
             if self.may_send(UNKNOWN_SOURCE)
                 && let Some(own) = &mut self.soundboard.own
             {
@@ -2667,6 +2869,15 @@ impl Actor {
         let primed = own.prime(Instant::now(), |own| {
             settled = set_mute(own, room);
         });
+        #[cfg(feature = "test-support")]
+        if primed
+            && let Some(own) = &self.soundboard.own
+            && let (Track::Published { id, .. }, Some(priming)) = (&own.track, &own.priming)
+        {
+            self.soundboard
+                .primings
+                .push((id.clone(), priming.number, false));
+        }
         if primed {
             tracing::info!("the soundboard track is primed");
             self.settle_soundboard_mute(settled);
@@ -2909,6 +3120,14 @@ impl Actor {
                         .unwrap_or_default()
                 })
                 .collect(),
+            microphone_during: self.soundboard.microphone_during.clone(),
+            primings: self
+                .soundboard
+                .primings
+                .iter()
+                .map(|(id, _, ended)| (id.clone(), *ended))
+                .collect(),
+            dead_unpublished: self.soundboard.dead_unpublished.clone(),
         }
     }
 }

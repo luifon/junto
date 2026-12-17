@@ -512,7 +512,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Negotiations {
 }
 
 /// Keep the engine's progress and shutdown logs with the test that owns its threads.
-fn log_into_test_output() {
+pub fn log_into_test_output() {
     use tracing_subscriber::Layer;
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt;
