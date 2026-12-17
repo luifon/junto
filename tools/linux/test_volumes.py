@@ -203,7 +203,13 @@ def free_kib(path):
         raise OSError(5, "Input/output error")
     used = sum(volumes.size_kib(os.path.join(volumes_directory, name)) for name in os.listdir(volumes_directory))
     return int(disk) * 1024 * 1024 - used
-volumes.free_kib = free_kib
+first = []
+def lagging(path):
+    # A disk that states the free space of the first look until later.
+    if not first:
+        first.append(free_kib(path))
+    return first[0]
+volumes.free_kib = lagging if os.environ.get("FAKE_FREE_LAGS") else free_kib
 sys.exit(volumes.main(arguments))
 '''
 
@@ -419,6 +425,13 @@ class Limits(unittest.TestCase):
                       "junto-linux-target", result.stdout)
         self.assertIn("Free space of the Docker volumes: 28.0 GiB; the build needs 20.0 GiB", result.stdout)
         self.assertEqual(files(target), [".junto-linux-run", ".junto-linux-size"])
+        self.assertEqual(len(self.machine.built()), 1)
+
+    def test_space_that_emptying_released_counts_before_the_disk_states_it(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_FREE_LAGS": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Free space of the Docker volumes: 28.0 GiB; the build needs 20.0 GiB", result.stdout)
         self.assertEqual(len(self.machine.built()), 1)
 
     def test_too_little_free_space_after_emptying_the_target_stops_the_run_before_the_build(self):

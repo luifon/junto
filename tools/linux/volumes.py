@@ -208,6 +208,7 @@ def emptied(top, name):
     empty(top)
     size, _ = measure(top)
     say(f"Volume {name}: emptied in {time.monotonic() - began:.1f} s, {gib(size)} left")
+    return size
 
 
 def keep_within(top, name, limit, incremental):
@@ -228,13 +229,15 @@ def keep_within(top, name, limit, incremental):
         say(f"Volume {name}: {gib(size)} without its incremental directories, measured in {seconds:.1f} s")
     if size > limit:
         say(f"Volume {name}: {gib(size)}, above its limit of {gib(limit)}; emptying it")
-        emptied(top, name)
+        size = emptied(top, name)
+    return size
 
 
 def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_limit, level, allowed):
     target_limit, cargo_limit = int(target_limit), int(cargo_limit)
+    target_size = 0
     if allowed == "yes":
-        keep_within(target, target_name, target_limit, True)
+        target_size = keep_within(target, target_name, target_limit, True)
         keep_within(cargo, cargo_name, cargo_limit, False)
     free = None
     try:
@@ -246,8 +249,9 @@ def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_lim
         if free < level and allowed == "yes":
             say(f"Free space of the Docker volumes: {gib(free)}, below the level of {gib(level)}; "
                 f"emptying the volume {target_name}")
-            emptied(target, target_name)
-            free = free_kib(target)
+            left = emptied(target, target_name)
+            # A file system can state the space of removed files as free only some time later.
+            free = max(free_kib(target), free + target_size - left)
         say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
     for top in (target, cargo):
         Path(top, STAMP).touch()
