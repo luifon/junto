@@ -275,7 +275,7 @@ async fn the_timer_ends_a_short_play_after_its_margin_and_announces_one_end() {
     let answered = Instant::now();
     let told = until_ended(&mut to_ben, play_id).await;
     assert!(
-        answered.elapsed() >= Wait::from_millis(251),
+        answered.elapsed() >= Wait::from_millis(371),
         "{:?}",
         answered.elapsed()
     );
@@ -905,11 +905,12 @@ async fn end_intervals(server: &TestServer, tries: i64) -> Vec<Wait> {
 }
 
 /// Each try after a failed one comes one second later. It also waits again until the stored
-/// end of the play, which the clock of the test, standing still, keeps 251 ms ahead.
+/// end of the play, which the clock of the test, standing still, keeps 371 ms ahead: a wait of
+/// 371 ms, which leaves about 629 ms under the ceiling of 2 s for the retry.
 fn one_second_apart(intervals: &[Wait]) {
     for interval in intervals {
         assert!(
-            (Wait::from_millis(1_251)..Wait::from_secs(2)).contains(interval),
+            (Wait::from_millis(1_371)..Wait::from_secs(2)).contains(interval),
             "{intervals:?}"
         );
     }
@@ -930,7 +931,7 @@ async fn an_end_that_fails_twice_ends_the_play_at_the_third_try() {
     let answered = Instant::now();
     let told = until_ended(&mut to_ben, play_id).await;
     assert!(
-        answered.elapsed() >= Wait::from_millis(2_251),
+        answered.elapsed() >= Wait::from_millis(2_371),
         "{:?}",
         answered.elapsed()
     );
