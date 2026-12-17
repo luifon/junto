@@ -561,14 +561,20 @@ class Command(Case):
 # FAKE_ROOT/state.json and writes each command as a JSON list to FAKE_ROOT/commands. A volume in
 # FAKE_VOLUMES_IN_USE is refused as Docker refuses a volume that a container uses. `volume inspect`
 # sets the time of the file FAKE_INSPECT_TOUCHES to now, as a run that starts during the look, and
-# gives a time that cannot be read with FAKE_INSPECT_GARBAGE.
+# gives a time that cannot be read with FAKE_INSPECT_GARBAGE. A command that starts with the words of
+# FAKE_HOLD writes FAKE_ROOT/held and waits until FAKE_ROOT/release exists, and FAKE_IMAGE_RM_FAILS
+# makes Docker refuse `image rm`.
 DOCKER = r'''#!/usr/bin/env python3
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
 from pathlib import Path
 root = Path(os.environ["FAKE_ROOT"])
 arguments = sys.argv[1:]
 with open(root / "commands", "a") as file:
     file.write(json.dumps(arguments) + "\n")
+if os.environ.get("FAKE_HOLD") and arguments[:2] == os.environ["FAKE_HOLD"].split():
+    (root / "held").touch()
+    while not (root / "release").exists():
+        time.sleep(0.02)
 lock = open(root / "state.lock", "a")
 fcntl.flock(lock, fcntl.LOCK_EX)
 state = json.loads((root / "state.json").read_text())
@@ -594,10 +600,10 @@ elif command == "volume" and sub == "create":
     state["volumes"].setdefault(arguments[-1], {"labels": labels, "created": "2026-01-01T00:00:00Z"})
     save()
 elif command == "volume" and sub == "ls":
-    key = arguments[arguments.index("--filter") + 1].split("=", 1)[1]
+    key = arguments[arguments.index("--filter") + 1].split("=", 1)[1] if "--filter" in arguments else None
     for name, data in state["volumes"].items():
-        if key in data["labels"]:
-            print(f"{name}\t{data['labels'][key]}")
+        if key is None or key in data["labels"]:
+            print(f"{name}\t{data['labels'].get(key or 'junto-linux-volume', '')}")
 elif command == "volume" and sub == "inspect":
     if os.environ.get("FAKE_INSPECT_TOUCHES"):
         os.utime(os.environ["FAKE_INSPECT_TOUCHES"])
@@ -612,6 +618,9 @@ elif command == "volume" and sub == "rm":
 elif command == "image" and sub == "ls":
     label = arguments[arguments.index("--filter") + 1].split("=", 1)[1]
     print("\n".join(image["id"] for image in state["images"] if image["label"] == label))
+elif command == "image" and sub == "rm" and os.environ.get("FAKE_IMAGE_RM_FAILS"):
+    print("Error response from daemon: conflict: unable to delete image (must be forced)", file=sys.stderr)
+    sys.exit(1)
 elif command == "image" and sub == "rm":
     state["images"] = [image for image in state["images"] if image["id"] not in arguments[3:]]
     save()
@@ -687,6 +696,11 @@ class Machine:
     def sweep(self, prefix="junto-linux", days=7, extra=None):
         return subprocess.run([sys.executable, str(self.linux / "volumes.py"), "unused", prefix, str(days)],
                               capture_output=True, text=True, env=dict(self.environment, **(extra or {})), timeout=60)
+
+    def start_sweep(self, prefix, extra=None):
+        return subprocess.Popen([sys.executable, str(self.linux / "volumes.py"), "unused", prefix, "7"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                env=dict(self.environment, **(extra or {})))
 
 
 class Runner(unittest.TestCase):
@@ -829,7 +843,9 @@ class UnusedPrefixes(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stderr, r"^Prefix junto-linux-old: no run since \S+; removed its volume junto-linux-old-cargo\n"
                                         r"Prefix junto-linux-old: no run since \S+; removed its volume junto-linux-old-target\n"
-                                        r"Prefix junto-linux-old: removed its image chain of 2 images\n$")
+                                        r"Prefix junto-linux-old: removed its image chain of 2 images\n"
+                                        r"Prefix junto-linux-unlabelled: its volumes junto-linux-unlabelled-cargo and "
+                                        r"junto-linux-unlabelled-target are left; its images and its file stay\n$")
         self.assertEqual(self.removed(), ["junto-linux-old-cargo", "junto-linux-old-target"])
         self.assertFalse([image for image in self.machine.state()["images"] if "old" in image["id"]])
         self.assertEqual(len(self.machine.state()["images"]), 10)
@@ -863,6 +879,83 @@ class UnusedPrefixes(unittest.TestCase):
         self.assertIn("Prefix junto-linux-old: its last run changed during the look; its volume junto-linux-old-cargo stays",
                       result.stderr)
         self.assertEqual(len(self.machine.state()["images"]), 2)
+
+    WAITING = "Unused prefixes: waiting until the sweep of another run has ended"
+
+    def concurrent(self, hold, second_prefix):
+        """A sweep held at the first command that starts with `hold`, and a second sweep started then."""
+        first = self.machine.start_sweep("junto-linux", {"FAKE_HOLD": hold})
+        self.addCleanup(first.kill)
+        waited(self.machine.root / "held")
+        second = self.machine.start_sweep(second_prefix)
+        self.addCleanup(second.kill)
+        stderr = read_until(second, self.WAITING)
+        (self.machine.root / "release").touch()
+        stderr += second.stderr.read()
+        first_stderr = first.stderr.read()
+        self.assertEqual(first.wait(timeout=60), 0, first_stderr)
+        self.assertEqual(second.wait(timeout=60), 0, stderr)
+        first.stderr.close()
+        second.stderr.close()
+        return first_stderr, stderr
+
+    def test_two_sweeps_at_the_same_time_remove_each_volume_once_and_the_second_waits(self):
+        self.machine.prefix("junto-linux-old", 30, last_run_days=8)
+        first, second = self.concurrent("volume rm", "junto-linux-other")
+        self.assertEqual(self.removed(), ["junto-linux-old-cargo", "junto-linux-old-target"], first + second)
+        self.assertIn(self.WAITING, second)
+        self.assertNotIn("stay", first + second)
+        self.assertEqual(self.machine.state()["images"], [])
+        self.assertEqual(sorted(os.listdir(self.machine.last_runs)), ["junto-linux", "junto-linux-other"])
+
+    def test_a_run_of_a_prefix_that_comes_back_during_a_removal_waits_and_keeps_its_file(self):
+        self.machine.prefix("junto-linux-old", 30, last_run_days=8)
+        _, second = self.concurrent("image rm", "junto-linux-old")
+        self.assertTrue((self.machine.last_runs / "junto-linux-old").exists(), second)
+        self.assertLess(time.time() - (self.machine.last_runs / "junto-linux-old").stat().st_mtime, 60)
+        self.assertIn(self.WAITING, second)
+
+    def test_the_wait_for_another_sweep_ends_at_its_limit_the_file_is_written_and_nothing_is_swept(self):
+        self.machine.prefix("junto-linux-old", 30, last_run_days=8)
+        descriptor = os.open(self.machine.last_runs, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        began = time.monotonic()
+        result = self.machine.sweep(extra={"JUNTO_LINUX_SWEEP_WAIT_SECONDS": "1"})
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, f"{self.WAITING}\nwarning: another run swept the unused prefixes for more "
+                                        "than 1 s; this run sweeps nothing\n")
+        self.assertLess(time.time() - (self.machine.last_runs / "junto-linux").stat().st_mtime, 60)
+        self.assertEqual(self.machine.commands(), [])
+        self.assertEqual(len(self.machine.state()["volumes"]), 2)
+
+    def test_images_that_docker_refuses_go_at_the_next_sweep_after_the_volumes_and_only_then_the_file(self):
+        self.machine.prefix("junto-linux-old", 30, last_run_days=8)
+        result = self.machine.sweep(extra={"FAKE_IMAGE_RM_FAILS": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.removed(), ["junto-linux-old-cargo", "junto-linux-old-target"])
+        self.assertRegex(result.stderr, r"Prefix junto-linux-old: some images of its chain and its file stay: "
+                                        r"Error response from daemon: conflict")
+        self.assertEqual(len(self.machine.state()["images"]), 2)
+        self.assertTrue((self.machine.last_runs / "junto-linux-old").exists())
+        result = self.machine.sweep()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "Prefix junto-linux-old: removed its image chain of 2 images\n")
+        self.assertEqual(self.removed(), ["junto-linux-old-cargo", "junto-linux-old-target"])
+        self.assertEqual(self.machine.state()["images"], [])
+        self.assertFalse((self.machine.last_runs / "junto-linux-old").exists())
+
+    def test_with_an_unlabelled_volume_of_its_names_left_the_images_and_the_file_stay(self):
+        self.machine.prefix("junto-linux-old", 30, last_run_days=8)
+        self.machine.change(lambda state: state["volumes"]["junto-linux-old-cargo"].__setitem__("labels", {}))
+        result = self.machine.sweep()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.removed(), ["junto-linux-old-target"])
+        self.assertIn("Prefix junto-linux-old: its volume junto-linux-old-cargo is left; its images and its file stay",
+                      result.stderr)
+        self.assertEqual(len(self.machine.state()["images"]), 2)
+        self.assertTrue((self.machine.last_runs / "junto-linux-old").exists())
 
     def test_an_unforeseen_fault_gives_a_warning_and_status_0(self):
         self.machine.prefix("junto-linux-old", 30, last_run_days=8)

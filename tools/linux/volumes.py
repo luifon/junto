@@ -33,16 +33,21 @@ complete or not at all, and the next check removes what an interruption left. Af
 file system writes its state, and the free space is read again until it reaches the level, at most
 SETTLE_SECONDS.
 
-`unused` runs on the host before the image step of tools/linux/run.sh. It writes the time of the
-last run of <prefix> to the file <prefix> in the directory junto-linux of $XDG_STATE_HOME (default
-~/.local/state). It then removes the volumes <other>-target and <other>-cargo with the label
-junto-linux-volume=<other> of each other prefix whose last run, the newest of its file and of the
-creation of its volumes, is more than <days> days old; a prefix without a file is kept. The file is
-read again directly before each removal, Docker refuses a volume that a container uses, and when
-both volumes are gone the image chain of the prefix and its file go. A fault gives a warning.
+`unused` runs on the host before the image step of tools/linux/run.sh. It takes an exclusive flock
+on the directory junto-linux of $XDG_STATE_HOME (default ~/.local/state), waiting at most
+SWEEP_WAIT_SECONDS while another run holds it, writes the time of the last run of <prefix> to the
+file <prefix> in that directory, and keeps the lock until its sweep has ended; after a wait to the
+limit it writes the file, gives a warning and sweeps nothing. The other files of the directory name
+the candidates. A candidate whose last run, the newest of its file and of the creation of its volumes
+<other>-target and <other>-cargo with the label junto-linux-volume=<other>, is more than <days> days
+old loses these volumes. Only when no volume of these two names is left, with or without the label,
+its image chain goes, and only when none of its images is left, its file goes; otherwise a line says
+what stays, and the next sweep tries again. The file is read again directly before each removal,
+and Docker refuses a volume that a container uses. A fault gives a warning.
 
 Exit status of `check`: 0, the build starts; 75, it does not, after one line that gives the reason.
-JUNTO_LINUX_VOLUME_WAIT_SECONDS and JUNTO_LINUX_VOLUME_SETTLE_SECONDS shorten the waits in tests.
+JUNTO_LINUX_VOLUME_WAIT_SECONDS, JUNTO_LINUX_VOLUME_SETTLE_SECONDS and JUNTO_LINUX_SWEEP_WAIT_SECONDS
+shorten the waits in tests.
 """
 import datetime
 import fcntl
@@ -63,6 +68,8 @@ INCREMENTAL_DEPTH = 3
 SETTLE_SECONDS = float(os.environ.get("JUNTO_LINUX_VOLUME_SETTLE_SECONDS", "30"))
 # The longest wait for the removal of another run.
 WAIT_SECONDS = float(os.environ.get("JUNTO_LINUX_VOLUME_WAIT_SECONDS", "3600"))
+# The longest wait for the sweep of unused prefixes of another run.
+SWEEP_WAIT_SECONDS = float(os.environ.get("JUNTO_LINUX_SWEEP_WAIT_SECONDS", "60"))
 NOT_STARTED = 75
 VOLUME_LABEL = "junto-linux-volume"
 IMAGE_LABEL = "junto-linux-image"
@@ -289,25 +296,34 @@ def settled(top, level):
         time.sleep(1)
 
 
-def shared(descriptor, names):
-    """Takes the shared lock; while another run holds the exclusive one, waits at most WAIT_SECONDS."""
-    deadline = time.monotonic() + WAIT_SECONDS
+def locked(descriptor, kind, seconds, waiting):
+    """Takes a flock; while another holds it, writes `waiting` once and waits at most `seconds`.
+    False when the wait ended at its limit."""
+    deadline = time.monotonic() + seconds
     announced = False
     while True:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return
+            fcntl.flock(descriptor, kind | fcntl.LOCK_NB)
+            return True
         except BlockingIOError:
             pass
-        except OSError as error:
-            raise NotStarted(f"the lock of the volumes {names} was not taken: {error}") from error
         if time.monotonic() >= deadline:
-            raise NotStarted(f"another run removed files from the volumes {names} for more than "
-                             f"{WAIT_SECONDS:.0f} s")
+            return False
         if not announced:
-            say(f"Volumes {names}: waiting until the removal of another run has ended")
+            say(waiting)
             announced = True
         time.sleep(0.2)
+
+
+def shared(descriptor, names):
+    """Takes the shared lock; while another run holds the exclusive one, waits at most WAIT_SECONDS."""
+    try:
+        if locked(descriptor, fcntl.LOCK_SH, WAIT_SECONDS,
+                  f"Volumes {names}: waiting until the removal of another run has ended"):
+            return
+    except OSError as error:
+        raise NotStarted(f"the lock of the volumes {names} was not taken: {error}") from error
+    raise NotStarted(f"another run removed files from the volumes {names} for more than {WAIT_SECONDS:.0f} s")
 
 
 def check(descriptor, target, target_name, target_limit, cargo, cargo_name, cargo_limit, level):
@@ -382,58 +398,84 @@ def unused(prefix, days):
                              "junto-linux")
     try:
         os.makedirs(directory, exist_ok=True)
-        with open(os.path.join(directory, prefix), "a", encoding="utf-8"):
-            pass
-        os.utime(os.path.join(directory, prefix))
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as error:
         warn(f"the time of this run of {prefix} was not written: {error}")
-    status, listing, error = docker("volume", "ls", "--filter", f"label={VOLUME_LABEL}",
-                                    "--format", f'{{{{.Name}}}}\t{{{{.Label "{VOLUME_LABEL}"}}}}')
+        return
+    try:
+        swept = locked(descriptor, fcntl.LOCK_EX, SWEEP_WAIT_SECONDS,
+                       "Unused prefixes: waiting until the sweep of another run has ended")
+        try:
+            with open(os.path.join(directory, prefix), "a", encoding="utf-8"):
+                pass
+            os.utime(os.path.join(directory, prefix))
+        except OSError as error:
+            warn(f"the time of this run of {prefix} was not written: {error}")
+        if swept:
+            sweep(directory, prefix, days)
+        else:
+            warn(f"another run swept the unused prefixes for more than {SWEEP_WAIT_SECONDS:.0f} s; "
+                 f"this run sweeps nothing")
+    finally:
+        os.close(descriptor)
+
+
+def sweep(directory, prefix, days):
+    status, listing, error = docker("volume", "ls", "--format", f'{{{{.Name}}}}\t{{{{.Label "{VOLUME_LABEL}"}}}}')
     if status != 0:
         raise OSError(f"docker volume ls: exit status {status}: {error}")
-    prefixes = {}
-    for line in listing.splitlines():
-        volume, _, owner = line.partition("\t")
-        if owner and owner != prefix and volume in (f"{owner}-target", f"{owner}-cargo"):
-            prefixes.setdefault(owner, []).append(volume)
-    for owner, volumes in sorted(prefixes.items()):
+    labels = dict(line.partition("\t")[::2] for line in listing.splitlines())
+    for owner in sorted(os.listdir(directory)):
         file = os.path.join(directory, owner)
-        stamp = last_run(file)
+        stamp = last_run(file) if owner != prefix and os.path.isfile(file) else None
         if stamp is None:
             continue
-        status, output, error = docker("volume", "inspect", "--format", "{{.Name}}\t{{.CreatedAt}}", *sorted(volumes))
-        if status != 0:
-            warn(f"the volumes of {owner} were not inspected: {error}")
-            continue
+        names = [f"{owner}-cargo", f"{owner}-target"]
+        labelled = [name for name in names if labels.get(name) == owner]
         times = [stamp]
-        for line in output.splitlines():
-            times.append(datetime.datetime.fromisoformat(line.partition("\t")[2].strip().replace("Z", "+00:00")).timestamp())
+        if labelled:
+            status, output, error = docker("volume", "inspect", "--format", "{{.Name}}\t{{.CreatedAt}}", *labelled)
+            if status != 0:
+                warn(f"the volumes of {owner} were not inspected: {error}")
+                continue
+            for line in output.splitlines():
+                times.append(datetime.datetime.fromisoformat(line.partition("\t")[2].strip().replace("Z", "+00:00")).timestamp())
         if time.time() - max(times) <= days * 86400:
             continue
         since = moment(max(times))
-        removed = True
-        for volume in sorted(volumes):
+
+        def still_unused(what):
             again = last_run(file)
             if again is None or time.time() - again <= days * 86400:
-                say(f"Prefix {owner}: its last run changed during the look; its volume {volume} stays")
-                removed = False
+                say(f"Prefix {owner}: its last run changed during the look; {what}")
+                return False
+            return True
+
+        left = [name for name in names if name in labels]
+        for volume in labelled:
+            if not still_unused(f"its volume {volume} stays"):
                 break
             status, _, error = docker("volume", "rm", volume)
             if status == 0:
+                left.remove(volume)
                 say(f"Prefix {owner}: no run since {since}; removed its volume {volume}")
             else:
-                removed = False
                 say(f"Prefix {owner}: no run since {since}; its volume {volume} stays: {error}")
-        if not removed:
+        else:
+            if left:
+                which = f"its volume {left[0]} is" if len(left) == 1 else f"its volumes {' and '.join(left)} are"
+                say(f"Prefix {owner}: {which} left; its images and its file stay")
+        if left or not still_unused("its images and its file stay"):
             continue
         status, images, error = docker("image", "ls", "-a", "-q", "--no-trunc", "--filter", f"label={IMAGE_LABEL}={owner}")
         if status == 0 and images.split():
             status, _, error = docker("image", "rm", "--no-prune", *images.split())
-        if status == 0:
-            say(f"Prefix {owner}: removed its image chain of {len(images.split())} images")
-        else:
-            say(f"Prefix {owner}: some images of its chain stay: {error}")
-        os.unlink(file)
+            if status == 0:
+                say(f"Prefix {owner}: removed its image chain of {len(images.split())} images")
+        if status != 0:
+            say(f"Prefix {owner}: some images of its chain and its file stay: {error}")
+        elif still_unused("its file stays"):
+            os.unlink(file)
 
 
 def main(arguments):
