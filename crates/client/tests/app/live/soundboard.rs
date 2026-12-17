@@ -3332,7 +3332,8 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     });
     // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
     // the device: from the start event on, the test keeps the clock of the window level with
-    // real time, and its steps draw no frame, so that each stays short on a busy machine.
+    // real time. Its condition reads the view of the window, which can draw a frame at each
+    // step, so a step can grow long on a busy machine.
     let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     proxy.release();
     window.until("the play is seen", |window| {
@@ -3425,7 +3426,7 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
     scene.leave();
 }
 
-/// Fix round 2 of the lead-in, part A: a stop of the own play is taken only by the media
+/// A stop of the own play is taken only by the media
 /// session of the identity that it names. A stop for the identity of an ended session of the
 /// device leaves the posted sound of the newer session playing; one for the identity of that
 /// session stops it.
@@ -3515,7 +3516,7 @@ fn stops_of_the_play(commands: &[BoardCommand]) -> usize {
         .count()
 }
 
-/// Fix round 2 of the lead-in, item B3: the device leaves the call during its own play, and the
+/// The device leaves the call during its own play, and the
 /// events of the server are held, so that the window takes the left call while it holds the
 /// play. The window puts the play away then and sends no stop of the play after the leave,
 /// also when the events come.
@@ -3552,7 +3553,7 @@ fn a_leave_during_the_own_play_sends_no_stop_of_the_play(cx: &mut TestAppContext
     scene.world.run(scene.caller.calls.leave());
 }
 
-/// Fix round 2 of the lead-in, item B4: the start event and the end event of the own play are
+/// The start event and the end event of the own play are
 /// both held. The window sends no stop of the play before the length of the sound and the margin
 /// have passed since its Play command, and exactly one after them.
 #[gpui::test]

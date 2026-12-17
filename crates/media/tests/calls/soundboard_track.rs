@@ -508,7 +508,7 @@ async fn a_prepare_publishes_one_muted_soundboard_track_of_source_unknown() {
     .await;
 }
 
-/// Fix round 2 of the lead-in, item B1: after a real prepare the priming runs, and the snapshot
+/// After a real prepare the priming runs, and the snapshot
 /// in which it runs shows no listen: the priming adds no sound of this device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]

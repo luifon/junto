@@ -3927,7 +3927,7 @@ fn bare_actor() -> super::super::Actor {
     }
 }
 
-/// Fix round 2 of the lead-in, item B1: the priming of the actor, on a published own track
+/// The priming of the actor, on a published own track
 /// with no room, starts no listen and gives the device mix nothing, while it runs and after
 /// its zeros were given.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

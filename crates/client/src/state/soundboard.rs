@@ -47,7 +47,7 @@ pub enum BoardCommand {
     Play(Arc<[i16]>),
     Stop,
     /// Stops the own play only, not a listen, in the media session of the device of this
-    /// identity: a newer session takes nothing.
+    /// identity: a session of another seat takes nothing.
     StopPlay(String),
     Listen(Arc<[i16]>),
     Volume(f32),
