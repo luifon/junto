@@ -316,7 +316,7 @@ class JobSteps(unittest.TestCase):
         workflow = (REPOSITORY / ".github" / "workflows" / "ci.yml").read_text()
         job = workflow.index("run: tools/ci/rust-linux.sh")
         step = workflow.rindex("- name: ", 0, job)
-        self.assertIn('JUNTO_LINUX_VOLUME_CHECK: none\n', workflow[step:job])
+        self.assertRegex(workflow[step:job], r"(?m)^ *JUNTO_LINUX_VOLUME_CHECK: none$")
 
     def test_the_setup_and_the_hosted_windows_job_turn_off_the_prompts_of_the_firewall(self):
         setup = (REPOSITORY / "tools" / "windows" / "ci-setup.ps1").read_text()

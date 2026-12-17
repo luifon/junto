@@ -24,7 +24,9 @@ DAY = 86400
 # each volume in the directory FAKE_ROOT/volumes/<name>, and writes each command as a JSON list to
 # FAKE_ROOT/commands. A started container of volumes.py runs that program on the host, with the
 # paths of its mounts replaced by those directories; the free space of its disk is FAKE_DISK_GIB
-# less the files of every volume, or an error when FAKE_DISK_GIB is "unreadable".
+# less the files of every volume, or an error when FAKE_DISK_GIB is "unreadable". `docker ps`
+# without -a lists the running containers only. FAKE_FAILED_CREATES and FAKE_FAILED_RMS name
+# containers whose creation or removal fails, FAKE_FAILED_PS numbers the looks that fail.
 DOCKER = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -34,6 +36,7 @@ with open(root / "commands", "a") as log:
     log.write(json.dumps(arguments) + "\n")
 state_path = root / "state.json"
 state = json.loads(state_path.read_text())
+state.setdefault("networks", [])
 def save():
     state_path.write_text(json.dumps(state))
 def volume(name, labels=None):
@@ -44,7 +47,8 @@ def counter(name):
     state["counters"][name] = state["counters"].get(name, 0) + 1
     if f"{name}:{state['counters'][name]}" == os.environ.get("FAKE_APPEARS_ON"):
         container, _, mounted = os.environ["FAKE_APPEARS"].partition("=")
-        state["containers"][container] = {"volumes": [mounted], "mounts": {}, "labels": {}, "command": [], "rm": False}
+        state["containers"][container] = {"volumes": [mounted], "mounts": {}, "labels": {}, "command": [], "rm": False,
+                                          "running": False}
     save()
     return state["counters"][name]
 def options(rest):
@@ -75,12 +79,25 @@ def new_container(parsed):
         "volumes": [mount["src"] for mount in parsed["mounts"] if mount.get("type") == "volume"],
         "mounts": {mount["dst"]: (str(root / "volumes" / mount["src"]) if mount.get("type") == "volume" else mount["src"])
                    for mount in parsed["mounts"]},
-        "labels": parsed["labels"], "command": parsed["command"], "rm": parsed["rm"]}
+        "labels": parsed["labels"], "command": parsed["command"], "rm": parsed["rm"], "running": False}
+def blocked(name, marker):
+    # A container that runs until it is removed, at most 30 seconds.
+    (root / marker).touch()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and name in json.loads(state_path.read_text())["containers"]:
+        time.sleep(0.1)
+    sys.exit(137)
 command = arguments[0]
 if command == "info":
     print(16)
 elif command == "network":
-    sys.exit(1 if arguments[1] == "inspect" else 0)
+    if arguments[1] == "inspect":
+        sys.exit(0 if arguments[2] in state["networks"] else 1)
+    if arguments[1] == "create":
+        state["networks"].append(arguments[2])
+    elif arguments[1] == "rm" and arguments[2] in state["networks"]:
+        state["networks"].remove(arguments[2])
+    save()
 elif command == "image" and arguments[1] == "inspect":
     print("" if "{{.Parent}}" in arguments else "sha256:new" if "{{.Id}}" in arguments else os.environ["IMAGE_INPUTS"])
 elif command == "container" and arguments[1] == "inspect":
@@ -115,23 +132,35 @@ elif command == "volume" and arguments[1] == "rm":
     subprocess.run(["rm", "-rf", str(root / "volumes" / name)], check=True)
     save()
 elif command == "ps":
-    counter("ps")
+    number = counter("ps")
+    if str(number) in os.environ.get("FAKE_FAILED_PS", "").split(","):
+        print("Cannot connect to the Docker daemon", file=sys.stderr)
+        sys.exit(1)
     vanishing = os.environ.get("FAKE_VANISHES")
-    if vanishing and state["counters"]["ps"] >= int(os.environ["FAKE_VANISHES_AT"]):
-        state["containers"].pop(vanishing, None)
+    if vanishing and number >= int(os.environ["FAKE_VANISHES_AT"]) and vanishing in state["containers"]:
+        state["containers"].pop(vanishing)
         save()
-    wanted, labels = [], []
-    rest = arguments[2:]
-    while rest and rest[0] == "--filter":
-        key, _, value = rest[1].partition("=")
-        (wanted if key == "volume" else labels).append(value)
-        rest = rest[2:]
+        with open(root / "commands", "a") as log:
+            log.write(json.dumps(["vanished", vanishing]) + "\n")
+    every, wanted, labels = False, [], []
+    rest = arguments[1:]
+    while rest:
+        option = rest.pop(0)
+        if option in ("-a", "--all"):
+            every = True
+        elif option == "--filter":
+            key, _, value = rest.pop(0).partition("=")
+            (wanted if key == "volume" else labels).append(value)
+        elif option == "--format":
+            rest.pop(0)
     for name, data in state["containers"].items():
-        if any(volume in data["volumes"] for volume in wanted) and all(
+        if (every or data["running"]) and any(volume in data["volumes"] for volume in wanted) and all(
                 data["labels"].get(label.partition("=")[0]) == label.partition("=")[2] for label in labels):
             print(name)
 elif command == "create":
     parsed = options(arguments[1:])
+    if parsed["name"] in os.environ.get("FAKE_FAILED_CREATES", "").split(","):
+        sys.exit(1)
     if parsed["name"] in state["containers"]:
         print(f"Conflict. The container name {parsed['name']} is already in use", file=sys.stderr)
         sys.exit(1)
@@ -143,13 +172,10 @@ elif command == "start":
     number = counter("start")
     if str(number) in os.environ.get("FAKE_FAILED_STARTS", "").split(","):
         sys.exit(125)
+    data["running"] = True
+    save()
     if str(number) in os.environ.get("FAKE_SLOW_STARTS", "").split(","):
-        # A container runs until it is removed, at most 30 seconds.
-        (root / "slow-start").touch()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and name in json.loads(state_path.read_text())["containers"]:
-            time.sleep(0.1)
-        sys.exit(137)
+        blocked(name, "slow-start")
     def host(argument):
         for destination in sorted(data["mounts"], key=len, reverse=True):
             if argument == destination or argument.startswith(destination + "/"):
@@ -158,12 +184,16 @@ elif command == "start":
     program = host(data["command"][1])
     status = subprocess.run([sys.executable, os.environ["FAKE_INSIDE"], program, str(root / "volumes"),
                              *[host(argument) for argument in data["command"][2:]]]).returncode
+    state = json.loads(state_path.read_text())
     if data["rm"]:
-        state = json.loads(state_path.read_text())
         state["containers"].pop(name, None)
-        save()
+    elif name in state["containers"]:
+        state["containers"][name]["running"] = False
+    save()
     sys.exit(status)
 elif command == "rm":
+    if arguments[-1] in os.environ.get("FAKE_FAILED_RMS", "").split(","):
+        sys.exit(1)
     state["containers"].pop(arguments[-1], None)
     save()
 elif command == "run":
@@ -171,6 +201,10 @@ elif command == "run":
     new_container(parsed)
     save()
     if parsed["name"].endswith("-build"):
+        if os.environ.get("FAKE_SLOW_BUILD"):
+            state["containers"][parsed["name"]]["running"] = True
+            save()
+            blocked(parsed["name"], "slow-build")
         target = Path(state["containers"][parsed["name"]]["mounts"]["/target"])
         for rewritten in filter(None, os.environ.get("FAKE_BUILD_REWRITES", "").split(",")):
             with open(target / rewritten, "w") as file:
@@ -265,9 +299,10 @@ class Machine:
                 file.truncate(int(size * 1024 ** 3))
         return top
 
-    def container(self, name, mounted, labels=None):
+    def container(self, name, mounted, labels=None, running=False):
         self.change(lambda state: state["containers"].__setitem__(
-            name, {"volumes": mounted, "mounts": {}, "labels": labels or {}, "command": [], "rm": False}))
+            name, {"volumes": mounted, "mounts": {}, "labels": labels or {}, "command": [], "rm": False,
+                   "running": running}))
 
     def image(self, identifier, prefix):
         self.change(lambda state: state["images"].append({"id": identifier, "label": f"junto-linux-image={prefix}"}))
@@ -385,7 +420,7 @@ class Limits(unittest.TestCase):
         for state in ("running", "created"):
             with self.subTest(state=state):
                 target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 70}))
-                self.machine.container(f"junto-linux-api-build-{state}", ["junto-linux-target"])
+                self.machine.container(f"junto-linux-api-build-{state}", ["junto-linux-target"], running=state == "running")
                 result = self.machine.run()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(set(TARGET) <= set(files(target)), files(target))
@@ -410,12 +445,17 @@ class Limits(unittest.TestCase):
 
     def test_a_run_waits_until_a_removal_of_another_run_has_ended_before_it_builds(self):
         self.machine.volume("junto-linux-target", TARGET)
-        self.machine.container("junto-linux-api-volumes-check", ["junto-linux-target"], {"junto-linux-volumes": "remove"})
-        result = self.machine.run({"FAKE_VANISHES": "junto-linux-api-volumes-check", "FAKE_VANISHES_AT": "3"})
+        self.machine.container("junto-linux-api-volumes-check", ["junto-linux-target"], {"junto-linux-volumes": "remove"},
+                               running=True)
+        result = self.machine.run({"FAKE_VANISHES": "junto-linux-api-volumes-check", "FAKE_VANISHES_AT": "5"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Volumes of junto-linux: waiting until junto-linux-api-volumes-check of another run has ended",
                       result.stdout)
+        commands = self.machine.commands()
         self.assertEqual(len(self.machine.built()), 1)
+        self.assertIn(["vanished", "junto-linux-api-volumes-check"], commands)
+        self.assertLess(commands.index(["vanished", "junto-linux-api-volumes-check"]),
+                        commands.index(self.machine.built()[0]))
 
     def test_too_little_free_space_empties_the_target_and_the_build_starts_when_that_is_enough(self):
         target = self.machine.volume("junto-linux-target", TARGET)
@@ -594,6 +634,12 @@ class UnusedPrefixes(unittest.TestCase):
                           and "old" not in command[2]])
         self.assertFalse([command for command in self.machine.commands() if "--force" in command or "-f" in command
                           and command[:1] != ["rm"]])
+        own = {"junto-linux-target", "junto-linux-cargo"}
+        other = [(command, mount) for command in self.machine.commands() for option, mount in zip(command, command[1:])
+                 if option == "--mount" and "type=volume" in mount.split(",")
+                 and not {f"src={volume}" for volume in own} & set(mount.split(","))]
+        self.assertTrue(other)
+        self.assertFalse([pair for pair in other if "readonly" not in pair[1].split(",")], other)
 
     def test_the_age_can_be_set_and_the_own_prefix_stays(self):
         self.prefix("junto-linux-check", 0, stamp_days=0.01)
