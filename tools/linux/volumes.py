@@ -5,34 +5,42 @@
     volumes.py after <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB>
 
 tools/linux/run.sh runs it with the build lock held: `before` after the image step and before the
-build container starts, `after` when run.sh has removed the build container. The volumes of a prefix are
-<prefix>-target and <prefix>-cargo. They are read and emptied in containers of the image of the
-run, which mount this directory read-only and run `volumes.py inside`.
+build container starts, `after` when run.sh has removed the build container. The volumes of a
+prefix are <prefix>-target and <prefix>-cargo. They are read and emptied in containers of the image
+of the run, which mount this directory read-only and run `volumes.py inside`.
 
 A run never removes anything from a volume that a container of another run uses. `before` first
 creates the container <names>-volumes, which is never started and which run.sh removes at the end
 of the run: it marks the volumes as used by this run. A container that may remove files is created
 before the look at the other containers of the volumes, and starts only when there are none; a
 run that finds such a container of another run waits until it has ended before its build starts.
+`before` lets the build start only when the marking container exists and a successful look has
+shown no container that may remove files from the volumes, its own included; a failed look, or its
+own such container, is retried for RETRY_SECONDS. Once run.sh has ended (JUNTO_LINUX_RUNNER_PID),
+whose watcher then removes the containers of the run, this program creates no container, and it
+removes again one whose creation that end overtook.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
 measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
 record, which a file added, removed or renamed in it makes, or when the record is older than
 MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
 or a change deeper below without one in such a directory, is measured at the latest after
-MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. Above its limit, the target volume first
-loses its directories of incremental compilation and is emptied when it is still above; the
-Cargo volume is emptied. Emptying removes the records of Cargo that a later build trusts first:
-the fingerprints of the target directory and the markers of extracted and installed packages.
+MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. Above
+its limit, the target volume first loses its directories of incremental compilation and is emptied
+when it is still above; the Cargo volume is emptied. Each entry that goes is first renamed to a
+name of REMOVING, the renames are made durable, and only then is it removed: Cargo and rustc see it
+complete or not at all, and the next check removes what an interruption left.
 
 `before` also stops the build when the disk of the volumes has less than <free GiB> free after the
-target volume of the prefix was emptied, and removes the labelled volumes and the image chain of
-another prefix that had no run for <unused days> days. The last run of a prefix is the newest of
-the stamps .junto-linux-run that each `before` writes into its volumes and of their creation.
+target volume of the prefix was emptied: the file system of the volume then writes its state, and
+the free space is read again until it reaches the level, at most SETTLE_SECONDS. It removes the
+labelled volumes and the image chain of another prefix that had no run for <unused days> days. The
+last run of a prefix is the newest of the stamps .junto-linux-run that each `before` writes into
+its volumes and of their creation.
 
 Exit status: 0, the run goes on; 3, the build does not start: the disk has too little free space,
-or a removal of another run did not end within WAIT_SECONDS; another status, the check failed and
-the run goes on.
+a removal of another run did not end within WAIT_SECONDS, or a removal could not be ruled out;
+another status, the check failed and the run goes on.
 """
 import datetime
 import json
