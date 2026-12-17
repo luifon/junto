@@ -2954,6 +2954,114 @@ fn a_close_and_a_new_grant_between_two_reads_release_the_frames_that_wait() {
     assert_eq!(out, expected);
 }
 
+/// Rule E: a sound that waits with no grant leaves the hold at the 8th quiet frame after it,
+/// so the grant of the next sound does not release it.
+#[test]
+fn a_full_quiet_run_removes_a_waiting_sound_before_the_grant_of_the_next() {
+    let mut hold = Fixture::new();
+    assert_eq!(hold.give(1_000), 0);
+    assert_eq!(hold.gives([0; BOUNDARY_FRAMES]), [0; BOUNDARY_FRAMES]);
+    hold.grant(Phase::Running);
+    let out = hold.gives((2_000..2_010).chain([0; 10]));
+    let expected: Vec<i16> = (2_000..2_010).chain([0; 10]).collect();
+    assert_eq!(out, expected);
+    assert!(hold.held().is_empty());
+}
+
+/// Rule E is judged before the grant: a grant first seen at the 8th quiet frame after a sound
+/// grants nothing of it, one first seen at the 7th grants all of it, in order.
+#[test]
+fn a_grant_seen_at_the_eighth_quiet_frame_grants_nothing_before_it_and_at_the_seventh_all() {
+    let mut hold = Fixture::new();
+    hold.gives(1_000..1_005);
+    hold.gives([0; BOUNDARY_FRAMES - 1]);
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives([0; 20]), [0; 20], "seen at the 8th");
+    assert!(hold.held().is_empty());
+
+    let mut hold = Fixture::new();
+    hold.gives(1_000..1_005);
+    hold.gives([0; BOUNDARY_FRAMES - 2]);
+    hold.grant(Phase::Running);
+    let expected: Vec<i16> = (1_000..1_005).chain([0; 15]).collect();
+    assert_eq!(hold.gives([0; 20]), expected, "seen at the 7th");
+}
+
+/// The limit of a running grant under which no frame that is not quiet came: after its end
+/// event and a full quiet run, the next burst passes, and the grant ends at the first boundary
+/// after it.
+#[test]
+fn an_ending_grant_with_nothing_heard_passes_the_next_burst_up_to_the_boundary_after_it() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives([0; 5]), [0; 5]);
+    hold.phase = Phase::Ending;
+    assert_eq!(hold.gives([0; BOUNDARY_FRAMES]), [0; BOUNDARY_FRAMES]);
+    assert_eq!(hold.gives(2_000..2_010), values(2_000..2_010));
+    assert_eq!(hold.gives([0; BOUNDARY_FRAMES]), [0; BOUNDARY_FRAMES]);
+    assert!(hold.hold.over);
+    assert_eq!(hold.gives(3_000..3_010), [0; 10]);
+    assert_eq!(hold.held(), waiting(&values(3_000..3_010)));
+}
+
+/// A new grant number removes no granted frame: with no close read between, the granted frames
+/// of the sound before play first, in order, then the new sound; with a close read between,
+/// only the new sound.
+#[test]
+fn a_new_grant_keeps_the_granted_frames_in_front_unless_a_close_was_read() {
+    for closed in [false, true] {
+        let mut hold = Fixture::new();
+        hold.gives(1_000..1_010);
+        hold.grant(Phase::Running);
+        assert_eq!(hold.gives(1_010..1_013), values(1_000..1_003));
+        if closed {
+            hold.phase = Phase::Closed;
+            assert_eq!(hold.give(0), 0);
+            assert!(hold.held().is_empty());
+        }
+        hold.grant(Phase::Running);
+        let out = hold.gives(2_000..2_020);
+        let expected: Vec<i16> = if closed {
+            values(2_000..2_020)
+        } else {
+            (1_003..1_013).chain(2_000..2_010).collect()
+        };
+        assert_eq!(out, expected, "closed {closed}");
+    }
+}
+
+/// The limit of a pause inside a sound: a stop whose end event the listener handles while it
+/// receives a pause of 80 ms: the part that the player sent after the pause is not heard.
+#[test]
+fn the_part_after_a_pause_in_which_the_end_event_comes_is_not_heard() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives(1_000..1_010), values(1_000..1_010));
+    assert_eq!(hold.gives([0; 3]), [0; 3]);
+    hold.phase = Phase::Ending;
+    assert_eq!(
+        hold.gives([0; BOUNDARY_FRAMES - 3]),
+        [0; BOUNDARY_FRAMES - 3]
+    );
+    assert_eq!(hold.gives(2_000..2_010), [0; 10]);
+    hold.phase = Phase::Closed;
+    assert_eq!(hold.gives([0; 20]), [0; 20]);
+    assert!(hold.held().is_empty());
+}
+
+/// Rule 3 looks one frame back: a full quiet run received while running, the end event at its
+/// end, and a first frame in ending that is the onset of the next sound: that sound waits.
+#[test]
+fn an_end_event_at_the_end_of_a_quiet_run_holds_the_onset_that_follows() {
+    let mut hold = Fixture::new();
+    hold.grant(Phase::Running);
+    assert_eq!(hold.gives(1_000..1_010), values(1_000..1_010));
+    assert_eq!(hold.gives([0; BOUNDARY_FRAMES]), [0; BOUNDARY_FRAMES]);
+    hold.phase = Phase::Ending;
+    assert_eq!(hold.gives(2_000..2_010), [0; 10]);
+    assert_eq!(hold.held(), waiting(&values(2_000..2_010)));
+}
+
 #[test]
 fn the_grant_number_rises_at_each_change_to_passing_and_at_each_new_play() {
     let now = Instant::now();
@@ -3380,6 +3488,22 @@ async fn a_listener_without_the_announce_of_a_sound_mixes_only_the_announced_one
     let heard: Vec<i16> = mixed.into_iter().filter(|value| *value != 0).collect();
     let expected: Vec<i16> = (2_000..2_020).chain(3_000..3_018).collect();
     assert_eq!(heard, expected);
+}
+
+/// Rule E through the task: a listener with no announce of a sound and the announce of the
+/// next one, handled after 8 quiet frames and before the first loud frame of the next one,
+/// mixes only the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_announce_after_a_full_quiet_run_and_before_the_next_sound_mixes_only_that_sound() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener.step(&fed, values(1_000..1_020)).await;
+    listener.step(&fed, [0; BOUNDARY_FRAMES]).await;
+    listener.announce(ann);
+    let mixed = listener.step(&fed, values(2_000..2_040)).await;
+    let heard: Vec<i16> = mixed.into_iter().filter(|value| *value != 0).collect();
+    assert_eq!(heard, values(2_000..2_038));
 }
 
 /// N3: while another person's sound is held, the first frame of an own play reaches the own

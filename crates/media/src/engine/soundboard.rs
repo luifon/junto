@@ -56,8 +56,8 @@ const QUIET_SAMPLE: u16 = 16;
 /// than 500 ms before.
 const HOLD_FRAMES: usize = 50;
 const HOLD_TIME: Duration = Duration::from_millis(500);
-/// A run of this many quiet frames received on a track is a play boundary: no grant reaches
-/// across it (80 ms).
+/// A run of this many quiet frames received on a track is a play boundary: no waiting frame is
+/// granted across it (80 ms).
 const BOUNDARY_FRAMES: usize = 8;
 /// The longest sound of the protocol: no announce keeps a gate or its timer longer.
 const LONGEST_SOUND: Duration =
@@ -1721,6 +1721,9 @@ impl SoundHold {
             self.frames.remove(front);
         }
         self.drop_quiet_waiting(front);
+        if self.quiet_run >= BOUNDARY_FRAMES {
+            self.frames.truncate(front);
+        }
         if phase != Phase::Closed && self.acted != Some(number) {
             self.acted = Some(number);
             self.over = false;
@@ -1737,9 +1740,6 @@ impl SoundHold {
         }
         let granted = phase == Phase::Running || (phase == Phase::Ending && !self.over);
         self.heard |= granted && !quiet;
-        if !granted && !quiet && run_before >= BOUNDARY_FRAMES {
-            self.frames.truncate(front);
-        }
         if phase == Phase::Closed {
             self.frames.drain(..front);
             front = 0;
