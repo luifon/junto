@@ -1592,10 +1592,10 @@ fn unjoined_engine() -> Engine {
     )
 }
 
-/// A gate that opened at an announce through the engine is closed after the length and the
-/// margin with no other command: the engine tells itself when the gate is due.
+/// A gate that opened at an announce through the engine is closed after the lead-in, the
+/// length and the margin with no other command: the engine tells itself when the gate is due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_idle_gate_is_closed_after_the_length_and_the_margin() {
+async fn an_idle_gate_is_closed_after_the_lead_in_the_length_and_the_margin() {
     let engine = unjoined_engine();
     let ann = AccountId::generate();
     let started = Instant::now();
@@ -1612,7 +1612,7 @@ async fn an_idle_gate_is_closed_after_the_length_and_the_margin() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(started.elapsed() >= Duration::from_millis(1_100));
+    assert!(started.elapsed() >= Duration::from_millis(1_220));
     engine.close().await;
 }
 
@@ -1774,6 +1774,32 @@ async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound
         panic!("another message");
     };
     assert_eq!(started.elapsed(), LEAD_IN + LONGEST_SOUND + GATE_MARGIN);
+}
+
+/// The gate of an announce is open until the lead-in, the length and the margin have passed,
+/// the length cut to the longest sound, and the timer of its close comes then and closes it.
+#[tokio::test(start_paused = true)]
+async fn the_timer_of_an_announce_closes_the_gate_after_the_lead_in_the_length_and_the_margin() {
+    for (length, kept) in [
+        (Duration::from_secs(2), Duration::from_secs(2)),
+        (Duration::from_secs(3_600), LONGEST_SOUND),
+    ] {
+        let ann = AccountId::generate();
+        let (commands, mut told) = mpsc::unbounded_channel();
+        let mut state = State::new(commands.downgrade());
+        let started = Instant::now();
+        state.announce(ann, SoundPlayId::generate(), length);
+        let after = |millis| started + kept + GATE_MARGIN + Duration::from_millis(millis);
+        assert!(state.gates.open(ann, after(119)), "{length:?}");
+        assert!(!state.gates.open(ann, after(120)), "{length:?}");
+        assert_eq!(state.gates.unclosed(), [ann]);
+        let Some(Command::Soundboard(Message::GateDue)) = told.recv().await else {
+            panic!("another message");
+        };
+        assert_eq!(Instant::now(), after(120), "{length:?}");
+        state.gate_due();
+        assert!(state.gates.unclosed().is_empty(), "{length:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3110,8 +3136,8 @@ fn the_task_reads_the_grant_as_closed_from_the_close_of_the_gate() {
 }
 
 /// The close of a gate counts the lead-in of the sender: a 2 s sound announced at 0 s whose
-/// frames come after a publication of 990 ms and the lead-in ends at 3.11 s and is heard
-/// whole; a frame received after the close at 3.12 s is not heard.
+/// lead-in is received from 1.0 s on, with its last frame at 3.11 s, is heard whole; a frame
+/// received after the close at 3.12 s is not heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_close_of_an_announce_counts_the_lead_in_of_the_sender() {
     let ann = AccountId::generate();
