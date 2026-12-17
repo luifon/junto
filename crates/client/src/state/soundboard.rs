@@ -1542,6 +1542,13 @@ impl super::AppState {
         self.soundboard.sent.clone()
     }
 
+    /// A window test: the own plays whose end event the window handled after it put them
+    /// away, newest last.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_own_ended_for_test(&self) -> Vec<SoundPlayId> {
+        self.soundboard.own_ended.clone()
+    }
+
     /// A window test: the window takes the server for one without a soundboard.
     #[cfg(feature = "test-support")]
     pub fn forget_soundboard_support_for_test(
