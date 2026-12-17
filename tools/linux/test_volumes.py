@@ -333,9 +333,12 @@ class Machine:
                 during(process)
             stdout, stderr = process.communicate(timeout=120)
         finally:
-            if process.poll() is None:
+            # No process of the run outlives its test.
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            except ProcessLookupError:
+                pass
+            process.wait()
         return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
@@ -664,6 +667,54 @@ class Limits(unittest.TestCase):
         self.assertEqual(status, 3, output + errors)
         self.assertIn("The build does not start: junto-linux-volumes-check may still remove files from the volumes of "
                       "junto-linux", errors)
+
+    def kill_the_runner(self, extra, ready, others=()):
+        """Runs the runner, sends KILL to its shell once `ready()`, and returns the commands of the run
+        and the seconds until no container but `others` and no network was left."""
+        ended = {}
+
+        def during(process):
+            deadline = time.monotonic() + 60
+            while not ready():
+                self.assertLess(time.monotonic(), deadline, "the stage was not reached")
+                self.assertIsNone(process.poll())
+                time.sleep(0.05)
+            began = time.monotonic()
+            os.kill(process.pid, signal.SIGKILL)
+            # The parent of the runner, the lock program, waits for it at once.
+            process.wait()
+            while time.monotonic() - began < 20 and (
+                    set(self.machine.state()["containers"]) - set(others) or self.machine.state()["networks"]):
+                time.sleep(0.1)
+            ended["seconds"] = time.monotonic() - began
+
+        self.machine.run(extra, during)
+        state = self.machine.state()
+        self.assertEqual(sorted(set(state["containers"]) - set(others)), [])
+        self.assertEqual(state["networks"], [])
+        self.assertLess(ended["seconds"], 20)
+        return self.machine.commands()
+
+    def test_a_kill_of_the_runner_leaves_no_container_and_no_network(self):
+        for stage, extra, marker in [("check before the build", {"FAKE_SLOW_STARTS": "1"}, "slow-start"),
+                                     ("build", {"FAKE_SLOW_BUILD": "1"}, "slow-build"),
+                                     ("check after the build", {"FAKE_SLOW_STARTS": "2"}, "slow-start")]:
+            with self.subTest(stage=stage):
+                self.machine.volume("junto-linux-target", TARGET)
+                self.machine.change(lambda data: data.update(counters={}, containers={}, networks=[]))
+                (self.machine.root / marker).unlink(missing_ok=True)
+                self.kill_the_runner(extra, (self.machine.root / marker).exists)
+
+    def test_a_check_that_outlives_its_killed_runner_creates_no_container_after_the_removal(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        other = "junto-linux-api-volumes-check"
+        self.machine.container(other, ["junto-linux-target"], {"junto-linux-volumes": "remove"}, running=True)
+        commands = self.kill_the_runner({"FAKE_VANISHES": other, "FAKE_VANISHES_AT": "4"},
+                                        lambda: "label=junto-linux-volumes=remove" in str(self.machine.commands()),
+                                        others=[other])
+        removal = commands.index(["rm", "-f", "-v", "junto-linux-volumes"])
+        self.assertFalse([command for command in commands[removal:] if command[:1] in (["create"], ["start"])],
+                         commands[removal:])
 
     def test_a_ci_run_does_none_of_this(self):
         target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 70}))

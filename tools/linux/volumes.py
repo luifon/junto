@@ -301,7 +301,16 @@ def inside_stamps(*tops):
 
 # The part that runs on the host and calls Docker.
 
+def ended():
+    """Whether run.sh has ended: its watcher then removes the containers of the run, and no other
+    is created."""
+    runner = int(os.environ.get("JUNTO_LINUX_RUNNER_PID", "0"))
+    return runner != 0 and os.getppid() != runner
+
+
 def docker(*arguments, check=True):
+    if ended():
+        raise Stop("run.sh has ended")
     try:
         done = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -323,10 +332,19 @@ def mounts(volumes, readonly=False):
             for argument in ("--mount", f"type=volume,src={volume},dst={destination}" + (",readonly" if readonly else ""))]
 
 
+def create(name, *arguments):
+    """Creates a container; one that run.sh ended during its creation is removed again, because the
+    watcher may have removed the containers of the run before it existed."""
+    docker("create", "--name", name, *arguments)
+    if ended():
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+        raise Stop("run.sh has ended")
+
+
 def container(name, image, cpus, role, volumes, arguments, readonly=False):
     """Creates a container that runs `volumes.py inside <arguments>` and removes itself."""
     directory = str(Path(__file__).resolve().parent)
-    docker("create", "--rm", "--name", name, "--network", "none", "--user", "0", "--cpuset-cpus", cpus,
+    create(name, "--rm", "--network", "none", "--user", "0", "--cpuset-cpus", cpus,
            "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--label", f"{ROLE_LABEL}={role}",
            *mounts(volumes, readonly), "--mount", f"type=bind,src={directory},dst={INSIDE},readonly",
            image, "python3", f"{INSIDE}/volumes.py", "inside", *arguments)
@@ -464,7 +482,7 @@ def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
     holder, work = f"{names}-volumes", f"{names}-volumes-check"
     target, cargo = f"{prefix}-target", f"{prefix}-cargo"
     try:
-        docker("create", "--name", holder, "--network", "none", "--label", f"{ROLE_LABEL}=hold",
+        create(holder, "--network", "none", "--label", f"{ROLE_LABEL}=hold",
                *mounts([(target, "/v/target"), (cargo, "/v/cargo")]), image, "true")
     except Failed as error:
         raise Stop(f"The build does not start: the container {holder}, which marks the volumes as used, "

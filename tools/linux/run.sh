@@ -21,7 +21,6 @@ livekit_image=${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.9@sha256:
 proxy=$names-control
 cargo_volume=$prefix-cargo
 target_volume=$prefix-target
-created=""
 socket=${JUNTO_DOCKER_SOCKET:-/var/run/docker.sock}
 build_uid=1000
 build_gid=1000
@@ -82,6 +81,10 @@ if [ "$(uname -s)" = Linux ]; then
     fi
 fi
 holder=$names-volumes
+# Every container that the run can create.
+created=$build
+[ "$services" = none ] || created="$created $proxy $livekit $postgres"
+[ "$volume_check" = none ] || created="$created $holder $holder-check $holder-read"
 remove_all() {
     for name in $created; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done
     docker network rm "$network" >/dev/null 2>&1 || true
@@ -157,13 +160,31 @@ else
     docker volume create "$cargo_volume" >/dev/null
     docker volume create "$target_volume" >/dev/null
 fi
-docker network create "$network" >/dev/null
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+# The caller usually starts the lock program (tools/serial.sh), whose child this script is; when
+# the caller ends that program, or when this script is killed, the watcher ends the run: it sends
+# TERM to this script while the script runs, and removes the containers and the network itself
+# when it does not. It runs before the first of them is created and knows all their names.
+# volumes.py creates no container once this script has ended (JUNTO_LINUX_RUNNER_PID).
+# The lock is held through the inherited descriptor until the last of these processes ends.
+parent=$PPID
+self=$$
+(
+    trap - EXIT TERM
+    # A HUP or INT to the whole group, as at the end of an SSH session, leaves the watcher.
+    trap '' HUP INT
+    while kill -0 "$self" 2>/dev/null && [ "$(ps -o ppid= -p "$self" | tr -d ' ')" = "$parent" ]; do
+        sleep 1
+    done
+    if kill -0 "$self" 2>/dev/null; then kill -TERM "$self"; else remove_all; fi
+) &
+watcher=$!
+export JUNTO_LINUX_RUNNER_PID="$self"
+docker network create "$network" >/dev/null
 # The checks run in the background, so that a signal runs the cleanup at once, which also removes
 # their containers. A check that fails starts the build with a warning; status 3 stops it.
 if [ "$volume_check" = all ]; then
-    created="$holder $holder-check $holder-read"
     python3 "$root/tools/linux/volumes.py" before "$prefix" "$names" "$image" "$build_set" \
         "$target_limit" "$cargo_limit" "$free_level" "$unused_days" &
     volumes=$!
@@ -177,7 +198,6 @@ if [ "$volume_check" = all ]; then
     esac
 fi
 if [ "$services" = all ]; then
-created="$postgres $created"
 docker run -d --name "$postgres" --network "$network" --network-alias postgres \
     --cpuset-cpus "$service_set" --cpus "${JUNTO_LINUX_POSTGRES_CPUS:-0.75}" --memory 1536m --memory-swap 1536m \
     -e POSTGRES_HOST_AUTH_METHOD=trust \
@@ -201,14 +221,12 @@ webhook:
 $livekit_common
 " "$livekit_image" \
     --dev --bind 0.0.0.0 >/dev/null
-created="$proxy $created"
 docker run -d --user 0 --name "$proxy" --network "$network" --network-alias control \
     --cpuset-cpus "$service_set" --cpus 0.25 --memory 128m --memory-swap 128m \
     --mount "type=bind,src=$socket,dst=/var/run/docker.sock" \
     -e JUNTO_TEST_LIVEKIT_CONTAINER="$livekit" \
     "$image" python3 /opt/junto-linux/docker-control.py >/dev/null
 fi
-created="$build $created"
 # Docker creates a missing mount point as its own user, which is root on a Linux host.
 mkdir -p "$root/spikes/test-participant/target"
 # The build gets at most JUNTO_LINUX_CPUS processors (default 4) as a set and not as a
@@ -234,13 +252,7 @@ run_build() {
     fi
 }
 # The client runs in the background, so that a signal to this script runs its cleanup at once:
-# the shell runs a trap only after a command in the foreground has ended. The caller usually
-# starts the lock program (tools/serial.sh), whose child this script is; when the caller ends
-# that program, or when this script is killed, the watcher ends the run: it sends TERM to this
-# script while the script runs, and removes the containers itself when it does not.
-# The lock is held through the inherited descriptor until the last of these processes ends.
-parent=$PPID
-self=$$
+# the shell runs a trap only after a command in the foreground has ended.
 run_build docker run --name "$build" --user 0 --network "$network" --memory "$memory" --memory-swap "$memory" --cpuset-cpus "$build_set" --shm-size 512m \
     --mount "type=bind,src=$root,dst=/src" \
     --mount "type=volume,src=$cargo_volume,dst=/usr/local/cargo/registry" \
@@ -257,16 +269,6 @@ run_build docker run --name "$build" --user 0 --network "$network" --memory "$me
     -e JUNTO_TEST_VIRTUAL_AUDIO=1 -e TZ=UTC -e "JUNTO_LINUX_SERVICES=$services" \
     "$image" /opt/junto-linux/run-as-user.sh "$build_uid" "$build_gid" "$@" &
 client=$!
-(
-    trap - EXIT TERM
-    # A HUP or INT to the whole group, as at the end of an SSH session, leaves the watcher.
-    trap '' HUP INT
-    while kill -0 "$self" 2>/dev/null && [ "$(ps -o ppid= -p "$self" | tr -d ' ')" = "$parent" ]; do
-        sleep 1
-    done
-    if kill -0 "$self" 2>/dev/null; then kill -TERM "$self"; else remove_all; fi
-) &
-watcher=$!
 wait "$client" || status=$?
 client=""
 if [ "$status" -ne 0 ]; then
