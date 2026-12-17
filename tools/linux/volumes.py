@@ -2,10 +2,10 @@
 """Keeps the volumes of the Linux build runner within their limits outside CI (ADR 0905):
 
     volumes.py before <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB> <free GiB> <unused days>
-    volumes.py after <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB> <build container>
+    volumes.py after <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB>
 
 tools/linux/run.sh runs it with the build lock held: `before` after the image step and before the
-build container starts, `after` when the build container has ended. The volumes of a prefix are
+build container starts, `after` when run.sh has removed the build container. The volumes of a prefix are
 <prefix>-target and <prefix>-cargo. They are read and emptied in containers of the image of the
 run, which mount this directory read-only and run `volumes.py inside`.
 
@@ -322,7 +322,7 @@ def start(name):
     return result
 
 
-def check(prefix, names, image, cpus, target_limit, cargo_limit, level, own):
+def check(prefix, names, image, cpus, target_limit, cargo_limit, level):
     """Measures and keeps the volumes of the prefix, when no other run uses them."""
     target, cargo = f"{prefix}-target", f"{prefix}-cargo"
     work = f"{names}-volumes-check"
@@ -330,7 +330,7 @@ def check(prefix, names, image, cpus, target_limit, cargo_limit, level, own):
     arguments = ["check", "/v/target", target, "/v/cargo", cargo, str(target_limit * GIB), str(cargo_limit * GIB),
                  "-" if level is None else str(level * GIB)]
     container(work, image, cpus, "remove", volumes, [*arguments, "yes"])
-    others = [name for name in users([target, cargo]) if name not in {*own, work}]
+    others = [name for name in users([target, cargo]) if name not in {f"{names}-volumes", work}]
     if others:
         docker("rm", "-f", work, check=False)
         say(f"Volumes {target} and {cargo}: used by {', '.join(others)}; nothing is measured or removed")
@@ -426,7 +426,7 @@ def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
         sweep(prefix, names, image, cpus, days)
     except Failed as error:
         print(f"warning: the volumes of unused prefixes were not examined: {error}", file=sys.stderr, flush=True)
-    result = check(prefix, names, image, cpus, target_limit, cargo_limit, level, {holder})
+    result = check(prefix, names, image, cpus, target_limit, cargo_limit, level)
     free = result.get("free")
     if free is None:
         print("warning: the free space of the Docker volumes could not be read; the build starts",
@@ -438,8 +438,8 @@ def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
     return 0
 
 
-def after(prefix, names, image, cpus, target_limit, cargo_limit, build):
-    check(prefix, names, image, cpus, target_limit, cargo_limit, None, {f"{names}-volumes", build})
+def after(prefix, names, image, cpus, target_limit, cargo_limit):
+    check(prefix, names, image, cpus, target_limit, cargo_limit, None)
     return 0
 
 
@@ -451,8 +451,8 @@ def main(arguments):
             return inside_stamps(*arguments[2:])
         if arguments[:1] == ["before"] and len(arguments) == 9:
             return before(*arguments[1:5], *(int(value, 10) for value in arguments[5:9]))
-        if arguments[:1] == ["after"] and len(arguments) == 8:
-            return after(*arguments[1:5], int(arguments[5], 10), int(arguments[6], 10), arguments[7])
+        if arguments[:1] == ["after"] and len(arguments) == 7:
+            return after(*arguments[1:5], int(arguments[5], 10), int(arguments[6], 10))
     except Stop as error:
         print(error, file=sys.stderr, flush=True)
         return STOP

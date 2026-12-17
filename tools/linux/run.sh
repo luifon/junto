@@ -281,11 +281,13 @@ if [ -n "${JUNTO_LINUX_ARTIFACTS:-}" ]; then
         if [ "$status" -eq 0 ]; then status=1; fi
     fi
 fi
+# The check after the command sees a build container that is still there as a user of the volumes.
+docker rm -f -v "$build" >/dev/null 2>&1 || echo "warning: the container $build was not removed" >&2
 # The check after the command never changes its status, also when a signal ends the check.
 if [ "$volume_check" = all ]; then
     trap 'exit "$status"' INT TERM HUP
     python3 "$root/tools/linux/volumes.py" after "$prefix" "$names" "$image" "$build_set" \
-        "$target_limit" "$cargo_limit" "$build" &
+        "$target_limit" "$cargo_limit" &
     volumes=$!
     volume_status=0
     wait "$volumes" || volume_status=$?

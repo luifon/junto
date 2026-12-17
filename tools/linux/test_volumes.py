@@ -443,6 +443,27 @@ class Limits(unittest.TestCase):
                        if command[:1] == ["create"] and "junto-linux-volumes=remove" in command)
         self.assertLess(removal, look, created)
 
+    def test_the_build_container_is_gone_before_the_check_after_the_command(self):
+        result = self.machine.run({"FAKE_BUILD_WRITES_GIB": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = self.machine.commands()
+        removal = commands.index(["rm", "-f", "-v", "junto-linux-build"])
+        checks = [number for number, command in enumerate(commands)
+                  if command[:1] == ["create"] and "junto-linux-volumes-check" in command]
+        self.assertLess(commands.index(self.machine.built()[0]), removal)
+        self.assertLess(removal, checks[-1])
+        self.assertIn("Volume junto-linux-target: 1.0 GiB of its limit", result.stdout)
+
+    def test_a_build_container_that_was_not_removed_keeps_the_volumes_after_the_command(self):
+        target = self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_BUILD_WRITES_GIB": "55", "FAKE_BUILD_STATUS": "37",
+                                   "FAKE_FAILED_RMS": "junto-linux-build"})
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertIn("Volumes junto-linux-target and junto-linux-cargo: used by junto-linux-build; "
+                      "nothing is measured or removed", result.stdout)
+        self.assertIn("debug/deps/libunit-1.rlib", files(target))
+        self.assertNotIn("emptying", result.stdout)
+
     def test_a_run_waits_until_a_removal_of_another_run_has_ended_before_it_builds(self):
         self.machine.volume("junto-linux-target", TARGET)
         self.machine.container("junto-linux-api-volumes-check", ["junto-linux-target"], {"junto-linux-volumes": "remove"},
