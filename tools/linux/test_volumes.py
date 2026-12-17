@@ -909,7 +909,7 @@ class UnusedPrefixes(unittest.TestCase):
                 self.assertIn("Prefix junto-linux-old: its last run changed during the look; its images and its file "
                               "stay", stderr)
 
-    WAITING ="Unused prefixes: waiting until the sweep of another run has ended"
+    WAITING = "Unused prefixes: waiting until the sweep of another run has ended"
 
     def concurrent(self, hold, second_prefix):
         """A sweep held at the first command that starts with `hold`, and a second sweep started then."""
