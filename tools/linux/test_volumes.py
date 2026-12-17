@@ -30,9 +30,10 @@ DAY = 86400
 # of both volume directories free, or an error when it is "unreadable" or after FAKE_FREE_FAILS_AFTER
 # readings. FAKE_RENAME_FAILS makes each rename fail as on a full disk, FAKE_UNFORESEEN makes the
 # reading of a record raise an error that volumes.py does not expect, FAKE_MEASURE_FAILS makes the
-# measurement of the directory that it names fail, FAKE_REMOVAL_SECONDS makes each
-# removal wait after its renames, and FAKE_KILLED kills the program there. FAKE_MARKS/removing marks
-# the start of a removal and FAKE_MARKS/removed its end.
+# measurement of the directory that it names fail, FAKE_REMOVAL_RELEASE makes each removal wait
+# after its renames until the file that it names exists, and FAKE_KILLED kills the program there.
+# FAKE_MARKS/removing marks the start of a removal, and FAKE_MARKS/removed-<FAKE_RUN> marks that the
+# run FAKE_RUN has ended its removal and goes on to the shared lock.
 LAUNCHER = r'''import errno, os, signal, sys, time
 program = sys.argv[1]
 sys.argv = sys.argv[1:]
@@ -70,12 +71,16 @@ def slow(directory):
     open(os.path.join(marks, "removing"), "w").close()
     if os.environ.get("FAKE_KILLED"):
         os.kill(os.getpid(), signal.SIGKILL)
-    time.sleep(float(os.environ.get("FAKE_REMOVAL_SECONDS", "0")))
+    while os.environ.get("FAKE_REMOVAL_RELEASE") and not os.path.exists(os.environ["FAKE_REMOVAL_RELEASE"]):
+        time.sleep(0.02)
 volumes.durable = slow
-code = volumes.main(sys.argv[1:])
-if marks:
-    open(os.path.join(marks, "removed"), "w").close()
-sys.exit(code)
+shared = volumes.shared
+def marked(descriptor, names):
+    if os.environ.get("FAKE_RUN"):
+        open(os.path.join(marks, "removed-" + os.environ["FAKE_RUN"]), "w").close()
+    shared(descriptor, names)
+volumes.shared = marked
+sys.exit(volumes.main(sys.argv[1:]))
 '''
 
 
@@ -169,6 +174,17 @@ def waited(path, seconds=30):
         if time.monotonic() > deadline:
             raise AssertionError(f"{path} did not appear")
         time.sleep(0.02)
+
+
+def read_until(process, text):
+    """Reads the standard error of a running process until a line that holds `text`, or to its end."""
+    read = ""
+    while text not in read:
+        line = process.stderr.readline()
+        if not line:
+            break
+        read += line
+    return read
 
 
 def files(top):
@@ -307,16 +323,20 @@ class Lock(Case):
 
     def test_a_run_waits_until_the_removal_of_another_run_has_ended_and_then_starts(self):
         self.volumes.files(self.volumes.target, TARGET)
-        first = self.volumes.start(self.command(), limits=(2, 8, 20), extra={"FAKE_REMOVAL_SECONDS": "2"})
+        release = self.volumes.marks / "release-removal"
+        first = self.volumes.start(self.command(), limits=(2, 8, 20),
+                                   extra={"FAKE_RUN": "first", "FAKE_REMOVAL_RELEASE": str(release)})
         waited(self.volumes.marks / "removing")
-        second = self.volumes.start(["sh", "-c", f'[ -e "{self.volumes.marks}/removed" ] && touch "{self.volumes.marks}/after"'],
-                                    extra={"FAKE_REMOVAL_SECONDS": "0"})
-        second = self.volumes.finish(second)
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertTrue((self.volumes.marks / "after").exists(), second.stderr)
-        self.assertIn("used by another run; nothing is measured or removed", second.stderr)
-        self.assertIn("Volumes junto-linux-target and junto-linux-cargo: waiting until the removal of another run has ended",
-                      second.stderr)
+        second = self.volumes.start(["sh", "-c", f'[ -e "{self.volumes.marks}/removed-first" ] && '
+                                                 f'touch "{self.volumes.marks}/after"'], extra={"FAKE_RUN": "second"})
+        waiting = "Volumes junto-linux-target and junto-linux-cargo: waiting until the removal of another run has ended"
+        stderr = read_until(second, waiting)
+        release.touch()
+        stderr += second.stderr.read()
+        self.assertEqual(second.wait(timeout=60), 0, stderr)
+        self.assertTrue((self.volumes.marks / "after").exists(), stderr)
+        self.assertIn("used by another run; nothing is measured or removed", stderr)
+        self.assertIn(waiting, stderr)
         self.assertEqual(self.volumes.finish(first).returncode, 0)
 
     def test_the_wait_for_the_removal_of_another_run_ends_at_its_limit_and_the_build_does_not_start(self):
@@ -756,6 +776,13 @@ class Runner(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(name, result.stderr)
         self.assertEqual({command[0] for command in self.machine.commands()}, {"info"})
+
+    def test_without_the_check_the_settings_of_the_limits_are_not_examined(self):
+        result = self.machine.run({"JUNTO_LINUX_VOLUME_CHECK": "none", "JUNTO_LINUX_TARGET_LIMIT_GIB": "0",
+                                   "JUNTO_LINUX_CARGO_LIMIT_GIB": "1.5", "JUNTO_LINUX_FREE_GIB": "-1",
+                                   "JUNTO_LINUX_UNUSED_DAYS": "x"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue([command for command in self.machine.commands() if command[:1] == ["run"]])
 
     def test_a_fault_of_the_sweep_or_a_last_run_that_cannot_be_written_never_stops_the_build(self):
         self.machine.state_home.write_text("a file in place of a directory")

@@ -65,13 +65,15 @@ target_limit=${JUNTO_LINUX_TARGET_LIMIT_GIB:-60}
 cargo_limit=${JUNTO_LINUX_CARGO_LIMIT_GIB:-8}
 free_level=${JUNTO_LINUX_FREE_GIB:-20}
 unused_days=${JUNTO_LINUX_UNUSED_DAYS:-7}
-for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit" \
-    "JUNTO_LINUX_FREE_GIB=$free_level" "JUNTO_LINUX_UNUSED_DAYS=$unused_days"; do
-    case "${setting#*=}" in ''|*[!0-9]*) echo "${setting%%=*} is not a whole number: ${setting#*=}" >&2; exit 2 ;; esac
-done
-for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit"; do
-    case "${setting#*=}" in *[!0]*) ;; *) echo "${setting%%=*} is not a whole number above 0: ${setting#*=}" >&2; exit 2 ;; esac
-done
+if [ "$volume_check" = all ]; then
+    for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit" \
+        "JUNTO_LINUX_FREE_GIB=$free_level" "JUNTO_LINUX_UNUSED_DAYS=$unused_days"; do
+        case "${setting#*=}" in ''|*[!0-9]*) echo "${setting%%=*} is not a whole number: ${setting#*=}" >&2; exit 2 ;; esac
+    done
+    for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit"; do
+        case "${setting#*=}" in *[!0]*) ;; *) echo "${setting%%=*} is not a whole number above 0: ${setting#*=}" >&2; exit 2 ;; esac
+    done
+fi
 printf 'Build budget: CPUs %s, services %s, %s memory, %s Cargo jobs\n' "$build_set" "$service_set" "$memory" "$jobs"
 if [ "$(uname -s)" = Linux ]; then
     if [ "$(id -u)" -eq 0 ]; then
