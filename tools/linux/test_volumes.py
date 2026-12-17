@@ -138,6 +138,9 @@ class Volumes:
     def close(self):
         for process in self.processes:
             ended(process)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream:
+                    stream.close()
 
 
 def ended(process):
