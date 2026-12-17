@@ -27,7 +27,7 @@ pub fn add_soundboard(wanted: &mut Publishing, access: &Access) {
 
 /// The time after the end of a sound at which the server ends its play, for the frames that
 /// are still on their way.
-pub const END_MARGIN: Duration = Duration::milliseconds(250);
+pub const END_MARGIN: Duration = Duration::milliseconds(370);
 
 pub(crate) fn stored(kind: SoundKind) -> ApiResult<&'static str> {
     match kind {

@@ -1368,6 +1368,32 @@ fn peak(samples: &[f32]) -> f32 {
         .fold(0.0, |peak, sample| sample.abs().max(peak))
 }
 
+/// The source gets 12 frames of zeros, the sound and the 20 frames of the tail; the own ear
+/// gets the sound from the first frame, in the same steps.
+#[test]
+fn the_source_gets_the_lead_in_and_the_own_ear_the_sound_from_the_first_frame() {
+    let samples: Vec<i16> = (1..=3)
+        .flat_map(|value| std::iter::repeat_n(value, FRAME_SAMPLES))
+        .chain([4; 7])
+        .collect();
+    let (ear, source): (Vec<_>, Vec<_>) = with_lead_in(&samples).unzip();
+    let mut last = [0i16; FRAME_SAMPLES];
+    last[..7].fill(4);
+    let sound = [
+        [1; FRAME_SAMPLES],
+        [2; FRAME_SAMPLES],
+        [3; FRAME_SAMPLES],
+        last,
+    ];
+    let zeros = |count| vec![[0i16; FRAME_SAMPLES]; count];
+    assert_eq!(LEAD_FRAMES, 12);
+    assert_eq!(TAIL_FRAMES, 20);
+    let expected_source = [zeros(12), sound.to_vec(), zeros(20)].concat();
+    let expected_ear = [sound.to_vec(), zeros(20), zeros(12)].concat();
+    assert_eq!(source, expected_source);
+    assert_eq!(ear, expected_ear);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clip_of_one_frame_reaches_the_own_ear() {
     let mut bench = Bench::new();
@@ -1774,7 +1800,7 @@ async fn the_clear_of_a_newer_order_follows_the_last_frame_of_the_earlier_play()
                 probe.heard()
             }
         };
-        assert_eq!(heard[..2], [Heard::Frame(1_000), Heard::Clear], "{heard:?}");
+        assert_eq!(heard[..2], [Heard::Frame(0), Heard::Clear], "{heard:?}");
         let after = &heard[2..];
         if stop {
             assert!(after.is_empty(), "a frame after the stop: {after:?}");
@@ -1920,7 +1946,7 @@ async fn a_thousand_plays_in_a_row_during_a_capture_leave_one_order_one_end_and_
     assert!(probed.own.played(last));
     let heard = probe.heard();
     assert!(heard.contains(&Heard::Frame(1_000)), "{heard:?}");
-    assert_eq!(heard[..2], [Heard::Frame(-1), Heard::Clear], "{heard:?}");
+    assert_eq!(heard[..2], [Heard::Frame(0), Heard::Clear], "{heard:?}");
     assert!(
         heard[2..]
             .iter()
@@ -3376,10 +3402,17 @@ async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_i
     assert_eq!(probe.record.started.load(Ordering::SeqCst), 1);
     gate.open();
     probe
-        .until("the first frame", |heard| {
-            heard.first() == Some(&Heard::Frame(1_234))
+        .until("the lead-in and the first frame", |heard| {
+            heard.len() > LEAD_FRAMES
         })
         .await;
+    let heard = probe.heard();
+    assert!(
+        heard[..LEAD_FRAMES]
+            .iter()
+            .all(|heard| *heard == Heard::Frame(0))
+    );
+    assert_eq!(heard[LEAD_FRAMES], Heard::Frame(1_234), "{heard:?}");
     probed.played().await;
 }
 
@@ -3418,8 +3451,8 @@ fn frames_given(heard: &[Heard]) -> usize {
         .count()
 }
 
-/// The priming gives the source 15 frames of zeros and the tail, unmuted, and then the track is
-/// muted; it has no play, no ear and tells nothing but its end.
+/// The priming gives the source the lead-in, 15 frames of zeros and the tail, unmuted, and then
+/// the track is muted; it has no play, no ear and tells nothing but its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publication_asked_for_by_a_prepare_is_primed_with_zeros_and_the_tail() {
     let probe = Probe::new();
@@ -3433,14 +3466,14 @@ async fn a_publication_asked_for_by_a_prepare_is_primed_with_zeros_and_the_tail(
     assert!(probed.mixer.queues().is_empty(), "the own ear got a source");
     probe
         .until("the zeros and the tail", |heard| {
-            frames_given(heard) == PRIMING_FRAMES + TAIL_FRAMES
+            frames_given(heard) == LEAD_FRAMES + PRIMING_FRAMES + TAIL_FRAMES
         })
         .await;
     assert!(!probed.own.muted(), "unmuted until its end is told");
     assert_eq!(probed.played().await, number);
     assert_eq!(
         probe.heard(),
-        vec![Heard::Frame(0); PRIMING_FRAMES + TAIL_FRAMES]
+        vec![Heard::Frame(0); LEAD_FRAMES + PRIMING_FRAMES + TAIL_FRAMES]
     );
     assert!(probed.mixer.queues().is_empty(), "the own ear got a source");
     assert!(probed.own.played(number));
@@ -3466,7 +3499,7 @@ async fn a_second_publication_of_a_prepared_track_is_primed_again() {
     assert!(probed.own.played(second) && probed.own.muted());
     assert_eq!(
         frames_given(&probe.heard()),
-        2 * (PRIMING_FRAMES + TAIL_FRAMES)
+        2 * (LEAD_FRAMES + PRIMING_FRAMES + TAIL_FRAMES)
     );
 }
 
@@ -3487,7 +3520,13 @@ async fn a_publication_of_a_play_with_no_prepare_is_not_primed() {
     let number = probed.own.number;
     assert!(!probed.own.prime(Instant::now(), |_| {}));
     assert_eq!(probed.played().await, number);
-    assert_eq!(probe.heard()[0], Heard::Frame(1_000));
+    let heard = probe.heard();
+    assert!(
+        heard[..LEAD_FRAMES]
+            .iter()
+            .all(|heard| *heard == Heard::Frame(0))
+    );
+    assert_eq!(heard[LEAD_FRAMES], Heard::Frame(1_000), "{heard:?}");
     assert!(probed.own.played(number));
 
     probed.own.lost_publication();
@@ -3538,8 +3577,8 @@ async fn a_play_during_the_priming_starts_at_once_and_its_end_mutes() {
         panic!("no clear: {heard:?}");
     };
     assert!(heard[..clear].iter().all(|heard| *heard == Heard::Frame(0)));
-    let expected: Vec<Heard> = (1..=10)
-        .map(Heard::Frame)
+    let expected: Vec<Heard> = std::iter::repeat_n(Heard::Frame(0), LEAD_FRAMES)
+        .chain((1..=10).map(Heard::Frame))
         .chain(std::iter::repeat_n(Heard::Frame(0), TAIL_FRAMES))
         .collect();
     assert_eq!(heard[clear + 1..], expected);

@@ -3190,7 +3190,7 @@ fn an_answer_after_the_length_of_the_sound_plays_while_the_server_keeps_the_play
     window.until("the request waits", |_| play_requests(proxy).len() == 1);
     let sent = std::time::Instant::now();
     window.pass(length + Duration::from_millis(400));
-    assert!(sent.elapsed() > length + Duration::from_millis(250));
+    assert!(sent.elapsed() > length + Duration::from_millis(370));
     proxy.release_requests();
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
     assert_eq!(own_listed(window), None, "an event of the play came first");

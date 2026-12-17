@@ -16,7 +16,7 @@ use super::soundboard::BoardCommand;
 
 /// A play ends by the clock of this device this long after the end of its sound, when its
 /// end event has not come (ADR 0524).
-pub const END_MARGIN: Duration = Duration::from_millis(250);
+pub const END_MARGIN: Duration = Duration::from_millis(370);
 
 /// The play that one person of the call of this device runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,10 +320,10 @@ mod tests {
         let ana = AccountId::generate();
         let start = Instant::now();
         let ends = plays.started(ana, &sound(None), 1_000, start);
-        assert_eq!(ends, start + Duration::from_millis(1_250));
-        assert!(!plays.expire(start + Duration::from_millis(1_249)));
+        assert_eq!(ends, start + Duration::from_millis(1_370));
+        assert!(!plays.expire(start + Duration::from_millis(1_369)));
         assert!(plays.of(ana).is_some());
-        assert!(plays.expire(start + Duration::from_millis(1_250)));
+        assert!(plays.expire(start + Duration::from_millis(1_370)));
         assert!(plays.of(ana).is_none());
     }
 

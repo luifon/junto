@@ -1691,6 +1691,8 @@ const RISE_MS: u32 = 3_000;
 const BLOCK_MS: f32 = 20.0;
 /// A block holds a tone when its level is above this.
 const BLOCK_DBFS: f32 = -40.0;
+/// The zeros that the player gives the source before a sound (`LEAD_FRAMES`, ADR 0709).
+const LEAD_MS: u64 = 120;
 /// The latest first block of a held sound after its announce: the next received frame (10 ms),
 /// the start queue of the mix (up to three blocks of 10 ms) and one block of the measure. The
 /// live tests measured 20 to 40 ms.
@@ -1763,15 +1765,15 @@ fn heard_of(levels: &[f32]) -> Heard {
     }
 }
 
-/// Ann plays the rising tone, and Ben is given its announce after `after`. Returns what Ben
-/// heard; the gate of Ann is closed again at the end.
+/// Ann plays the rising tone, and Ben is given its announce `after` its lead-in. Returns what
+/// Ben heard, timed from the play; the gate of Ann is closed again at the end.
 async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
     let rise = Duration::from_millis(u64::from(RISE_MS));
     ben.host.record_played();
     let started = tokio::time::Instant::now();
     ann.engine
         .soundboard(Soundboard::Play(rising(RISE_MS), started));
-    tokio::time::sleep_until(started + after).await;
+    tokio::time::sleep_until(started + Duration::from_millis(LEAD_MS) + after).await;
     let play = SoundPlayId::generate();
     ben.engine.soundboard(Soundboard::Announce {
         person: ann.account,
@@ -1803,8 +1805,8 @@ async fn prepared(ann: &App, ben: &App) {
 
 /// S3b T3: a sound is held until its announce. Nothing of it is heard before its announce, and
 /// its first block comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
-/// the play started, the rising tone is heard from its start to its end; announced after
-/// 700 ms, only the part before the last 500 ms can be lost.
+/// the lead-in of the play, the rising tone is heard from its start to its end; announced
+/// 700 ms after it, only the part before the last 500 ms can be lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -1814,24 +1816,26 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         prepared(&ann, &ben).await;
         for after in [100, 300] {
             let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
-            assert!(heard.first_loud_ms >= after as f32, "{after} ms: {heard:?}");
+            let announced = (LEAD_MS + after) as f32;
+            assert!(heard.first_loud_ms >= announced, "{after} ms: {heard:?}");
             assert!(
-                heard.first_loud_ms <= after as f32 + RELEASE_BOUND_MS,
+                heard.first_loud_ms <= announced + RELEASE_BOUND_MS,
                 "{after} ms: {heard:?}"
             );
-            assert!(heard.onset_ms >= after as f32, "{after} ms: {heard:?}");
+            assert!(heard.onset_ms >= announced, "{after} ms: {heard:?}");
             assert!(heard.lost_by_level_ms[1] < 150.0, "{after} ms: {heard:?}");
             assert!(heard.lost_by_length_ms < 60.0, "{after} ms: {heard:?}");
         }
         // At most the 200 ms before the last 500 ms are lost; less when the sound reached Ben
         // later after its play, as it does under load.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
-        assert!(heard.first_loud_ms >= 700.0, "700 ms: {heard:?}");
+        let announced = (LEAD_MS + 700) as f32;
+        assert!(heard.first_loud_ms >= announced, "700 ms: {heard:?}");
         assert!(
-            heard.first_loud_ms <= 700.0 + RELEASE_BOUND_MS,
+            heard.first_loud_ms <= announced + RELEASE_BOUND_MS,
             "700 ms: {heard:?}"
         );
-        assert!(heard.onset_ms >= 700.0, "700 ms: {heard:?}");
+        assert!(heard.onset_ms >= announced, "700 ms: {heard:?}");
         assert!(heard.lost_by_level_ms[1] < 250.0, "700 ms: {heard:?}");
         assert!(heard.lost_by_length_ms < 260.0, "700 ms: {heard:?}");
     })
@@ -1852,8 +1856,9 @@ fn span_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Option<(f32, f32)
 }
 
 /// F2 of the review of the hold: Ann stops a sound that Ben holds, and plays another one
-/// 200 ms later. Ben hears the delayed end of the first sound whole, and nothing of the second
-/// before its own announce, after which he hears it whole.
+/// 200 ms later. Ben hears the delayed end of the first sound whole (what the player sent of it
+/// after its lead-in), and nothing of the second before its own announce, after which he hears
+/// it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_announce() {
@@ -1904,7 +1909,7 @@ async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_ann
         let again = span_of(&played, rate, LATER_HZ, SOUND_HZ).expect("Ben hears the second sound");
         assert!(held.0 >= 200.0, "not before its announce: {held:?}");
         assert!(
-            held.1 - held.0 > stop - 60.0,
+            held.1 - held.0 > stop - LEAD_MS as f32 - 60.0,
             "the end held at the stop is heard: {held:?}"
         );
         assert!(held.1 > stop, "its end comes after the stop: {held:?}");

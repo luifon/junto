@@ -233,7 +233,7 @@ async fn a_second_play_announces_its_start_and_no_end_of_the_first() {
     assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);
     assert_eq!(stored_play(server, ann.account_id).await, Some(second));
 
-    let past_the_first_end = Wait::from_millis(1_250 + 750);
+    let past_the_first_end = Wait::from_millis(1_370 + 750);
     tokio::time::sleep(past_the_first_end.saturating_sub(first_answered.elapsed())).await;
     assert_eq!(stored_play(server, ann.account_id).await, Some(second));
     assert_eq!(sounds_told(server, ben, &mut to_ben).await, []);

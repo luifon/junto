@@ -395,11 +395,11 @@ async fn a_play_ends_at_its_time_by_the_timer_and_not_by_the_room_check() {
         );
         tokio::time::sleep(Wait::from_millis(20)).await;
     }
-    assert!(started.elapsed() >= Wait::from_millis(250));
+    assert!(started.elapsed() >= Wait::from_millis(370));
 
     let long = played(server, ann, user(10_000)).await;
     let mut to_ben = server.full_stream(ben).await;
-    server.clock.advance(Duration::milliseconds(10_250));
+    server.clock.advance(Duration::milliseconds(10_370));
     server.check().await;
     assert_eq!(stored_play(server, ann.account_id).await, Some(long));
     let events = server.call_events(ben, &mut to_ben).await;
@@ -839,7 +839,7 @@ async fn the_timer_ends_a_play_at_its_stored_end() {
         .unwrap();
     let held = async {
         tokio::time::sleep(Wait::from_millis(600)).await;
-        server.clock.advance(Duration::milliseconds(2_250));
+        server.clock.advance(Duration::milliseconds(2_370));
         lock.rollback().await.unwrap();
     };
     let (play_id, ()) = tokio::join!(played(server, ann, user(2_000)), held);

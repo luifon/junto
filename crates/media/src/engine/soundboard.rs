@@ -44,6 +44,9 @@ const QUEUE_MS: u32 = 50;
 /// a receiver starts (three blocks) and plays out before the track is muted. Between two
 /// plays in a row a listener receives fewer quiet frames than these (ADR 0709).
 const TAIL_FRAMES: usize = 20;
+/// Zeros that the source gets before the frames of a sound, so that a decoder that received
+/// nothing before has decoded them when the sound comes: 120 ms (ADR 0709).
+const LEAD_FRAMES: usize = 12;
 /// The zeros that a publication asked for by a prepare carries first, unmuted: 150 ms.
 const PRIMING_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);
@@ -868,7 +871,7 @@ async fn completed<S: Sink>(
 }
 
 /// The frames of a sound and the silence after it, into the own ear and the source, each at
-/// the time at which the source takes it.
+/// the time at which the source takes it: the source gets the lead-in first, the own ear not.
 async fn play<S: Sink>(
     orders: &watch::Receiver<Order<S>>,
     samples: &[i16],
@@ -878,7 +881,7 @@ async fn play<S: Sink>(
     given: &mut Option<S>,
     outstanding: &mut Option<Outstanding<S>>,
 ) -> Ending {
-    for frame in with_tail(samples) {
+    for (heard, frame) in with_lead_in(samples) {
         if Instant::now() >= deadline {
             return cut(source, given);
         }
@@ -890,7 +893,7 @@ async fn play<S: Sink>(
             return cut(source, given);
         }
         if let Some(ear) = ear.upgrade() {
-            ear.push(&stereo(&frame));
+            ear.push(&stereo(&heard));
         }
         let mut tries = 0;
         loop {
@@ -1619,6 +1622,17 @@ fn frames(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_ {
 /// only once it holds three blocks, so a clip of one frame is heard too.
 fn with_tail(samples: &[i16]) -> impl Iterator<Item = [i16; FRAME_SAMPLES]> + '_ {
     frames(samples).chain(std::iter::repeat_n([0i16; FRAME_SAMPLES], TAIL_FRAMES))
+}
+
+/// The frames of a play, each as a pair: for the own ear the sound from the first frame, for
+/// the source the lead-in of zeros, the sound and the silence after it.
+fn with_lead_in(
+    samples: &[i16],
+) -> impl Iterator<Item = ([i16; FRAME_SAMPLES], [i16; FRAME_SAMPLES])> + '_ {
+    let lead_in = std::iter::repeat_n([0i16; FRAME_SAMPLES], LEAD_FRAMES);
+    with_tail(samples)
+        .chain(lead_in.clone())
+        .zip(lead_in.chain(with_tail(samples)))
 }
 
 async fn listen(

@@ -93,7 +93,7 @@ fn ends(notices: &[Notice], play_id: SoundPlayId) -> bool {
 /// One device plays a sound; the other device in the call is told its start and, by the
 /// timer of the server, its end, with the same play. A second play of 10 s that the player
 /// stops is told as a start and an end, read while the stop runs, within 10 s of its request,
-/// and the stop answers within that time: its timer ends it no earlier than 10.25 s after the
+/// and the stop answers within that time: its timer ends it no earlier than 10.37 s after the
 /// request, so only the stop can end it in that wait.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
