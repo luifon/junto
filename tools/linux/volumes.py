@@ -1,62 +1,52 @@
 #!/usr/bin/env python3
 """Keeps the volumes of the Linux build runner within their limits outside CI (ADR 0905):
 
-    volumes.py before <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB> <free GiB> <unused days>
-    volumes.py after <prefix> <names> <image> <cpu set> <target GiB> <cargo GiB>
+    volumes.py check <descriptor> <target> <target name> <target GiB> <cargo> <cargo name> <cargo GiB> <free GiB>
+    volumes.py unused <prefix> <days>
 
-tools/linux/run.sh runs it with the build lock held: `before` after the image step and before the
-build container starts, `after` when run.sh has removed the build container. The volumes of a
-prefix are <prefix>-target and <prefix>-cargo. They are read and emptied in containers of the image
-of the run, which mount this directory read-only and run `volumes.py inside`.
-
-A run never removes anything from a volume that a container of another run uses. `before` first
-creates the container <names>-volumes, which is never started and which run.sh removes at the end
-of the run: it marks the volumes as used by this run. A container that may remove files is created
-before the look at the other containers of the volumes, and starts only when there are none; a
-run that finds such a container of another run waits until it has ended before its build starts.
-`before` lets the build start only when the marking container exists and a successful look has
-shown no container that may remove files from the volumes, its own included; a failed look, or its
-own such container, is retried for RETRY_SECONDS, and one Docker command in it can take up to 5
-minutes more. A failed measurement or sweep, also a fault that this program did not foresee, gives
-a warning, and that look decides. Once the run ends, by a TERM, INT or HUP, which this program
-notes, or because run.sh has ended (JUNTO_LINUX_RUNNER_PID), this program lets its open Docker
-command end, creates no other container, removes again one whose creation was open, whatever
-Docker answered, and ends; run.sh or its watcher removes the rest. Its Docker commands keep the
-lock of the run.
+`check` runs as root in the build container before its command: tools/linux/within-limits.sh opens
+the top directory of the target volume on <descriptor> and runs it. The lock of the volumes is a
+flock on that directory, which the command can empty but not remove; each run mounts both volumes,
+so one lock covers both. `check` asks for the exclusive lock without waiting. With it, it removes
+what an interrupted removal left, keeps each volume within its limit, and empties the target volume
+when the disk has less than <free GiB> free. Without it, another run uses the volumes, and nothing
+is measured or removed. It then takes the shared lock, and waits at most WAIT_SECONDS while another
+run holds the exclusive one; the wrapper keeps the shared lock until the container ends. With the
+shared lock held, the free space is read again, and the last value that was read decides: below the
+level the build does not start; a free space that was never read gives a warning, and the build
+starts. A fault while the volumes are measured, trimmed or emptied, also one that this program did
+not foresee, gives a warning, and the lock and the reading of the free space follow.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
 measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
 record, which a file added, removed or renamed in it makes, or when the record is older than
 MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
 or a change deeper below without one in such a directory, is measured at the latest after
-MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. A
-record or a stamp that cannot be written, as on a full disk, gives a warning, and the check goes on
-with the values that it read; a record written in part is no valid record, and the volume is
-measured again. Above
-its limit, the target volume first loses its directories of incremental compilation and is emptied
-when it is still above; the Cargo volume is emptied. Each entry that goes is first renamed to a
-name of REMOVING, the renames are made durable, and only then is it removed: Cargo and rustc see it
-complete or not at all, and the next check removes what an interruption left.
+MEASURE_HOURS. A record that cannot be written, as on a full disk, gives a warning, and the check
+goes on with the values that it read; a record written in part is no valid record. Above its limit,
+the target volume first loses its directories of incremental compilation and is emptied when it is
+still above; the Cargo volume is emptied. Each entry that goes is first renamed to a name of
+REMOVING, the renames are made durable, and only then is it removed: Cargo and rustc see it
+complete or not at all, and the next check removes what an interruption left. After an emptying the
+file system writes its state, and the free space is read again until it reaches the level, at most
+SETTLE_SECONDS.
 
-`before` also stops the build when the disk of the volumes has less than <free GiB> free after the
-target volume of the prefix was emptied: the file system of the volume then writes its state, and
-the free space is read again until it reaches the level, for SETTLE_SECONDS; a slow write of the
-state can make that longer. It removes the
-labelled volumes and the image chain of another prefix that had no run for <unused days> days. The
-last run of a prefix is the newest of the stamps .junto-linux-run that each `before` writes into
-its volumes and of their creation.
+`unused` runs on the host before the image step of tools/linux/run.sh. It writes the time of the
+last run of <prefix> to the file <prefix> in the directory junto-linux of $XDG_STATE_HOME (default
+~/.local/state). It then removes the volumes <other>-target and <other>-cargo with the label
+junto-linux-volume=<other> of each other prefix whose last run, the newest of its file and of the
+creation of its volumes, is more than <days> days old; a prefix without a file is kept. The file is
+read again directly before each removal, Docker refuses a volume that a container uses, and when
+both volumes are gone the image chain of the prefix and its file go. A fault gives a warning.
 
-Exit status: 0, the run goes on; 3, the build does not start: the disk has too little free space,
-a removal of another run did not end within WAIT_SECONDS, a removal could not be ruled out, or the
-run ends. run.sh starts the build only at status 0 of `before`; after the command, another status
-gives a warning.
+Exit status of `check`: 0, the build starts; 75, it does not, after one line that gives the reason.
+JUNTO_LINUX_VOLUME_WAIT_SECONDS and JUNTO_LINUX_VOLUME_SETTLE_SECONDS shorten the waits in tests.
 """
 import datetime
+import fcntl
 import json
 import os
-from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -65,26 +55,18 @@ GIB = 1024 * 1024  # KiB
 MEASURE_DEPTH = 3
 MEASURE_HOURS = 24
 RECORD = ".junto-linux-size"
-STAMP = ".junto-linux-run"
 REMOVING = ".junto-linux-removing-"
 INCREMENTAL_DEPTH = 3
 # The longest wait for the free space that a removal released.
-SETTLE_SECONDS = 30
+SETTLE_SECONDS = float(os.environ.get("JUNTO_LINUX_VOLUME_SETTLE_SECONDS", "30"))
+# The longest wait for the removal of another run.
+WAIT_SECONDS = float(os.environ.get("JUNTO_LINUX_VOLUME_WAIT_SECONDS", "3600"))
+NOT_STARTED = 75
 VOLUME_LABEL = "junto-linux-volume"
-ROLE_LABEL = "junto-linux-volumes"
 IMAGE_LABEL = "junto-linux-image"
-INSIDE = "/opt/junto-volumes"
-STOP = 3
-# The longest wait for the removal of another run, and for a failure of Docker or the own removal.
-WAIT_SECONDS = 3600
-RETRY_SECONDS = 60
 
 
-class Failed(Exception):
-    pass
-
-
-class Stop(Exception):
+class NotStarted(Exception):
     """The build must not start."""
 
 
@@ -93,10 +75,14 @@ def gib(kib):
 
 
 def say(message):
-    print(message, flush=True)
+    """Writes a line to standard error, so that the standard output of the container is that of its
+    command."""
+    print(message, file=sys.stderr, flush=True)
 
 
-# The part that runs in a container on the volumes.
+def warn(message):
+    print(f"warning: {message}", file=sys.stderr, flush=True)
+
 
 def free_kib(path):
     status = os.statvfs(path)
@@ -224,7 +210,7 @@ def warned_write(path, write):
     try:
         write(path)
     except OSError as error:
-        say(f"warning: {path} was not written: {error}")
+        warn(f"{path} was not written: {error}")
 
 
 def record(top, size):
@@ -280,301 +266,180 @@ def free_space(top):
     try:
         return free_kib(top)
     except OSError as error:
-        say(f"warning: the free space of the Docker volumes could not be read: {error}")
+        warn(f"the free space of the Docker volumes could not be read: {error}")
         return None
 
 
 def settled(top, level):
-    """The free space after a removal: btrfs states the space of removed files only after its next
-    commit, so the file system writes its state, and the space is read again until it reaches
-    `level`, at most SETTLE_SECONDS."""
+    """The free space after a removal, or None when it was not read: btrfs states the space of
+    removed files only after its next commit, so the file system writes its state, and the space is
+    read again until it reaches `level`, at most SETTLE_SECONDS."""
     deadline = time.monotonic() + SETTLE_SECONDS
+    free = None
     while True:
         written(top)
-        free = free_space(top)
-        if free is None or free >= level or time.monotonic() >= deadline:
+        reading = free_space(top)
+        if reading is None:
+            return free
+        free = reading
+        if free >= level or time.monotonic() >= deadline:
             return free
         time.sleep(1)
 
 
-def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_limit, level, allowed):
-    if allowed == "yes":
-        keep_within(target, target_name, int(target_limit), True)
-        keep_within(cargo, cargo_name, int(cargo_limit), False)
-    free = free_space(target)
-    if free is not None and level != "-":
-        level = int(level)
-        if free < level and allowed == "yes":
-            say(f"Free space of the Docker volumes: {gib(free)}, below the level of {gib(level)}; "
-                f"emptying the volume {target_name}")
-            emptied(target, target_name)
-            free = settled(target, level)
-        if free is not None:
-            say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
-    for top in (target, cargo):
-        warned_write(os.path.join(top, STAMP), lambda path: Path(path).touch())
-    print("result " + json.dumps({"free": free}), flush=True)
-    return 0
-
-
-def inside_stamps(*tops):
-    stamps = []
-    for top in tops:
-        try:
-            stamps.append(os.stat(os.path.join(top, STAMP)).st_mtime)
-        except OSError:
-            stamps.append(None)
-    print("result " + json.dumps({"now": time.time(), "stamps": stamps}), flush=True)
-    return 0
-
-
-# The part that runs on the host and calls Docker.
-
-signals = []
-
-
-def ended():
-    """Whether the run ends: a signal came, after which run.sh removes the containers of the run, or
-    run.sh has ended, whose watcher then removes them. No other container is then created."""
-    runner = int(os.environ.get("JUNTO_LINUX_RUNNER_PID", "0"))
-    return bool(signals) or runner != 0 and os.getppid() != runner
-
-
-def docker(*arguments, check=True):
-    """Runs a Docker command, which keeps the lock of the run until it ends."""
-    if ended():
-        raise Stop("run.sh has ended")
-    try:
-        done = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=300, close_fds=False)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise Failed(f"docker {arguments[0]}: {error}") from error
-    if check and done.returncode != 0:
-        raise Failed(f"docker {' '.join(arguments[:2])}: exit status {done.returncode}: {done.stderr.strip()[-300:]}")
-    return done
-
-
-def users(volumes, *labels):
-    filters = [argument for volume in volumes for argument in ("--filter", f"volume={volume}")]
-    filters += [argument for label in labels for argument in ("--filter", f"label={label}")]
-    output = docker("ps", "-a", *filters, "--format", "{{.Names}}").stdout
-    return sorted(set(output.split()))
-
-
-def mounts(volumes, readonly=False):
-    return [argument for volume, destination in volumes
-            for argument in ("--mount", f"type=volume,src={volume},dst={destination}" + (",readonly" if readonly else ""))]
-
-
-def create(name, *arguments):
-    """Creates a container. When the run ends during the creation, the container is removed again,
-    whatever Docker answered, because run.sh may have removed the names of the run before it existed."""
-    done = docker("create", "--name", name, *arguments, check=False)
-    if ended():
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, close_fds=False)
-        raise Stop("run.sh has ended")
-    if done.returncode != 0:
-        raise Failed(f"docker create: exit status {done.returncode}: {done.stderr.strip()[-300:]}")
-
-
-def container(name, image, cpus, role, volumes, arguments, readonly=False):
-    """Creates a container that runs `volumes.py inside <arguments>` and removes itself."""
-    directory = str(Path(__file__).resolve().parent)
-    create(name, "--rm", "--network", "none", "--user", "0", "--cpuset-cpus", cpus,
-           "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--label", f"{ROLE_LABEL}={role}",
-           *mounts(volumes, readonly), "--mount", f"type=bind,src={directory},dst={INSIDE},readonly",
-           image, "python3", f"{INSIDE}/volumes.py", "inside", *arguments)
-
-
-def start(name):
-    """Starts a created container, prints its lines, and returns the result of its last line."""
-    try:
-        process = subprocess.Popen(["docker", "start", "-a", name], stdout=subprocess.PIPE, text=True, close_fds=False)
-    except OSError as error:
-        raise Failed(f"docker start: {error}") from error
-    result = None
-    with process.stdout:
-        for line in process.stdout:
-            if line.startswith("result "):
-                result = json.loads(line[len("result "):])
-            else:
-                say(line.rstrip("\n"))
-    if process.wait() != 0 or result is None:
-        raise Failed(f"the container {name} ended with status {process.returncode}")
-    return result
-
-
-def check(prefix, names, image, cpus, target_limit, cargo_limit, level):
-    """Measures and keeps the volumes of the prefix, when no other run uses them."""
-    target, cargo = f"{prefix}-target", f"{prefix}-cargo"
-    work = f"{names}-volumes-check"
-    volumes = [(target, "/v/target"), (cargo, "/v/cargo")]
-    arguments = ["check", "/v/target", target, "/v/cargo", cargo, str(target_limit * GIB), str(cargo_limit * GIB),
-                 "-" if level is None else str(level * GIB)]
-    container(work, image, cpus, "remove", volumes, [*arguments, "yes"])
-    try:
-        others = [name for name in users([target, cargo]) if name not in {f"{names}-volumes", work}]
-        if others:
-            docker("rm", "-f", work, check=False)
-            say(f"Volumes {target} and {cargo}: used by {', '.join(others)}; nothing is measured or removed")
-            container(work, image, cpus, "read", volumes, [*arguments, "no"])
-        return start(work)
-    except Exception:
-        docker("rm", "-f", work, check=False)
-        raise
-
-
-def wait_for_removals(prefix, work):
-    """Returns when a look shows no container that may remove files from the volumes, the own `work`
-    included. A failed look, or the own container, is retried for RETRY_SECONDS; a container of
-    another run is waited for, at most WAIT_SECONDS."""
-    volumes = [f"{prefix}-target", f"{prefix}-cargo"]
-    announced, began, retried = False, time.monotonic(), None
+def shared(descriptor, names):
+    """Takes the shared lock; while another run holds the exclusive one, waits at most WAIT_SECONDS."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    announced = False
     while True:
         try:
-            removing = users(volumes, f"{ROLE_LABEL}=remove")
-            problem = f"{work} may still remove files from the volumes of {prefix}" if work in removing else None
-        except Failed as error:
-            removing, problem = None, f"the containers of the volumes of {prefix} were not listed: {error}"
-        if removing == []:
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return
-        now = time.monotonic()
-        if problem:
-            retried = retried or now
-            if now - retried > RETRY_SECONDS:
-                raise Stop(f"The build does not start: {problem}")
-        else:
-            retried = None
-            if now - began > WAIT_SECONDS:
-                raise Stop(f"The build does not start: {', '.join(removing)} still removes files from the volumes of {prefix}")
-            if not announced:
-                say(f"Volumes of {prefix}: waiting until {', '.join(removing)} of another run has ended")
-                announced = True
-        time.sleep(1)
+        except BlockingIOError:
+            pass
+        except OSError as error:
+            raise NotStarted(f"the lock of the volumes {names} was not taken: {error}") from error
+        if time.monotonic() >= deadline:
+            raise NotStarted(f"another run removed files from the volumes {names} for more than "
+                             f"{WAIT_SECONDS:.0f} s")
+        if not announced:
+            say(f"Volumes {names}: waiting until the removal of another run has ended")
+            announced = True
+        time.sleep(0.2)
 
 
-def created_at(text):
-    text = text.strip().replace("Z", "+00:00")
-    return datetime.datetime.fromisoformat(text).timestamp()
-
-
-def sweep(prefix, names, image, cpus, days):
-    """Removes the labelled volumes and the image chain of each other prefix without a run for `days` days."""
-    listing = docker("volume", "ls", "--filter", f"label={VOLUME_LABEL}",
-                     "--format", f'{{{{.Name}}}}\t{{{{.Label "{VOLUME_LABEL}"}}}}').stdout
-    prefixes = {}
-    for line in listing.splitlines():
-        volume, _, owner = line.partition("\t")
-        if volume and owner and owner != prefix:
-            prefixes.setdefault(owner, []).append(volume)
-    candidates = {}
-    for owner, volumes in sorted(prefixes.items()):
-        using = users(volumes)
-        if using:
-            say(f"Prefix {owner}: its volumes are used by {', '.join(using)}; kept")
-        else:
-            candidates[owner] = sorted(volumes)
-    if not candidates:
-        return
-    every = [volume for volumes in candidates.values() for volume in volumes]
-    reader = f"{names}-volumes-read"
-    container(reader, image, cpus, "read", [(volume, f"/o/{volume}") for volume in every],
-              ["stamps", *[f"/o/{volume}" for volume in every]], readonly=True)
-    read = start(reader)
-    creation = {}
-    for line in docker("volume", "inspect", "--format", "{{.Name}}\t{{.CreatedAt}}", *every).stdout.splitlines():
-        volume, _, when = line.partition("\t")
-        creation[volume] = created_at(when)
-    stamps = dict(zip(every, read["stamps"]))
-    for owner, volumes in sorted(candidates.items()):
-        times = [creation[volume] for volume in volumes if volume in creation]
-        times += [stamps[volume] for volume in volumes if stamps.get(volume)]
-        if not times:
-            continue
-        last = max(times)
-        if read["now"] - last <= days * 86400:
-            continue
-        since = datetime.datetime.fromtimestamp(last, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        removed = True
-        for volume in volumes:
-            done = docker("volume", "rm", volume, check=False)
-            if done.returncode == 0:
-                say(f"Prefix {owner}: no run since {since}; removed its volume {volume}")
-            else:
-                removed = False
-                say(f"Prefix {owner}: no run since {since}; its volume {volume} stays: {done.stderr.strip()[-200:]}")
-        if not removed:
-            continue
-        images = docker("image", "ls", "-a", "-q", "--no-trunc", "--filter", f"label={IMAGE_LABEL}={owner}").stdout.split()
-        if images:
-            done = docker("image", "rm", "--no-prune", *images, check=False)
-            if done.returncode == 0:
-                say(f"Prefix {owner}: removed its image chain of {len(images)} images")
-            else:
-                say(f"Prefix {owner}: some images of its chain stay: {done.stderr.strip()[-200:]}")
-
-
-def warned(action, failure):
-    """Runs `action`. Any fault but Stop, also one that this program did not foresee, gives a
-    warning; the look at the removals that follows decides whether the build starts."""
+def check(descriptor, target, target_name, target_limit, cargo, cargo_name, cargo_limit, level):
+    names = f"{target_name} and {cargo_name}"
+    level *= GIB
+    free = None
     try:
-        return action()
-    except Stop:
-        raise
-    except Exception as error:
-        print(f"warning: {failure}: {error}", file=sys.stderr, flush=True)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        owner = True
+    except BlockingIOError:
+        owner = False
+        say(f"Volumes {names}: used by another run; nothing is measured or removed")
+    except OSError as error:
+        owner = False
+        warn(f"the lock of the volumes {names} was not taken: {error}")
+    if owner:
+        try:
+            keep_within(target, target_name, target_limit * GIB, True)
+            keep_within(cargo, cargo_name, cargo_limit * GIB, False)
+            free = free_space(target)
+            if free is not None and free < level:
+                say(f"Free space of the Docker volumes: {gib(free)}, below the level of {gib(level)}; "
+                    f"emptying the volume {target_name}")
+                emptied(target, target_name)
+                reading = settled(target, level)
+                if reading is not None:
+                    free = reading
+        except Exception as error:
+            warn(f"the volumes {names} were not kept within their limits: {type(error).__name__}: {error}")
+    shared(descriptor, names)
+    reading = free_space(target)
+    if reading is not None:
+        free = reading
+    if free is None:
+        warn("the free space of the Docker volumes was never read; the build starts")
+        return 0
+    say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
+    if free < level:
+        raise NotStarted(f"the disk of the Docker volumes has {gib(free)} free, below the level of "
+                         f"{gib(level)} (JUNTO_LINUX_FREE_GIB)")
+    return 0
+
+
+def docker(*arguments):
+    done = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=300, check=False)
+    return done.returncode, done.stdout, done.stderr.strip()[-300:]
+
+
+def last_run(path):
+    """The time of the file of the last run of a prefix, or None when there is none."""
+    try:
+        return os.stat(path).st_mtime
+    except FileNotFoundError:
         return None
 
 
-def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
-    holder, work = f"{names}-volumes", f"{names}-volumes-check"
-    target, cargo = f"{prefix}-target", f"{prefix}-cargo"
+def moment(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def unused(prefix, days):
+    directory = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local/state"),
+                             "junto-linux")
     try:
-        create(holder, "--network", "none", "--label", f"{ROLE_LABEL}=hold",
-               *mounts([(target, "/v/target"), (cargo, "/v/cargo")]), image, "true")
-    except Failed as error:
-        raise Stop(f"The build does not start: the container {holder}, which marks the volumes as used, "
-                   f"was not created: {error}") from error
-    wait_for_removals(prefix, work)
-    warned(lambda: sweep(prefix, names, image, cpus, days), "the volumes of unused prefixes were not examined")
-    result = warned(lambda: check(prefix, names, image, cpus, target_limit, cargo_limit, level),
-                    "the volumes were not checked")
-    wait_for_removals(prefix, work)
-    free = (result or {}).get("free")
-    if free is None:
-        print("warning: the free space of the Docker volumes could not be read; the build starts",
-              file=sys.stderr, flush=True)
-    elif free < level * GIB:
-        print(f"The build does not start: the disk of the Docker volumes has {gib(free)} free, "
-              f"below the level of {level} GiB (JUNTO_LINUX_FREE_GIB)", file=sys.stderr, flush=True)
-        return STOP
-    return 0
-
-
-def after(prefix, names, image, cpus, target_limit, cargo_limit):
-    check(prefix, names, image, cpus, target_limit, cargo_limit, None)
-    return 0
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, prefix), "a", encoding="utf-8"):
+            pass
+        os.utime(os.path.join(directory, prefix))
+    except OSError as error:
+        warn(f"the time of this run of {prefix} was not written: {error}")
+    status, listing, error = docker("volume", "ls", "--filter", f"label={VOLUME_LABEL}",
+                                    "--format", f'{{{{.Name}}}}\t{{{{.Label "{VOLUME_LABEL}"}}}}')
+    if status != 0:
+        raise OSError(f"docker volume ls: exit status {status}: {error}")
+    prefixes = {}
+    for line in listing.splitlines():
+        volume, _, owner = line.partition("\t")
+        if owner and owner != prefix and volume in (f"{owner}-target", f"{owner}-cargo"):
+            prefixes.setdefault(owner, []).append(volume)
+    for owner, volumes in sorted(prefixes.items()):
+        file = os.path.join(directory, owner)
+        stamp = last_run(file)
+        if stamp is None:
+            continue
+        status, output, error = docker("volume", "inspect", "--format", "{{.Name}}\t{{.CreatedAt}}", *sorted(volumes))
+        if status != 0:
+            warn(f"the volumes of {owner} were not inspected: {error}")
+            continue
+        times = [stamp]
+        for line in output.splitlines():
+            times.append(datetime.datetime.fromisoformat(line.partition("\t")[2].strip().replace("Z", "+00:00")).timestamp())
+        if time.time() - max(times) <= days * 86400:
+            continue
+        since = moment(max(times))
+        removed = True
+        for volume in sorted(volumes):
+            again = last_run(file)
+            if again is None or time.time() - again <= days * 86400:
+                say(f"Prefix {owner}: its last run changed during the look; its volume {volume} stays")
+                removed = False
+                break
+            status, _, error = docker("volume", "rm", volume)
+            if status == 0:
+                say(f"Prefix {owner}: no run since {since}; removed its volume {volume}")
+            else:
+                removed = False
+                say(f"Prefix {owner}: no run since {since}; its volume {volume} stays: {error}")
+        if not removed:
+            continue
+        status, images, error = docker("image", "ls", "-a", "-q", "--no-trunc", "--filter", f"label={IMAGE_LABEL}={owner}")
+        if status == 0 and images.split():
+            status, _, error = docker("image", "rm", "--no-prune", *images.split())
+        if status == 0:
+            say(f"Prefix {owner}: removed its image chain of {len(images.split())} images")
+        else:
+            say(f"Prefix {owner}: some images of its chain stay: {error}")
+        os.unlink(file)
 
 
 def main(arguments):
-    if arguments[:1] in (["before"], ["after"]):
-        # A signal ends the run: the open Docker command ends, and the program then ends.
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(number, lambda received, _: signals.append(received))
-    try:
-        if arguments[:1] == ["inside"] and arguments[1:2] == ["check"] and len(arguments) == 10:
-            return inside_check(*arguments[2:])
-        if arguments[:2] == ["inside", "stamps"]:
-            return inside_stamps(*arguments[2:])
-        if arguments[:1] == ["before"] and len(arguments) == 9:
-            return before(*arguments[1:5], *(int(value, 10) for value in arguments[5:9]))
-        if arguments[:1] == ["after"] and len(arguments) == 7:
-            return after(*arguments[1:5], int(arguments[5], 10), int(arguments[6], 10))
-    except Stop as error:
-        print(error, file=sys.stderr, flush=True)
-        return STOP
-    except Failed as error:
-        print(f"volumes.py: {error}", file=sys.stderr, flush=True)
-        return 1
+    if arguments[:1] == ["check"] and len(arguments) == 9:
+        try:
+            values = [int(arguments[1]), arguments[2], arguments[3], int(arguments[4]), arguments[5], arguments[6],
+                      int(arguments[7]), int(arguments[8])]
+            return check(*values)
+        except NotStarted as error:
+            print(f"The build does not start: {error}", file=sys.stderr, flush=True)
+            return NOT_STARTED
+    if arguments[:1] == ["unused"] and len(arguments) == 3:
+        try:
+            unused(arguments[1], int(arguments[2]))
+        except Exception as error:
+            warn(f"the volumes of unused prefixes were not removed: {type(error).__name__}: {error}")
+        return 0
     print(__doc__.split("\n\n")[1], file=sys.stderr)
     return 2
 

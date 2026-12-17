@@ -21,6 +21,7 @@ livekit_image=${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.9@sha256:
 proxy=$names-control
 cargo_volume=$prefix-cargo
 target_volume=$prefix-target
+created=""
 socket=${JUNTO_DOCKER_SOCKET:-/var/run/docker.sock}
 build_uid=1000
 build_gid=1000
@@ -80,45 +81,25 @@ if [ "$(uname -s)" = Linux ]; then
         build_gid=$(id -g)
     fi
 fi
-holder=$names-volumes
-# Every container that the run can create.
-created=$build
-[ "$services" = none ] || created="$created $proxy $livekit $postgres"
-[ "$volume_check" = none ] || created="$created $holder $holder-check $holder-read"
 remove_all() {
     for name in $created; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done
     docker network rm "$network" >/dev/null 2>&1 || true
 }
-client="" watcher="" volumes="" signalled=false
-running() {
-    for process in "$@"; do
-        if kill -0 "$process" 2>/dev/null; then return 0; fi
-    done
-    return 1
-}
+client="" watcher=""
 cleanup() {
     # A second signal, such as a second Ctrl-C or the TERM of the watcher, must not end the
     # cleanup in its middle.
     trap '' INT TERM HUP
     [ -z "$watcher" ] || kill "$watcher" 2>/dev/null || true
-    # volumes.py notes the TERM, removes a container that its open request still creates, and ends.
-    [ -z "$volumes" ] || kill "$volumes" 2>/dev/null || true
     remove_all
-    # After a signal a request to Docker that was open can still create its container, also when
-    # the signal ended its client: the removal is repeated until volumes.py and the client of the
-    # build have ended, and once more a second after that.
-    if "$signalled"; then
-        # shellcheck disable=SC2086
-        while running $volumes $client; do
-            sleep 1
-            remove_all
-        done
-        sleep 1
-        remove_all
+    # The client of the build container ends when its container is removed. A trapped signal
+    # can end a wait early, so the wait is repeated while the client exists.
+    if [ -n "$client" ]; then
+        while kill -0 "$client" 2>/dev/null; do wait "$client" 2>/dev/null || true; done
     fi
 }
 # Existing names indicate another run or interrupted cleanup; never replace them.
-for name in "$build" "$postgres" "$livekit" "$proxy" "$holder" "$holder-check" "$holder-read"; do
+for name in "$build" "$postgres" "$livekit" "$proxy"; do
     if docker container inspect "$name" >/dev/null 2>&1; then
         echo "container $name already exists" >&2
         exit 1
@@ -127,6 +108,12 @@ done
 if docker network inspect "$network" >/dev/null 2>&1; then
     echo "network $network already exists; inspect and remove the interrupted run before retrying" >&2
     exit 1
+fi
+# volumes.py writes the time of this run of the prefix and removes the volumes and the image chain
+# of other prefixes without a run for JUNTO_LINUX_UNUSED_DAYS days; a fault gives a warning.
+if [ "$volume_check" = all ]; then
+    python3 "$root/tools/linux/volumes.py" unused "$prefix" "$unused_days" ||
+        echo "warning: the volumes of unused prefixes were not examined" >&2
 fi
 # The image is built only when the key of its inputs (the files of tools/linux and the build
 # arguments) differs from the label of the existing image. The classic builder enforces the same
@@ -174,64 +161,18 @@ else
     docker volume create "$cargo_volume" >/dev/null
     docker volume create "$target_volume" >/dev/null
 fi
-# The creation of the network claims the names of the run: a run whose network Docker refuses,
-# because another run took the names, removes nothing. The creation runs in a process group of its
-# own, so that a signal to the group of the caller does not cut it short; a signal to this script
-# takes effect when it has ended.
-trap 'signalled=true' INT TERM HUP
-python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp("docker", sys.argv[1:])' docker network create "$network" >/dev/null
+docker network create "$network" >/dev/null
 trap cleanup EXIT
-trap 'signalled=true; exit 130' INT TERM HUP
-if "$signalled"; then exit 130; fi
-# The caller usually starts the lock program (tools/serial.sh), whose child this script is; when
-# the caller ends that program, or when this script is killed, the watcher ends the run: it sends
-# TERM to this script while the script runs, and removes the containers and the network itself
-# when it does not, and again 5 seconds later for a request that was open. It runs before the
-# first container is created and knows all their names. volumes.py creates no container once this
-# script has ended (JUNTO_LINUX_RUNNER_PID).
-# The lock is held through the inherited descriptor until the last of these processes ends.
-parent=$PPID
-self=$$
-(
-    trap - EXIT TERM
-    # A HUP or INT to the whole group, as at the end of an SSH session, leaves the watcher.
-    trap '' HUP INT
-    while kill -0 "$self" 2>/dev/null && [ "$(ps -o ppid= -p "$self" | tr -d ' ')" = "$parent" ]; do
-        sleep 1
-    done
-    if kill -0 "$self" 2>/dev/null; then
-        kill -TERM "$self"
-    else
-        remove_all
-        sleep 5
-        remove_all
-    fi
-) &
-watcher=$!
-export JUNTO_LINUX_RUNNER_PID="$self"
-# The checks run in the background, so that a signal runs the cleanup at once, which also removes
-# their containers. The build starts only when the check before it ends with status 0; at status 3
-# the check has given its reason.
-if [ "$volume_check" = all ]; then
-    python3 "$root/tools/linux/volumes.py" before "$prefix" "$names" "$image" "$build_set" \
-        "$target_limit" "$cargo_limit" "$free_level" "$unused_days" &
-    volumes=$!
-    volume_status=0
-    wait "$volumes" || volume_status=$?
-    volumes=""
-    case "$volume_status" in
-        0) ;;
-        3) exit 1 ;;
-        *) echo "The build does not start: the check of the volumes ended with status $volume_status" >&2; exit 1 ;;
-    esac
-fi
+trap 'exit 130' INT TERM HUP
 if [ "$services" = all ]; then
+created="$postgres"
 docker run -d --name "$postgres" --network "$network" --network-alias postgres \
     --cpuset-cpus "$service_set" --cpus "${JUNTO_LINUX_POSTGRES_CPUS:-0.75}" --memory 1536m --memory-swap 1536m \
     -e POSTGRES_HOST_AUTH_METHOD=trust \
     "$postgres_image" \
     -c max_connections=400 -c fsync=off -c shared_preload_libraries=pg_stat_statements \
     -c pg_stat_statements.max=100000 >/dev/null
+created="$livekit $created"
 docker run -d --name "$livekit" --network "$network" --network-alias livekit \
     --cpuset-cpus "$service_set" --cpus 1 --memory 768m --memory-swap 768m \
     -e "LIVEKIT_CONFIG=port: 7880
@@ -248,12 +189,14 @@ webhook:
 $livekit_common
 " "$livekit_image" \
     --dev --bind 0.0.0.0 >/dev/null
+created="$proxy $created"
 docker run -d --user 0 --name "$proxy" --network "$network" --network-alias control \
     --cpuset-cpus "$service_set" --cpus 0.25 --memory 128m --memory-swap 128m \
     --mount "type=bind,src=$socket,dst=/var/run/docker.sock" \
     -e JUNTO_TEST_LIVEKIT_CONTAINER="$livekit" \
     "$image" python3 /opt/junto-linux/docker-control.py >/dev/null
 fi
+created="$build $created"
 # Docker creates a missing mount point as its own user, which is root on a Linux host.
 mkdir -p "$root/spikes/test-participant/target"
 # The build gets at most JUNTO_LINUX_CPUS processors (default 4) as a set and not as a
@@ -270,6 +213,12 @@ if "$own_checkout"; then
 else
     set -- /target /usr/local/cargo/registry -- /opt/junto-linux/session.sh "$@"
 fi
+set -- /opt/junto-linux/run-as-user.sh "$build_uid" "$build_gid" "$@"
+# The wrapper keeps the volumes within their limits, as root, before the command (ADR 0905).
+if [ "$volume_check" = all ]; then
+    set -- /opt/junto-linux/within-limits.sh /target "$target_volume" "$target_limit" \
+        /usr/local/cargo/registry "$cargo_volume" "$cargo_limit" "$free_level" -- "$@"
+fi
 status=0
 run_build() {
     if [ "${JUNTO_LINUX_CAMERA:-}" = 1 ]; then
@@ -279,7 +228,13 @@ run_build() {
     fi
 }
 # The client runs in the background, so that a signal to this script runs its cleanup at once:
-# the shell runs a trap only after a command in the foreground has ended.
+# the shell runs a trap only after a command in the foreground has ended. The caller usually
+# starts the lock program (tools/serial.sh), whose child this script is; when the caller ends
+# that program, or when this script is killed, the watcher ends the run: it sends TERM to this
+# script while the script runs, and removes the containers itself when it does not.
+# The lock is held through the inherited descriptor until the last of these processes ends.
+parent=$PPID
+self=$$
 run_build docker run --name "$build" --user 0 --network "$network" --memory "$memory" --memory-swap "$memory" --cpuset-cpus "$build_set" --shm-size 512m \
     --mount "type=bind,src=$root,dst=/src" \
     --mount "type=volume,src=$cargo_volume,dst=/usr/local/cargo/registry" \
@@ -294,8 +249,18 @@ run_build docker run --name "$build" --user 0 --network "$network" --memory "$me
     -e JUNTO_TEST_LIVEKIT_CONTAINER="$livekit" \
     -e JUNTO_TEST_WEBHOOK_ADDRESS=0.0.0.0:17890 \
     -e JUNTO_TEST_VIRTUAL_AUDIO=1 -e TZ=UTC -e "JUNTO_LINUX_SERVICES=$services" \
-    "$image" /opt/junto-linux/run-as-user.sh "$build_uid" "$build_gid" "$@" &
+    "$image" "$@" &
 client=$!
+(
+    trap - EXIT TERM
+    # A HUP or INT to the whole group, as at the end of an SSH session, leaves the watcher.
+    trap '' HUP INT
+    while kill -0 "$self" 2>/dev/null && [ "$(ps -o ppid= -p "$self" | tr -d ' ')" = "$parent" ]; do
+        sleep 1
+    done
+    if kill -0 "$self" 2>/dev/null; then kill -TERM "$self"; else remove_all; fi
+) &
+watcher=$!
 wait "$client" || status=$?
 client=""
 if [ "$status" -ne 0 ]; then
@@ -309,18 +274,5 @@ if [ -n "${JUNTO_LINUX_ARTIFACTS:-}" ]; then
         echo "could not copy Linux artifacts" >&2
         if [ "$status" -eq 0 ]; then status=1; fi
     fi
-fi
-# With the volume check, a signal from here on does not change the status of the command.
-[ "$volume_check" = none ] || trap 'signalled=true; exit "$status"' INT TERM HUP
-# The check after the command sees a build container that is still there as a user of the volumes.
-docker rm -f -v "$build" >/dev/null 2>&1 || echo "warning: the container $build was not removed" >&2
-if [ "$volume_check" = all ]; then
-    python3 "$root/tools/linux/volumes.py" after "$prefix" "$names" "$image" "$build_set" \
-        "$target_limit" "$cargo_limit" &
-    volumes=$!
-    volume_status=0
-    wait "$volumes" || volume_status=$?
-    volumes=""
-    [ "$volume_status" -eq 0 ] || echo "warning: the check of the volumes after the command ended with status $volume_status" >&2
 fi
 exit "$status"
