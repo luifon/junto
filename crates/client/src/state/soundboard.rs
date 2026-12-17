@@ -46,8 +46,9 @@ pub enum BoardCommand {
     Prepare,
     Play(Arc<[i16]>),
     Stop,
-    /// Stops the own play only, not a listen.
-    StopPlay,
+    /// Stops the own play only, not a listen, in the media session of the device of this
+    /// identity: a newer session takes nothing.
+    StopPlay(String),
     Listen(Arc<[i16]>),
     Volume(f32),
     MutePerson(ServerId, AccountId, bool),
@@ -72,7 +73,7 @@ impl std::fmt::Debug for BoardCommand {
             Self::Prepare => write!(f, "Prepare"),
             Self::Play(samples) => write!(f, "Play({} samples)", samples.len()),
             Self::Stop => write!(f, "Stop"),
-            Self::StopPlay => write!(f, "StopPlay"),
+            Self::StopPlay(identity) => write!(f, "StopPlay({identity})"),
             Self::Listen(samples) => write!(f, "Listen({} samples)", samples.len()),
             Self::Volume(volume) => write!(f, "Volume({volume})"),
             Self::MutePerson(server_id, person, muted) => {
@@ -796,7 +797,7 @@ impl super::AppState {
             self.known.soundboard.play = None;
         }
         if stops {
-            self.board_engine(BoardCommand::StopPlay);
+            self.board_engine(BoardCommand::StopPlay(play.identity));
         }
     }
 
@@ -812,11 +813,12 @@ impl super::AppState {
             .filter(|play| play.play_id == play_id);
         match (own, ended) {
             (Some(play), false) => play.seen = true,
-            (Some(_), true) => {
+            (Some(play), true) => {
+                let identity = play.identity.clone();
                 self.known.soundboard.play = None;
                 self.soundboard.end = None;
                 self.soundboard.tick = None;
-                self.board_engine(BoardCommand::StopPlay);
+                self.board_engine(BoardCommand::StopPlay(identity));
             }
             (None, false) => {
                 let known = self
@@ -1099,7 +1101,7 @@ impl super::AppState {
             BoardCommand::Prepare => calls.soundboard_prepare(),
             BoardCommand::Play(samples) => calls.soundboard_play(samples),
             BoardCommand::Stop => calls.soundboard_stop(),
-            BoardCommand::StopPlay => calls.soundboard_stop_play(),
+            BoardCommand::StopPlay(identity) => calls.soundboard_stop_play(&identity),
             BoardCommand::Listen(samples) => calls.soundboard_listen(samples),
             BoardCommand::Volume(volume) => calls.soundboard_volume(volume),
             BoardCommand::MutePerson(server_id, person, muted) => {

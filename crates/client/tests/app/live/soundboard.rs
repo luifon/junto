@@ -3240,6 +3240,7 @@ fn the_end_event_of_the_own_play_stops_the_own_track_and_an_older_one_does_not(
     });
     let current = own_play(window).unwrap().play_id;
     let sent = commands(window).len();
+    let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let ended = Notice::Event {
         id: 0,
         at: time::OffsetDateTime::now_utc(),
@@ -3268,7 +3269,7 @@ fn the_end_event_of_the_own_play_stops_the_own_track_and_an_older_one_does_not(
     window.until("the end event puts the play away", |window| {
         own_play(window).is_none()
     });
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
     scene.leave();
 }
 
@@ -3287,6 +3288,7 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 3_000]);
     let sent = commands(window).len();
+    let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let (play_id, started) = own_play(window)
         .map(|play| (play.play_id, play.started))
         .unwrap();
@@ -3305,7 +3307,7 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
         "the play was put away {elapsed:?} after its Play command: by its time, not by the event"
     );
     assert_eq!(the_answered_play(window, proxy), play_id);
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
     scene.leave();
 }
 
@@ -3325,6 +3327,7 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
         own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
     });
     let sent = commands(window).len();
+    let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     proxy.hold_events();
     // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
     // the device: the test keeps the clock of the window level with real time meanwhile.
@@ -3340,10 +3343,10 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
         window.settle();
     }
     assert_eq!(own_play(window), None, "the play is put away with its mark");
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
     proxy.release_events();
     window.pass(Duration::from_millis(500));
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
     scene.leave();
 }
 
@@ -3375,6 +3378,7 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
     });
     assert_eq!(own_play(window).map(|play| play.play_id), Some(current));
     let sent = commands(window).len();
+    let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let api = window.state.read_with(&window.cx, |state, _| {
         state.server(server_id).unwrap().api()
     });
@@ -3383,7 +3387,7 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
     window.until("the end event puts the play away", |window| {
         own_play(window).is_none()
     });
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
     window.until("the posted sound is gone", |window| {
         heard(&window.sound, TONE_HZ) < ABSENT_DBFS
     });
@@ -3392,7 +3396,72 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
         "the listen goes on: {}",
         heard(&window.sound, LISTENED_HZ)
     );
-    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    assert_eq!(commands(window)[sent..], stop_play);
+    scene.leave();
+}
+
+/// Fix round 2 of the lead-in, part A: a stop of the own play is taken only by the media
+/// session of the identity that it names. A stop for the identity of an ended session of the
+/// device leaves the posted sound of the newer session playing; one for the identity of that
+/// session stops it.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx, true);
+    let length = Duration::from_millis(8_000);
+    let first = seat(&mut scene.window).unwrap();
+    scene.window.click("own-leave");
+    scene
+        .window
+        .until("the window left the call", |window| seat(window).is_none());
+    scene.window.click("join-call");
+    scene.window.until("the new seat is connected", |window| {
+        window
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Connected)
+            && seat(window).is_some_and(|identity| identity != first)
+    });
+    let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
+    let window = &mut scene.window;
+    let current = seat(window).unwrap();
+    let pressed = std::time::Instant::now();
+    window.click(server_key(&sounds[0]));
+    window.until("the posted sound is heard", |window| {
+        heard(&window.sound, TONE_HZ) > HEARD_DBFS
+    });
+    assert_eq!(
+        own_play(window).map(|play| play.identity),
+        Some(current.clone())
+    );
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    calls.soundboard_stop_play(&first);
+    window.pass(Duration::from_millis(800));
+    assert!(
+        heard(&window.sound, TONE_HZ) > HEARD_DBFS,
+        "a stop for the ended session stopped the posted sound: {}",
+        heard(&window.sound, TONE_HZ)
+    );
+    calls.soundboard_stop_play(&current);
+    window.until("the posted sound is gone", |window| {
+        heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+    });
+    assert!(
+        pressed.elapsed() < length,
+        "the posted sound ended by its length: {:?}",
+        pressed.elapsed()
+    );
+    assert!(
+        !commands(window)
+            .iter()
+            .any(|command| matches!(command, BoardCommand::StopPlay(_))),
+        "{:?}",
+        commands(window)
+    );
     scene.leave();
 }
 
