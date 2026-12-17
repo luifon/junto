@@ -41,8 +41,9 @@ const BITRATE: u64 = 64_000;
 /// The source holds at most twice this much sound before the encoder.
 const QUEUE_MS: u32 = 50;
 /// Silence after a sound: the queue of the source empties into the encoder, and the queue of
-/// a receiver starts (three blocks) and plays out before the track is muted.
-const TAIL_FRAMES: usize = 15;
+/// a receiver starts (three blocks) and plays out before the track is muted. Between two
+/// plays in a row a listener receives fewer quiet frames than these (ADR 0709).
+const TAIL_FRAMES: usize = 20;
 /// The zeros that a publication asked for by a prepare carries first, unmuted: 150 ms.
 const PRIMING_FRAMES: usize = 15;
 const GATE_MARGIN: Duration = Duration::from_secs(1);

@@ -1571,11 +1571,11 @@ async fn a_listen_is_heard_on_the_device_and_ends() {
         ann.until_check("the listen ended", |check| !check.listening)
             .await;
         assert!(listened.elapsed() >= length);
-        // The actor takes the start and the end of the listen. The task gives 415 frames of
-        // 10 ms, the first at its start: the sound and 150 ms of silence, less one frame. The
+        // The actor takes the start and the end of the listen. The task gives 420 frames of
+        // 10 ms, the first at its start: the sound and 200 ms of silence, less one frame. The
         // start of the task and the dispatch of its end take at most 200 ms.
         let check = ann.check().await;
-        let given = length + Duration::from_millis(140);
+        let given = length + Duration::from_millis(190);
         let [took] = check.listened[..] else {
             panic!("one listen ended: {check:?}");
         };
@@ -2107,8 +2107,9 @@ async fn two_plays(ann: &App, ben: &App) -> Vec<usize> {
 }
 
 /// The quiet run that a listener receives between two plays in a row is a play boundary: the
-/// second play starts as soon as the engine has ended the first. The live tests measured 10 to
-/// 14 frames; a stop with a replay right after it gave 1 to 5.
+/// second play starts as soon as the engine has ended the first. With the 20 frames of silence
+/// after a sound the live tests measured 15 to 19 frames; a stop with a replay right after it
+/// gave 1 to 5.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn two_plays_in_a_row_are_parted_by_a_play_boundary() {
