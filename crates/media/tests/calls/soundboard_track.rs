@@ -3233,3 +3233,106 @@ async fn a_dead_object_published_beside_the_new_one_is_unpublished_and_the_next_
     })
     .await;
 }
+
+/// The own request of a prepare runs, and its entry is in the map, when the source is taken
+/// away; the request is answered once the source is taken. Returns the entry, whether it was
+/// unpublished while the request ran, and the check before the answer.
+async fn withdrawn_during_the_request(
+    ann: &App,
+    room: &str,
+    identity: &str,
+    silent: bool,
+) -> ((TrackSid, Option<String>), bool, SoundboardCheck) {
+    if silent {
+        ann.engine.soundboard_silence_answer();
+    }
+    let told = ann.engine.soundboard_hold_answer();
+    ann.engine.soundboard(Soundboard::Prepare);
+    step("the request of the prepare starts");
+    let release = tokio::time::timeout(STEP, told)
+        .await
+        .expect("the request starts")
+        .expect("the engine runs");
+    ann.until_check("the entry of the request is in the map", |check| {
+        check.soundboard.len() == 1 && check.track.is_some() && check.soundboard[0].1 == check.track
+    })
+    .await;
+    let running = ann.check().await.soundboard[0].clone();
+    sources_of(ann, room, identity, false).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let during = ann.check().await;
+    let unpublished = during.dead_unpublished.contains(&running.0)
+        || during.soundboard.iter().all(|(sid, _)| *sid != running.0);
+    drop(release);
+    (running, unpublished, during)
+}
+
+/// The source is taken away while the request of a prepare runs and its entry is in the map,
+/// and the request task then ends without an answer, as one whose callback panicked. The engine
+/// leaves the entry of its running request in the map, ends the attempt at its deadline and
+/// unpublishes the entry then, and the grant after it publishes a new track object, primed,
+/// whose first sound is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_request_that_ends_without_an_answer_after_a_withdrawal_is_published_anew_at_the_grant() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let (running, unpublished, during) =
+            withdrawn_during_the_request(&ann, &room, &identity, true).await;
+        sources_of(&ann, &room, &identity, true).await;
+        heard_after_the_return(&ann, &ben, &running).await;
+        assert!(
+            !unpublished,
+            "the entry of the running request was unpublished: {during:?}"
+        );
+        let check = ann.check().await;
+        assert!(
+            check.dead_unpublished.contains(&running.0),
+            "the entry of the ended attempt was not unpublished: {check:?}"
+        );
+    })
+    .await;
+}
+
+/// The source is taken away while the request of a prepare runs and its entry is in the map,
+/// and the request is then answered with its publication: no dead entry is unpublished until
+/// the answer, the actor takes the answer as dead, unpublishes its entry and publishes nothing
+/// of it, and the return publishes a new track object whose first sound is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_publication_answered_after_its_withdrawal_is_unpublished_and_not_taken() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let answers = ann.check().await.microphone_during.len();
+        let (running, unpublished, during) =
+            withdrawn_during_the_request(&ann, &room, &identity, false).await;
+        assert!(
+            !unpublished && during.dead_unpublished.is_empty(),
+            "a dead entry was unpublished while the request ran: {during:?}"
+        );
+        ann.until_check(
+            "the answer is handled, and its entry is unpublished as dead",
+            |check| {
+                check.microphone_during.len() > answers
+                    && check.dead_unpublished.contains(&running.0)
+                    && check.soundboard.is_empty()
+                    && check.track.is_none()
+            },
+        )
+        .await;
+        let check = ann.check().await;
+        assert!(
+            check.published_muted.is_empty(),
+            "the dead answer was taken as a publication: {check:?}"
+        );
+        sources_of(&ann, &room, &identity, true).await;
+        heard_after_the_return(&ann, &ben, &running).await;
+    })
+    .await;
+}

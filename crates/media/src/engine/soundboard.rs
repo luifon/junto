@@ -71,6 +71,9 @@ const WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// The longest time for which the mute state is applied again: a publication that the call
 /// library publishes again is back within it.
 const MUTE_LIMIT: Duration = Duration::from_secs(10);
+/// A request of the own track that has no answer this long after its end (`PUBLISH_LIMIT` at
+/// most) ended without one, as its task does when it panics: the attempt fails.
+const ANSWER_MARGIN: Duration = Duration::from_secs(1);
 const CAPTURE_TRIES: usize = 5;
 /// The longest wait for the source to take one frame; it takes one within about 20 ms.
 const CAPTURE_LIMIT: Duration = Duration::from_secs(1);
@@ -171,6 +174,10 @@ pub(super) enum Message {
     /// library can.
     #[cfg(feature = "test-support")]
     PublishDead,
+    /// The next publication of the own track whose answer is held ends without telling its
+    /// answer once released, as a request task that panicked.
+    #[cfg(feature = "test-support")]
+    SilenceAnswer,
 }
 
 #[cfg(feature = "test-support")]
@@ -1098,6 +1105,8 @@ enum Track<S> {
         attempt: u64,
         track: LocalAudioTrack,
         source: S,
+        /// The end of the request.
+        until: Instant,
     },
     Published {
         track: LocalAudioTrack,
@@ -1487,6 +1496,7 @@ impl<S: Sink> Own<S> {
             attempt: self.attempt,
             track: track.clone(),
             source,
+            until,
         };
         self.primes = self.prepared;
         self.prepared = false;
@@ -1507,6 +1517,38 @@ impl<S: Sink> Own<S> {
         }
         self.keep();
         primes
+    }
+
+    /// The request that has no answer `ANSWER_MARGIN` after its end ends as one that failed:
+    /// its object is dead and is not kept, and the track is published anew as a prepare once
+    /// the source is allowed. Returns whether it ended.
+    fn end_unanswered(&mut self, now: Instant) -> bool {
+        let Track::Publishing { track, until, .. } = &self.track else {
+            return false;
+        };
+        if now <= later(*until, ANSWER_MARGIN) {
+            return false;
+        }
+        let id = track.rtc_track().id();
+        #[cfg(feature = "test-support")]
+        self.dead_tracks.push(track.clone());
+        if self.kept.as_ref().is_some_and(|kept| kept.id == id) {
+            self.kept = None;
+        }
+        self.dead.insert(id);
+        self.dead_seen = true;
+        self.refused = None;
+        self.withdrawn = true;
+        self.end_wait();
+        true
+    }
+
+    /// The identifier of the track object of the request that runs.
+    fn requested(&self) -> Option<String> {
+        match &self.track {
+            Track::Publishing { track, .. } => Some(track.rtc_track().id()),
+            _ => None,
+        }
     }
 
     /// The first answered publication of a connection keeps its object.
@@ -1536,7 +1578,7 @@ impl<S: Sink> Own<S> {
     }
 
     fn open(&self) -> bool {
-        matches!(self.track, Track::Waiting { .. })
+        matches!(self.track, Track::Waiting { .. } | Track::Publishing { .. })
             || self.dead_seen
             || self.mute_until.is_some()
             || self.play.is_some()
@@ -1623,6 +1665,8 @@ pub(super) struct State {
     /// The identifiers of the dead entries that the check unpublished.
     #[cfg(feature = "test-support")]
     dead_unpublished: Vec<TrackSid>,
+    #[cfg(feature = "test-support")]
+    answer_silent: bool,
 }
 
 impl State {
@@ -1665,6 +1709,8 @@ impl State {
             dead_held: false,
             #[cfg(feature = "test-support")]
             dead_unpublished: Vec::new(),
+            #[cfg(feature = "test-support")]
+            answer_silent: false,
         }
     }
 
@@ -2203,6 +2249,13 @@ impl Engine {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn soundboard_silence_answer(&self) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::SilenceAnswer));
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn soundboard_drop_received(&self, sid: TrackSid) {
         let _ = self
             .commands
@@ -2291,6 +2344,7 @@ impl Actor {
         if own.dead.is_empty() {
             return false;
         }
+        let running = own.requested();
         let participant = room.local_participant();
         let found = dead_entries(
             &own.dead,
@@ -2314,6 +2368,10 @@ impl Actor {
             let Some(entry) = entry else {
                 continue;
             };
+            if running.as_deref() == Some(track.rtc_track().id().as_str()) {
+                stays = true;
+                continue;
+            }
             #[cfg(feature = "test-support")]
             if self.soundboard.dead_held {
                 stays = true;
@@ -2474,6 +2532,8 @@ impl Actor {
                     });
                 }
             }
+            #[cfg(feature = "test-support")]
+            Message::SilenceAnswer => self.soundboard.answer_silent = true,
         }
         self.arm_soundboard_tick();
     }
@@ -2577,6 +2637,18 @@ impl Actor {
         if own.overdue(Instant::now()) {
             tracing::info!("a soundboard play did not end by its deadline");
             own.stop();
+            self.apply_soundboard_mute();
+        }
+        if let Some(own) = &mut self.soundboard.own
+            && own.end_unanswered(Instant::now())
+        {
+            tracing::info!("a soundboard publication had no answer by its deadline");
+            if self.may_send(UNKNOWN_SOURCE)
+                && let Some(own) = &mut self.soundboard.own
+            {
+                own.allow_again();
+            }
+            self.publish_soundboard();
             self.apply_soundboard_mute();
         }
         if self
@@ -2769,6 +2841,8 @@ impl Actor {
         #[cfg(feature = "test-support")]
         let held = self.soundboard.answer_hold.take();
         #[cfg(feature = "test-support")]
+        let silent = held.is_some() && std::mem::take(&mut self.soundboard.answer_silent);
+        #[cfg(feature = "test-support")]
         {
             self.soundboard.microphone_at_request =
                 matches!(self.publication, Publication::None).then_some(self.publish_generation);
@@ -2787,9 +2861,13 @@ impl Actor {
             #[cfg(feature = "test-support")]
             if let Some(released) = released {
                 let _ = released.await;
+                if silent {
+                    return;
+                }
             }
             tell(&commands, Message::Published(attempt, result));
         });
+        self.arm_soundboard_tick();
     }
 
     fn soundboard_published(

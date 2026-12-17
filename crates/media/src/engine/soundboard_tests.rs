@@ -2169,6 +2169,7 @@ async fn an_error_after_a_loss_keeps_the_track_object() {
         attempt: 1,
         track: kept.track.clone(),
         source: kept.source.clone(),
+        until: later(Instant::now(), PUBLISH_LIMIT),
     };
     probed.own.end_wait();
     assert_eq!(
@@ -2193,6 +2194,7 @@ async fn before_the_first_answer_every_attempt_has_a_track_object_of_its_own() {
         attempt: 1,
         track: first.clone(),
         source: source.clone(),
+        until: later(Instant::now(), PUBLISH_LIMIT),
     };
     own.keep();
     assert!(
@@ -2398,6 +2400,7 @@ async fn a_prepare_during_an_attempt_is_answered_by_its_success() {
         attempt: own.attempt,
         track,
         source,
+        until: later(Instant::now(), PUBLISH_LIMIT),
     };
     own.prepared = false;
     own.prepared = true;
@@ -4187,6 +4190,7 @@ async fn a_withdrawal_while_a_request_runs_makes_its_answer_dead() {
         attempt: 4,
         track,
         source,
+        until: later(Instant::now(), PUBLISH_LIMIT),
     };
     assert!(probed.own.withdraw());
     assert_eq!(probed.own.refused, Some(4));
@@ -4287,6 +4291,7 @@ async fn the_answer_after_a_withdrawal_is_handled_as_dead_by_the_actor() {
         attempt: 4,
         track,
         source,
+        until: later(Instant::now(), PUBLISH_LIMIT),
     };
     own.prepared = true;
     assert!(own.withdraw());
@@ -4304,4 +4309,94 @@ async fn the_answer_after_a_withdrawal_is_handled_as_dead_by_the_actor() {
         actor.soundboard.published_muted.is_empty(),
         "taken as a publication"
     );
+}
+
+/// The own track of an actor, as the actor keeps it after its first answered publication.
+fn kept_by_actor(actor: &mut super::super::Actor) -> String {
+    let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    let track =
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(native.clone()));
+    let id = track.rtc_track().id();
+    let runtime = actor.runtime.clone();
+    let own = actor.soundboard.own_or_new(&runtime);
+    own.track = Track::Published {
+        track,
+        source: Arc::new(native),
+        id: id.clone(),
+    };
+    own.keep();
+    id
+}
+
+fn native_object() -> (Arc<NativeAudioSource>, LocalAudioTrack) {
+    let native = NativeAudioSource::new(options(), SAMPLE_RATE, 1, QUEUE_MS);
+    let track =
+        LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(native.clone()));
+    (Arc::new(native), track)
+}
+
+/// A request of the kept object with no answer one margin after its end, through the tick of the
+/// actor: the tick runs while it is under way and does not end it before; then the attempt ends,
+/// its object is dead and no longer kept, a late answer of it is dropped, the return prepares
+/// anew and the next attempt makes a new object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_no_answer_by_its_deadline_ends_and_its_object_is_dead() {
+    let mut actor = bare_actor();
+    let id = kept_by_actor(&mut actor);
+    let own = actor.soundboard.own.as_mut().unwrap();
+    own.lose();
+    own.prepared = true;
+    let now = Instant::now();
+    let (attempt, track) = own
+        .attempt_by(later(now, Duration::from_millis(50)), now, native_object)
+        .unwrap();
+    assert_eq!(
+        track.rtc_track().id(),
+        id,
+        "the attempt takes the kept object"
+    );
+    assert!(own.open(), "the tick runs while a request is under way");
+    assert!(own.arm(Instant::now()).is_some());
+    actor.soundboard_tick(Instant::now());
+    assert!(matches!(
+        actor.soundboard.own.as_ref().unwrap().track,
+        Track::Publishing { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(50) + ANSWER_MARGIN + WAIT).await;
+    actor.soundboard_tick(Instant::now());
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(matches!(own.track, Track::None));
+    assert!(own.dead.contains(&id) && own.kept.is_none());
+    assert!(own.withdrawn && own.refused.is_none());
+    actor.soundboard_published(attempt, Err("a late answer".to_owned()));
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(matches!(own.track, Track::None));
+    assert!(actor.soundboard.published_muted.is_empty());
+    actor.soundboard_permission(true);
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(matches!(own.track, Track::Waiting { .. }) && own.prepared);
+    let (_, track) = own.object(native_object);
+    assert_ne!(
+        track.rtc_track().id(),
+        id,
+        "the dead object is not used again"
+    );
+}
+
+/// A request that its answer ends before the deadline is not ended by the tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_is_not_ended_before_its_deadline() {
+    let mut actor = bare_actor();
+    let runtime = actor.runtime.clone();
+    let own = actor.soundboard.own_or_new(&runtime);
+    own.prepared = true;
+    let now = Instant::now();
+    own.attempt_by(later(now, PUBLISH_LIMIT), now, native_object)
+        .unwrap();
+    assert!(!own.end_unanswered(later(now, PUBLISH_LIMIT)));
+    assert!(!own.end_unanswered(later(now, PUBLISH_LIMIT + ANSWER_MARGIN)));
+    assert!(own.end_unanswered(later(
+        now,
+        PUBLISH_LIMIT + ANSWER_MARGIN + Duration::from_millis(1)
+    )));
 }
