@@ -240,13 +240,20 @@ def free_kib(path):
         raise OSError(5, "Input/output error")
     used = sum(volumes.size_kib(os.path.join(volumes_directory, name)) for name in os.listdir(volumes_directory))
     return int(disk) * 1024 * 1024 - used
-first = []
-def lagging(path):
-    # A disk that states the free space of the first look until later.
-    if not first:
-        first.append(free_kib(path))
-    return first[0]
-volumes.free_kib = lagging if os.environ.get("FAKE_FREE_LAGS") else free_kib
+# FAKE_FREE_LAGS: the disk states the free space of the first look until a sync of its file system
+# ("sync") or for ever ("never"). The syncs are written to FAKE_ROOT/synced.
+lag, first, synced = os.environ.get("FAKE_FREE_LAGS"), [], []
+def written(top):
+    synced.append(top)
+    with open(os.path.join(os.path.dirname(volumes_directory), "synced"), "a") as file:
+        file.write(top + "\n")
+def reading(path):
+    if synced and os.environ.get("FAKE_FREE_FAILS_AFTER_SYNC"):
+        raise OSError(5, "Input/output error")
+    first.append(free_kib(path))
+    return first[0] if lag == "never" or lag == "sync" and not synced else first[-1]
+volumes.free_kib, volumes.written = reading, written
+volumes.SETTLE_SECONDS = float(os.environ.get("FAKE_SETTLE_SECONDS", "2"))
 sys.exit(volumes.main(arguments))
 '''
 
@@ -491,11 +498,31 @@ class Limits(unittest.TestCase):
         self.assertEqual(files(target), [".junto-linux-run", ".junto-linux-size"])
         self.assertEqual(len(self.machine.built()), 1)
 
-    def test_space_that_emptying_released_counts_before_the_disk_states_it(self):
+    def test_space_that_emptying_released_counts_once_the_disk_states_it(self):
         self.machine.volume("junto-linux-target", TARGET)
-        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_FREE_LAGS": "1"})
+        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_FREE_LAGS": "sync"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Free space of the Docker volumes: 28.0 GiB; the build needs 20.0 GiB", result.stdout)
+        self.assertEqual(len(self.machine.built()), 1)
+        synced = self.machine.root / "synced"
+        self.assertTrue(synced.exists(), "no sync of the file system")
+        self.assertEqual(set(synced.read_text().split()), {str(self.machine.root / "volumes/junto-linux-target")})
+
+    def test_space_that_the_disk_does_not_state_after_emptying_does_not_start_the_build(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_FREE_LAGS": "never", "FAKE_SETTLE_SECONDS": "1"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("The build does not start: the disk of the Docker volumes has 18.0 GiB free, below the level of "
+                      "20 GiB (JUNTO_LINUX_FREE_GIB)", result.stderr)
+        self.assertEqual(self.machine.built(), [])
+
+    def test_free_space_that_cannot_be_read_after_emptying_gives_a_warning_and_the_build_starts(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_FREE_FAILS_AFTER_SYNC": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("emptying the volume junto-linux-target", result.stdout)
+        self.assertIn("warning: the free space of the Docker volumes could not be read", result.stdout)
+        self.assertIn("warning: the free space of the Docker volumes could not be read; the build starts", result.stderr)
         self.assertEqual(len(self.machine.built()), 1)
 
     def test_too_little_free_space_after_emptying_the_target_stops_the_run_before_the_build(self):

@@ -50,6 +50,8 @@ RECORD = ".junto-linux-size"
 STAMP = ".junto-linux-run"
 REMOVING = ".junto-linux-removing-"
 INCREMENTAL_DEPTH = 3
+# The longest wait for the free space that a removal released.
+SETTLE_SECONDS = 30
 VOLUME_LABEL = "junto-linux-volume"
 ROLE_LABEL = "junto-linux-volumes"
 IMAGE_LABEL = "junto-linux-image"
@@ -239,26 +241,46 @@ def keep_within(top, name, limit, incremental):
     return size
 
 
-def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_limit, level, allowed):
-    target_limit, cargo_limit = int(target_limit), int(cargo_limit)
-    target_size = 0
-    if allowed == "yes":
-        target_size = keep_within(target, target_name, target_limit, True)
-        keep_within(cargo, cargo_name, cargo_limit, False)
-    free = None
+def written(top):
+    """Makes the file system of `top`, and no other, write its state."""
+    subprocess.run(["sync", "-f", top], check=False)
+
+
+def free_space(top):
     try:
-        free = free_kib(target)
+        return free_kib(top)
     except OSError as error:
         say(f"warning: the free space of the Docker volumes could not be read: {error}")
+        return None
+
+
+def settled(top, level):
+    """The free space after a removal: btrfs states the space of removed files only after its next
+    commit, so the file system writes its state, and the space is read again until it reaches
+    `level`, at most SETTLE_SECONDS."""
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        written(top)
+        free = free_space(top)
+        if free is None or free >= level or time.monotonic() >= deadline:
+            return free
+        time.sleep(1)
+
+
+def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_limit, level, allowed):
+    if allowed == "yes":
+        keep_within(target, target_name, int(target_limit), True)
+        keep_within(cargo, cargo_name, int(cargo_limit), False)
+    free = free_space(target)
     if free is not None and level != "-":
         level = int(level)
         if free < level and allowed == "yes":
             say(f"Free space of the Docker volumes: {gib(free)}, below the level of {gib(level)}; "
                 f"emptying the volume {target_name}")
-            left = emptied(target, target_name)
-            # A file system can state the space of removed files as free only some time later.
-            free = max(free_kib(target), free + target_size - left)
-        say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
+            emptied(target, target_name)
+            free = settled(target, level)
+        if free is not None:
+            say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
     for top in (target, cargo):
         Path(top, STAMP).touch()
     print("result " + json.dumps({"free": free}), flush=True)
