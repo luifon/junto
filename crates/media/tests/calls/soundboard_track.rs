@@ -2721,6 +2721,39 @@ fn identity_of(app: &App) -> String {
     format!("{}:{FIRST_SEAT}", app.account)
 }
 
+/// In a call with no soundboard command, the source taken away and given back makes the engine
+/// unpublish nothing and publish nothing: the own publications stay the microphone, under its
+/// identifier, and the listener still hears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_withdrawal_and_return_in_a_call_without_a_soundboard_publish_nothing() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let before = ann.check().await;
+        let microphone = microphone_of(&before);
+        assert!(microphone.is_some(), "{before:?}");
+        sources_of(&ann, &room, &identity, false).await;
+        sources_of(&ann, &room, &identity, true).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = ann.check().await;
+        assert_eq!(after.publications, before.publications, "{after:?}");
+        assert_eq!(microphone_of(&after), microphone);
+        assert!(soundboard_tracks(&after).is_empty(), "{after:?}");
+        assert_eq!(
+            (after.attempts, after.track.as_deref()),
+            (0, None),
+            "{after:?}"
+        );
+        assert_eq!(after.player, None, "no own track was made: {after:?}");
+        ben.until_level(ann.hz, "Ben still hears Ann", |level| level > HEARD_DBFS)
+            .await;
+    })
+    .await;
+}
+
 /// The media server ends the soundboard track when its source is taken away. Given back in the
 /// same connection, the engine publishes the same track object again, muted and primed, and
 /// the other person hears the first sound.
