@@ -392,7 +392,7 @@ class Limits(unittest.TestCase):
         result = self.machine.run()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout, r"Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, as measured at "
-                                        r"\S+; no new output since")
+                                        r"\S+; not measured again")
         # The build of the stand-in writes no output; the check after it measures nothing either.
         self.assertNotIn("measured in", result.stdout)
 
@@ -403,7 +403,7 @@ class Limits(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, measured in"), 1)
         self.assertRegex(result.stdout, r"Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, as measured at "
-                                        r"\S+; no new output since")
+                                        r"\S+; not measured again")
 
     def test_output_of_the_build_is_measured_after_it_and_kept_within_the_limit(self):
         target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 50}))

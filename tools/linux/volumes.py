@@ -221,7 +221,7 @@ def keep_within(top, name, limit, incremental):
         say(f"Volume {name}: {gib(size)} of its limit of {gib(limit)}, measured in {seconds:.1f} s")
     else:
         stamp = datetime.datetime.fromtimestamp(since, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        say(f"Volume {name}: {gib(size)} of its limit of {gib(limit)}, as measured at {stamp}; no new output since")
+        say(f"Volume {name}: {gib(size)} of its limit of {gib(limit)}, as measured at {stamp}; not measured again")
     if size > limit and incremental:
         say(f"Volume {name}: above its limit of {gib(limit)}; removing its incremental directories")
         trim(top)
