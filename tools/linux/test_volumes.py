@@ -435,6 +435,21 @@ class Check(Case):
                         result.stderr)
         self.assertFalse(self.ran.exists())
 
+    def test_a_holder_of_the_lock_that_cannot_start_does_not_start_the_build(self):
+        # A PATH without sleep.
+        tools = self.volumes.root / "tools"
+        tools.mkdir()
+        for name in ("sh", "dirname", "touch"):
+            (tools / name).symlink_to(shutil.which(name))
+        (tools / "python3").symlink_to(self.volumes.root / "bin/python3")
+        result = self.volumes.run(self.command(), extra={"PATH": str(tools)})
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertRegex(result.stderr.splitlines()[-1],
+                         r"^The build does not start: the process that holds the lock of the volumes junto-linux-target "
+                         r"and junto-linux-cargo did not start: .*sleep")
+        self.assertFalse(self.ran.exists())
+        self.assertTrue(self.volumes.can_lock(fcntl.LOCK_EX))
+
     def test_a_target_that_cannot_be_opened_does_not_start_the_build(self):
         self.volumes.target.rmdir()
         result = self.volumes.run(self.command())

@@ -11,11 +11,13 @@ so one lock covers both. `check` asks for the exclusive lock without waiting. Wi
 what an interrupted removal left, keeps each volume within its limit, and empties the target volume
 when the disk has less than <free GiB> free. Without it, another run uses the volumes, and nothing
 is measured or removed. It then takes the shared lock, and waits at most WAIT_SECONDS while another
-run holds the exclusive one; the wrapper keeps the shared lock until the container ends. With the
-shared lock held, the free space is read again, and the last value that was read decides: below the
-level the build does not start; a free space that was never read gives a warning, and the build
-starts. A fault while the volumes are measured, trimmed or emptied, also one that this program did
-not foresee, gives a warning, and the lock and the reading of the free space follow.
+run holds the exclusive one. With the shared lock held, the free space is read again, and the last
+value that was read decides: below the level the build does not start; a free space that was never
+read gives a warning, and the build starts. When the build starts, its last step starts a process
+`sleep infinity` that holds the shared lock on <descriptor> until the container ends; when that
+process cannot start, the build does not start. A fault while the volumes are measured, trimmed or
+emptied, also one that this program did not foresee, gives a warning, and the lock and the reading
+of the free space follow.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
 measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
@@ -341,11 +343,16 @@ def check(descriptor, target, target_name, target_limit, cargo, cargo_name, carg
         free = reading
     if free is None:
         warn("the free space of the Docker volumes was never read; the build starts")
-        return 0
-    say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
-    if free < level:
-        raise NotStarted(f"the disk of the Docker volumes has {gib(free)} free, below the level of "
-                         f"{gib(level)} (JUNTO_LINUX_FREE_GIB)")
+    else:
+        say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
+        if free < level:
+            raise NotStarted(f"the disk of the Docker volumes has {gib(free)} free, below the level of "
+                             f"{gib(level)} (JUNTO_LINUX_FREE_GIB)")
+    try:
+        subprocess.Popen(["sleep", "infinity"], pass_fds=(descriptor,), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        raise NotStarted(f"the process that holds the lock of the volumes {names} did not start: {error}") from error
     return 0
 
 
