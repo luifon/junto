@@ -357,6 +357,19 @@ fn settled(
         && engine == Connection::Connected
 }
 
+/// An entry of a dead object is unpublished now only when a settled read of it holds and the
+/// entry has the identifier of its track; otherwise it waits and is read again.
+fn unpublish_now(
+    entry: &TrackSid,
+    sid_before: &TrackSid,
+    before: ConnectionState,
+    after: ConnectionState,
+    sid_after: &TrackSid,
+    engine: Connection,
+) -> bool {
+    entry == sid_before && settled(sid_before, before, after, sid_after, engine)
+}
+
 /// The own publication is lost only when a settled read finds it absent.
 fn lost(
     sid_before: &TrackSid,
@@ -2306,7 +2319,7 @@ impl Actor {
                 stays = true;
                 continue;
             }
-            if entry != sid_before || !settled(&sid_before, before, after, &sid_after, engine) {
+            if !unpublish_now(&entry, &sid_before, before, after, &sid_after, engine) {
                 stays = true;
                 continue;
             }

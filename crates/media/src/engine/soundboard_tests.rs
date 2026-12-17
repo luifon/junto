@@ -4075,6 +4075,63 @@ fn answered_with(own: &mut Own<Probe>, make: impl FnOnce() -> (Probe, LocalAudio
     track.rtc_track().id()
 }
 
+/// A dead entry in a room that is not settled waits, and the tick reads it again; once the
+/// room is settled it is unpublished, and only then is a new object published.
+#[tokio::test]
+async fn a_dead_entry_in_a_room_that_is_not_settled_waits_and_is_unpublished_later() {
+    let (entry, other) = (sid("TR_dead"), sid("TR_other"));
+    let held = ConnectionState::Connected;
+    let moving = ConnectionState::Reconnecting;
+    assert!(!unpublish_now(
+        &entry,
+        &entry,
+        moving,
+        held,
+        &entry,
+        Connection::Connected
+    ));
+    assert!(!unpublish_now(
+        &entry,
+        &entry,
+        held,
+        held,
+        &entry,
+        Connection::Reconnecting
+    ));
+    assert!(!unpublish_now(
+        &entry,
+        &other,
+        held,
+        held,
+        &other,
+        Connection::Connected
+    ));
+    assert!(!unpublish_now(
+        &entry,
+        &entry,
+        held,
+        held,
+        &other,
+        Connection::Connected
+    ));
+    assert!(unpublish_now(
+        &entry,
+        &entry,
+        held,
+        held,
+        &entry,
+        Connection::Connected
+    ));
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    assert!(probed.own.withdraw());
+    assert!(probed.own.allow_again());
+    assert!(probed.own.dead_seen);
+    assert!(probed.own.open(), "the tick reads the dead entry again");
+    assert!(probed.own.kept.is_none() && matches!(probed.own.track, Track::None));
+}
+
 #[tokio::test]
 async fn a_withdrawal_loses_the_publication_and_makes_its_object_dead() {
     let probe = Probe::new();
