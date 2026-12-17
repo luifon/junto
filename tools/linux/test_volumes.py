@@ -822,9 +822,10 @@ class Removal(unittest.TestCase):
             (top / path).parent.mkdir(parents=True, exist_ok=True)
             (top / path).write_text("x" * 4096)
 
-    def steps(self, top, function, cut=None):
+    def steps(self, top, function, cut=None, files_apart=False):
         """Runs `function(removal)` with each rename, each directory made durable and each removal as a
-        step, and raises KeyboardInterrupt in place of step number `cut`. Returns the steps made."""
+        step, or with `files_apart` the removal of each file, and raises KeyboardInterrupt in place of
+        step number `cut`. Returns the steps made."""
         made = []
         rename, durable = os.rename, getattr(volumes, "durable", None)
 
@@ -837,7 +838,13 @@ class Removal(unittest.TestCase):
         with mock.patch.object(volumes.os, "rename", lambda old, new: step("rename", old, lambda: rename(old, new))), \
                 mock.patch.object(volumes, "durable", lambda path: step("durable", path, lambda: durable(path)),
                                   create=True):
-            function(lambda path: step("remove", path, lambda: volumes.remove(path)))
+            def removal(path):
+                for file in sorted(Path(path).rglob("*")) if files_apart and os.path.isdir(path) else []:
+                    if file.is_file():
+                        step("remove", file, file.unlink)
+                step("remove", path, lambda: volumes.remove(path))
+
+            function(removal)
         return made
 
     def test_emptying_renames_each_entry_at_the_top_and_makes_that_durable_before_the_first_removal(self):
@@ -855,13 +862,14 @@ class Removal(unittest.TestCase):
     def test_an_emptying_cut_at_any_step_leaves_each_entry_at_the_top_complete_or_gone(self):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(Path(directory))
-            count = len(self.steps(Path(directory), lambda removal: volumes.empty(directory, removal)))
+            count = len(self.steps(Path(directory), lambda removal: volumes.empty(directory, removal),
+                                   files_apart=True))
         for cut in range(count):
             with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
                 top = Path(directory)
                 self.tree(top)
                 with self.assertRaises(KeyboardInterrupt):
-                    self.steps(top, lambda removal: volumes.empty(directory, removal), cut)
+                    self.steps(top, lambda removal: volumes.empty(directory, removal), cut, files_apart=True)
                 left = files(top)
                 for entry in {path.split("/")[0] for path in self.PATHS}:
                     found = [path for path in left if path.startswith(entry + "/")]
