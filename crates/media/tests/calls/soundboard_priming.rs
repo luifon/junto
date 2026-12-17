@@ -1,9 +1,9 @@
-//! The priming of the soundboard track at a prepare (ADR 0709): a first play after a prepare
-//! does not click. Ann prepares; One, a participant of the call library without an engine,
-//! subscribes at the prepare; Ben, an engine, receives the track gated; Cal, a second
-//! participant without an engine, joins and subscribes about 1 s before the play. A run clicks
-//! for a listener when one of its first 10 frames after the play that are not quiet has a peak
-//! of at least 30,000.
+//! The priming of the soundboard track at a prepare and the lead-in of every sound (ADR 0709):
+//! a first play after a prepare does not click. Ann prepares; One, a participant of the call
+//! library without an engine, subscribes at the prepare; Ben, an engine, receives the track
+//! gated; Cal, a second participant without an engine, joins and subscribes about 1 s before
+//! the play. A run clicks for a listener when one of its first 10 frames after the play that are
+//! not quiet has a peak of at least 30,000.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -313,6 +313,10 @@ async fn a_first_play_after_a_prepare_does_not_click() {
         println!(
             "clicks in {runs} runs: One {:?}, Cal {:?}",
             clicks.0, clicks.1
+        );
+        assert!(
+            clicks.0.iter().all(|run| !clicks.1.contains(run)),
+            "a run clicked at both: {clicks:?}"
         );
         assert!(clicks.0.is_empty(), "One clicked: {clicks:?}");
         assert!(clicks.1.len() <= CAL_CLICKS, "Cal clicked: {clicks:?}");

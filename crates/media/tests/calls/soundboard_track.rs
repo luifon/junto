@@ -633,13 +633,13 @@ async fn observer(
         .expect("the observer joins")
 }
 
-/// The first publication of the player that the observer sees with this name: whether it is
-/// muted.
+/// The first publication of the player that the observer sees with this name: its identifier
+/// and whether it is muted.
 async fn first_sight(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
     of: &App,
     name: &str,
-) -> bool {
+) -> (TrackSid, bool) {
     step(format!("the observer sees the track {name}"));
     let player = of.account.to_string();
     loop {
@@ -654,14 +654,50 @@ async fn first_sight(
             && publication.name() == name
             && participant.identity().as_str().starts_with(&player)
         {
-            return publication.is_muted();
+            return (publication.sid(), publication.is_muted());
         }
+    }
+}
+
+/// After the priming of the player ended, the observer sees the publication `sid` muted by
+/// `until`, from the mute state of its first sight and the mute events after it.
+async fn muted_after_priming(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
+    of: &App,
+    sid: &TrackSid,
+    mut muted: bool,
+    until: tokio::time::Instant,
+) {
+    loop {
+        while let Ok(event) = events.try_recv() {
+            match event {
+                livekit::RoomEvent::TrackMuted { publication, .. } if publication.sid() == *sid => {
+                    muted = true;
+                }
+                livekit::RoomEvent::TrackUnmuted { publication, .. }
+                    if publication.sid() == *sid =>
+                {
+                    muted = false;
+                }
+                _ => {}
+            }
+        }
+        let primed = !of.check().await.priming;
+        if primed && muted {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "not muted after the priming: primed {primed}, muted {muted}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 /// The soundboard track is muted when the call library publishes it, at a prepare and at a
 /// first play; the priming of a prepare and a play unmute it after the answer, so the first
-/// sight of a listener is muted or unmuted (ADR 0709).
+/// sight of a listener is muted or unmuted (ADR 0709). After the priming of a prepare the
+/// observer sees the track muted again within 2 s of its first sight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_soundboard_track_is_published_muted() {
@@ -678,13 +714,18 @@ async fn the_soundboard_track_is_published_muted() {
             } else {
                 Soundboard::Play(sound(5_000), tokio::time::Instant::now())
             });
-            first_sight(&mut events, &ann, "soundboard").await;
+            let (sid, muted) = first_sight(&mut events, &ann, "soundboard").await;
+            let seen_at = tokio::time::Instant::now();
             ann.until_check("the answer to the publication", |check| {
                 !check.published_muted.is_empty()
             })
             .await;
             let check = ann.check().await;
             assert_eq!(check.published_muted, [true], "{what}: {check:?}");
+            if prepare {
+                let until = seen_at + Duration::from_secs(2);
+                muted_after_priming(&mut events, &ann, &sid, muted, until).await;
+            }
             ann.engine.close().await;
             let _ = seen.close().await;
         }
