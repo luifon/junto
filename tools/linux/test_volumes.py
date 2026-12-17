@@ -172,6 +172,9 @@ elif command == "run":
     save()
     if parsed["name"].endswith("-build"):
         target = Path(state["containers"][parsed["name"]]["mounts"]["/target"])
+        for rewritten in filter(None, os.environ.get("FAKE_BUILD_REWRITES", "").split(",")):
+            with open(target / rewritten, "w") as file:
+                file.write("rewritten in place")
         written = int(os.environ.get("FAKE_BUILD_WRITES_GIB", "0"))
         if written:
             (target / "debug/deps").mkdir(parents=True, exist_ok=True)
@@ -351,6 +354,15 @@ class Limits(unittest.TestCase):
                                         r"\S+; no new output since")
         # The build of the stand-in writes no output; the check after it measures nothing either.
         self.assertNotIn("measured in", result.stdout)
+
+    def test_a_file_that_a_build_only_rewrites_in_place_is_no_new_output(self):
+        # Cargo rewrites the dep-info file of each root unit at every build, also when nothing is compiled.
+        self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/libunit.d": 0}))
+        result = self.machine.run({"FAKE_BUILD_REWRITES": "debug/libunit.d,debug/.fingerprint/unit-1/lib-unit"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, measured in"), 1)
+        self.assertRegex(result.stdout, r"Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, as measured at "
+                                        r"\S+; no new output since")
 
     def test_output_of_the_build_is_measured_after_it_and_kept_within_the_limit(self):
         target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 50}))

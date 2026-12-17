@@ -16,8 +16,11 @@ before the look at the other containers of the volumes, and starts only when the
 run that finds such a container of another run waits until it has ended before its build starts.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
-measured again when an entry at most MEASURE_DEPTH levels below its top is newer than that
-record, or when the record is older than MEASURE_HOURS. Above its limit, the target volume first
+measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
+record, which a file added, removed or renamed in it makes, or when the record is older than
+MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
+or a change deeper below without one in such a directory, is measured at the latest after
+MEASURE_HOURS. Cargo rewrites the dep-info file of each root unit in place at every build. Above its limit, the target volume first
 loses its directories of incremental compilation and is emptied when it is still above; the
 Cargo volume is emptied. Emptying removes the records of Cargo that a later build trusts first:
 the fingerprints of the target directory and the markers of extracted and installed packages.
@@ -180,10 +183,8 @@ def recorded(top):
     if time.time() - since > MEASURE_HOURS * 3600:
         return None, since
     for entry, _ in entries(top, MEASURE_DEPTH):
-        if entry.name.startswith(".junto-linux-"):
-            continue
         try:
-            if entry.stat(follow_symlinks=False).st_mtime > since:
+            if entry.is_dir(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime > since:
                 return None, since
         except FileNotFoundError:
             continue
