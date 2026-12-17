@@ -12,38 +12,47 @@ what an interrupted removal left, keeps each volume within its limit, and emptie
 when the disk has less than <free GiB> free. Without it, another run uses the volumes, and nothing
 is measured or removed. It then takes the shared lock, and waits at most WAIT_SECONDS while another
 run holds the exclusive one. With the shared lock held, the free space is read again, and the last
-value that was read decides: below the level the build does not start; a free space that was never
-read gives a warning, and the build starts. When the build starts, its last step starts a process
-`sleep infinity` that holds the shared lock on <descriptor> until the container ends; when that
-process cannot start, the build does not start. A fault while the volumes are measured, trimmed or
-emptied, also one that this program did not foresee, gives a warning, and the next of the three
-steps follows: the target volume, the Cargo volume, the free space, then the lock.
+value that was read decides: below the level the build does not start, and when a fault cut the
+readings after an emptying short and the last reading fails too, the line of the build that does not
+start can name an earlier value below the level; a free space that was never read gives a warning,
+and the build starts. When the build starts, its last step starts a process `sleep infinity` that
+holds the shared lock on <descriptor> until the container ends; when that process cannot start, the
+build does not start. A fault while the volumes are measured, trimmed or emptied, also one that this
+program did not foresee, gives a warning, and the next of the three steps follows: the target
+volume, the Cargo volume, the free space, then the lock.
 
 Each volume holds the time of its last measurement and size (.junto-linux-size, at its top). A
 volume is measured again when its top or a directory at most MEASURE_DEPTH levels below it is newer
-than that record, which a file added, removed or renamed in it makes, or when the record is older than
-MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
-or a change deeper below without one in such a directory, is measured at the latest after
-MEASURE_HOURS. A record that cannot be written, as on a full disk, gives a warning, and the check
-goes on with the values that it read; a record written in part is no valid record. Above its limit,
-the target volume first loses its directories of incremental compilation and is emptied when it is
-still above; the Cargo volume is emptied. Each entry that goes is first renamed to a name of
-REMOVING, the renames are made durable, and only then is it removed: Cargo and rustc see it
-complete or not at all, and the next check removes what an interruption left. After an emptying the
-file system writes its state, and the free space is read again until it reaches the level, at most
-SETTLE_SECONDS.
+than that record, which a file added, removed or renamed in it makes, or when the record is older
+than MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in
+place, or a change deeper below without one in such a directory, is measured at the latest after
+MEASURE_HOURS; a command that sets the time of the top back, as tar does when it unpacks an archive
+that holds it, hides what it added at the top until the record is MEASURE_HOURS old. A record that
+cannot be written, as on a full disk, gives a warning, and the check goes on with the values that it
+read; a record written in part is no valid record. Above its limit, the target volume first loses
+its directories of incremental compilation and is emptied when it is still above; the Cargo volume
+is emptied. Each entry that goes is first renamed to a name of REMOVING, the renames are made
+durable, and only then is it removed: Cargo and rustc see it complete or not at all, and the next
+check removes what an interruption left. After an emptying the file system writes its state, and the
+free space is read again until it reaches the level, at most SETTLE_SECONDS.
 
 `unused` runs on the host before the image step of tools/linux/run.sh. It takes an exclusive flock
 on the directory junto-linux of $XDG_STATE_HOME (default ~/.local/state), waiting at most
 SWEEP_WAIT_SECONDS while another run holds it, writes the time of the last run of <prefix> to the
-file <prefix> in that directory, and keeps the lock until its sweep has ended; after a wait to the
-limit it writes the file, gives a warning and sweeps nothing. The other files of the directory name
-the candidates. A candidate whose last run, the newest of its file and of the creation of its volumes
-<other>-target and <other>-cargo with the label junto-linux-volume=<other>, is more than <days> days
-old loses these volumes. Only when no volume of these two names is left, with or without the label,
-its image chain goes, and only when none of its images is left, its file goes; otherwise a line says
-what stays, and the next sweep tries again. The file is read again directly before each removal,
-and Docker refuses a volume that a container uses. A fault gives a warning.
+file <prefix> in that directory, and keeps the lock until its sweep has ended, also during its
+Docker commands, so a slow Docker delays the start of every other run up to that wait. After a wait
+to the limit it writes the file, gives a warning and sweeps nothing; a sweep that is at this prefix
+at that moment can still remove its volumes or its images, which the next run builds again, and in
+the instant of the last removal its file. The other files of the directory name the candidates. A
+candidate whose last run, the newest of its file and of the creation of its volumes <other>-target
+and <other>-cargo with the label junto-linux-volume=<other>, is more than <days> days old loses
+these volumes; with 0 days also a run that has written its file and not yet started its build
+container counts as unused. The labels are read once at the start of a sweep, and a volume is
+removed by name: one without the label that takes the name of a labelled one in between is removed,
+unless a container uses it. Only when no volume of these two names is left, with or without the
+label, its image chain goes, and only when none of its images is left, its file goes; otherwise a
+line says what stays, and the next sweep tries again. The file is read again directly before each
+removal, and Docker refuses a volume that a container uses. A fault gives a warning.
 
 Exit status of `check`: 0, the build starts; 75, it does not, after one line that gives the reason.
 JUNTO_LINUX_VOLUME_WAIT_SECONDS, JUNTO_LINUX_VOLUME_SETTLE_SECONDS and JUNTO_LINUX_SWEEP_WAIT_SECONDS
