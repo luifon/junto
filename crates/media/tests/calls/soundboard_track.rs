@@ -14,7 +14,9 @@ use junto_client_core::protocol::secret::CallToken;
 use junto_media::audio::synthetic::{SyntheticHost, tone_level};
 use junto_media::camera::synthetic::SyntheticCamera;
 use junto_media::engine::soundboard::{Soundboard, SoundboardCheck};
-use junto_media::engine::{Controls, Engine, EngineOptions, MediaJoin, Person as Camera, Watching};
+use junto_media::engine::{
+    Connection, Controls, Engine, EngineOptions, EngineState, MediaJoin, Person as Camera, Watching,
+};
 use junto_media::permission::FixedPermission;
 use junto_media::share::synthetic::SyntheticCapture;
 use livekit::prelude::{TrackSid, TrackSource};
@@ -81,6 +83,29 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
 
 /// A join token of the LiveKit server of the test run for one room, with every source.
 pub(super) fn token(room: &str, identity: &str) -> CallToken {
+    CallToken::new(signed(identity, join_grant(room)))
+}
+
+/// A join token whose permission lists only the microphone, as the join token of the server of
+/// this repository does for a person who may use the soundboard.
+fn microphone_token(room: &str, identity: &str) -> CallToken {
+    let mut grant = join_grant(room);
+    grant["canPublishSources"] = serde_json::json!(["microphone"]);
+    CallToken::new(signed(identity, grant))
+}
+
+fn join_grant(room: &str) -> serde_json::Value {
+    serde_json::json!({
+        "room": room,
+        "roomJoin": true,
+        "canSubscribe": true,
+        "canPublish": true,
+        "canPublishData": false,
+    })
+}
+
+/// A token of the LiveKit server of the test run with this grant.
+fn signed(identity: &str, video: serde_json::Value) -> String {
     let key = std::env::var("JUNTO_TEST_LIVEKIT_API_KEY").expect("the key of the media server");
     let secret = std::env::var("JUNTO_TEST_LIVEKIT_API_SECRET").expect("its secret");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -90,18 +115,50 @@ pub(super) fn token(room: &str, identity: &str) -> CallToken {
         "name": identity,
         "nbf": now - 10,
         "exp": now + 3_600,
-        "video": {
-            "room": room,
-            "roomJoin": true,
-            "canSubscribe": true,
-            "canPublish": true,
-            "canPublishData": false,
-        },
+        "video": video,
     });
     let header = base64url(br#"{"alg":"HS256","typ":"JWT"}"#);
     let signed = format!("{header}.{}", base64url(claims.to_string().as_bytes()));
     let signature = base64url(&hmac_sha256(secret.as_bytes(), signed.as_bytes()));
-    CallToken::new(format!("{signed}.{signature}"))
+    format!("{signed}.{signature}")
+}
+
+/// Sets the sources that a participant may publish, with the call of the API of the media
+/// server that the room check of the server of this repository makes.
+async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let api = std::env::var("JUNTO_TEST_LIVEKIT_API_URL").expect("the API of the media server");
+    let api = url::Url::parse(&api).unwrap();
+    let (host, port) = (
+        api.host_str().unwrap(),
+        api.port_or_known_default().unwrap(),
+    );
+    let body = serde_json::json!({
+        "room": room,
+        "identity": identity,
+        "permission": {
+            "can_subscribe": true,
+            "can_publish": true,
+            "can_publish_data": false,
+            "can_publish_sources": sources,
+        },
+    })
+    .to_string();
+    let admin = signed(
+        "test-admin",
+        serde_json::json!({ "room": room, "roomAdmin": true }),
+    );
+    let request = format!(
+        "POST /twirp/livekit.RoomService/UpdateParticipant HTTP/1.1\r\nHost: {host}:{port}\r\n\
+         Authorization: Bearer {admin}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect((host, port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
 }
 
 /// A sound of the soundboard: a tone, `millis` long.
@@ -138,9 +195,13 @@ impl App {
 
     /// A device of this account in this seat.
     fn seat(room: &str, hz: f32, controls: Controls, account: AccountId, seat: &str) -> Self {
+        let identity = format!("{account}:{seat}");
+        Self::joined(hz, controls, account, token(room, &identity))
+    }
+
+    fn joined(hz: f32, controls: Controls, account: AccountId, token: CallToken) -> Self {
         let host = SyntheticHost::with_tone(hz);
         let camera = SyntheticCamera::new();
-        let identity = format!("{account}:{seat}");
         let engine = Engine::start(
             &tokio::runtime::Handle::current(),
             EngineOptions {
@@ -151,7 +212,7 @@ impl App {
             },
             MediaJoin {
                 url: std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server"),
-                token: token(room, &identity),
+                token,
                 shares: 3,
             },
             plain_voice(),
@@ -2289,6 +2350,134 @@ async fn two_plays_in_a_row_are_parted_by_a_play_boundary() {
             assert_eq!(runs.len(), 2, "{runs:?}");
             assert!(runs[1] >= 8, "{runs:?}");
         }
+    })
+    .await;
+}
+
+/// The engine states that the media server allows the soundboard track, and when it learns it.
+async fn until_allowed(app: &App, allowed: bool, what: &str) {
+    step(what);
+    let mut state = app.engine.state();
+    let changed = tokio::time::timeout(
+        STEP,
+        state.wait_for(|state| state.soundboard_allowed == allowed),
+    )
+    .await;
+    assert!(
+        changed.is_ok_and(|seen| seen.is_ok()),
+        "after {STEP:?} this did not hold: {what}; {:?}",
+        app.engine.state().borrow()
+    );
+}
+
+/// A full new connection of the call library has started and ended.
+async fn reconnected(app: &App) {
+    step("the full new connection ends");
+    let mut state = app.engine.state();
+    let connection = |wanted: Connection| move |state: &EngineState| state.connection == wanted;
+    let left = tokio::time::timeout(
+        REPUBLISH,
+        state.wait_for(connection(Connection::Reconnecting)),
+    );
+    assert!(
+        left.await.is_ok_and(|seen| seen.is_ok()),
+        "the call library connects anew"
+    );
+    let back = tokio::time::timeout(PATIENCE, state.wait_for(connection(Connection::Connected)));
+    assert!(
+        back.await.is_ok_and(|seen| seen.is_ok()),
+        "{:?}",
+        app.engine.state().borrow()
+    );
+}
+
+/// The fact of the engine that the media server allows the soundboard track (ADR 0709): not
+/// before the connection, not after a join whose permission lists only the microphone, from
+/// the update that adds the source Unknown until the one that removes it, and not after the
+/// connection ended. A full new connection keeps the permission that the media server last
+/// gave, through the token that it refreshed with it, and the fact with it. A prepare
+/// publishes the track only while the fact holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_engine_states_whether_the_media_server_allows_the_soundboard_track() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let account = AccountId::generate();
+        let identity = format!("{account}:{FIRST_SEAT}");
+        let ann = App::joined(
+            440.0,
+            Controls::default(),
+            account,
+            microphone_token(&room, &identity),
+        );
+        assert!(!ann.engine.state().borrow().soundboard_allowed);
+        step("Ann joins");
+        let mut state = ann.engine.state();
+        tokio::time::timeout(
+            PATIENCE,
+            state.wait_for(|state| state.connection == Connection::Connected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ann.until_check("the microphone is published", |check| {
+            check
+                .own
+                .iter()
+                .any(|(_, source, _)| *source == TrackSource::Microphone)
+        })
+        .await;
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(1) {
+            assert!(!ann.engine.state().borrow().soundboard_allowed);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ann.engine.soundboard(Soundboard::Prepare);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(soundboard_tracks(&ann.check().await).is_empty());
+
+        set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+        until_allowed(&ann, true, "the update that adds Unknown allows the track").await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the prepare publishes the track", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+
+        set_sources(&room, &identity, &["MICROPHONE"]).await;
+        until_allowed(&ann, false, "the update that removes Unknown").await;
+
+        ann.engine.simulate_full_reconnect();
+        reconnected(&ann).await;
+        let now = ann.engine.state().borrow().clone();
+        assert!(!now.soundboard_allowed, "{now:?}");
+
+        set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+        until_allowed(&ann, true, "Unknown is added in the new session").await;
+        ann.engine.soundboard(Soundboard::Prepare);
+        ann.until_check("the prepare publishes the track", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+        ann.engine.simulate_full_reconnect();
+        reconnected(&ann).await;
+        let now = ann.engine.state().borrow().clone();
+        assert!(
+            now.soundboard_allowed,
+            "the refreshed token keeps Unknown: {now:?}"
+        );
+        ann.until_check("the track is published again", |check| {
+            soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+
+        ann.engine.simulate_connection_loss();
+        until_allowed(&ann, false, "the connection ended").await;
+        assert!(matches!(
+            ann.engine.state().borrow().connection,
+            Connection::Lost(_)
+        ));
     })
     .await;
 }

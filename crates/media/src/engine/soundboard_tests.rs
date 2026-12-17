@@ -3842,6 +3842,7 @@ fn bare_actor() -> super::super::Actor {
         shares: Vec::new(),
         share_sounds: HashMap::new(),
         watched: None,
+        soundboard_allowed: false,
     });
     let (commands, _) = mpsc::unbounded_channel();
     let (internal, _) = mpsc::unbounded_channel();
@@ -3966,4 +3967,30 @@ async fn the_priming_of_the_actor_starts_no_listen_and_adds_nothing_to_the_devic
         "{:?}",
         actor.mixer.queues()
     );
+}
+
+#[test]
+fn the_soundboard_is_allowed_only_in_a_joined_room_whose_permission_lists_its_source() {
+    use Connection::{Connected, Connecting, Lost, Reconnecting};
+    assert!(allowed(true, Connected, true));
+    assert!(allowed(true, Reconnecting, true));
+    assert!(!allowed(true, Connected, false));
+    assert!(!allowed(true, Reconnecting, false));
+    assert!(!allowed(false, Connected, true));
+    assert!(!allowed(true, Connecting, true));
+    assert!(!allowed(false, Connecting, true));
+    assert!(!allowed(true, Lost(super::super::Lost::Failed), true));
+    assert!(!allowed(false, Lost(super::super::Lost::Removed), true));
+}
+
+/// An actor without a room does not allow the soundboard, whatever its state said before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_room_the_actor_states_the_soundboard_not_allowed() {
+    let actor = bare_actor();
+    let mut state = actor.state.borrow().clone();
+    assert!(!state.soundboard_allowed);
+    state.connection = Connection::Connected;
+    state.soundboard_allowed = true;
+    actor.tell_soundboard_allowed(&mut state);
+    assert!(!state.soundboard_allowed);
 }

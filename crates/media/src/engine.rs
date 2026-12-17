@@ -208,6 +208,8 @@ pub struct EngineState {
     /// The share whose picture and sound the person gets now.
     pub share_sounds: HashMap<ShareId, junto_client_core::voice::ShareSound>,
     pub watched: Option<ShareId>,
+    /// The media server lets this device send the soundboard track now (ADR 0709).
+    pub soundboard_allowed: bool,
 }
 
 /// The level of one person: the share of a meter from 0 to 1, and whether the person
@@ -493,6 +495,7 @@ impl Engine {
             shares: Vec::new(),
             share_sounds: HashMap::new(),
             watched: None,
+            soundboard_allowed: false,
         });
         let pictures = Pictures {
             receiving: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1271,7 +1274,10 @@ impl Actor {
                         *events = Some(taken);
                         self.connected_at = Some(Instant::now());
                         self.camera_wait = (self.camera_wait.0 + 1, false);
-                        self.change(|state| state.connection = Connection::Connected);
+                        self.change(|state| {
+                            state.connection = Connection::Connected;
+                            self.tell_soundboard_allowed(state);
+                        });
                         self.open_playout();
                         self.sync_microphone();
                         self.publish_camera();
@@ -1575,6 +1581,7 @@ impl Actor {
                 participant: Participant::Local(_),
                 ..
             } => {
+                self.change(|state| self.tell_soundboard_allowed(state));
                 self.sync_microphone();
                 self.sync_share_sound();
                 if self.camera.is_some() && !self.may_send(1) {
@@ -1652,6 +1659,7 @@ impl Actor {
         }
         self.change(|state| {
             state.microphone = MicrophoneState::Closed;
+            state.soundboard_allowed = false;
         });
     }
 

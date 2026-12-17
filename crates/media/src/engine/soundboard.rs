@@ -28,7 +28,8 @@ use tokio::time::Instant;
 
 use super::share::Arriving;
 use super::{
-    Actor, Command, Connection, Engine, PUBLISH_LIMIT, Publication, ShareState, account_of,
+    Actor, Command, Connection, Engine, EngineState, PUBLISH_LIMIT, Publication, ShareState,
+    account_of,
 };
 use crate::audio::playout::{BLOCK_SAMPLES, SourceHandle};
 use crate::audio::{FRAME_SAMPLES, PLAYOUT_CHANNELS, SAMPLE_RATE};
@@ -274,6 +275,12 @@ fn next_step(connection: Connection, joined: bool, under_way: bool, may_send: bo
         _ if !may_send => Step::Nothing,
         _ => Step::Publish,
     }
+}
+
+/// The media server lets the device send the soundboard track: it has joined the room, and its
+/// permission there lists the source Unknown.
+fn allowed(room: bool, connection: Connection, may_send: bool) -> bool {
+    room && matches!(connection, Connection::Connected | Connection::Reconnecting) && may_send
 }
 
 /// The connection holds only while the engine and the room both say so: the room starts a full
@@ -2002,6 +2009,11 @@ fn release_first<T>(held: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Vec<T> {
 }
 
 impl Actor {
+    pub(super) fn tell_soundboard_allowed(&self, state: &mut EngineState) {
+        let may_send = self.may_send(UNKNOWN_SOURCE);
+        state.soundboard_allowed = allowed(self.room.is_some(), state.connection, may_send);
+    }
+
     pub(super) fn soundboard(&mut self, message: Message) {
         match message {
             Message::Asked(asked) => {
