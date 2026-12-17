@@ -622,6 +622,49 @@ class Limits(unittest.TestCase):
         self.assertNotIn("warning: the check of the volumes after the command", result.stderr)
         self.assertIn("Volume junto-linux-target: 11.0 GiB of its limit", result.stdout)
 
+    def before(self, extra):
+        """Runs `volumes.py before` in this process, with a retry of two seconds in place of its bound."""
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, dict(self.machine.environment, **extra), clear=True), \
+                mock.patch.object(volumes, "RETRY_SECONDS", 2, create=True), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            status = volumes.main(["before", "junto-linux", "junto-linux", "junto-linux-build:1", "8-11", "60", "8", "20", "7"])
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_no_build_starts_when_the_container_that_marks_the_volumes_was_not_created(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_FAILED_CREATES": "junto-linux-volumes"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("The build does not start: the container junto-linux-volumes, which marks the volumes as used, "
+                      "was not created", result.stderr)
+        self.assertNotIn("the build starts", result.stderr)
+        self.assertEqual(self.machine.built(), [])
+
+    def test_a_short_failure_of_the_look_at_the_containers_is_retried(self):
+        target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 70}))
+        result = self.machine.run({"FAKE_FAILED_PS": "1,2"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("warning", result.stderr)
+        self.assertEqual(files(target), [".junto-linux-run", ".junto-linux-size"])
+        self.assertEqual(len(self.machine.built()), 1)
+
+    def test_no_build_starts_when_a_look_at_the_containers_keeps_failing(self):
+        for name, failed in [("first", range(1, 100)), ("last", range(3, 100))]:
+            with self.subTest(look=name):
+                self.machine.volume("junto-linux-target", TARGET)
+                self.machine.change(lambda data: (data["counters"].clear(), data["containers"].clear()))
+                status, output, errors = self.before({"FAKE_FAILED_PS": ",".join(map(str, failed))})
+                self.assertEqual(status, 3, output + errors)
+                self.assertIn("The build does not start: the containers of the volumes of junto-linux were not listed",
+                              errors)
+
+    def test_no_build_starts_when_the_own_check_did_not_end_and_was_not_removed(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        status, output, errors = self.before({"FAKE_FAILED_STARTS": "1", "FAKE_FAILED_RMS": "junto-linux-volumes-check"})
+        self.assertEqual(status, 3, output + errors)
+        self.assertIn("The build does not start: junto-linux-volumes-check may still remove files from the volumes of "
+                      "junto-linux", errors)
+
     def test_a_ci_run_does_none_of_this(self):
         target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 70}))
         self.machine.volume("junto-old-target", {"a": 1}, {"junto-linux-volume": "junto-old"}, age_days=30)

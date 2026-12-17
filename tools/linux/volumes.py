@@ -57,8 +57,9 @@ ROLE_LABEL = "junto-linux-volumes"
 IMAGE_LABEL = "junto-linux-image"
 INSIDE = "/opt/junto-volumes"
 STOP = 3
-# The longest wait for the removal of another run.
+# The longest wait for the removal of another run, and for a failure of Docker or the own removal.
 WAIT_SECONDS = 3600
+RETRY_SECONDS = 60
 
 
 class Failed(Exception):
@@ -345,7 +346,6 @@ def start(name):
             else:
                 say(line.rstrip("\n"))
     if process.wait() != 0 or result is None:
-        docker("rm", "-f", name, check=False)
         raise Failed(f"the container {name} ended with status {process.returncode}")
     return result
 
@@ -358,28 +358,44 @@ def check(prefix, names, image, cpus, target_limit, cargo_limit, level):
     arguments = ["check", "/v/target", target, "/v/cargo", cargo, str(target_limit * GIB), str(cargo_limit * GIB),
                  "-" if level is None else str(level * GIB)]
     container(work, image, cpus, "remove", volumes, [*arguments, "yes"])
-    others = [name for name in users([target, cargo]) if name not in {f"{names}-volumes", work}]
-    if others:
+    try:
+        others = [name for name in users([target, cargo]) if name not in {f"{names}-volumes", work}]
+        if others:
+            docker("rm", "-f", work, check=False)
+            say(f"Volumes {target} and {cargo}: used by {', '.join(others)}; nothing is measured or removed")
+            container(work, image, cpus, "read", volumes, [*arguments, "no"])
+        return start(work)
+    except Failed:
         docker("rm", "-f", work, check=False)
-        say(f"Volumes {target} and {cargo}: used by {', '.join(others)}; nothing is measured or removed")
-        container(work, image, cpus, "read", volumes, [*arguments, "no"])
-    return start(work)
+        raise
 
 
-def wait_for_removals(prefix, own):
-    """Waits while a container of another run may remove files from the volumes."""
+def wait_for_removals(prefix, work):
+    """Returns when a look shows no container that may remove files from the volumes, the own `work`
+    included. A failed look, or the own container, is retried for RETRY_SECONDS; a container of
+    another run is waited for, at most WAIT_SECONDS."""
     volumes = [f"{prefix}-target", f"{prefix}-cargo"]
-    announced = False
-    deadline = time.monotonic() + WAIT_SECONDS
+    announced, began, retried = False, time.monotonic(), None
     while True:
-        removing = [name for name in users(volumes, f"{ROLE_LABEL}=remove") if name not in own]
-        if not removing:
+        try:
+            removing = users(volumes, f"{ROLE_LABEL}=remove")
+            problem = f"{work} may still remove files from the volumes of {prefix}" if work in removing else None
+        except Failed as error:
+            removing, problem = None, f"the containers of the volumes of {prefix} were not listed: {error}"
+        if removing == []:
             return
-        if time.monotonic() > deadline:
-            raise Stop(f"The build does not start: {', '.join(removing)} still removes files from the volumes of {prefix}")
-        if not announced:
-            say(f"Volumes of {prefix}: waiting until {', '.join(removing)} of another run has ended")
-            announced = True
+        now = time.monotonic()
+        if problem:
+            retried = retried or now
+            if now - retried > RETRY_SECONDS:
+                raise Stop(f"The build does not start: {problem}")
+        else:
+            retried = None
+            if now - began > WAIT_SECONDS:
+                raise Stop(f"The build does not start: {', '.join(removing)} still removes files from the volumes of {prefix}")
+            if not announced:
+                say(f"Volumes of {prefix}: waiting until {', '.join(removing)} of another run has ended")
+                announced = True
         time.sleep(1)
 
 
@@ -445,17 +461,27 @@ def sweep(prefix, names, image, cpus, days):
 
 
 def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
-    holder = f"{names}-volumes"
+    holder, work = f"{names}-volumes", f"{names}-volumes-check"
     target, cargo = f"{prefix}-target", f"{prefix}-cargo"
-    docker("create", "--name", holder, "--network", "none", "--label", f"{ROLE_LABEL}=hold",
-           *mounts([(target, "/v/target"), (cargo, "/v/cargo")]), image, "true")
-    wait_for_removals(prefix, {holder})
+    try:
+        docker("create", "--name", holder, "--network", "none", "--label", f"{ROLE_LABEL}=hold",
+               *mounts([(target, "/v/target"), (cargo, "/v/cargo")]), image, "true")
+    except Failed as error:
+        raise Stop(f"The build does not start: the container {holder}, which marks the volumes as used, "
+                   f"was not created: {error}") from error
+    wait_for_removals(prefix, work)
     try:
         sweep(prefix, names, image, cpus, days)
     except Failed as error:
         print(f"warning: the volumes of unused prefixes were not examined: {error}", file=sys.stderr, flush=True)
-    result = check(prefix, names, image, cpus, target_limit, cargo_limit, level)
-    free = result.get("free")
+    failure = None
+    try:
+        free = check(prefix, names, image, cpus, target_limit, cargo_limit, level).get("free")
+    except Failed as error:
+        failure = error
+    wait_for_removals(prefix, work)
+    if failure:
+        raise failure
     if free is None:
         print("warning: the free space of the Docker volumes could not be read; the build starts",
               file=sys.stderr, flush=True)
