@@ -659,45 +659,46 @@ async fn first_sight(
     }
 }
 
-/// After the priming of the player ended, the observer sees the publication `sid` muted by
-/// `until`, from the mute state of its first sight and the mute events after it.
-async fn muted_after_priming(
+/// The mute states of the publication `sid` that the observer saw, each with the time after
+/// the first sight at which the test took it, the first being the state of the first sight.
+/// It ends once the track was seen unmuted and then muted again, or at `until`.
+async fn mute_changes(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<livekit::RoomEvent>,
-    of: &App,
     sid: &TrackSid,
-    mut muted: bool,
+    muted: bool,
+    seen_at: tokio::time::Instant,
     until: tokio::time::Instant,
-) {
-    loop {
-        while let Ok(event) = events.try_recv() {
-            match event {
-                livekit::RoomEvent::TrackMuted { publication, .. } if publication.sid() == *sid => {
-                    muted = true;
-                }
-                livekit::RoomEvent::TrackUnmuted { publication, .. }
-                    if publication.sid() == *sid =>
-                {
-                    muted = false;
-                }
-                _ => {}
+) -> Vec<(Duration, bool)> {
+    let mut changes = vec![(Duration::ZERO, muted)];
+    while remuted(&changes).is_none() {
+        let Ok(Some(event)) = tokio::time::timeout_at(until, events.recv()).await else {
+            break;
+        };
+        let state = match event {
+            livekit::RoomEvent::TrackMuted { publication, .. } if publication.sid() == *sid => true,
+            livekit::RoomEvent::TrackUnmuted { publication, .. } if publication.sid() == *sid => {
+                false
             }
-        }
-        let primed = !of.check().await.priming;
-        if primed && muted {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < until,
-            "not muted after the priming: primed {primed}, muted {muted}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+            _ => continue,
+        };
+        changes.push((seen_at.elapsed(), state));
     }
+    changes
+}
+
+/// The time of the first mute seen after the track was seen unmuted.
+fn remuted(changes: &[(Duration, bool)]) -> Option<Duration> {
+    let unmuted = changes.iter().position(|(_, muted)| !muted)?;
+    changes[unmuted..]
+        .iter()
+        .find(|(_, muted)| *muted)
+        .map(|(at, _)| *at)
 }
 
 /// The soundboard track is muted when the call library publishes it, at a prepare and at a
 /// first play; the priming of a prepare and a play unmute it after the answer, so the first
-/// sight of a listener is muted or unmuted (ADR 0709). After the priming of a prepare the
-/// observer sees the track muted again within 2 s of its first sight.
+/// sight of a listener is muted or unmuted (ADR 0709). After a prepare the observer sees the
+/// track unmuted by the priming and then muted again within 2 s of its first sight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_soundboard_track_is_published_muted() {
@@ -723,8 +724,14 @@ async fn the_soundboard_track_is_published_muted() {
             let check = ann.check().await;
             assert_eq!(check.published_muted, [true], "{what}: {check:?}");
             if prepare {
-                let until = seen_at + Duration::from_secs(2);
-                muted_after_priming(&mut events, &ann, &sid, muted, until).await;
+                let limit = Duration::from_secs(2);
+                let changes =
+                    mute_changes(&mut events, &sid, muted, seen_at, seen_at + limit).await;
+                assert!(
+                    remuted(&changes).is_some_and(|at| at <= limit),
+                    "not unmuted and muted again within 2 s of the first sight: {changes:?}"
+                );
+                assert!(!ann.check().await.priming, "{changes:?}");
             }
             ann.engine.close().await;
             let _ = seen.close().await;
