@@ -58,7 +58,7 @@ fi
 services=${JUNTO_LINUX_SERVICES:-all}
 case "$services" in all|none) ;; *) echo "JUNTO_LINUX_SERVICES is all or none: $services" >&2; exit 2 ;; esac
 # Outside CI, the volumes of the prefix are kept within limits (tools/linux/volumes.py); CI sets
-# JUNTO_LINUX_VOLUME_CHECK=none, because tools/ci/caches.py keeps its volumes.
+# JUNTO_LINUX_VOLUME_CHECK=none, because tools/ci/caches.py or a new hosted machine keeps its volumes.
 volume_check=${JUNTO_LINUX_VOLUME_CHECK:-all}
 case "$volume_check" in all|none) ;; *) echo "JUNTO_LINUX_VOLUME_CHECK is all or none: $volume_check" >&2; exit 2 ;; esac
 target_limit=${JUNTO_LINUX_TARGET_LIMIT_GIB:-60}
