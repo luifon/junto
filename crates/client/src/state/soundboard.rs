@@ -316,6 +316,8 @@ pub(super) struct SoundboardWork {
     #[cfg(feature = "test-support")]
     pub(super) sent: Vec<BoardCommand>,
     #[cfg(feature = "test-support")]
+    sent_at: Vec<Instant>,
+    #[cfg(feature = "test-support")]
     pub(super) unsupported: HashSet<ServerId>,
     #[cfg(feature = "test-support")]
     handled: HashMap<ServerId, HandledNotices>,
@@ -1096,6 +1098,8 @@ impl super::AppState {
     fn send_board(&mut self, command: BoardCommand) {
         #[cfg(feature = "test-support")]
         self.soundboard.sent.push(command.clone());
+        #[cfg(feature = "test-support")]
+        self.soundboard.sent_at.push(Instant::now());
         let calls = &self.calls;
         match command {
             BoardCommand::Prepare => calls.soundboard_prepare(),
@@ -1540,6 +1544,13 @@ impl super::AppState {
     #[cfg(feature = "test-support")]
     pub fn soundboard_commands_for_test(&self) -> Vec<BoardCommand> {
         self.soundboard.sent.clone()
+    }
+
+    /// A window test: when the window sent each command that `soundboard_commands_for_test`
+    /// gives, in the same order.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_command_times_for_test(&self) -> Vec<Instant> {
+        self.soundboard.sent_at.clone()
     }
 
     /// A window test: the own plays whose end event the window handled after it put them

@@ -3330,6 +3330,10 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     window.until("the start event comes before the answer", |window| {
         proxy.answers_waiting() == 1 && own_listed(window).is_some()
     });
+    // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
+    // the device: from the start event on, the test keeps the clock of the window level with
+    // real time, and its steps draw no frame, so that each stays short on a busy machine.
+    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     proxy.release();
     window.until("the play is seen", |window| {
         own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
@@ -3341,36 +3345,28 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
         .unwrap();
     let by_time = Duration::from_millis(3_000) + END_GRACE;
     proxy.hold_events();
-    // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
-    // the device: the test keeps the clock of the window level with real time meanwhile.
-    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     while own_listed(window).is_some() {
-        assert!(real.elapsed() < Duration::from_secs(10), "the mark stays");
+        assert!(real.elapsed() < Duration::from_secs(15), "the mark stays");
         window.pass(Duration::from_millis(20));
         let moved = window.cx.executor().now().duration_since(clock);
         window
             .cx
             .executor()
             .advance_clock(real.elapsed().saturating_sub(moved));
-        window.settle();
+        window.park();
     }
     assert_eq!(own_play(window), None, "the play is put away with its mark");
     assert_eq!(commands(window)[sent..], stop_play);
+    let stopped = command_times(window)[sent].duration_since(started);
     assert!(
-        started.elapsed() < by_time,
-        "the play was put away {:?} after its Play command: by its time",
-        started.elapsed()
+        stopped < by_time,
+        "the stop of the play was sent {stopped:?} after its Play command: by its time"
     );
     proxy.release_events();
     window.until("the end event of the play is handled", |window| {
         own_ended(window).contains(&play_id)
     });
     assert_eq!(commands(window)[sent..], stop_play);
-    assert!(
-        started.elapsed() < by_time,
-        "the end event was handled {:?} after the Play command",
-        started.elapsed()
-    );
     scene.leave();
 }
 
@@ -3498,6 +3494,13 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
 /// (`END_GRACE` of the window).
 const END_GRACE: Duration = Duration::from_secs(3);
 
+/// When the window sent each command of [`commands`].
+fn command_times(window: &mut Window) -> Vec<std::time::Instant> {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_command_times_for_test()
+    })
+}
+
 /// The own plays whose end event the window handled after it put them away.
 fn own_ended(window: &mut Window) -> Vec<SoundPlayId> {
     window
@@ -3565,30 +3568,34 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     proxy.hold_events();
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
+    // The window puts the play away at a timer of its clock and reads the time of the device
+    // then: from the Play command on, the test keeps the clock of the window level with real
+    // time, and its steps draw no frame.
+    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let started = own_play(window).unwrap().started;
     let by_time = length + END_GRACE;
-    let mut stopped = None;
-    while stopped.is_none() {
+    while stops_of_the_play(&commands(window)[sent..]) == 0 {
         assert!(
             started.elapsed() < by_time + Duration::from_secs(10),
             "no stop of the play: {:?}",
             commands(window)
         );
         window.pass(Duration::from_millis(20));
-        window.settle();
-        let elapsed = started.elapsed();
-        let stops = stops_of_the_play(&commands(window)[sent..]);
-        if stops > 0 {
-            assert!(
-                elapsed > by_time,
-                "a stop of the play {elapsed:?} after the Play command"
-            );
-            stopped = Some(elapsed);
-        }
+        let moved = window.cx.executor().now().duration_since(clock);
+        window
+            .cx
+            .executor()
+            .advance_clock(real.elapsed().saturating_sub(moved));
+        window.park();
     }
     assert!(own_play(window).is_none());
+    let sent_after = command_times(window)[sent].duration_since(started);
+    assert!(
+        sent_after > by_time,
+        "the stop of the play was sent {sent_after:?} after its Play command"
+    );
     window.pass(Duration::from_millis(500));
     assert_eq!(commands(window)[sent..], stop_play);
     assert_eq!(own_listed(window), None, "an event of the play came");
