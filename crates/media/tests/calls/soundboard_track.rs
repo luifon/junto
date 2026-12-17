@@ -1635,6 +1635,47 @@ async fn a_listen_is_heard_on_the_device_and_ends() {
     .await;
 }
 
+/// A stop of the play only ends the posted play and mutes the track; a listen that runs goes
+/// on to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_stop_of_the_play_leaves_a_listen_to_its_end() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, _ben) = two(Controls::default()).await;
+        ann.engine
+            .soundboard(Soundboard::Play(sound(30_000), tokio::time::Instant::now()));
+        ann.until_check_within(SHORT, "the play runs on the unmuted track", |check| {
+            check.playing
+                && soundboard_tracks(check)
+                    == [&("soundboard".to_owned(), TrackSource::Unknown, false)]
+        })
+        .await;
+        let length = Duration::from_secs(3);
+        let listened = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Listen(sound(length.as_millis() as usize)));
+        assert!(ann.check().await.listening, "the listen started");
+        ann.engine.soundboard(Soundboard::StopPlay);
+        ann.until_check_within(SHORT, "the play ended and the track is muted", |check| {
+            !check.playing && soundboard_tracks(check) == [&muted_track()]
+        })
+        .await;
+        let check = ann.check().await;
+        assert!(check.listening, "the listen goes on: {check:?}");
+        assert!(listened.elapsed() < length, "{:?}", listened.elapsed());
+        ann.until_check("the listen ended", |check| !check.listening)
+            .await;
+        let check = ann.check().await;
+        let [took] = check.listened[..] else {
+            panic!("one listen ended: {check:?}");
+        };
+        assert!(took >= length, "the listen took {took:?}");
+        assert!(!check.playing, "{check:?}");
+    })
+    .await;
+}
+
 /// A full new connection of the call library publishes the own track object again under a
 /// new identifier: one soundboard publication stays; a play that runs across the new
 /// connection goes on and is heard on the new publication, and a play after it is heard.

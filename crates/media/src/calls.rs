@@ -1080,6 +1080,11 @@ impl Calls {
         self.soundboard(crate::engine::soundboard::Soundboard::Stop);
     }
 
+    /// Stops the sound of the soundboard track of the call only: a listen goes on.
+    pub fn soundboard_stop_play(&self) {
+        self.soundboard(crate::engine::soundboard::Soundboard::StopPlay);
+    }
+
     /// Plays mono samples at 48 kHz to this device only, in the call.
     pub fn soundboard_listen(&self, samples: Arc<[i16]>) {
         self.soundboard(crate::engine::soundboard::Soundboard::Listen(samples));

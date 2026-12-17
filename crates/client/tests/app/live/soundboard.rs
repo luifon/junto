@@ -19,11 +19,14 @@ use junto_client_core::protocol::soundboard::{
 use junto_client_core::sound_cache::SoundCache;
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 
+/// The pitch of the sounds that the test makes.
+const TONE_HZ: f32 = 660.0;
+
 /// A sound of `millis` milliseconds that the test makes: a tone of 660 Hz.
 fn tone(millis: u32) -> Vec<u8> {
     let samples: Vec<i16> = (0..48 * millis)
         .map(|index| {
-            let phase = index as f32 * std::f32::consts::TAU * 660.0 / 48_000.0;
+            let phase = index as f32 * std::f32::consts::TAU * TONE_HZ / 48_000.0;
             (phase.sin() * 6_000.0) as i16
         })
         .collect();
@@ -3257,7 +3260,131 @@ fn the_end_event_of_the_own_play_stops_the_own_track_and_an_older_one_does_not(
     window.until("the end event puts the play away", |window| {
         own_play(window).is_none()
     });
-    assert_eq!(commands(window)[sent..], [BoardCommand::Stop]);
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    scene.leave();
+}
+
+/// The server's end event of the own play reaches the window more than the length of the
+/// sound after its Play command: the window stops the posted sound, which the engine can
+/// still play after a late start.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let length = Duration::from_millis(3_000);
+    let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_events();
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the sound plays", |window| plays(window) == [48 * 3_000]);
+    let sent = commands(window).len();
+    let (play_id, started) = own_play(window)
+        .map(|play| (play.play_id, play.started))
+        .unwrap();
+    // The server took the request before its answer and ends the play 3,370 ms after that.
+    while started.elapsed() < length + Duration::from_millis(500) {
+        window.pass(Duration::from_millis(20));
+    }
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
+    proxy.release_events();
+    window.until("the end event puts the play away", |window| {
+        own_play(window).is_none()
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < length + Duration::from_secs(3),
+        "the play was put away {elapsed:?} after its Play command: by its time, not by the event"
+    );
+    assert_eq!(the_answered_play(window, proxy), play_id);
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    scene.leave();
+}
+
+/// The mark of the own play ends by the clock of the device before the end event comes: the
+/// window puts the play away and stops the posted sound; the late end event sends nothing.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.press_as_drawn(server_key(&sounds[0]));
+    window.until("the play is seen", |window| {
+        own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
+    });
+    let sent = commands(window).len();
+    proxy.hold_events();
+    // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
+    // the device: the test keeps the clock of the window level with real time meanwhile.
+    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
+    while own_listed(window).is_some() {
+        assert!(real.elapsed() < Duration::from_secs(10), "the mark stays");
+        window.pass(Duration::from_millis(20));
+        let moved = window.cx.executor().now().duration_since(clock);
+        window
+            .cx
+            .executor()
+            .advance_clock(real.elapsed().saturating_sub(moved));
+        window.settle();
+    }
+    assert_eq!(own_play(window), None, "the play is put away with its mark");
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    proxy.release_events();
+    window.pass(Duration::from_millis(500));
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    scene.leave();
+}
+
+/// A Listen started in the settings during an own play goes on when the server ends the
+/// play: the window stops the posted sound only.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let server_id = scene.target.server_id;
+    let listened = UserSoundboard::new(data_dir(&mut scene.window))
+        .add(&pitched(6_000, LISTENED_HZ), "Whistle", None)
+        .unwrap();
+    let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
+    let window = &mut scene.window;
+    window.click(server_key(&sounds[0]));
+    window.until("the play is seen", |window| {
+        own_play(window).is_some_and(|play| play.seen)
+    });
+    let current = own_play(window).unwrap().play_id;
+    window.click("app-settings");
+    window.click_in_settings("settings-section-soundboard");
+    let listen = crate::harness::selector(format!("soundboard-listen:{}", listened.id));
+    window.until("the sound is listed", |window| window.shows(listen));
+    window.click(listen);
+    window.until("the listen plays", |window| {
+        matches!(commands(window).last(), Some(BoardCommand::Listen(_)))
+            && heard(&window.sound, LISTENED_HZ) > HEARD_DBFS
+    });
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(current));
+    let sent = commands(window).len();
+    let api = window.state.read_with(&window.cx, |state, _| {
+        state.server(server_id).unwrap().api()
+    });
+    scene.world.run(api.stop_sound(current)).unwrap();
+    let window = &mut scene.window;
+    window.until("the end event puts the play away", |window| {
+        own_play(window).is_none()
+    });
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
+    window.until("the posted sound is gone", |window| {
+        heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+    });
+    assert!(
+        heard(&window.sound, LISTENED_HZ) > HEARD_DBFS,
+        "the listen goes on: {}",
+        heard(&window.sound, LISTENED_HZ)
+    );
+    assert_eq!(commands(window)[sent..], [BoardCommand::StopPlay]);
     scene.leave();
 }
 

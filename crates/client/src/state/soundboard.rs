@@ -46,6 +46,8 @@ pub enum BoardCommand {
     Prepare,
     Play(Arc<[i16]>),
     Stop,
+    /// Stops the own play only, not a listen.
+    StopPlay,
     Listen(Arc<[i16]>),
     Volume(f32),
     MutePerson(ServerId, AccountId, bool),
@@ -70,6 +72,7 @@ impl std::fmt::Debug for BoardCommand {
             Self::Prepare => write!(f, "Prepare"),
             Self::Play(samples) => write!(f, "Play({} samples)", samples.len()),
             Self::Stop => write!(f, "Stop"),
+            Self::StopPlay => write!(f, "StopPlay"),
             Self::Listen(samples) => write!(f, "Listen({} samples)", samples.len()),
             Self::Volume(volume) => write!(f, "Volume({volume})"),
             Self::MutePerson(server_id, person, muted) => {
@@ -768,12 +771,13 @@ impl super::AppState {
     }
 
     /// Puts away the play of this device when the state of its call tells that it ended,
-    /// when the device left the call, or when its time and a margin have passed.
+    /// when the device left the call, or when its time and a margin have passed. In the call
+    /// of the play the own track stops its sound then; a listen goes on.
     fn end_own_play(&mut self) {
         let Some(play) = self.known.soundboard.play.clone() else {
             return;
         };
-        let ended = match self.known.media.calls.call.as_ref() {
+        let (ended, stops) = match self.known.media.calls.call.as_ref() {
             Some(call) if call.identity == play.identity => {
                 let listed_now = self.own_listed_play() == Some(play.play_id);
                 if listed_now
@@ -782,12 +786,17 @@ impl super::AppState {
                 {
                     held.seen = true;
                 }
-                (play.seen && !listed_now) || play.started.elapsed() > play.duration + END_GRACE
+                let ended = (play.seen && !listed_now)
+                    || play.started.elapsed() > play.duration + END_GRACE;
+                (ended, ended)
             }
-            _ => true,
+            _ => (true, false),
         };
         if ended {
             self.known.soundboard.play = None;
+        }
+        if stops {
+            self.board_engine(BoardCommand::StopPlay);
         }
     }
 
@@ -803,14 +812,11 @@ impl super::AppState {
             .filter(|play| play.play_id == play_id);
         match (own, ended) {
             (Some(play), false) => play.seen = true,
-            (Some(play), true) => {
-                let playing = play.started.elapsed() < play.duration;
+            (Some(_), true) => {
                 self.known.soundboard.play = None;
                 self.soundboard.end = None;
                 self.soundboard.tick = None;
-                if playing {
-                    self.board_engine(BoardCommand::Stop);
-                }
+                self.board_engine(BoardCommand::StopPlay);
             }
             (None, false) => {
                 let known = self
@@ -1093,6 +1099,7 @@ impl super::AppState {
             BoardCommand::Prepare => calls.soundboard_prepare(),
             BoardCommand::Play(samples) => calls.soundboard_play(samples),
             BoardCommand::Stop => calls.soundboard_stop(),
+            BoardCommand::StopPlay => calls.soundboard_stop_play(),
             BoardCommand::Listen(samples) => calls.soundboard_listen(samples),
             BoardCommand::Volume(volume) => calls.soundboard_volume(volume),
             BoardCommand::MutePerson(server_id, person, muted) => {

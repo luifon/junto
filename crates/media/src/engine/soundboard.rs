@@ -82,6 +82,8 @@ pub enum Soundboard {
     /// media library took the command.
     Play(Arc<[i16]>, Instant),
     Stop,
+    /// Stops the play of the own track only: a listen goes on.
+    StopPlay,
     /// Plays mono samples at 48 kHz to this device only.
     Listen(Arc<[i16]>),
     /// The volume of every soundboard sound for this listener: 0.0 to 1.0.
@@ -106,6 +108,7 @@ impl Soundboard {
             Self::Prepare => "prepare",
             Self::Play(..) => "play",
             Self::Stop => "stop",
+            Self::StopPlay => "stop play",
             Self::Listen(_) => "listen",
             Self::Volume(_) => "volume",
             Self::MutePerson(..) => "mute person",
@@ -2110,6 +2113,12 @@ impl Actor {
                     own.stop();
                 }
                 board.listen = None;
+                self.apply_soundboard_mute();
+            }
+            Soundboard::StopPlay => {
+                if let Some(own) = &mut board.own {
+                    own.stop();
+                }
                 self.apply_soundboard_mute();
             }
             Soundboard::Listen(samples) => {
