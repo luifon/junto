@@ -312,6 +312,7 @@ def start(name):
             else:
                 say(line.rstrip("\n"))
     if process.wait() != 0 or result is None:
+        docker("rm", "-f", name, check=False)
         raise Failed(f"the container {name} ended with status {process.returncode}")
     return result
 

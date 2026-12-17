@@ -498,10 +498,13 @@ class Limits(unittest.TestCase):
 
     def test_a_check_that_fails_before_the_build_starts_the_build_with_a_warning(self):
         self.machine.volume("junto-linux-target", TARGET)
-        result = self.machine.run({"FAKE_FAILED_STARTS": "1"})
+        result = self.machine.run({"FAKE_FAILED_STARTS": "1", "FAKE_BUILD_WRITES_GIB": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("warning: the check of the volumes ended with status 1; the build starts", result.stderr)
         self.assertEqual(len(self.machine.built()), 1)
+        # A container that did not start is removed, and the check after the build runs.
+        self.assertNotIn("warning: the check of the volumes after the command", result.stderr)
+        self.assertIn("Volume junto-linux-target: 11.0 GiB of its limit", result.stdout)
 
     def test_a_ci_run_does_none_of_this(self):
         target = self.machine.volume("junto-linux-target", dict(TARGET, **{"debug/deps/libunit-1.rlib": 70}))
