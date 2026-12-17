@@ -1597,6 +1597,18 @@ impl Actor {
                     self.end_camera(Some(crate::camera::CameraError::Blocked));
                 }
             }
+            RoomEvent::TrackMuted {
+                participant: Participant::Remote(participant),
+                publication,
+            }
+            | RoomEvent::TrackUnmuted {
+                participant: Participant::Remote(participant),
+                publication,
+            } if publication.kind() == livekit::prelude::TrackKind::Audio
+                && soundboard::takes(publication.source()) =>
+            {
+                self.soundboard_mute_changed(participant.identity().as_str());
+            }
             _ => {}
         }
     }

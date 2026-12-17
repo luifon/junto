@@ -3388,3 +3388,104 @@ async fn a_return_between_two_withdrawals_held_in_the_engine_keeps_the_recovery(
     })
     .await;
 }
+
+/// The dead track object of Ann is published again beside the new one and stays published (the
+/// check of dead entries is held, as when its removal reaches the listener late). Ben holds both
+/// subscriptions, the dead one arrived last and is seen muted. Each ranking after a change of a
+/// mute state waits `delay`. A play is announced after its lead-in: Ben hears the rising tone
+/// whole, from the subscription that is not muted. Once that one is muted again nothing is heard
+/// of the dead one, and the next play is heard whole too.
+async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
+    let room = room_name();
+    let (ann, ben) = two_in(&room, Controls::default()).await;
+    let identity = identity_of(&ann);
+    let old = heard_once(&ann, &ben).await;
+    sources_of(&ann, &room, &identity, false).await;
+    ann.until_check("the withdrawn publication is unpublished", |check| {
+        soundboard_tracks(check).is_empty() && check.track.is_none()
+    })
+    .await;
+    sources_of(&ann, &room, &identity, true).await;
+    let new = heard_after_the_return(&ann, &ben, &old).await;
+    if let Some(delay) = delay {
+        ben.engine.soundboard_delay_mute_changes(delay);
+    }
+    let dead = beside_the_valid_one(&ann, &ben, &new).await;
+    for press in ["the first press", "the next press"] {
+        let heard = held_play(&ann, &ben, Duration::from_millis(100)).await;
+        eprintln!("Ben heard {press} beside the dead subscription: {heard:?}");
+        assert!(heard.lost_by_level_ms[1] < 150.0, "{press}: {heard:?}");
+        assert!(heard.lost_by_length_ms < 60.0, "{press}: {heard:?}");
+        ben.until_check("Ben sees both publications muted", |check| {
+            check.remote_muted.contains(&(new.0.clone(), true))
+                && check.remote_muted.contains(&(dead.clone(), true))
+                && check.received_tracks.len() == 2
+        })
+        .await;
+        ben.stays_below(SOUND_HZ, ABSENT_DBFS, Duration::from_secs(1))
+            .await;
+    }
+    ann.engine.soundboard_hold_dead(false);
+    ann.until_check("the dead object is unpublished again", |check| {
+        check.soundboard == [new.clone()]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_dead_subscription_that_arrives_after_the_valid_one_does_not_take_the_next_press() {
+    limited(async {
+        let _media = media_server_shared().await;
+        heard_beside_a_dead_subscription(None).await;
+    })
+    .await;
+}
+
+/// As the test before, with each ranking after a change of a mute state 300 ms late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_dead_subscription_beside_the_valid_one_with_a_late_unmute_does_not_take_the_press() {
+    limited(async {
+        let _media = media_server_shared().await;
+        heard_beside_a_dead_subscription(Some(Duration::from_millis(300))).await;
+    })
+    .await;
+}
+
+/// Publishes the dead track object of Ann again beside the new one, with the check of dead
+/// entries held, until Ben holds both subscriptions, the dead one arrived last and seen muted.
+/// Returns its identifier.
+async fn beside_the_valid_one(ann: &App, ben: &App, new: &(TrackSid, Option<String>)) -> TrackSid {
+    ann.engine.soundboard_hold_dead(true);
+    ann.engine.soundboard_publish_dead();
+    ann.until_check("the dead object is published beside the new one", |check| {
+        check.soundboard.len() == 2
+    })
+    .await;
+    let dead = ann
+        .check()
+        .await
+        .soundboard
+        .iter()
+        .find(|(sid, _)| *sid != new.0)
+        .map(|(sid, _)| sid.clone())
+        .expect("the dead object is published");
+    ben.until_check(
+        "Ben holds both subscriptions, the dead one arrived last and is muted",
+        |check| {
+            let arrival = |wanted: &TrackSid| {
+                check
+                    .received_tracks
+                    .iter()
+                    .zip(&check.arrivals)
+                    .find(|((_, sid), _)| sid == wanted)
+                    .and_then(|(_, arrival)| *arrival)
+            };
+            matches!((arrival(&new.0), arrival(&dead)), (Some(valid), Some(late)) if late > valid)
+                && check.remote_muted.contains(&(dead.clone(), true))
+        },
+    )
+    .await;
+    dead
+}

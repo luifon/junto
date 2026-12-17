@@ -638,8 +638,9 @@ fn the_receive_plan_follows_the_room_and_not_the_event() {
 #[test]
 fn the_newest_track_of_a_person_is_the_played_one() {
     let (first, second) = (sid("TR_first"), sid("TR_second"));
-    let rank =
-        |joined: i64, identity: &str, arrival: Arrival| (joined, identity.to_owned(), arrival);
+    let rank = |joined: i64, identity: &str, arrival: Arrival| {
+        (joined, identity.to_owned(), true, arrival)
+    };
     for (what, of_first, of_second) in [
         (
             "a later join time wins over a later arrival",
@@ -785,7 +786,7 @@ impl Seat {
         let ranks: Vec<(TrackSid, Rank)> = self
             .held
             .iter()
-            .map(|(sid, arrival)| (sid.clone(), (1, "ann:0".to_owned(), *arrival)))
+            .map(|(sid, arrival)| (sid.clone(), (1, "ann:0".to_owned(), true, *arrival)))
             .collect();
         played(ranks.iter().map(|(sid, rank)| (sid, rank))).cloned()
     }
@@ -1021,15 +1022,15 @@ async fn one_track_of_a_person_has_its_gain_and_the_others_none() {
     let (older, newer, other) = (sid("TR_older"), sid("TR_newer"), sid("TR_other"));
     state.received.insert(
         older.clone(),
-        received(ann, (5, "ann:0".to_owned(), Arrival::Told(1)), &mixer),
+        received(ann, (5, "ann:0".to_owned(), true, Arrival::Told(1)), &mixer),
     );
     state.received.insert(
         newer.clone(),
-        received(ann, (7, "ann:f".to_owned(), Arrival::Told(2)), &mixer),
+        received(ann, (7, "ann:f".to_owned(), true, Arrival::Told(2)), &mixer),
     );
     state.received.insert(
         other.clone(),
-        received(ben, (6, "ben:0".to_owned(), Arrival::Told(3)), &mixer),
+        received(ben, (6, "ben:0".to_owned(), true, Arrival::Told(3)), &mixer),
     );
     state.sync_gains();
     let gains = |state: &State| {
@@ -1071,7 +1072,7 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
         first.clone(),
         Received {
             person: ann,
-            rank: (1, "ann:0".to_owned(), Arrival::Told(1)),
+            rank: (1, "ann:0".to_owned(), true, Arrival::Told(1)),
             source,
             task,
             gain: 0.0,
@@ -3341,6 +3342,7 @@ fn rank(joined: i64) -> Rank {
     (
         joined,
         format!("person:{joined}"),
+        true,
         Arrival::Told(joined as u64),
     )
 }
@@ -4421,4 +4423,53 @@ async fn a_request_is_not_ended_before_its_deadline() {
         now,
         PUBLISH_LIMIT + ANSWER_MARGIN + Duration::from_millis(1)
     )));
+}
+
+/// Inside one participant a track whose publication is not muted is played before a later
+/// arrival; with both muted or both not muted the later arrival is; across participants the
+/// join time and the identity still decide first.
+#[test]
+fn within_one_participant_the_track_that_is_not_muted_is_played() {
+    let (first, second) = (sid("TR_first"), sid("TR_second"));
+    let rank = |joined: i64, identity: &str, unmuted: bool, arrival: Arrival| {
+        (joined, identity.to_owned(), unmuted, arrival)
+    };
+    for (what, of_first, of_second) in [
+        (
+            "a track that is not muted wins over a later arrival that is",
+            rank(1, "ann:0", true, Arrival::Told(1)),
+            rank(1, "ann:0", false, Arrival::Told(2)),
+        ),
+        (
+            "of two muted tracks the later arrival wins",
+            rank(1, "ann:0", false, Arrival::Told(2)),
+            rank(1, "ann:0", false, Arrival::Told(1)),
+        ),
+        (
+            "of two tracks that are not muted the later arrival wins",
+            rank(1, "ann:0", true, Arrival::Told(2)),
+            rank(1, "ann:0", true, Arrival::Told(1)),
+        ),
+        (
+            "a later join time wins over a track that is not muted",
+            rank(2, "ann:0", false, Arrival::Told(1)),
+            rank(1, "ann:f", true, Arrival::Told(2)),
+        ),
+        (
+            "with equal join times the greater identity wins over a track that is not muted",
+            rank(1, "ann:f", false, Arrival::Told(1)),
+            rank(1, "ann:0", true, Arrival::Told(2)),
+        ),
+    ] {
+        assert_eq!(
+            played([(&first, &of_first), (&second, &of_second)]),
+            Some(&first),
+            "{what}"
+        );
+        assert_eq!(
+            played([(&second, &of_second), (&first, &of_first)]),
+            Some(&first),
+            "{what}, in the other order"
+        );
+    }
 }

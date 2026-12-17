@@ -151,6 +151,9 @@ pub(super) enum Message {
     HoldSubscription {
         every: bool,
     },
+    /// The mute state of a soundboard publication of this person changed: its received tracks
+    /// are ranked again.
+    MuteChanged(AccountId),
     /// The engine takes the held subscription of an identifier now, or every held one in its
     /// order and ends the hold.
     #[cfg(feature = "test-support")]
@@ -178,6 +181,10 @@ pub(super) enum Message {
     /// answer once released, as a request task that panicked.
     #[cfg(feature = "test-support")]
     SilenceAnswer,
+    /// The ranking after a change of the mute state of a received soundboard track waits this
+    /// long, as when the event reaches this device late.
+    #[cfg(feature = "test-support")]
+    DelayMuteChanges(Duration),
 }
 
 #[cfg(feature = "test-support")]
@@ -241,6 +248,9 @@ pub struct SoundboardCheck {
     pub primings: Vec<(String, bool)>,
     /// The identifiers of the entries of dead track objects that the engine unpublished.
     pub dead_unpublished: Vec<TrackSid>,
+    /// Every audio publication of source Unknown of the other people: its identifier, and
+    /// whether this device sees it muted.
+    pub remote_muted: Vec<(TrackSid, bool)>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -617,9 +627,9 @@ impl Gates {
 }
 
 /// The rank of a received track among those of its person: the join time of its participant,
-/// the identity of that participant, and its arrival at this device. The track of the greatest
-/// rank is played.
-type Rank = (i64, String, Arrival);
+/// the identity of that participant, whether its publication is not muted, as the media server
+/// last told it, and its arrival at this device. The track of the greatest rank is played.
+type Rank = (i64, String, bool, Arrival);
 
 /// A track is numbered when the engine handles its own subscription event. A track without a
 /// number ranks below every numbered one: its event can be still to come, can be older than an
@@ -1673,6 +1683,8 @@ pub(super) struct State {
     dead_unpublished: Vec<TrackSid>,
     #[cfg(feature = "test-support")]
     answer_silent: bool,
+    #[cfg(feature = "test-support")]
+    mute_delay: Option<Duration>,
 }
 
 impl State {
@@ -1717,6 +1729,8 @@ impl State {
             dead_unpublished: Vec::new(),
             #[cfg(feature = "test-support")]
             answer_silent: false,
+            #[cfg(feature = "test-support")]
+            mute_delay: None,
         }
     }
 
@@ -2068,6 +2082,7 @@ struct Current {
     track: RemoteAudioTrack,
     joined: i64,
     identity: String,
+    unmuted: bool,
 }
 
 fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
@@ -2094,10 +2109,22 @@ fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
                         track,
                         joined,
                         identity: identity.as_str().to_owned(),
+                        unmuted: !publication.is_muted(),
                     })
                 })
         })
         .collect()
+}
+
+/// The received tracks of a person take the mute state of their publications in the room.
+fn remark(received: &mut HashMap<TrackSid, Received>, person: AccountId, current: &[Current]) {
+    for (sid, received) in received.iter_mut() {
+        if received.person == person
+            && let Some(current) = current.iter().find(|current| current.sid == *sid)
+        {
+            received.rank.2 = current.unmuted;
+        }
+    }
 }
 
 /// The own publication in the map of the participant now.
@@ -2259,6 +2286,13 @@ impl Engine {
         let _ = self
             .commands
             .send(Command::Soundboard(Message::SilenceAnswer));
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_delay_mute_changes(&self, delay: Duration) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::DelayMuteChanges(delay)));
     }
 
     #[cfg(feature = "test-support")]
@@ -2440,6 +2474,7 @@ impl Actor {
             }
             Message::Tick(at) => self.soundboard_tick(at),
             Message::GateDue => self.soundboard.gate_due(),
+            Message::MuteChanged(person) => self.soundboard_rank(person),
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
             Message::Check(reply) => {
@@ -2540,6 +2575,8 @@ impl Actor {
             }
             #[cfg(feature = "test-support")]
             Message::SilenceAnswer => self.soundboard.answer_silent = true,
+            #[cfg(feature = "test-support")]
+            Message::DelayMuteChanges(delay) => self.soundboard.mute_delay = Some(delay),
         }
         self.arm_soundboard_tick();
     }
@@ -3062,7 +3099,7 @@ impl Actor {
         let mut dropped = HashMap::new();
         for sid in &plan.drop {
             if let Some(received) = board.received.remove(sid) {
-                dropped.insert(sid.clone(), received.rank.2);
+                dropped.insert(sid.clone(), received.rank.3);
             }
         }
         let (given, counter) = arrivals(&plan, event, &dropped, board.arrivals);
@@ -3091,7 +3128,12 @@ impl Actor {
                 sid,
                 Received {
                     person,
-                    rank: (current.joined, current.identity.clone(), arrival),
+                    rank: (
+                        current.joined,
+                        current.identity.clone(),
+                        current.unmuted,
+                        arrival,
+                    ),
                     source,
                     task,
                     gain: 0.0,
@@ -3099,7 +3141,38 @@ impl Actor {
                 },
             );
         }
+        remark(&mut board.received, person, &current);
         board.sync_gains();
+    }
+
+    /// The mute state of a soundboard publication of another person changed. Only a person
+    /// with more than one received track is ranked again.
+    pub(super) fn soundboard_mute_changed(&mut self, identity: &str) {
+        let Some(person) = account_of(identity) else {
+            return;
+        };
+        let mut of_person = self
+            .soundboard
+            .received
+            .values()
+            .filter(|received| received.person == person);
+        if of_person.nth(1).is_none() {
+            return;
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(delay) = self.soundboard.mute_delay {
+            self.soundboard
+                .tell_later(delay, Message::MuteChanged(person));
+            return;
+        }
+        self.soundboard_rank(person);
+    }
+
+    /// Ranks the received tracks of a person again by the mute state of their publications now.
+    fn soundboard_rank(&mut self, person: AccountId) {
+        let current = current_tracks(self.room.as_ref(), person);
+        remark(&mut self.soundboard.received, person, &current);
+        self.soundboard.sync_gains();
     }
 
     #[cfg(feature = "test-support")]
@@ -3160,7 +3233,7 @@ impl Actor {
             .collect();
         let arrivals = by_sid
             .iter()
-            .map(|(_, received)| match received.rank.2 {
+            .map(|(_, received)| match received.rank.3 {
                 Arrival::Seen => None,
                 Arrival::Told(number) => Some(number),
             })
@@ -3177,6 +3250,18 @@ impl Actor {
                 .collect()
         });
         remote.sort();
+        let mut remote_muted: Vec<_> = self.room.as_ref().map_or_else(Vec::new, |room| {
+            room.remote_participants()
+                .into_values()
+                .flat_map(|participant| participant.track_publications().into_values())
+                .filter(|publication| {
+                    publication.source() == TrackSource::Unknown
+                        && publication.kind() == livekit::prelude::TrackKind::Audio
+                })
+                .map(|publication| (publication.sid(), publication.is_muted()))
+                .collect()
+        });
+        remote_muted.sort();
         SoundboardCheck {
             own,
             soundboard,
@@ -3225,6 +3310,7 @@ impl Actor {
                 .map(|(id, _, ended)| (id.clone(), *ended))
                 .collect(),
             dead_unpublished: self.soundboard.dead_unpublished.clone(),
+            remote_muted,
         }
     }
 }
