@@ -278,7 +278,8 @@ fn next_step(connection: Connection, joined: bool, under_way: bool, may_send: bo
 }
 
 /// The media server lets the device send the soundboard track: it has joined the room, and its
-/// permission there lists the source Unknown.
+/// permission there lets it send the source Unknown (`permits`: no permission known, an empty
+/// list of sources, or a list with Unknown).
 fn allowed(room: bool, connection: Connection, may_send: bool) -> bool {
     room && matches!(connection, Connection::Connected | Connection::Reconnecting) && may_send
 }
