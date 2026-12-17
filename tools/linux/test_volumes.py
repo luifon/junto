@@ -2,6 +2,7 @@
 """Tests of the limits of the volumes of tools/linux/run.sh (tools/linux/volumes.py), with a
 stand-in for docker and without a container engine."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -29,19 +30,59 @@ DAY = 86400
 # paths of its mounts replaced by those directories; the free space of its disk is FAKE_DISK_GIB
 # less the files of every volume, or an error when FAKE_DISK_GIB is "unreadable". `docker ps`
 # without -a lists the running containers only. FAKE_FAILED_CREATES and FAKE_FAILED_RMS name
-# containers whose creation or removal fails, FAKE_FAILED_PS numbers the looks that fail.
+# containers whose creation or removal fails, FAKE_FAILED_PS numbers the looks that fail, and
+# FAKE_INSPECT_FAILS makes every look at one name fail. One command changes the state at a time,
+# and a new state replaces the file by a rename. FAKE_HOLD (<command>:<name>) holds the first such
+# request: the daemon, a process of its own, does it FAKE_HOLD_SECONDS later, also when its client
+# has ended, and the client then answers FAKE_HOLD_STATUS; the marker "held" shows that it is open,
+# "finished" that the daemon did it.
 DOCKER = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import fcntl, json, os, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["FAKE_ROOT"])
 arguments = sys.argv[1:]
-with open(root / "commands", "a") as log:
-    log.write(json.dumps(arguments) + "\n")
+command = arguments[0]
 state_path = root / "state.json"
-state = json.loads(state_path.read_text())
-state.setdefault("networks", [])
+def log(entry):
+    with open(root / "commands", "a") as file:
+        file.write(json.dumps(entry) + "\n")
+def locked():
+    global lock, state
+    lock = open(root / "state.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    state = json.loads(state_path.read_text())
+    state.setdefault("networks", [])
 def save():
-    state_path.write_text(json.dumps(state))
+    temporary = root / f"state.json.{os.getpid()}"
+    temporary.write_text(json.dumps(state))
+    os.replace(temporary, state_path)
+def request(name, action):
+    holding, held, finished = root / "holding", root / "held", root / "finished"
+    if os.environ.get("FAKE_HOLD") != f"{command}:{name}" or holding.exists():
+        action()
+        return
+    holding.touch()
+    lock.close()
+    if os.fork() == 0:
+        os.setsid()
+        held.touch()
+        null = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(null, descriptor)
+        os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+        time.sleep(float(os.environ.get("FAKE_HOLD_SECONDS", "1")))
+        locked()
+        action()
+        log(["finished", command, name])
+        finished.touch()
+        os._exit(0)
+    while not finished.exists():
+        time.sleep(0.05)
+    if int(os.environ.get("FAKE_HOLD_STATUS", "0")):
+        sys.exit(int(os.environ["FAKE_HOLD_STATUS"]))
+    locked()
+log(arguments)
+locked()
 def volume(name, labels=None):
     if name not in state["volumes"]:
         state["volumes"][name] = {"labels": labels or {}, "created": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
@@ -85,18 +126,21 @@ def new_container(parsed):
         "labels": parsed["labels"], "command": parsed["command"], "rm": parsed["rm"], "running": False}
 def blocked(name, marker):
     # A container that runs until it is removed, at most 30 seconds.
+    lock.close()
     (root / marker).touch()
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline and name in json.loads(state_path.read_text())["containers"]:
         time.sleep(0.1)
     sys.exit(137)
-command = arguments[0]
 if command == "info":
     print(16)
 elif command == "network":
     if arguments[1] == "inspect":
-        sys.exit(0 if arguments[2] in state["networks"] else 1)
+        sys.exit(0 if arguments[2] in state["networks"] and not os.environ.get("FAKE_INSPECT_FAILS") else 1)
     if arguments[1] == "create":
+        if arguments[2] in state["networks"]:
+            print(f"Error response from daemon: network with name {arguments[2]} already exists", file=sys.stderr)
+            sys.exit(1)
         state["networks"].append(arguments[2])
     elif arguments[1] == "rm" and arguments[2] in state["networks"]:
         state["networks"].remove(arguments[2])
@@ -104,7 +148,7 @@ elif command == "network":
 elif command == "image" and arguments[1] == "inspect":
     print("" if "{{.Parent}}" in arguments else "sha256:new" if "{{.Id}}" in arguments else os.environ["IMAGE_INPUTS"])
 elif command == "container" and arguments[1] == "inspect":
-    sys.exit(0 if arguments[2] in state["containers"] else 1)
+    sys.exit(0 if arguments[2] in state["containers"] and not os.environ.get("FAKE_INSPECT_FAILS") else 1)
 elif command == "volume" and arguments[1] == "create":
     labels = {}
     rest = arguments[2:]
@@ -167,8 +211,7 @@ elif command == "create":
     if parsed["name"] in state["containers"]:
         print(f"Conflict. The container name {parsed['name']} is already in use", file=sys.stderr)
         sys.exit(1)
-    new_container(parsed)
-    save()
+    request(parsed["name"], lambda: (new_container(parsed), save()))
 elif command == "start":
     name = arguments[-1]
     data = state["containers"][name]
@@ -177,6 +220,7 @@ elif command == "start":
         sys.exit(125)
     data["running"] = True
     save()
+    lock.close()
     if str(number) in os.environ.get("FAKE_SLOW_STARTS", "").split(","):
         blocked(name, "slow-start")
     def host(argument):
@@ -187,7 +231,7 @@ elif command == "start":
     program = host(data["command"][1])
     status = subprocess.run([sys.executable, os.environ["FAKE_INSIDE"], program, str(root / "volumes"),
                              *[host(argument) for argument in data["command"][2:]]]).returncode
-    state = json.loads(state_path.read_text())
+    locked()
     if data["rm"]:
         state["containers"].pop(name, None)
     elif name in state["containers"]:
@@ -197,16 +241,15 @@ elif command == "start":
 elif command == "rm":
     if arguments[-1] in os.environ.get("FAKE_FAILED_RMS", "").split(","):
         sys.exit(1)
-    state["containers"].pop(arguments[-1], None)
-    save()
+    request(arguments[-1], lambda: (state["containers"].pop(arguments[-1], None), save()))
 elif command == "run":
     parsed = options(arguments[1:])
-    new_container(parsed)
-    save()
+    request(parsed["name"], lambda: (new_container(parsed), save()))
     if parsed["name"].endswith("-build"):
         if os.environ.get("FAKE_SLOW_BUILD"):
-            state["containers"][parsed["name"]]["running"] = True
-            save()
+            if parsed["name"] in state["containers"]:
+                state["containers"][parsed["name"]]["running"] = True
+                save()
             blocked(parsed["name"], "slow-build")
         target = Path(state["containers"][parsed["name"]]["mounts"]["/target"])
         for rewritten in filter(None, os.environ.get("FAKE_BUILD_REWRITES", "").split(",")):
@@ -230,7 +273,7 @@ elif command == "image" and arguments[1] == "rm":
 '''
 
 # Runs volumes.py <command> as a container would, with the free space of the stand-in.
-INSIDE = r'''import os, sys
+INSIDE = r'''import errno, os, sys
 program, volumes_directory, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
 sys.path.insert(0, os.path.dirname(program))
 import volumes
@@ -253,6 +296,26 @@ def reading(path):
     first.append(free_kib(path))
     return first[0] if lag == "never" or lag == "sync" and not synced else first[-1]
 volumes.free_kib, volumes.written = reading, written
+# FAKE_UNWRITABLE: "record", "stamp" or both: a write of that file fails as on a full disk, and the
+# record keeps the part that was written.
+refused = [{"record": volumes.RECORD, "stamp": volumes.STAMP}[name]
+           for name in os.environ.get("FAKE_UNWRITABLE", "").split(",") if name]
+def full(path):
+    return isinstance(path, (str, os.PathLike)) and os.path.basename(os.fspath(path)) in refused
+def refusing(function):
+    def call(path, *arguments, **options):
+        if full(path):
+            raise OSError(errno.ENOSPC, "No space left on device", os.fspath(path))
+        return function(path, *arguments, **options)
+    return call
+def partly(path, mode="r", *arguments, **options):
+    file = open(path, mode, *arguments, **options)
+    if "w" in mode and full(path):
+        file.write('{"kib": 1')
+        file.close()
+        raise OSError(errno.ENOSPC, "No space left on device", path)
+    return file
+volumes.open, os.open, os.utime = partly, refusing(os.open), refusing(os.utime)
 volumes.SETTLE_SECONDS = float(os.environ.get("FAKE_SETTLE_SECONDS", "2"))
 sys.exit(volumes.main(arguments))
 '''
@@ -293,9 +356,12 @@ class Machine:
         return json.loads((self.root / "state.json").read_text())
 
     def change(self, function):
-        state = self.state()
-        function(state)
-        (self.root / "state.json").write_text(json.dumps(state))
+        with open(self.root / "state.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self.state()
+            function(state)
+            (self.root / "state.json.test").write_text(json.dumps(state))
+            os.replace(self.root / "state.json.test", self.root / "state.json")
 
     def volume(self, name, files=(), labels=None, age_days=0):
         """A volume with sparse files {path: GiB}; created `age_days` ago."""
@@ -619,11 +685,92 @@ class Limits(unittest.TestCase):
         self.machine.volume("junto-linux-target", TARGET)
         result = self.machine.run({"FAKE_FAILED_STARTS": "1", "FAKE_BUILD_WRITES_GIB": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warning: the check of the volumes ended with status 1; the build starts", result.stderr)
+        self.assertIn("warning: the volumes were not checked: the container junto-linux-volumes-check ended with "
+                      "status 125", result.stderr)
+        self.assertNotIn("the check of the volumes ended with status", result.stderr)
         self.assertEqual(len(self.machine.built()), 1)
         # A container that did not start is removed, and the check after the build runs.
         self.assertNotIn("warning: the check of the volumes after the command", result.stderr)
         self.assertIn("Volume junto-linux-target: 11.0 GiB of its limit", result.stdout)
+
+    def test_no_build_starts_when_the_check_was_killed_during_its_removal(self):
+        self.machine.volume("junto-linux-target", TARGET)
+
+        def during(process):
+            deadline = time.monotonic() + 60
+            while not (self.machine.root / "slow-start").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            listed = subprocess.run(["pgrep", "-s", str(process.pid), "-f", "volumes.py before"],
+                                    capture_output=True, text=True).stdout.split()
+            self.assertEqual(len(listed), 1, listed)
+            os.kill(int(listed[0]), signal.SIGKILL)
+
+        result = self.machine.run({"FAKE_SLOW_STARTS": "1"}, during)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("The build does not start: the check of the volumes ended with status 137", result.stderr)
+        self.assertEqual(self.machine.built(), [])
+        self.assertEqual(self.machine.state()["containers"], {})
+        self.assertEqual(self.machine.state()["networks"], [])
+
+    def test_no_build_starts_when_the_check_cannot_start(self):
+        programs = self.machine.root / "programs"
+        programs.mkdir()
+        for status in ("126", "127"):
+            with self.subTest(status=status):
+                (programs / "python3").write_text(
+                    f'#!/bin/sh\ncase "$1" in */volumes.py) exit {status} ;; esac\nexec {sys.executable} "$@"\n')
+                (programs / "python3").chmod(0o755)
+                path = f"{programs}:{self.machine.environment['PATH']}"
+                result = self.machine.run({"PATH": path})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"The build does not start: the check of the volumes ended with status {status}",
+                              result.stderr)
+                self.assertEqual(self.machine.built(), [])
+
+    def test_an_unexpected_fault_of_the_sweep_gives_a_warning_and_the_check_and_the_build_go_on(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        self.machine.volume("junto-old-target", {"a": 1}, {"junto-linux-volume": "junto-old"})
+        self.machine.change(lambda state: state["volumes"]["junto-old-target"].update(created="not a time"))
+        result = self.machine.run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("warning: the volumes of unused prefixes were not examined: Invalid isoformat string",
+                      result.stderr)
+        self.assertIn("Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, measured in", result.stdout)
+        self.assertNotIn("the check of the volumes ended with status", result.stderr)
+        self.assertEqual(len(self.machine.built()), 1)
+
+    def test_a_record_or_stamp_that_cannot_be_written_does_not_hide_too_little_free_space(self):
+        for unwritable in ("record", "stamp", "record,stamp"):
+            with self.subTest(unwritable=unwritable):
+                target = self.machine.volume("junto-linux-target", TARGET)
+                result = self.machine.run({"FAKE_DISK_GIB": "15", "FAKE_UNWRITABLE": unwritable})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.machine.built(), [])
+                self.assertIn("emptying the volume junto-linux-target", result.stdout)
+                self.assertIn("The build does not start: the disk of the Docker volumes has 15.0 GiB free", result.stderr)
+                for name in unwritable.split(","):
+                    written = {"record": ".junto-linux-size", "stamp": ".junto-linux-run"}[name]
+                    self.assertIn(f"warning: {target / written} was not written: [Errno 28] No space left on device",
+                                  result.stdout)
+                self.machine.change(lambda data: data["containers"].clear())
+
+    def test_a_record_that_cannot_be_written_lets_the_emptying_reach_the_level_and_the_build_start(self):
+        self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_DISK_GIB": "28", "FAKE_UNWRITABLE": "record,stamp"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("emptying the volume junto-linux-target", result.stdout)
+        self.assertIn("Free space of the Docker volumes: 28.0 GiB; the build needs 20.0 GiB", result.stdout)
+        self.assertNotIn("the check of the volumes ended with status", result.stderr)
+        self.assertEqual(len(self.machine.built()), 1)
+
+    def test_a_record_written_in_part_is_not_read_as_a_size(self):
+        target = self.machine.volume("junto-linux-target", TARGET)
+        result = self.machine.run({"FAKE_UNWRITABLE": "record"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((target / ".junto-linux-size").read_text(), '{"kib": 1')
+        result = self.machine.run()
+        self.assertIn("Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, measured in", result.stdout)
 
     def before(self, extra):
         """Runs `volumes.py before` in this process, with a retry of two seconds in place of its bound."""
@@ -734,6 +881,129 @@ class Limits(unittest.TestCase):
         commands = self.machine.commands()
         for name in ("junto-linux-other-cargo", "junto-linux-other-target"):
             self.assertIn(["volume", "create", "--label", "junto-linux-volume=junto-linux-other", name], commands)
+
+
+def free(path):
+    with open(path, "a") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class Ends(unittest.TestCase):
+    """A run that is ended while a request to Docker is open, or whose names another run took."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="junto-linux-volumes-")
+        self.machine = Machine(self.directory.name)
+        self.machine.volume("junto-linux-target", TARGET)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def end(self, hold, signal_number, whole_group=False, seconds=1, extra=None):
+        """Holds the request `hold`, sends the signal to the runner or to its whole group once the
+        request is open, and checks that the lock is free only after the last process of the run has
+        ended, and that no container and no network of the run is left once the daemon did the
+        request. Returns the status of the runner and its output."""
+        lock_path = self.machine.root / "heavy.lock"
+        environment = dict(self.machine.environment, FAKE_HOLD=hold, FAKE_HOLD_SECONDS=str(seconds), **(extra or {}))
+        with open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(["/bin/sh", str(self.machine.linux / "run.sh"), "true"], env=environment,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       start_new_session=True, pass_fds=[lock.fileno()])
+        try:
+            deadline = time.monotonic() + 60
+            while not (self.machine.root / "held").exists():
+                self.assertLess(time.monotonic(), deadline, "the request was not made")
+                self.assertIsNone(process.poll(), "the runner ended before the request")
+                time.sleep(0.02)
+            if whole_group:
+                os.killpg(process.pid, signal_number)
+            else:
+                process.send_signal(signal_number)
+            if signal_number == signal.SIGKILL:
+                # The parent of the runner, the lock program, waits for it at once.
+                process.wait()
+            stdout, stderr = process.communicate(timeout=60)
+            early = []
+            deadline = time.monotonic() + 30
+            while group_alive(process.pid) and time.monotonic() < deadline:
+                if free(lock_path):
+                    early.append(subprocess.run(["ps", "-o", "pid=,args=", "-g", str(process.pid)],
+                                                capture_output=True, text=True).stdout)
+                time.sleep(0.02)
+            self.assertFalse(group_alive(process.pid), "a process of the run still runs")
+            self.assertEqual([listing for listing in early if listing.strip()], [],
+                             "the lock was free while a process of the run ran")
+            self.assertTrue(free(lock_path))
+            deadline = time.monotonic() + 30
+            while not (self.machine.root / "finished").exists():
+                self.assertLess(time.monotonic(), deadline, "the daemon did not do the request")
+                time.sleep(0.05)
+            state = self.machine.state()
+            self.assertEqual(sorted(state["containers"]), [], self.machine.commands())
+            self.assertEqual(state["networks"], [], self.machine.commands())
+            return process.returncode, stdout, stderr
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+    def reset(self):
+        for marker in ("holding", "held", "finished", "slow-build"):
+            (self.machine.root / marker).unlink(missing_ok=True)
+        self.machine.change(lambda data: data.update(counters={}, containers={}, networks=[]))
+
+    def test_a_term_while_a_container_is_created_leaves_no_container_after_the_run(self):
+        for hold in ("create:junto-linux-volumes", "create:junto-linux-volumes-check", "run:junto-linux-build"):
+            for whole_group in (False, True):
+                with self.subTest(hold=hold, whole_group=whole_group):
+                    self.reset()
+                    self.end(hold, signal.SIGTERM, whole_group, seconds=0.5 if whole_group else 1,
+                             extra={"FAKE_SLOW_BUILD": "1"})
+
+    def test_a_kill_of_the_runner_while_the_build_container_is_created_leaves_no_container(self):
+        self.end("run:junto-linux-build", signal.SIGKILL, seconds=2, extra={"FAKE_SLOW_BUILD": "1"})
+
+    def test_a_run_whose_network_docker_refuses_removes_nothing_of_the_other_run(self):
+        # Another run took the names after the look, or the look failed for a moment.
+        other = ["junto-linux-build", "junto-linux-volumes"]
+        for name in other:
+            self.machine.container(name, ["junto-linux-target"])
+        self.machine.change(lambda data: data.update(networks=["junto-linux-tests"]))
+        result = self.machine.run({"FAKE_INSPECT_FAILS": "1"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("network with name junto-linux-tests already exists", result.stderr)
+        time.sleep(2)
+        state = self.machine.state()
+        self.assertEqual(sorted(state["containers"]), other, self.machine.commands())
+        self.assertEqual(state["networks"], ["junto-linux-tests"])
+        self.assertEqual(self.machine.built(), [])
+
+    def test_a_signal_during_the_removal_of_the_build_container_keeps_the_status_of_the_command(self):
+        def during(process):
+            deadline = time.monotonic() + 60
+            while not (self.machine.root / "held").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            process.send_signal(signal.SIGTERM)
+
+        result = self.machine.run({"FAKE_HOLD": "rm:junto-linux-build", "FAKE_BUILD_STATUS": "37"}, during)
+        self.assertEqual(result.returncode, 37, result.stderr)
 
 
 class UnusedPrefixes(unittest.TestCase):

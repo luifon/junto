@@ -89,18 +89,32 @@ remove_all() {
     for name in $created; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done
     docker network rm "$network" >/dev/null 2>&1 || true
 }
-client="" watcher="" volumes=""
+client="" watcher="" volumes="" signalled=false
+running() {
+    for process in "$@"; do
+        if kill -0 "$process" 2>/dev/null; then return 0; fi
+    done
+    return 1
+}
 cleanup() {
     # A second signal, such as a second Ctrl-C or the TERM of the watcher, must not end the
     # cleanup in its middle.
     trap '' INT TERM HUP
     [ -z "$watcher" ] || kill "$watcher" 2>/dev/null || true
+    # volumes.py notes the TERM, removes a container that its open request still creates, and ends.
     [ -z "$volumes" ] || kill "$volumes" 2>/dev/null || true
     remove_all
-    # The client of the build container ends when its container is removed. A trapped signal
-    # can end a wait early, so the wait is repeated while the client exists.
-    if [ -n "$client" ]; then
-        while kill -0 "$client" 2>/dev/null; do wait "$client" 2>/dev/null || true; done
+    # After a signal a request to Docker that was open can still create its container, also when
+    # the signal ended its client: the removal is repeated until volumes.py and the client of the
+    # build have ended, and once more a second after that.
+    if "$signalled"; then
+        # shellcheck disable=SC2086
+        while running $volumes $client; do
+            sleep 1
+            remove_all
+        done
+        sleep 1
+        remove_all
     fi
 }
 # Existing names indicate another run or interrupted cleanup; never replace them.
@@ -160,13 +174,21 @@ else
     docker volume create "$cargo_volume" >/dev/null
     docker volume create "$target_volume" >/dev/null
 fi
+# The creation of the network claims the names of the run: a run whose network Docker refuses,
+# because another run took the names, removes nothing. The creation runs in a process group of its
+# own, so that a signal to the group of the caller does not cut it short; a signal to this script
+# takes effect when it has ended.
+trap 'signalled=true' INT TERM HUP
+python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp("docker", sys.argv[1:])' docker network create "$network" >/dev/null
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'signalled=true; exit 130' INT TERM HUP
+if "$signalled"; then exit 130; fi
 # The caller usually starts the lock program (tools/serial.sh), whose child this script is; when
 # the caller ends that program, or when this script is killed, the watcher ends the run: it sends
 # TERM to this script while the script runs, and removes the containers and the network itself
-# when it does not. It runs before the first of them is created and knows all their names.
-# volumes.py creates no container once this script has ended (JUNTO_LINUX_RUNNER_PID).
+# when it does not, and again 5 seconds later for a request that was open. It runs before the
+# first container is created and knows all their names. volumes.py creates no container once this
+# script has ended (JUNTO_LINUX_RUNNER_PID).
 # The lock is held through the inherited descriptor until the last of these processes ends.
 parent=$PPID
 self=$$
@@ -177,13 +199,19 @@ self=$$
     while kill -0 "$self" 2>/dev/null && [ "$(ps -o ppid= -p "$self" | tr -d ' ')" = "$parent" ]; do
         sleep 1
     done
-    if kill -0 "$self" 2>/dev/null; then kill -TERM "$self"; else remove_all; fi
+    if kill -0 "$self" 2>/dev/null; then
+        kill -TERM "$self"
+    else
+        remove_all
+        sleep 5
+        remove_all
+    fi
 ) &
 watcher=$!
 export JUNTO_LINUX_RUNNER_PID="$self"
-docker network create "$network" >/dev/null
 # The checks run in the background, so that a signal runs the cleanup at once, which also removes
-# their containers. A check that fails starts the build with a warning; status 3 stops it.
+# their containers. The build starts only when the check before it ends with status 0; at status 3
+# the check has given its reason.
 if [ "$volume_check" = all ]; then
     python3 "$root/tools/linux/volumes.py" before "$prefix" "$names" "$image" "$build_set" \
         "$target_limit" "$cargo_limit" "$free_level" "$unused_days" &
@@ -194,7 +222,7 @@ if [ "$volume_check" = all ]; then
     case "$volume_status" in
         0) ;;
         3) exit 1 ;;
-        *) echo "warning: the check of the volumes ended with status $volume_status; the build starts" >&2 ;;
+        *) echo "The build does not start: the check of the volumes ended with status $volume_status" >&2; exit 1 ;;
     esac
 fi
 if [ "$services" = all ]; then
@@ -204,7 +232,6 @@ docker run -d --name "$postgres" --network "$network" --network-alias postgres \
     "$postgres_image" \
     -c max_connections=400 -c fsync=off -c shared_preload_libraries=pg_stat_statements \
     -c pg_stat_statements.max=100000 >/dev/null
-created="$livekit $created"
 docker run -d --name "$livekit" --network "$network" --network-alias livekit \
     --cpuset-cpus "$service_set" --cpus 1 --memory 768m --memory-swap 768m \
     -e "LIVEKIT_CONFIG=port: 7880
@@ -283,11 +310,11 @@ if [ -n "${JUNTO_LINUX_ARTIFACTS:-}" ]; then
         if [ "$status" -eq 0 ]; then status=1; fi
     fi
 fi
+# With the volume check, a signal from here on does not change the status of the command.
+[ "$volume_check" = none ] || trap 'signalled=true; exit "$status"' INT TERM HUP
 # The check after the command sees a build container that is still there as a user of the volumes.
 docker rm -f -v "$build" >/dev/null 2>&1 || echo "warning: the container $build was not removed" >&2
-# The check after the command never changes its status, also when a signal ends the check.
 if [ "$volume_check" = all ]; then
-    trap 'exit "$status"' INT TERM HUP
     python3 "$root/tools/linux/volumes.py" after "$prefix" "$names" "$image" "$build_set" \
         "$target_limit" "$cargo_limit" &
     volumes=$!

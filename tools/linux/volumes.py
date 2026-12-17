@@ -47,6 +47,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -208,9 +209,20 @@ def recorded(top):
     return size, since
 
 
+def warned_write(path, write):
+    """A record of this program that cannot be written, as on a full disk, gives a warning, and the
+    check goes on with the values that it read."""
+    try:
+        write(path)
+    except OSError as error:
+        say(f"warning: {path} was not written: {error}")
+
+
 def record(top, size):
-    with open(os.path.join(top, RECORD), "w", encoding="utf-8") as file:
-        json.dump({"kib": size}, file)
+    def write(path):
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump({"kib": size}, file)
+    warned_write(os.path.join(top, RECORD), write)
 
 
 def measure(top):
@@ -291,7 +303,7 @@ def inside_check(target, target_name, cargo, cargo_name, target_limit, cargo_lim
         if free is not None:
             say(f"Free space of the Docker volumes: {gib(free)}; the build needs {gib(level)}")
     for top in (target, cargo):
-        Path(top, STAMP).touch()
+        warned_write(os.path.join(top, STAMP), lambda path: Path(path).touch())
     print("result " + json.dumps({"free": free}), flush=True)
     return 0
 
@@ -309,18 +321,22 @@ def inside_stamps(*tops):
 
 # The part that runs on the host and calls Docker.
 
+signals = []
+
+
 def ended():
-    """Whether run.sh has ended: its watcher then removes the containers of the run, and no other
-    is created."""
+    """Whether the run ends: a signal came, after which run.sh removes the containers of the run, or
+    run.sh has ended, whose watcher then removes them. No other container is then created."""
     runner = int(os.environ.get("JUNTO_LINUX_RUNNER_PID", "0"))
-    return runner != 0 and os.getppid() != runner
+    return bool(signals) or runner != 0 and os.getppid() != runner
 
 
 def docker(*arguments, check=True):
+    """Runs a Docker command, which keeps the lock of the run until it ends."""
     if ended():
         raise Stop("run.sh has ended")
     try:
-        done = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=300)
+        done = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=300, close_fds=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Failed(f"docker {arguments[0]}: {error}") from error
     if check and done.returncode != 0:
@@ -341,12 +357,14 @@ def mounts(volumes, readonly=False):
 
 
 def create(name, *arguments):
-    """Creates a container; one that run.sh ended during its creation is removed again, because the
-    watcher may have removed the containers of the run before it existed."""
-    docker("create", "--name", name, *arguments)
+    """Creates a container. When the run ends during the creation, the container is removed again,
+    whatever Docker answered, because run.sh may have removed the names of the run before it existed."""
+    done = docker("create", "--name", name, *arguments, check=False)
     if ended():
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, close_fds=False)
         raise Stop("run.sh has ended")
+    if done.returncode != 0:
+        raise Failed(f"docker create: exit status {done.returncode}: {done.stderr.strip()[-300:]}")
 
 
 def container(name, image, cpus, role, volumes, arguments, readonly=False):
@@ -361,7 +379,7 @@ def container(name, image, cpus, role, volumes, arguments, readonly=False):
 def start(name):
     """Starts a created container, prints its lines, and returns the result of its last line."""
     try:
-        process = subprocess.Popen(["docker", "start", "-a", name], stdout=subprocess.PIPE, text=True)
+        process = subprocess.Popen(["docker", "start", "-a", name], stdout=subprocess.PIPE, text=True, close_fds=False)
     except OSError as error:
         raise Failed(f"docker start: {error}") from error
     result = None
@@ -391,7 +409,7 @@ def check(prefix, names, image, cpus, target_limit, cargo_limit, level):
             say(f"Volumes {target} and {cargo}: used by {', '.join(others)}; nothing is measured or removed")
             container(work, image, cpus, "read", volumes, [*arguments, "no"])
         return start(work)
-    except Failed:
+    except Exception:
         docker("rm", "-f", work, check=False)
         raise
 
@@ -486,6 +504,18 @@ def sweep(prefix, names, image, cpus, days):
                 say(f"Prefix {owner}: some images of its chain stay: {done.stderr.strip()[-200:]}")
 
 
+def warned(action, failure):
+    """Runs `action`. Any fault but Stop, also one that this program did not foresee, gives a
+    warning; the look at the removals that follows decides whether the build starts."""
+    try:
+        return action()
+    except Stop:
+        raise
+    except Exception as error:
+        print(f"warning: {failure}: {error}", file=sys.stderr, flush=True)
+        return None
+
+
 def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
     holder, work = f"{names}-volumes", f"{names}-volumes-check"
     target, cargo = f"{prefix}-target", f"{prefix}-cargo"
@@ -496,18 +526,11 @@ def before(prefix, names, image, cpus, target_limit, cargo_limit, level, days):
         raise Stop(f"The build does not start: the container {holder}, which marks the volumes as used, "
                    f"was not created: {error}") from error
     wait_for_removals(prefix, work)
-    try:
-        sweep(prefix, names, image, cpus, days)
-    except Failed as error:
-        print(f"warning: the volumes of unused prefixes were not examined: {error}", file=sys.stderr, flush=True)
-    failure = None
-    try:
-        free = check(prefix, names, image, cpus, target_limit, cargo_limit, level).get("free")
-    except Failed as error:
-        failure = error
+    warned(lambda: sweep(prefix, names, image, cpus, days), "the volumes of unused prefixes were not examined")
+    result = warned(lambda: check(prefix, names, image, cpus, target_limit, cargo_limit, level),
+                    "the volumes were not checked")
     wait_for_removals(prefix, work)
-    if failure:
-        raise failure
+    free = (result or {}).get("free")
     if free is None:
         print("warning: the free space of the Docker volumes could not be read; the build starts",
               file=sys.stderr, flush=True)
@@ -524,6 +547,10 @@ def after(prefix, names, image, cpus, target_limit, cargo_limit):
 
 
 def main(arguments):
+    if arguments[:1] in (["before"], ["after"]):
+        # A signal ends the run: the open Docker command ends, and the program then ends.
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, lambda received, _: signals.append(received))
     try:
         if arguments[:1] == ["inside"] and arguments[1:2] == ["check"] and len(arguments) == 10:
             return inside_check(*arguments[2:])
