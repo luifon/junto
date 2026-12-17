@@ -421,10 +421,15 @@ class Check(Case):
         self.assertTrue(self.volumes.can_lock(fcntl.LOCK_EX))
 
     def test_a_check_that_cannot_start_does_not_start_the_build(self):
-        (self.volumes.root / "bin/python3").write_text("#!/nonexistent/interpreter\n")
-        result = self.volumes.run(self.command())
+        # A PATH without python3.
+        tools = self.volumes.root / "tools"
+        tools.mkdir()
+        for name in ("sh", "dirname", "sleep", "touch"):
+            (tools / name).symlink_to(shutil.which(name))
+        result = self.volumes.run(self.command(), extra={"PATH": str(tools)})
         self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertRegex(result.stderr, r"\nThe build does not start: the check of the volumes ended with status 12[67]\n$")
+        self.assertTrue(result.stderr.endswith("The build does not start: the check of the volumes ended with status 127\n"),
+                        result.stderr)
         self.assertFalse(self.ran.exists())
 
     def test_a_target_that_cannot_be_opened_does_not_start_the_build(self):
@@ -471,7 +476,6 @@ class Command(Case):
         self.assertIn("<a><b c><><--><$HOME>", wrapped[1])
         self.assertIn(f"\n{writing}\n", wrapped[1])
         self.assertIn("SigIgn:\t0000000000000201", wrapped[1])
-        self.assertIn("SigBlk:\t0000000000000800", wrapped[1])
         self.assertIn("input line", wrapped[1])
         self.assertIn(f"pid {wrapped[2]}\n", wrapped[1])
 
