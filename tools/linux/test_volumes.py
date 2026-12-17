@@ -247,6 +247,21 @@ class Limits(Case):
         result = self.volumes.run(self.command())
         self.assertRegex(result.stderr, r"Volume junto-linux-target: 11.0 GiB of its limit of 60.0 GiB, measured in")
 
+    def test_a_file_added_at_the_top_is_a_change_and_the_record_written_there_is_not(self):
+        unchanged = r"Volume junto-linux-{}: {} GiB of its limit of \S+ GiB, as measured at \S+Z; not measured again\n"
+        self.volumes.files(self.volumes.target, TARGET)
+        self.assertRegex(self.volumes.run().stderr, r"Volume junto-linux-target: 10.0 GiB of its limit of 60.0 GiB, measured in")
+        result = self.volumes.run()
+        self.assertRegex(result.stderr, unchanged.format("target", "10.0"))
+        self.assertRegex(result.stderr, unchanged.format("cargo", "0.0"))
+        self.volumes.files(self.volumes.target, {"top-file": 1})
+        self.assertRegex(self.volumes.run().stderr, r"Volume junto-linux-target: 11.0 GiB of its limit of 60.0 GiB, measured in")
+        self.assertRegex(self.volumes.run().stderr, unchanged.format("target", "11.0"))
+        self.assertIn("emptying it", self.volumes.run(limits=(2, 8, 20)).stderr)
+        result = self.volumes.run(limits=(2, 8, 20))
+        self.assertRegex(result.stderr, unchanged.format("target", "0.0"))
+        self.assertRegex(result.stderr, unchanged.format("cargo", "0.0"))
+
     def test_leftovers_of_an_interrupted_removal_are_removed_with_a_line(self):
         self.volumes.files(self.volumes.target, {f"debug/{volumes.REMOVING}7-0/deps/a": 1, "debug/deps/b": 1})
         result = self.volumes.run(self.command())

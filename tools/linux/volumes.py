@@ -19,9 +19,9 @@ process cannot start, the build does not start. A fault while the volumes are me
 emptied, also one that this program did not foresee, gives a warning, and the next of the three
 steps follows: the target volume, the Cargo volume, the free space, then the lock.
 
-Each volume holds the time of its last measurement and size (.junto-linux-size). A volume is
-measured again when a directory at most MEASURE_DEPTH levels below its top is newer than that
-record, which a file added, removed or renamed in it makes, or when the record is older than
+Each volume holds the time of its last measurement and size (.junto-linux-size, at its top). A
+volume is measured again when its top or a directory at most MEASURE_DEPTH levels below it is newer
+than that record, which a file added, removed or renamed in it makes, or when the record is older than
 MEASURE_HOURS. Cargo and rustc add or rename their output files; a file that only grows in place,
 or a change deeper below without one in such a directory, is measured at the latest after
 MEASURE_HOURS. A record that cannot be written, as on a full disk, gives a warning, and the check
@@ -195,7 +195,7 @@ def recorded(top):
             size = int(json.load(file)["kib"])
     except (OSError, ValueError, KeyError, TypeError):
         return None, None
-    if time.time() - since > MEASURE_HOURS * 3600:
+    if time.time() - since > MEASURE_HOURS * 3600 or os.stat(top).st_mtime > since:
         return None, since
     for entry, _ in entries(top, MEASURE_DEPTH):
         try:
