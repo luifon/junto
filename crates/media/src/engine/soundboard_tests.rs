@@ -3566,7 +3566,8 @@ async fn an_announce_after_a_full_quiet_run_and_before_the_next_sound_mixes_only
 }
 
 /// N3: while another person's sound is held, the first frame of an own play reaches the own
-/// ear in the same step as the source: the own ear never passes through a hold.
+/// ear in the same step as the source: the own ear never passes through a hold. The first
+/// blocks of the ear are the first samples of the sound in order, with no lead-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_is_held() {
     let probe = Probe::new();
@@ -3577,12 +3578,32 @@ async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_i
     listener.step(&fed, values(1_000..1_040)).await;
     assert_eq!(listener.phase(&fed), Phase::Closed);
     let gate = probe.hold_next();
-    probed.play(constant(1_234, 100));
+    let sound: Arc<[i16]> = (1_000..5_800).collect();
+    probed.play(sound.clone());
     assert!(gate.reached_within(Duration::from_secs(1)).await);
     let queues = probed.mixer.queues();
     assert_eq!(queues.len(), 2, "the received source and the own ear");
     assert_eq!(queues[1].1, 1, "the first frame is in the ear: {queues:?}");
     assert_eq!(probe.record.started.load(Ordering::SeqCst), 1);
+    let mut gate = gate;
+    for _ in 0..2 {
+        let next = probe.hold_next();
+        gate.open();
+        assert!(next.reached_within(Duration::from_secs(1)).await);
+        gate = next;
+    }
+    assert_eq!(probed.mixer.queues()[1].1, 3, "three frames are in the ear");
+    let mut ear = Vec::new();
+    for _ in 0..3 {
+        let mut block = [0i16; BLOCK_SAMPLES];
+        probed.mixer.mix(&mut block);
+        ear.extend(block.into_iter().step_by(PLAYOUT_CHANNELS));
+    }
+    assert_eq!(
+        ear,
+        sound[..3 * FRAME_SAMPLES],
+        "the ear starts with the sound"
+    );
     gate.open();
     probe
         .until("the lead-in and the first frame", |heard| {
@@ -3595,7 +3616,7 @@ async fn the_own_ear_takes_the_first_frame_with_the_source_while_another_sound_i
             .iter()
             .all(|heard| *heard == Heard::Frame(0))
     );
-    assert_eq!(heard[LEAD_FRAMES], Heard::Frame(1_234), "{heard:?}");
+    assert_eq!(heard[LEAD_FRAMES], Heard::Frame(1_000), "{heard:?}");
     probed.played().await;
 }
 
