@@ -50,10 +50,6 @@ RECORD = ".junto-linux-size"
 STAMP = ".junto-linux-run"
 REMOVING = ".junto-linux-removing-"
 INCREMENTAL_DEPTH = 3
-# Removed before anything else when a volume is emptied: with them gone, Cargo builds again what
-# a removal cut short, and unpacks or installs again a package whose files it took.
-MARKERS = {".fingerprint", ".cargo-ok", ".crates.toml", ".crates2.json"}
-MARKER_DEPTH = 4
 VOLUME_LABEL = "junto-linux-volume"
 ROLE_LABEL = "junto-linux-volumes"
 IMAGE_LABEL = "junto-linux-image"
@@ -113,9 +109,8 @@ def size_kib(top):
     return total // 1024
 
 
-def entries(top, depth, prune=()):
-    """The entries at most `depth` levels below `top`, as (entry, level); a directory whose name is
-    in `prune` is listed and not entered."""
+def entries(top, depth):
+    """The entries at most `depth` levels below `top`, as (entry, level)."""
     pending = [(top, 1)]
     while pending:
         directory, level = pending.pop()
@@ -125,7 +120,7 @@ def entries(top, depth, prune=()):
             continue
         for entry in listing:
             yield entry, level
-            if level < depth and entry.name not in prune and entry.is_dir(follow_symlinks=False):
+            if level < depth and entry.is_dir(follow_symlinks=False):
                 pending.append((entry.path, level + 1))
 
 
@@ -146,25 +141,36 @@ def remove(path):
             pass
 
 
+def durable(directory):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def hide_and_remove(paths, removal):
+    """Renames each path to a name of REMOVING, makes the renames durable, and only then removes
+    them: an interruption leaves each path complete or gone, and leftovers() finds the rest."""
+    hidden = [os.path.join(os.path.dirname(path), f"{REMOVING}{os.getpid()}-{number}") for number, path in enumerate(paths)]
+    for path, name in zip(paths, hidden):
+        os.rename(path, name)
+    for directory in sorted({os.path.dirname(path) for path in paths}):
+        durable(directory)
+    for name in hidden:
+        removal(name)
+
+
 def empty(top, removal=remove):
-    """Removes every file below `top`, the markers of MARKERS first."""
-    markers = [entry.path for entry, _ in entries(top, MARKER_DEPTH, MARKERS) if entry.name in MARKERS]
-    for path in markers:
-        removal(path)
-    for entry in sorted(os.listdir(top)):
-        removal(os.path.join(top, entry))
+    """Removes every entry at the top of `top`; Cargo never sees one of them partly removed."""
+    hide_and_remove([os.path.join(top, name) for name in sorted(os.listdir(top))], removal)
 
 
 def trim(top, removal=remove):
     """Removes the incremental directories <profile>/incremental and <triple>/<profile>/incremental;
-    each is first renamed, so that rustc never reads one that a removal cut short."""
-    found = [entry.path for entry, level in entries(top, INCREMENTAL_DEPTH)
-             if level >= 2 and entry.name == "incremental" and entry.is_dir(follow_symlinks=False)]
-    hidden = [os.path.join(os.path.dirname(path), f"{REMOVING}{os.getpid()}-{number}") for number, path in enumerate(found)]
-    for path, name in zip(found, hidden):
-        os.rename(path, name)
-    for name in hidden:
-        removal(name)
+    rustc never reads one that a removal cut short."""
+    hide_and_remove([entry.path for entry, level in entries(top, INCREMENTAL_DEPTH)
+                     if level >= 2 and entry.name == "incremental" and entry.is_dir(follow_symlinks=False)], removal)
 
 
 def leftovers(top):

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests of the limits of the volumes of tools/linux/run.sh (tools/linux/volumes.py), with a
 stand-in for docker and without a container engine."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import image_inputs  # noqa: E402
@@ -684,76 +687,96 @@ class UnusedPrefixes(unittest.TestCase):
 class Removal(unittest.TestCase):
     """The order of a removal, on a real directory tree."""
 
-    def tree(self, top):
-        for path in ["debug/.fingerprint/a-1/lib-a", "debug/.fingerprint/a-1/dep-lib-a", "debug/deps/liba-1.rlib",
-                     "debug/build/b-2/out/generated.rs", "debug/incremental/a-1/s-1/dep-graph.bin",
-                     "x86_64-unknown-linux-gnu/debug/.fingerprint/c-3/lib-c",
-                     "x86_64-unknown-linux-gnu/debug/deps/libc-3.rlib",
-                     "x86_64-unknown-linux-gnu/debug/incremental/c-3/s-1/query-cache.bin",
-                     "ci-tools/.crates2.json", "ci-tools/bin/tool",
-                     "src/index-1/crate-1.0.0/.cargo-ok", "src/index-1/crate-1.0.0/src/lib.rs"]:
-            (top / path).parent.mkdir(parents=True, exist_ok=True)
-            (top / path).write_text("x")
+    PATHS = ["debug/.fingerprint/a-1/lib-a", "debug/.fingerprint/a-1/dep-lib-a", "debug/deps/liba-1.rlib",
+             "debug/build/b-2/out/generated.rs", "debug/incremental/a-1/s-1/dep-graph.bin",
+             "x86_64-unknown-linux-gnu/debug/.fingerprint/c-3/lib-c",
+             "x86_64-unknown-linux-gnu/debug/deps/libc-3.rlib",
+             "x86_64-unknown-linux-gnu/debug/incremental/c-3/s-1/query-cache.bin",
+             "inner/part/nested/debug/.fingerprint/n-1/lib-n", "inner/part/nested/debug/build/n-1/out/generated.rs",
+             "ci-tools/.crates2.json", "ci-tools/bin/tool",
+             "src/index-1/crate-1.0.0/.cargo-ok", "src/index-1/crate-1.0.0/src/lib.rs"]
 
-    def test_emptying_removes_the_markers_before_any_other_file(self):
+    def tree(self, top):
+        for path in self.PATHS:
+            (top / path).parent.mkdir(parents=True, exist_ok=True)
+            (top / path).write_text("x" * 4096)
+
+    def steps(self, top, function, cut=None):
+        """Runs `function(removal)` with each rename, each directory made durable and each removal as a
+        step, and raises KeyboardInterrupt in place of step number `cut`. Returns the steps made."""
+        made = []
+        rename, durable = os.rename, getattr(volumes, "durable", None)
+
+        def step(kind, path, action):
+            if len(made) == cut:
+                raise KeyboardInterrupt
+            made.append((kind, os.path.relpath(path, top)))
+            action()
+
+        with mock.patch.object(volumes.os, "rename", lambda old, new: step("rename", old, lambda: rename(old, new))), \
+                mock.patch.object(volumes, "durable", lambda path: step("durable", path, lambda: durable(path)),
+                                  create=True):
+            function(lambda path: step("remove", path, lambda: volumes.remove(path)))
+        return made
+
+    def test_emptying_renames_each_entry_at_the_top_and_makes_that_durable_before_the_first_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             top = Path(directory)
             self.tree(top)
-            removed = []
-
-            def recording(path):
-                removed.append(os.path.relpath(path, top))
-                volumes.remove(path)
-
-            volumes.empty(str(top), recording)
+            made = self.steps(top, lambda removal: volumes.empty(directory, removal))
             self.assertEqual(files(top), [])
-            markers = [path for path in removed if os.path.basename(path) in volumes.MARKERS]
-            self.assertEqual(sorted(markers), ["ci-tools/.crates2.json", "debug/.fingerprint",
-                                               "src/index-1/crate-1.0.0/.cargo-ok",
-                                               "x86_64-unknown-linux-gnu/debug/.fingerprint"])
-            self.assertEqual(removed[:len(markers)], markers)
+            self.assertEqual([kind for kind, _ in made], ["rename"] * 5 + ["durable"] + ["remove"] * 5, made)
+            self.assertEqual(made[5], ("durable", "."))
+            self.assertEqual(sorted(path for kind, path in made if kind == "rename"),
+                             ["ci-tools", "debug", "inner", "src", "x86_64-unknown-linux-gnu"])
+            self.assertFalse([path for kind, path in made if kind == "remove" and not path.startswith(volumes.REMOVING)])
 
-    def test_an_emptying_cut_short_leaves_no_marker_of_a_removed_output(self):
+    def test_an_emptying_cut_at_any_step_leaves_each_entry_at_the_top_complete_or_gone(self):
         with tempfile.TemporaryDirectory() as directory:
             self.tree(Path(directory))
-            calls = []
-            volumes.empty(directory, lambda path: (calls.append(path), volumes.remove(path)))
-        for cut in range(len(calls)):
+            count = len(self.steps(Path(directory), lambda removal: volumes.empty(directory, removal)))
+        for cut in range(count):
             with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
                 top = Path(directory)
                 self.tree(top)
-                every = [path for path in files(top) if not any(part in volumes.MARKERS for part in Path(path).parts)]
-                count = []
-
-                def interrupted(path):
-                    if len(count) == cut:
-                        raise KeyboardInterrupt
-                    count.append(path)
-                    volumes.remove(path)
-
                 with self.assertRaises(KeyboardInterrupt):
-                    volumes.empty(str(top), interrupted)
+                    self.steps(top, lambda removal: volumes.empty(directory, removal), cut)
                 left = files(top)
-                outputs = [path for path in left if not any(part in volumes.MARKERS for part in Path(path).parts)]
-                markers = [path for path in left if any(part in volumes.MARKERS for part in Path(path).parts)]
-                complete = outputs == every
-                # A marker stays only while every output stays.
-                self.assertTrue(not markers or complete, left)
+                for entry in {path.split("/")[0] for path in self.PATHS}:
+                    found = [path for path in left if path.startswith(entry + "/")]
+                    self.assertIn(found, ([path for path in sorted(self.PATHS) if path.startswith(entry + "/")], []),
+                                  left)
 
-    def test_trimming_renames_each_incremental_directory_before_it_removes_it(self):
+    def test_after_an_emptying_cut_at_any_step_the_next_check_removes_the_rest_and_states_no_smaller_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.tree(Path(directory))
+            volumes.measure(directory)
+            count = len(self.steps(Path(directory), lambda removal: volumes.empty(directory, removal)))
+        for cut in range(count):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as directory:
+                self.tree(Path(directory))
+                volumes.measure(directory)
+                with self.assertRaises(KeyboardInterrupt):
+                    self.steps(Path(directory), lambda removal: volumes.empty(directory, removal), cut)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    size = volumes.keep_within(directory, "v", GIB, True)
+                self.assertEqual(volumes.leftovers(directory), [])
+                self.assertGreaterEqual(size, volumes.size_kib(directory))
+
+    def test_trimming_renames_each_incremental_directory_and_makes_that_durable_before_it_removes_it(self):
         with tempfile.TemporaryDirectory() as directory:
             top = Path(directory)
             self.tree(top)
-            seen = []
-
-            def cut(path):
-                seen.append(os.path.relpath(path, top))
-                raise KeyboardInterrupt
-
+            made = self.steps(top, lambda removal: volumes.trim(directory, removal))
+            self.assertEqual([kind for kind, _ in made], ["rename"] * 2 + ["durable"] * 2 + ["remove"] * 2, made)
+            self.assertEqual(sorted(path for kind, path in made if kind == "durable"),
+                             ["debug", "x86_64-unknown-linux-gnu/debug"])
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory)
+            self.tree(top)
             with self.assertRaises(KeyboardInterrupt):
-                volumes.trim(str(top), cut)
+                self.steps(top, lambda removal: volumes.trim(directory, removal), 4)
             self.assertFalse([path for path in files(top) if "/incremental/" in f"/{path}"], files(top))
-            self.assertTrue(os.path.basename(seen[0]).startswith(volumes.REMOVING), seen)
             self.assertEqual(len(volumes.leftovers(str(top))), 2)
             self.assertIn("debug/deps/liba-1.rlib", files(top))
 
