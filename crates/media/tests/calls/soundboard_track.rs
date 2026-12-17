@@ -3336,3 +3336,55 @@ async fn a_publication_answered_after_its_withdrawal_is_unpublished_and_not_take
     })
     .await;
 }
+
+/// The engine is held while the media server applies the updates of the sources, in order.
+async fn held_updates(ann: &App, room: &str, identity: &str, updates: &[bool]) {
+    let (waits, held) = ann.engine.hold();
+    waits.await.unwrap();
+    for unknown in updates {
+        let sources: &[&str] = if *unknown {
+            &["MICROPHONE", "UNKNOWN"]
+        } else {
+            &["MICROPHONE"]
+        };
+        set_sources(room, identity, sources).await;
+        assert_eq!(server_allows_unknown(room, identity).await, *unknown);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    drop(held);
+}
+
+/// After a first withdrawal removed the prepared track, a return and a second withdrawal that
+/// the media server applies while the engine is held; then a withdrawal, a return and a second
+/// withdrawal all held. After each, the grant publishes a new track object, primed, and the
+/// first sound on it is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_return_between_two_withdrawals_held_in_the_engine_keeps_the_recovery() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        sources_of(&ann, &room, &identity, false).await;
+        ann.until_check("the withdrawn publication is unpublished", |check| {
+            soundboard_tracks(check).is_empty() && check.track.is_none()
+        })
+        .await;
+        held_updates(&ann, &room, &identity, &[true, false]).await;
+        until_allowed(&ann, false, "the engine took the second withdrawal").await;
+        sources_of(&ann, &room, &identity, true).await;
+        let second = heard_after_the_return(&ann, &ben, &old).await;
+        held_updates(&ann, &room, &identity, &[false, true, false]).await;
+        until_allowed(&ann, false, "the engine took the three updates").await;
+        ann.until_check(
+            "no soundboard publication while the source is taken",
+            |check| soundboard_tracks(check).is_empty() && check.track.is_none(),
+        )
+        .await;
+        sources_of(&ann, &room, &identity, true).await;
+        heard_after_the_return(&ann, &ben, &second).await;
+    })
+    .await;
+}

@@ -4155,9 +4155,12 @@ async fn a_withdrawal_loses_the_publication_and_makes_its_object_dead() {
     );
     assert!(probed.own.allow_again());
     assert!(probed.own.prepared);
-    assert!(!probed.own.withdrawn);
-    assert!(!probed.own.allow_again(), "one publication again");
+    probed.own.end_wait();
+    assert!(probed.own.withdrawn, "the intent stays until a publication");
+    assert!(probed.own.allow_again(), "a later return publishes again");
     let new = answered_with(&mut probed.own, || new_object(&probe));
+    assert!(!probed.own.withdrawn, "the publication ends the intent");
+    assert!(!probed.own.allow_again(), "one publication again");
     assert_ne!(new, id, "the return publishes a new track object");
     assert_eq!(
         probed.own.kept.as_ref().map(|kept| kept.id.clone()),
@@ -4221,7 +4224,8 @@ async fn a_withdrawal_with_no_publication_makes_the_kept_object_dead() {
     assert!(probed.own.kept.is_none());
     assert_eq!(probed.own.dead, HashSet::from([id.clone()]));
     assert!(probed.own.dead_seen, "the map is read for its entry");
-    assert!(!probed.own.withdrawn, "nothing waited to be published");
+    assert!(probed.own.withdrawn, "the return publishes a new track");
+    assert!(probed.own.allow_again() && probed.own.prepared);
     let (_, track) = probed.own.object(|| new_object(&probe));
     assert_ne!(
         track.rtc_track().id(),
@@ -4326,6 +4330,24 @@ fn kept_by_actor(actor: &mut super::super::Actor) -> String {
     };
     own.keep();
     id
+}
+
+/// After an ordinary loss, the kept object with no publication: a withdrawal makes it dead, and
+/// the return, through the actor, prepares a new track.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_return_after_a_withdrawal_of_a_kept_object_with_no_publication_prepares_anew() {
+    let mut actor = bare_actor();
+    let id = kept_by_actor(&mut actor);
+    actor.soundboard.own.as_mut().unwrap().lost_publication();
+    actor.soundboard_permission(false);
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(own.kept.is_none() && own.dead.contains(&id));
+    actor.soundboard_permission(true);
+    let own = actor.soundboard.own.as_ref().unwrap();
+    assert!(
+        matches!(own.track, Track::Waiting { .. }) && own.prepared,
+        "the return prepares no new track"
+    );
 }
 
 fn native_object() -> (Arc<NativeAudioSource>, LocalAudioTrack) {

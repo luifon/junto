@@ -1153,8 +1153,9 @@ struct Own<S = Arc<NativeAudioSource>> {
     dead_seen: bool,
     #[cfg(feature = "test-support")]
     dead_tracks: Vec<LocalAudioTrack>,
-    /// The permission took the own publication or its request: it is published again, as a
-    /// prepare, when the source is allowed again.
+    /// The permission took the own publication, its request or its kept object, or a request
+    /// had no answer: the track is published again, as a prepare, whenever the source is
+    /// allowed, until a publication is answered or the connection ends.
     withdrawn: bool,
     /// The attempt whose request was not answered when the permission took the source away:
     /// its publication is dead.
@@ -1428,9 +1429,12 @@ impl<S: Sink> Own<S> {
         }
         let kept = self.kept.take().map(|kept| kept.id);
         let held = match &self.track {
-            Track::None => None,
+            Track::None => {
+                self.withdrawn |= kept.is_some();
+                None
+            }
             Track::Waiting { .. } => {
-                self.withdrawn = self.prepared || self.pending.is_some();
+                self.withdrawn |= self.prepared || self.pending.is_some();
                 self.end_wait();
                 None
             }
@@ -1468,12 +1472,13 @@ impl<S: Sink> Own<S> {
     }
 
     /// The source is allowed again: what the permission took is published again as a prepare
-    /// once no request runs. Returns whether a publication step is to run.
+    /// once no request runs. The intent stays until a publication is answered: a permission
+    /// that denies the source again before the request ends only that wait. Returns whether a
+    /// publication step is to run.
     fn allow_again(&mut self) -> bool {
         if !self.withdrawn || matches!(self.track, Track::Publishing { .. }) {
             return false;
         }
-        self.withdrawn = false;
         self.prepared = true;
         true
     }
@@ -1509,6 +1514,7 @@ impl<S: Sink> Own<S> {
     fn answered(&mut self) -> bool {
         let primes = std::mem::take(&mut self.primes) || self.prepared;
         self.prepared = false;
+        self.withdrawn = false;
         if let Track::Publishing { track, source, .. } =
             std::mem::replace(&mut self.track, Track::None)
         {
