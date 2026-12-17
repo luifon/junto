@@ -57,6 +57,21 @@ fi
 # that needs none of them.
 services=${JUNTO_LINUX_SERVICES:-all}
 case "$services" in all|none) ;; *) echo "JUNTO_LINUX_SERVICES is all or none: $services" >&2; exit 2 ;; esac
+# Outside CI, the volumes of the prefix are kept within limits (tools/linux/volumes.py); CI sets
+# JUNTO_LINUX_VOLUME_CHECK=none, because tools/ci/caches.py keeps its volumes.
+volume_check=${JUNTO_LINUX_VOLUME_CHECK:-all}
+case "$volume_check" in all|none) ;; *) echo "JUNTO_LINUX_VOLUME_CHECK is all or none: $volume_check" >&2; exit 2 ;; esac
+target_limit=${JUNTO_LINUX_TARGET_LIMIT_GIB:-60}
+cargo_limit=${JUNTO_LINUX_CARGO_LIMIT_GIB:-8}
+free_level=${JUNTO_LINUX_FREE_GIB:-20}
+unused_days=${JUNTO_LINUX_UNUSED_DAYS:-7}
+for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit" \
+    "JUNTO_LINUX_FREE_GIB=$free_level" "JUNTO_LINUX_UNUSED_DAYS=$unused_days"; do
+    case "${setting#*=}" in ''|*[!0-9]*) echo "${setting%%=*} is not a whole number: ${setting#*=}" >&2; exit 2 ;; esac
+done
+for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit"; do
+    case "${setting#*=}" in *[!0]*) ;; *) echo "${setting%%=*} is not a whole number above 0: ${setting#*=}" >&2; exit 2 ;; esac
+done
 printf 'Build budget: CPUs %s, services %s, %s memory, %s Cargo jobs\n' "$build_set" "$service_set" "$memory" "$jobs"
 if [ "$(uname -s)" = Linux ]; then
     if [ "$(id -u)" -eq 0 ]; then
@@ -66,16 +81,18 @@ if [ "$(uname -s)" = Linux ]; then
         build_gid=$(id -g)
     fi
 fi
+holder=$names-volumes
 remove_all() {
     for name in $created; do docker rm -f -v "$name" >/dev/null 2>&1 || true; done
     docker network rm "$network" >/dev/null 2>&1 || true
 }
-client="" watcher=""
+client="" watcher="" volumes=""
 cleanup() {
     # A second signal, such as a second Ctrl-C or the TERM of the watcher, must not end the
     # cleanup in its middle.
     trap '' INT TERM HUP
     [ -z "$watcher" ] || kill "$watcher" 2>/dev/null || true
+    [ -z "$volumes" ] || kill "$volumes" 2>/dev/null || true
     remove_all
     # The client of the build container ends when its container is removed. A trapped signal
     # can end a wait early, so the wait is repeated while the client exists.
@@ -84,7 +101,7 @@ cleanup() {
     fi
 }
 # Existing names indicate another run or interrupted cleanup; never replace them.
-for name in "$build" "$postgres" "$livekit" "$proxy"; do
+for name in "$build" "$postgres" "$livekit" "$proxy" "$holder" "$holder-check" "$holder-read"; do
     if docker container inspect "$name" >/dev/null 2>&1; then
         echo "container $name already exists" >&2
         exit 1
@@ -132,13 +149,35 @@ else
         docker image rm --no-prune $replaced >/dev/null || echo "some replaced images of $prefix are still in use" >&2
     fi
 fi
-docker volume create "$cargo_volume" >/dev/null
-docker volume create "$target_volume" >/dev/null
+# The label names the prefix whose runs keep the volume within its limits; the volumes of CI have none.
+if [ "$volume_check" = all ]; then
+    docker volume create --label "junto-linux-volume=$prefix" "$cargo_volume" >/dev/null
+    docker volume create --label "junto-linux-volume=$prefix" "$target_volume" >/dev/null
+else
+    docker volume create "$cargo_volume" >/dev/null
+    docker volume create "$target_volume" >/dev/null
+fi
 docker network create "$network" >/dev/null
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+# The checks run in the background, so that a signal runs the cleanup at once, which also removes
+# their containers. A check that fails starts the build with a warning; status 3 stops it.
+if [ "$volume_check" = all ]; then
+    created="$holder $holder-check $holder-read"
+    python3 "$root/tools/linux/volumes.py" before "$prefix" "$names" "$image" "$build_set" \
+        "$target_limit" "$cargo_limit" "$free_level" "$unused_days" &
+    volumes=$!
+    volume_status=0
+    wait "$volumes" || volume_status=$?
+    volumes=""
+    case "$volume_status" in
+        0) ;;
+        3) exit 1 ;;
+        *) echo "warning: the check of the volumes ended with status $volume_status; the build starts" >&2 ;;
+    esac
+fi
 if [ "$services" = all ]; then
-created="$postgres"
+created="$postgres $created"
 docker run -d --name "$postgres" --network "$network" --network-alias postgres \
     --cpuset-cpus "$service_set" --cpus "${JUNTO_LINUX_POSTGRES_CPUS:-0.75}" --memory 1536m --memory-swap 1536m \
     -e POSTGRES_HOST_AUTH_METHOD=trust \
@@ -241,5 +280,16 @@ if [ -n "${JUNTO_LINUX_ARTIFACTS:-}" ]; then
         echo "could not copy Linux artifacts" >&2
         if [ "$status" -eq 0 ]; then status=1; fi
     fi
+fi
+# The check after the command never changes its status, also when a signal ends the check.
+if [ "$volume_check" = all ]; then
+    trap 'exit "$status"' INT TERM HUP
+    python3 "$root/tools/linux/volumes.py" after "$prefix" "$names" "$image" "$build_set" \
+        "$target_limit" "$cargo_limit" "$build" &
+    volumes=$!
+    volume_status=0
+    wait "$volumes" || volume_status=$?
+    volumes=""
+    [ "$volume_status" -eq 0 ] || echo "warning: the check of the volumes after the command ended with status $volume_status" >&2
 fi
 exit "$status"
