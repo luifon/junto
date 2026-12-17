@@ -3194,8 +3194,16 @@ fn an_answer_after_the_length_of_the_sound_plays_while_the_server_keeps_the_play
     let sent = std::time::Instant::now();
     window.pass(length + Duration::from_millis(400));
     assert!(sent.elapsed() > length + Duration::from_millis(370));
+    let released = std::time::Instant::now();
     proxy.release_requests();
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
+    // The server took the request after it was let through and keeps the play for its length
+    // and 370 ms from then: the Play command came while the server kept the play.
+    assert!(
+        released.elapsed() < length + Duration::from_millis(370),
+        "the Play command came {:?} after the request was let through",
+        released.elapsed()
+    );
     assert_eq!(own_listed(window), None, "an event of the play came first");
     assert_eq!(
         own_play(window).map(|play| play.play_id),
@@ -3991,6 +3999,47 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     });
     proxy.release_requests();
     stop_restored(window, proxy, second, started);
+    scene.leave();
+}
+
+/// As below, with B not yet seen when it is stopped: the events wait until the request of C
+/// reached the server. Only the start event of C, which no kept answer names, keeps the
+/// refused Stop of B from being restored.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_no_stop(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let sounds = ready_sounds(&mut scene, &[("B", 10_000), ("C", 3_000)]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
+    proxy.hold_events();
+    window.click(server_key(&sounds[0]));
+    window.until("B plays, not seen", |window| {
+        window.shows("soundboard-stop") && own_play(window).is_some_and(|play| !play.seen)
+    });
+    let second = own_play(window).unwrap().play_id;
+    stop_with_a_held_refusal(window, proxy, second);
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.press_as_drawn(server_key(&sounds[1]));
+    window.until("the answer of C waits", |_| proxy.answers_waiting() == 1);
+    proxy.release_events();
+    window.until("the start event of C reached the window", |window| {
+        own_listed(window).is_some_and(|play| play != second)
+    });
+    proxy.release_requests();
+    window.until("the end of B failed", |_| {
+        ends_of(proxy, second) == [Some(400)]
+    });
+    window.pass(Duration::from_millis(500));
+    assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
+    assert!(!window.shows("soundboard-refused"), "the reason is shown");
+    assert_eq!(own_play(window), None);
+    proxy.release();
+    window.until("C plays", |window| {
+        plays(window).last() == Some(&(48 * 3_000))
+    });
     scene.leave();
 }
 

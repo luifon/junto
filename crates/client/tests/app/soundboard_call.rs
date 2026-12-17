@@ -1312,6 +1312,7 @@ fn the_quick_switcher_over_the_panel_puts_it_away_and_its_close_opens_it_again(
     });
     sound_notice(&mut window, &call);
     assert_eq!(fetches(&mut window), 1);
+    let before = reads(&mut window);
     window.press("escape");
     window.until("the panel is shown again", |window| {
         window.shows("soundboard-panel") && !window.shows("switcher-results")
@@ -1322,6 +1323,12 @@ fn the_quick_switcher_over_the_panel_puts_it_away_and_its_close_opens_it_again(
             state.soundboard_fetch_ends_for_test(server_id).read == 2
         })
     });
+    window.pass(Duration::from_millis(300));
+    assert_eq!(
+        reads(&mut window),
+        (before.0 + 1, before.1 + 1),
+        "one read of each list"
+    );
     assert_eq!(fetches(&mut window), 2);
     sound_notice(&mut window, &call);
     assert_eq!(fetches(&mut window), 3);
