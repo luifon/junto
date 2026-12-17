@@ -9,9 +9,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
+use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::secret::CallToken;
 use junto_media::audio::synthetic::{SyntheticHost, tone_level};
+use junto_media::calls::{Phase, Withheld};
 use junto_media::camera::synthetic::SyntheticCamera;
 use junto_media::engine::soundboard::{Soundboard, SoundboardCheck};
 use junto_media::engine::{
@@ -24,7 +27,8 @@ use sha2::{Digest, Sha256};
 
 use crate::limit::{limited, step};
 use crate::scene::{
-    ABSENT_DBFS, HEARD_DBFS, PATIENCE, Person, Room, media_server_shared, plain_voice,
+    ABSENT_DBFS, HEARD_DBFS, PATIENCE, Person, Room, account, media_server_shared, model_when,
+    plain_voice,
 };
 
 const SOUND_HZ: f32 = 1_000.0;
@@ -2478,6 +2482,120 @@ async fn the_engine_states_whether_the_media_server_allows_the_soundboard_track(
             ann.engine.state().borrow().connection,
             Connection::Lost(_)
         ));
+    })
+    .await;
+}
+
+/// The calls show the fact of the engine in `Withheld::soundboard` of the call (ADR 0709): the
+/// call of a person who may use the soundboard withholds it from its start until the room
+/// check of the server has granted the track, a block of a moderator takes the grant away and
+/// its end gives it back, and the other fields of `Withheld` stay as the channel gives them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_shown_call_withholds_the_soundboard_until_the_media_server_allows_it() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Acme", &ann, "Ann").await;
+        let ben_at = room.member(&ann_at, &ben, "Ben").await;
+        let ben_id = account(&ben_at);
+        let players = ann_at
+            .api()
+            .create_server_role(&CreateServerRole {
+                color: None,
+                hoist: false,
+                name: "Players".to_owned(),
+                permissions: vec![ServerPermission::UseSoundboard],
+            })
+            .await
+            .unwrap();
+        ann_at
+            .api()
+            .assign_server_role(ben_id, players.id)
+            .await
+            .unwrap();
+        model_when(&ben_at, "Ben holds use soundboard", |model| {
+            model
+                .account
+                .server_permissions
+                .contains(&ServerPermission::UseSoundboard)
+        })
+        .await;
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut watch = ben.calls.watch();
+        let record = tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                loop {
+                    if let Some(call) = watch.borrow_and_update().call.as_ref() {
+                        seen.lock().unwrap().push((call.phase, call.withheld));
+                    }
+                    if watch.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let others_unchanged = |seen: &[(Phase, Withheld)]| {
+            seen.iter().all(|(_, withheld)| {
+                Withheld {
+                    soundboard: false,
+                    ..*withheld
+                } == Withheld::default()
+            })
+        };
+
+        ann.enter(room.target).await;
+        step("Ben asks to join the call");
+        ben.calls.join(room.target).await.unwrap();
+        ben.until("the media server allows the track of Ben", |view| {
+            view.call
+                .as_ref()
+                .is_some_and(|call| call.phase == Phase::Connected && !call.withheld.soundboard)
+        })
+        .await;
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.first().map(|(_, withheld)| withheld.soundboard),
+                Some(true),
+                "{seen:?}"
+            );
+            assert!(others_unchanged(&seen), "{seen:?}");
+        }
+
+        ann_at
+            .api()
+            .block_microphone(room.voice, ben_id)
+            .await
+            .unwrap();
+        ben.until("the block takes the grant away", |view| {
+            view.call
+                .as_ref()
+                .is_some_and(|call| call.microphone_block.is_some() && call.withheld.soundboard)
+        })
+        .await;
+        ann_at
+            .api()
+            .unblock_microphone(room.voice, ben_id)
+            .await
+            .unwrap();
+        ben.until("the end of the block gives it back", |view| {
+            view.call
+                .as_ref()
+                .is_some_and(|call| call.microphone_block.is_none() && !call.withheld.soundboard)
+        })
+        .await;
+        ann.until("the owner holds the grant too", |view| {
+            view.call
+                .as_ref()
+                .is_some_and(|call| !call.withheld.soundboard)
+        })
+        .await;
+        record.abort();
+        let seen = seen.lock().unwrap();
+        assert!(others_unchanged(&seen), "{seen:?}");
     })
     .await;
 }

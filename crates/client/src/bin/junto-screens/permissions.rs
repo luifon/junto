@@ -102,6 +102,7 @@ pub(crate) fn draw(studio: &mut Studio) -> Result<(), String> {
             camera: true,
             share: true,
             voice_activity: false,
+            soundboard: false,
         };
     });
     studio.draw(

@@ -224,6 +224,9 @@ pub struct Withheld {
     /// No "use voice activity": the microphone sends only while the push-to-talk key is
     /// held.
     pub voice_activity: bool,
+    /// The media server does not allow the soundboard track yet (ADR 0709). Only the call
+    /// that the calls show states it; the rules of the other sources do not read it.
+    pub soundboard: bool,
 }
 
 impl Withheld {
@@ -235,6 +238,7 @@ impl Withheld {
             camera: lacks(WorkspacePermission::Video),
             share: lacks(WorkspacePermission::ShareScreen),
             voice_activity: lacks(WorkspacePermission::UseVoiceActivity),
+            soundboard: false,
         }
     }
 
@@ -4344,7 +4348,10 @@ impl Session {
             shares: state.shares.clone(),
             share_sounds: state.share_sounds.clone(),
             watched: state.watched,
-            withheld: self.withheld,
+            withheld: Withheld {
+                soundboard: !state.soundboard_allowed,
+                ..self.withheld
+            },
         };
         let key = self.key;
         let current = self
@@ -4387,6 +4394,7 @@ mod tests {
                 camera: false,
                 share: true,
                 voice_activity: true,
+                soundboard: false,
             }
         );
         assert_eq!(
@@ -4396,6 +4404,7 @@ mod tests {
                 camera: true,
                 share: false,
                 voice_activity: true,
+                soundboard: false,
             }
         );
     }

@@ -213,6 +213,11 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         Screen::call("soundboard-disabled-blocked", blocked).servers(players(|_| {})),
         board(filled(), true),
     )?;
+    let not_granted = with_call(connected(), |call| call.withheld.soundboard = true);
+    studio.draw(
+        Screen::call("soundboard-disabled-not-granted", not_granted).servers(players(|_| {})),
+        board(filled(), true),
+    )?;
     // A muted person and a person without a microphone play sounds (ADR 0524).
     let mut muted = connected();
     muted.calls.muted = true;

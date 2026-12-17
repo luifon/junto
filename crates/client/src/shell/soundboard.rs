@@ -428,6 +428,7 @@ mod tests {
             Unusable::Joining,
             Unusable::Reconnecting,
             Unusable::Blocked,
+            Unusable::NotGranted,
         ] {
             let offer = offered(Some(board(Some(unusable))));
             assert!(offer.shown() && offer.disabled());

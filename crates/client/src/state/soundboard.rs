@@ -518,6 +518,9 @@ pub enum Unusable {
     /// A moderator or meeting mode blocks the microphone, or the voice channel does not let
     /// the person speak.
     Blocked,
+    /// The media server does not allow the soundboard track yet: the room check of the server
+    /// grants it after the join, or a later one takes it back (ADR 0524).
+    NotGranted,
 }
 
 /// One sound as its button shows it.
@@ -615,6 +618,8 @@ pub(super) fn derive(
         Some(Unusable::Reconnecting)
     } else if active.microphone_block.is_some() || listed_block || active.withheld.microphone {
         Some(Unusable::Blocked)
+    } else if active.withheld.soundboard {
+        Some(Unusable::NotGranted)
     } else {
         None
     };
@@ -1774,6 +1779,78 @@ mod tests {
         assert_eq!(
             unusable(&server_read(&blocked), &blocked, Some(&allowed)),
             Some(Some(Unusable::Reconnecting))
+        );
+    }
+
+    /// The grant of the soundboard track by the media server comes after every other reason:
+    /// each of them still wins, and a call that would be usable without the grant gives
+    /// `NotGranted`, with the server sounds listed. The default `Withheld` is usable.
+    #[test]
+    fn not_granted_comes_after_every_other_reason() {
+        let unusable =
+            |known: &SoundboardKnown, active: &ActiveCall, model: Option<&ServerModel>| {
+                derive(known, active, model).and_then(|view| view.unusable)
+            };
+        let ungranted = |phase| {
+            let mut call = active(phase);
+            call.withheld.soundboard = true;
+            call
+        };
+        let allowed = model(&[ServerPermission::UseSoundboard]);
+        let refused = model(&[]);
+        let connected = ungranted(Phase::Connected);
+        let known = server_read(&connected);
+
+        let view = derive(&known, &connected, Some(&allowed));
+        assert_eq!(
+            view.as_ref().map(|view| view.unusable),
+            Some(Some(Unusable::NotGranted))
+        );
+        assert!(matches!(
+            view.map(|view| view.server),
+            Some(SoundList::Sounds(sounds)) if sounds.len() == 1
+        ));
+        let granted = ActiveCall {
+            withheld: Default::default(),
+            ..connected.clone()
+        };
+        assert_eq!(unusable(&known, &granted, Some(&allowed)), None);
+
+        assert_eq!(
+            unusable(&SoundboardKnown::default(), &connected, Some(&allowed)),
+            Some(Unusable::Unsupported)
+        );
+        assert_eq!(
+            unusable(&known, &connected, Some(&refused)),
+            Some(Unusable::NotAllowed)
+        );
+        assert_eq!(unusable(&known, &connected, None), Some(Unusable::Joining));
+        for phase in [Phase::Connecting, Phase::Entering] {
+            let call = ungranted(phase);
+            assert_eq!(
+                unusable(&server_read(&call), &call, Some(&allowed)),
+                Some(Unusable::Joining)
+            );
+        }
+        let call = ungranted(Phase::Reconnecting);
+        assert_eq!(
+            unusable(&server_read(&call), &call, Some(&allowed)),
+            Some(Unusable::Reconnecting)
+        );
+        let mut withheld = connected.clone();
+        withheld.withheld.microphone = true;
+        assert_eq!(
+            unusable(&known, &withheld, Some(&allowed)),
+            Some(Unusable::Blocked)
+        );
+        let mut blocked = connected.clone();
+        blocked.microphone_block = Some(junto_client_core::protocol::call::MicrophoneBlock {
+            by: AccountId::generate(),
+            reason: junto_client_core::protocol::call::BlockReason::Moderator,
+        });
+        assert_eq!(
+            unusable(&known, &blocked, Some(&allowed)),
+            Some(Unusable::Blocked)
         );
     }
 

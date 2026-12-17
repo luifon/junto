@@ -372,6 +372,79 @@ fn the_soundboard_is_disabled_while_the_call_reconnects(cx: &mut TestAppContext)
     usable(&mut window, &sound);
 }
 
+const NOT_GRANTED: &str =
+    "The call is not ready for your sounds yet. The soundboard turns on by itself.";
+
+/// The call of `call` in which the media server does not allow the soundboard track yet.
+fn not_granted(call: &ActiveCall) -> ActiveCall {
+    ActiveCall {
+        withheld: junto_media::calls::Withheld {
+            soundboard: true,
+            ..call.withheld
+        },
+        ..call.clone()
+    }
+}
+
+/// Until the media server allows the soundboard track, the soundboard is disabled with its
+/// own reason: a click on the button opens no panel and sends the engine nothing. Once it is
+/// allowed, the first opening of the panel prepares the own track, before any press. A grant
+/// taken back while the panel is open disables the sounds with the reason, and a press then
+/// plays nothing, until the next grant.
+#[gpui::test]
+fn the_soundboard_waits_until_the_media_server_allows_its_track(cx: &mut TestAppContext) {
+    let Scene {
+        mut window,
+        call,
+        sound,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    let waiting = not_granted(&call);
+    show(&mut window, &waiting);
+    refuses(&mut window, &sound, NOT_GRANTED);
+    window.click("own-soundboard");
+    window.pass(Duration::from_millis(300));
+    assert!(!window.shows("soundboard-panel"));
+    let sent = commands(&mut window);
+    assert!(sent.is_empty(), "{sent:?}");
+
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+    window.click("own-soundboard");
+    window.until("the panel lists the sound", |window| {
+        window.shows(sound_key(&sound))
+    });
+    let sent = commands(&mut window);
+    let prepares = sent
+        .iter()
+        .filter(|command| **command == BoardCommand::Prepare)
+        .count();
+    assert_eq!(prepares, 1, "{sent:?}");
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, BoardCommand::Play(_))),
+        "{sent:?}"
+    );
+
+    show(&mut window, &waiting);
+    refuses(&mut window, &sound, NOT_GRANTED);
+    window.click(sound_key(&sound));
+    window.pass(Duration::from_millis(300));
+    assert!(
+        !commands(&mut window)
+            .iter()
+            .any(|command| matches!(command, BoardCommand::Play(_)))
+    );
+    let play = window
+        .state
+        .read_with(&window.cx, |state, _| state.known_soundboard().play.clone());
+    assert_eq!(play, None);
+    show(&mut window, &call);
+    usable(&mut window, &sound);
+}
+
 fn bounds(window: &mut Window, name: &'static str) -> gpui::Bounds<gpui::Pixels> {
     window.settle();
     window

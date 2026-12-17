@@ -126,6 +126,8 @@ struct Scene {
     proxy: Option<crate::support::FaultProxy>,
     /// The roles of the member, by the permission that each gives.
     roles: Vec<(ServerPermission, ServerRoleId)>,
+    /// When the member pressed Join.
+    joined_at: std::time::Instant,
 }
 
 fn scene(cx: &mut TestAppContext, players: bool) -> Scene {
@@ -180,6 +182,45 @@ fn scene_of(
     proxied: bool,
     before_join: impl FnOnce(&mut Window),
 ) -> Scene {
+    let mut scene = scene_joined(cx, permissions, proxied, before_join);
+    past_the_grant(&mut scene.window);
+    scene
+}
+
+/// The unusable state of the soundboard in the view that the window drew last: `None` without
+/// a call or a soundboard.
+fn drawn_unusable(
+    window: &mut Window,
+) -> Option<Option<junto_client::state::soundboard::Unusable>> {
+    window.settle();
+    window.shell.read_with(&window.cx, |shell, _| {
+        shell
+            .drawn()
+            .and_then(|view| view.call.as_ref())
+            .and_then(|call| call.soundboard.as_ref())
+            .map(|board| board.unusable)
+    })
+}
+
+const NOT_GRANTED: junto_client::state::soundboard::Unusable =
+    junto_client::state::soundboard::Unusable::NotGranted;
+
+/// The media server has allowed the soundboard track of the member, or another reason than
+/// its grant disables the soundboard.
+fn past_the_grant(window: &mut Window) {
+    window.until("the media server has given the grant", |window| {
+        drawn_unusable(window) != Some(Some(NOT_GRANTED))
+    });
+}
+
+/// As [`scene_of`], from the moment at which the call is connected and lists the member,
+/// whether the media server has allowed the soundboard track yet or not.
+fn scene_joined(
+    cx: &mut TestAppContext,
+    permissions: &[ServerPermission],
+    proxied: bool,
+    before_join: impl FnOnce(&mut Window),
+) -> Scene {
     let world = World::new();
     let server = world.server_with_media("Acme Studio");
     let admin = world.owner(&server);
@@ -220,6 +261,7 @@ fn scene_of(
     enter(&world, &caller, target);
     before_join(&mut window);
     window.click_channel(ROOM);
+    let joined_at = std::time::Instant::now();
     window.click("join-call");
     window.until("the call is connected and lists the member", |window| {
         window
@@ -238,6 +280,7 @@ fn scene_of(
         target,
         proxy,
         roles,
+        joined_at,
     }
 }
 
@@ -4342,6 +4385,7 @@ fn place_scene(cx: &mut TestAppContext, group: bool) -> (Scene, AccountId) {
         "direct-call-accept"
     };
     window.until("the invitation", |window| window.shows(accept));
+    let joined_at = std::time::Instant::now();
     window.click(accept);
     window.until("the call is connected", |window| {
         window
@@ -4351,6 +4395,7 @@ fn place_scene(cx: &mut TestAppContext, group: bool) -> (Scene, AccountId) {
             && window.shows_named(format!("call-tile:{other}"))
     });
     drop(third);
+    past_the_grant(&mut window);
     let scene = Scene {
         world,
         _server: server,
@@ -4361,6 +4406,7 @@ fn place_scene(cx: &mut TestAppContext, group: bool) -> (Scene, AccountId) {
         target,
         proxy: None,
         roles: Vec::new(),
+        joined_at,
     };
     (scene, other)
 }
@@ -4457,4 +4503,188 @@ fn a_direct_message_call_offers_to_mute_the_sounds_of_the_other_person(cx: &mut 
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_group_call_offers_to_mute_the_sounds_of_another_person(cx: &mut TestAppContext) {
     the_sounds_item_in_a_call_place(cx, true);
+}
+
+/// The grant of the soundboard track (ADR 0524, ADR 0709): after the join of a member who
+/// holds "use soundboard", the Soundboard button is disabled with the reason of the grant
+/// until the media server allows the track, and no play is asked for in that time. Then it is
+/// usable by itself, the first opening of the panel prepares the track, and the other person
+/// hears the first sound. Prints the time from the press of Join to the usable button.
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene_joined(cx, &[ServerPermission::UseSoundboard], true, |_| {});
+    let joined_at = scene.joined_at;
+    let window = &mut scene.window;
+    let mut waiting_from = None;
+    let usable_at = loop {
+        match drawn_unusable(window) {
+            Some(Some(NOT_GRANTED)) => {
+                if waiting_from.is_none() {
+                    waiting_from = Some(std::time::Instant::now());
+                    let (label, disabled) = control(window, "own-soundboard").unwrap();
+                    assert!(disabled, "{label}");
+                    assert_eq!(label, words::button_label(Some(NOT_GRANTED)));
+                }
+            }
+            Some(None) => break std::time::Instant::now(),
+            other => assert!(
+                waiting_from.is_none(),
+                "after the reason of the grant: {other:?}"
+            ),
+        }
+        assert!(
+            joined_at.elapsed() < PATIENCE,
+            "the soundboard is not usable: {:?}",
+            drawn_unusable(window)
+        );
+        window.pass(Duration::from_millis(10));
+    };
+    eprintln!(
+        "the soundboard is usable {:?} after Join; the reason of the grant was drawn: {}",
+        usable_at - joined_at,
+        waiting_from.map_or("no".to_owned(), |from: std::time::Instant| format!(
+            "for {:?}",
+            usable_at - from
+        ))
+    );
+    assert!(play_requests(scene.proxy()).is_empty());
+    let sent = commands(&mut scene.window);
+    assert!(sent.is_empty(), "{sent:?}");
+
+    let rain = pitched_server_sound(&scene);
+    open_panel(&mut scene.window);
+    prepared_once(&mut scene.window);
+    sound_heard(&mut scene, &rain);
+    assert_eq!(play_requests(scene.proxy()).len(), 1);
+    scene.leave();
+}
+
+/// A server sound of the scene whose tone the other person measures.
+fn pitched_server_sound(scene: &Scene) -> ServerSound {
+    scene
+        .world
+        .run(
+            scene
+                .admin
+                .handle
+                .api()
+                .add_server_sound(pitched(3_000, BOARD_TONE_HZ), "Rain", None),
+        )
+        .unwrap()
+}
+
+/// The panel prepared the own track once in the call, and nothing played.
+#[track_caller]
+fn prepared_once(window: &mut Window) {
+    let sent = commands(window);
+    let prepares = sent
+        .iter()
+        .filter(|command| **command == BoardCommand::Prepare)
+        .count();
+    assert!(prepares == 1 && plays(window).is_empty(), "{sent:?}");
+}
+
+/// The member presses `sound` in the open panel, and the administrator hears it.
+fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
+    let window = &mut scene.window;
+    ready(window, sound);
+    window.click(server_key(sound));
+    window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    let play_id = own_play(window).unwrap().play_id;
+    let call = call_id(window, &scene.target);
+    let member = own_account(window);
+    scene.caller.calls.soundboard_announce(
+        scene.target.server_id,
+        call,
+        member,
+        play_id,
+        Duration::from_secs(3),
+    );
+    let started = std::time::Instant::now();
+    while heard(&scene.caller.sound, BOARD_TONE_HZ) <= HEARD_DBFS {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the other person does not hear the sound: {}",
+            heard(&scene.caller.sound, BOARD_TONE_HZ)
+        );
+        scene.window.pass(Duration::from_millis(20));
+    }
+}
+
+/// A grant that a block of a moderator took away: after the end of the block, while the
+/// engine of the member has not taken the new grant of the media server (its task is held),
+/// the open panel and the Soundboard button state the reason of the grant, a press asks for
+/// no play, and that holds past a room check. Once the engine takes the grant, the button is
+/// usable by itself and a press asks for the play and plays it. Whether the other person
+/// hears it is not checked: the media server ended the track at the withdrawal (ADR 0709).
+#[gpui::test]
+#[ignore = "needs PostgreSQL and LiveKit"]
+fn a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let rain = pitched_server_sound(&scene);
+    let CallPlace::Channel { channel_id, .. } = scene.target.place else {
+        panic!("the scene calls in a voice channel");
+    };
+    let member = own_account(&mut scene.window);
+    open_panel(&mut scene.window);
+    prepared_once(&mut scene.window);
+    ready(&mut scene.window, &rain);
+
+    let api = scene.admin.handle.api();
+    scene
+        .world
+        .run(api.block_microphone(channel_id, member))
+        .unwrap();
+    let calls = scene
+        .window
+        .state
+        .read_with(&scene.window.cx, |state, _| state.calls().clone());
+    scene
+        .window
+        .until("the media server has taken the grant away", |window| {
+            drawn_unusable(window) == Some(Some(junto_client::state::soundboard::Unusable::Blocked))
+                && calls
+                    .view()
+                    .call
+                    .is_some_and(|call| call.withheld.soundboard)
+        });
+    let held = scene.world.run(calls.hold_engine()).unwrap();
+    scene
+        .world
+        .run(api.unblock_microphone(channel_id, member))
+        .unwrap();
+    let window = &mut scene.window;
+    window.until("the soundboard states the reason of the grant", |window| {
+        drawn_unusable(window) == Some(Some(NOT_GRANTED))
+    });
+    let (label, disabled) = control(window, "own-soundboard").unwrap();
+    assert!(disabled, "{label}");
+    assert_eq!(label, words::button_label(Some(NOT_GRANTED)));
+    assert!(draws(window, words::NOT_GRANTED));
+    let (_, disabled) = control(window, server_key(&rain)).unwrap();
+    assert!(disabled);
+    window.click(server_key(&rain));
+    window.pass(Duration::from_secs(3));
+    assert_eq!(drawn_unusable(window), Some(Some(NOT_GRANTED)));
+    assert!(play_requests(scene.proxy.as_ref().unwrap()).is_empty());
+    assert!(plays(window).is_empty());
+
+    drop(held);
+    window.until("the soundboard is usable again", |window| {
+        drawn_unusable(window) == Some(None)
+    });
+    prepared_once(window);
+    window.click(server_key(&rain));
+    let proxy = scene.proxy.as_ref().unwrap();
+    window.until("the press asks for one play and plays it", |window| {
+        play_requests(proxy).len() == 1 && plays(window).len() == 1
+    });
+    scene.leave();
 }

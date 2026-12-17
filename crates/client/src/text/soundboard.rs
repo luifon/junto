@@ -19,6 +19,8 @@ pub const NOT_ALLOWED: &str =
 pub const BLOCKED: &str = "Your microphone is blocked in this call, so no sound can be played.";
 pub const JOINING: &str =
     "You are still joining the call. A sound can be played once you have joined.";
+pub const NOT_GRANTED: &str =
+    "The call is not ready for your sounds yet. The soundboard turns on by itself.";
 pub const REMOVED: &str = "This sound is not on the server any more.";
 pub const NOT_DOWNLOADED: &str =
     "The file of this sound could not be downloaded. Open the soundboard again to try again.";
@@ -46,6 +48,7 @@ pub const fn reason(unusable: Unusable) -> &'static str {
         Unusable::Joining => JOINING,
         Unusable::Reconnecting => crate::text::MICROPHONE_PAUSED,
         Unusable::Blocked => BLOCKED,
+        Unusable::NotGranted => NOT_GRANTED,
     }
 }
 
