@@ -437,6 +437,14 @@ impl Pending {
     }
 }
 
+/// The time from an announce to the close of its gate: the lead-in of the sender, the sound
+/// and the margin (ADR 0709).
+fn gate_time(length: Duration) -> Duration {
+    sound_length(LEAD_FRAMES * FRAME_SAMPLES)
+        .saturating_add(length)
+        .saturating_add(GATE_MARGIN)
+}
+
 /// The newest play that each person announced, and while its gate is open the time at which
 /// it closes. The newest play stays after its end for the life of the engine, so that a late
 /// or repeated announce of it or of an older play changes nothing.
@@ -466,10 +474,7 @@ impl Gates {
         if self.0.get(&person).is_some_and(|gate| gate.play >= play) {
             return false;
         }
-        let Some(until) = now
-            .checked_add(length)
-            .and_then(|until| until.checked_add(GATE_MARGIN))
-        else {
+        let Some(until) = now.checked_add(gate_time(length)) else {
             return false;
         };
         self.0.insert(
@@ -1559,12 +1564,12 @@ impl State {
         }
     }
 
-    /// A play of a person started: the gate opens, and closes by itself after the length and
-    /// the margin.
+    /// A play of a person started: the gate opens, and closes by itself after the lead-in, the
+    /// length and the margin.
     fn announce(&mut self, person: AccountId, play: SoundPlayId, length: Duration) {
         let length = length.min(LONGEST_SOUND);
         if self.gates.announce(person, play, length, Instant::now()) {
-            self.tell_later(length.saturating_add(GATE_MARGIN), Message::GateDue);
+            self.tell_later(gate_time(length), Message::GateDue);
         }
         self.sync_gains();
     }

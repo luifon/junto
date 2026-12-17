@@ -43,6 +43,8 @@ fn constant(value: i16, millis: usize) -> Arc<[i16]> {
 /// A window in which a stopped or expired play must give nothing: two native ticks of 10 ms
 /// and the bound of two ticks of the own track in which a play is ended.
 const QUIET: Duration = Duration::from_millis(220);
+/// The lead-in that a sender sends before a sound.
+const LEAD_IN: Duration = Duration::from_millis(120);
 
 /// What a test source was given, in order: the first sample of each frame, and each clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,7 +455,7 @@ impl Bench {
 }
 
 #[test]
-fn the_gate_opens_at_an_announce_and_closes_a_margin_after_its_end_or_after_its_length_and_a_margin()
+fn the_gate_opens_at_an_announce_and_closes_a_margin_after_its_end_or_after_the_lead_in_its_length_and_a_margin()
  {
     let (ann, ben) = (AccountId::generate(), AccountId::generate());
     let now = Instant::now();
@@ -486,15 +488,16 @@ fn the_gate_opens_at_an_announce_and_closes_a_margin_after_its_end_or_after_its_
         gates.grant(ann, now).map(|(play, ended, _)| (play, ended)),
         Some((short, true))
     );
-    assert!(gates.open(ann, now + Duration::from_millis(1_199)));
-    assert!(!gates.open(ann, now + Duration::from_millis(1_200)));
+    assert!(gates.open(ann, now + Duration::from_millis(1_319)));
+    assert!(!gates.open(ann, now + Duration::from_millis(1_320)));
 
-    // Without an end, the gate closes after the length and a margin of one second.
+    // Without an end, the gate closes after the lead-in of 120 ms, the length and a margin of
+    // one second.
     let second = SoundPlayId::generate();
     gates.announce(ann, second, Duration::from_secs(2), now);
-    assert!(gates.open(ann, now + Duration::from_millis(2_900)));
-    assert!(!gates.open(ann, now + Duration::from_millis(3_000)));
-    gates.expire(now + Duration::from_secs(3));
+    assert!(gates.open(ann, now + Duration::from_millis(3_119)));
+    assert!(!gates.open(ann, now + Duration::from_millis(3_120)));
+    gates.expire(now + Duration::from_millis(3_120));
     assert!(!gates.open(ann, now));
     assert!(gates.0.contains_key(&ann), "the newest play stays");
 }
@@ -518,7 +521,7 @@ fn an_identical_announce_after_the_gate_expired_changes_nothing() {
     let mut gates = Gates::default();
     let play = SoundPlayId::generate();
     gates.announce(ann, play, Duration::from_secs(1), now);
-    let later = now + Duration::from_millis(2_100);
+    let later = now + Duration::from_millis(2_120);
     gates.expire(later);
     assert!(!gates.announce(ann, play, Duration::from_secs(1), later));
     assert!(!gates.open(ann, later));
@@ -533,8 +536,8 @@ fn an_identical_announce_while_the_gate_is_open_does_not_extend_it() {
     gates.announce(ann, play, Duration::from_secs(1), now);
     let again = now + Duration::from_millis(1_500);
     assert!(!gates.announce(ann, play, Duration::from_secs(1), again));
-    assert!(gates.open(ann, now + Duration::from_millis(1_900)));
-    assert!(!gates.open(ann, now + Duration::from_millis(2_100)));
+    assert!(gates.open(ann, now + Duration::from_millis(2_100)));
+    assert!(!gates.open(ann, now + Duration::from_millis(2_120)));
 }
 
 #[test]
@@ -1755,7 +1758,7 @@ fn a_publication_started_in_the_wait_for_it_ends_with_the_wait() {
 }
 
 /// An announce longer than the longest sound of the protocol keeps its gate and its timer
-/// only for that sound and the margin.
+/// only for the lead-in, that sound and the margin.
 #[tokio::test(start_paused = true)]
 async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound() {
     let ann = AccountId::generate();
@@ -1765,12 +1768,12 @@ async fn an_announce_longer_than_the_protocol_allows_is_cut_to_its_longest_sound
     state.announce(ann, SoundPlayId::generate(), Duration::from_secs(3_600));
     assert_eq!(
         state.gates.0[&ann].until,
-        Some(started + LONGEST_SOUND + GATE_MARGIN)
+        Some(started + LEAD_IN + LONGEST_SOUND + GATE_MARGIN)
     );
     let Some(Command::Soundboard(Message::GateDue)) = told.recv().await else {
         panic!("another message");
     };
-    assert_eq!(started.elapsed(), LONGEST_SOUND + GATE_MARGIN);
+    assert_eq!(started.elapsed(), LEAD_IN + LONGEST_SOUND + GATE_MARGIN);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3103,6 +3106,37 @@ fn the_task_reads_the_grant_as_closed_from_the_close_of_the_gate() {
         grant.shared.get(far),
         (2, Phase::Running),
         "beyond the value"
+    );
+}
+
+/// The close of a gate counts the lead-in of the sender: a 2 s sound announced at 0 s whose
+/// frames come after a publication of 990 ms and the lead-in ends at 3.11 s and is heard
+/// whole; a frame received after the close at 3.12 s is not heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_close_of_an_announce_counts_the_lead_in_of_the_sender() {
+    let ann = AccountId::generate();
+    let mut listener = Listener::new();
+    let fed = listener.receive(ann, rank(1), "TR_ann");
+    listener
+        .state
+        .announce(ann, SoundPlayId::generate(), Duration::from_secs(2));
+    let close = listener.state.gates.0[&ann].until.unwrap();
+    assert!(close < listener.start + Duration::from_millis(3_200));
+    let before = listener.step(&fed, [0; 99 + LEAD_FRAMES]).await;
+    assert!(before.iter().all(|value| *value == 0));
+    let sound = listener.step(&fed, values(1_000..1_200)).await;
+    let after = listener.step(&fed, [0, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+    let late = listener.step(&fed, [5_000, 0, 0, 0]).await;
+    assert_eq!(sound_length(LEAD_FRAMES * FRAME_SAMPLES), LEAD_IN);
+    let heard: Vec<i16> = sound
+        .into_iter()
+        .chain(after)
+        .filter(|value| *value != 0)
+        .collect();
+    assert_eq!(heard, values(1_000..1_200), "the sound is heard whole");
+    assert!(
+        late.iter().all(|value| *value == 0),
+        "a frame received at 3.21 s after the close is not heard: {late:?}"
     );
 }
 
