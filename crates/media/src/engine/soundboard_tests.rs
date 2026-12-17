@@ -1386,12 +1386,11 @@ fn the_source_gets_the_lead_in_and_the_own_ear_the_sound_from_the_first_frame() 
         last,
     ];
     let zeros = |count| vec![[0i16; FRAME_SAMPLES]; count];
-    assert_eq!(LEAD_FRAMES, 12);
-    assert_eq!(TAIL_FRAMES, 20);
     let expected_source = [zeros(12), sound.to_vec(), zeros(20)].concat();
     let expected_ear = [sound.to_vec(), zeros(20), zeros(12)].concat();
     assert_eq!(source, expected_source);
     assert_eq!(ear, expected_ear);
+    assert_eq!((LEAD_FRAMES, TAIL_FRAMES), (12, 20));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

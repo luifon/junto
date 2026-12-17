@@ -1732,6 +1732,10 @@ const RISE_MS: u32 = 3_000;
 const BLOCK_MS: f32 = 20.0;
 /// A block holds a tone when its level is above this.
 const BLOCK_DBFS: f32 = -40.0;
+/// A band in which the tones of the tests of the hold have no energy: a block holds the wanted
+/// tone only when its level is 10 dB above the level of this band, so a click or another sound
+/// that spreads over every band does not count.
+const OFF_HZ: f32 = 1_300.0;
 /// The zeros that the player gives the source before a sound (`LEAD_FRAMES`, ADR 0709).
 const LEAD_MS: u64 = 120;
 /// The latest first block of a held sound after its announce: the next received frame (10 ms),
@@ -1768,6 +1772,9 @@ fn block_levels(samples: &[f32], rate: u32, hz: f32) -> Vec<f32> {
 struct Heard {
     /// From the start of the recording to the first block that holds the tone at any level.
     first_loud_ms: f32,
+    /// From the start of the recording to the first block that holds the wanted tone: 10 dB
+    /// above the band of `OFF_HZ`.
+    tone_onset_ms: f32,
     /// From the start of the recording to the first heard block.
     onset_ms: f32,
     /// The length of the sound minus the length of the heard blocks.
@@ -1777,7 +1784,12 @@ struct Heard {
     lost_by_level_ms: [f32; 2],
 }
 
-fn heard_of(levels: &[f32]) -> Heard {
+fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
+    let tone_onset = levels
+        .iter()
+        .zip(off)
+        .position(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0)
+        .expect("the wanted tone is heard");
     let loud: Vec<(usize, f32)> = levels
         .iter()
         .copied()
@@ -1800,6 +1812,7 @@ fn heard_of(levels: &[f32]) -> Heard {
     };
     Heard {
         first_loud_ms: loud[0].0 as f32 * BLOCK_MS,
+        tone_onset_ms: tone_onset as f32 * BLOCK_MS,
         onset_ms: heard[0].0 as f32 * BLOCK_MS,
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
         lost_by_level_ms: [lost_at(2), lost_at(6)],
@@ -1832,7 +1845,10 @@ async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
         check.unclosed.is_empty()
     })
     .await;
-    heard_of(&block_levels(&played, rate, SOUND_HZ))
+    heard_of(
+        &block_levels(&played, rate, SOUND_HZ),
+        &block_levels(&played, rate, OFF_HZ),
+    )
 }
 
 /// Ann's track is published and Ben receives it.
@@ -1845,7 +1861,7 @@ async fn prepared(ann: &App, ben: &App) {
 }
 
 /// S3b T3: a sound is held until its announce. Nothing of it is heard before its announce, and
-/// its first block comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
+/// the onset of its tone comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
 /// the lead-in of the play, the rising tone is heard from its start to its end; announced
 /// 700 ms after it, only the part before the last 500 ms can be lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1860,7 +1876,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
             let announced = (LEAD_MS + after) as f32;
             assert!(heard.first_loud_ms >= announced, "{after} ms: {heard:?}");
             assert!(
-                heard.first_loud_ms <= announced + RELEASE_BOUND_MS,
+                heard.tone_onset_ms <= announced + RELEASE_BOUND_MS,
                 "{after} ms: {heard:?}"
             );
             assert!(heard.onset_ms >= announced, "{after} ms: {heard:?}");
@@ -1873,7 +1889,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         let announced = (LEAD_MS + 700) as f32;
         assert!(heard.first_loud_ms >= announced, "700 ms: {heard:?}");
         assert!(
-            heard.first_loud_ms <= announced + RELEASE_BOUND_MS,
+            heard.tone_onset_ms <= announced + RELEASE_BOUND_MS,
             "700 ms: {heard:?}"
         );
         assert!(heard.onset_ms >= announced, "700 ms: {heard:?}");
@@ -1883,23 +1899,40 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
     .await;
 }
 
-/// The start of the first and the end of the last block of a recording that hold a tone, 10 dB
-/// above another one, in milliseconds.
-fn span_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Option<(f32, f32)> {
-    let holds: Vec<bool> = block_levels(samples, rate, hz)
+/// The blocks of a recording that hold a tone, 10 dB above another one.
+fn holds_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Vec<bool> {
+    block_levels(samples, rate, hz)
         .into_iter()
         .zip(block_levels(samples, rate, other))
         .map(|(level, other)| level > BLOCK_DBFS && level > other + 10.0)
-        .collect();
+        .collect()
+}
+
+/// The start of the first and the end of the last block of a recording that hold a tone, 10 dB
+/// above another one, in milliseconds.
+fn span_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Option<(f32, f32)> {
+    let holds = holds_of(samples, rate, hz, other);
     let first = holds.iter().position(|holds| *holds)?;
     let last = holds.iter().rposition(|holds| *holds)?;
     Some((first as f32 * BLOCK_MS, (last + 1) as f32 * BLOCK_MS))
 }
 
+/// The starts of the blocks between the first and the last block that hold a tone in which the
+/// tone is missing, in milliseconds.
+fn gaps_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Vec<f32> {
+    let holds = holds_of(samples, rate, hz, other);
+    let first = holds.iter().position(|holds| *holds).unwrap_or(0);
+    let last = holds.iter().rposition(|holds| *holds).unwrap_or(0);
+    (first..last)
+        .filter(|block| !holds[*block])
+        .map(|block| block as f32 * BLOCK_MS)
+        .collect()
+}
+
 /// F2 of the review of the hold: Ann stops a sound that Ben holds, and plays another one
 /// 200 ms later. Ben hears the delayed end of the first sound whole (what the player sent of it
 /// after its lead-in), and nothing of the second before its own announce, after which he hears
-/// it whole.
+/// it whole; each sound plays with no gap inside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_announce() {
@@ -1959,6 +1992,14 @@ async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_ann
             "the replay of {replay} ms waits for its announce: {again:?}"
         );
         assert!(again.1 - again.0 > 940.0, "the replay is whole: {again:?}");
+        let gaps = (
+            gaps_of(&played, rate, SOUND_HZ, LATER_HZ),
+            gaps_of(&played, rate, LATER_HZ, SOUND_HZ),
+        );
+        assert!(
+            gaps.0.is_empty() && gaps.1.is_empty(),
+            "a gap inside a sound: {gaps:?}"
+        );
         ben.until_check("the gates of Ann are closed", |check| {
             check.unclosed.is_empty()
         })
@@ -2068,12 +2109,12 @@ async fn sees_picture(ben: &App, of: &App, left: (u8, u8, u8), right: (u8, u8, u
     .expect("the engine runs");
 }
 
-/// N2 of S3b T3: the camera of a person whose soundboard sound is held is not delayed. Ann's
-/// picture changes after her sound started; Ben sees the new picture while the sound is still
-/// held, before its announce.
+/// N2 of S3b T3: the camera of a person whose soundboard sound is held goes on. Ann's picture
+/// changes after her sound started; Ben sees the new picture while the sound is still held,
+/// before its announce. The delay of the picture is not measured.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
-async fn the_camera_of_a_person_whose_sound_is_held_is_not_delayed() {
+async fn the_camera_of_a_person_updates_while_the_sound_is_held() {
     limited(async {
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
@@ -2154,8 +2195,8 @@ async fn two_plays(ann: &App, ben: &App) -> Vec<usize> {
 
 /// The quiet run that a listener receives between two plays in a row is a play boundary: the
 /// second play starts as soon as the engine has ended the first. With the 20 frames of silence
-/// after a sound the live tests measured 15 to 19 frames; a stop with a replay right after it
-/// gave 1 to 5.
+/// after a sound and the 12 frames of the lead-in of the next the live tests measured 24 to 26
+/// frames; a stop with a replay right after it gave 10 to 13.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn two_plays_in_a_row_are_parted_by_a_play_boundary() {
