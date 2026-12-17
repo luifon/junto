@@ -1579,9 +1579,15 @@ impl Actor {
             }
             RoomEvent::ParticipantPermissionChanged {
                 participant: Participant::Local(_),
-                ..
+                permission,
             } => {
-                self.change(|state| self.tell_soundboard_allowed(state));
+                let sends = permission.as_ref().map(|permission| {
+                    (
+                        permission.can_publish,
+                        permission.can_publish_sources.as_slice(),
+                    )
+                });
+                self.soundboard_permission(soundboard::permits(sends, soundboard::UNKNOWN_SOURCE));
                 self.sync_microphone();
                 self.sync_share_sound();
                 if self.camera.is_some() && !self.may_send(1) {
@@ -1679,13 +1685,14 @@ impl Actor {
         let Some(room) = &self.room else {
             return false;
         };
-        room.local_participant()
-            .permission()
-            .is_none_or(|permission| {
-                permission.can_publish
-                    && (permission.can_publish_sources.is_empty()
-                        || permission.can_publish_sources.contains(&source))
-            })
+        let permission = room.local_participant().permission();
+        let sends = permission.as_ref().map(|permission| {
+            (
+                permission.can_publish,
+                permission.can_publish_sources.as_slice(),
+            )
+        });
+        soundboard::permits(sends, source)
     }
 
     fn microphone_wanted(&self) -> bool {

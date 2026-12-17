@@ -3994,3 +3994,149 @@ async fn without_a_room_the_actor_states_the_soundboard_not_allowed() {
     actor.tell_soundboard_allowed(&mut state);
     assert!(!state.soundboard_allowed);
 }
+
+fn permission(can_publish: bool, sources: &[i32]) -> livekit_protocol::ParticipantPermission {
+    livekit_protocol::ParticipantPermission {
+        can_publish,
+        can_publish_sources: sources.to_vec(),
+        ..livekit_protocol::ParticipantPermission::default()
+    }
+}
+
+/// The judgement of a permission as the engine reads it from the call library.
+fn judged(permission: Option<&livekit_protocol::ParticipantPermission>, source: i32) -> bool {
+    permits(
+        permission.map(|permission| {
+            (
+                permission.can_publish,
+                permission.can_publish_sources.as_slice(),
+            )
+        }),
+        source,
+    )
+}
+
+#[test]
+fn the_permission_of_the_source_unknown_is_judged_from_its_value() {
+    assert!(judged(None, UNKNOWN_SOURCE));
+    assert!(judged(Some(&permission(true, &[])), UNKNOWN_SOURCE));
+    assert!(judged(Some(&permission(true, &[2, 0])), UNKNOWN_SOURCE));
+    assert!(!judged(Some(&permission(true, &[2])), UNKNOWN_SOURCE));
+    assert!(!judged(Some(&permission(false, &[])), UNKNOWN_SOURCE));
+    assert!(!judged(Some(&permission(false, &[0])), UNKNOWN_SOURCE));
+    assert!(judged(Some(&permission(true, &[2])), 2));
+}
+
+#[test]
+fn the_stale_entry_is_unpublished_in_a_settled_room_and_never_taken() {
+    let (stale, other) = (sid("TR_stale"), sid("TR_other"));
+    assert_eq!(
+        entry_step(Some(&stale), Some(&stale), true),
+        Entry::Unpublish
+    );
+    assert_eq!(entry_step(Some(&stale), Some(&stale), false), Entry::Wait);
+    assert_eq!(entry_step(Some(&stale), Some(&other), true), Entry::Take);
+    assert_eq!(entry_step(Some(&stale), Some(&other), false), Entry::Take);
+    assert_eq!(entry_step(Some(&stale), None, true), Entry::Publish);
+    assert_eq!(entry_step(Some(&stale), None, false), Entry::Publish);
+    assert_eq!(entry_step(None, Some(&other), true), Entry::Take);
+    assert_eq!(entry_step(None, None, false), Entry::Publish);
+}
+
+#[test]
+fn a_read_settles_only_in_a_connected_room_with_the_same_identifier() {
+    let (old, new) = (sid("TR_old"), sid("TR_new"));
+    let held = ConnectionState::Connected;
+    let moving = ConnectionState::Reconnecting;
+    assert!(settled(&old, held, held, &old, Connection::Connected));
+    assert!(!settled(&old, moving, held, &old, Connection::Connected));
+    assert!(!settled(&old, held, moving, &old, Connection::Connected));
+    assert!(!settled(&old, held, held, &new, Connection::Connected));
+    assert!(!settled(&old, held, held, &old, Connection::Reconnecting));
+}
+
+#[tokio::test]
+async fn a_withdrawal_loses_the_publication_and_marks_its_entry_stale() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    unmuted(&probed.own);
+    let withdrawn = sid("TR_withdrawn");
+    assert!(probed.own.withdraw(Some(withdrawn.clone())));
+    assert!(matches!(probed.own.track, Track::None));
+    assert_eq!(probed.own.stale, Some(withdrawn));
+    assert!(probed.own.withdrawn);
+    assert!(probed.own.kept.as_ref().unwrap().track.is_muted());
+    assert!(probed.own.open(), "a tick runs while the entry is stale");
+    assert!(probed.own.allow_again());
+    assert!(probed.own.prepared);
+    assert!(!probed.own.withdrawn);
+    assert!(!probed.own.allow_again(), "one publication again");
+}
+
+#[tokio::test]
+async fn a_withdrawal_ends_a_running_play() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let number = probed.play(constant(1_000, 2_000));
+    assert!(probed.own.play.is_some());
+    probed.own.withdraw(None);
+    assert!(probed.own.play.is_none());
+    assert!(probed.own.muted());
+    assert!(!probed.own.played(number));
+    assert_eq!(probed.own.stale, None);
+}
+
+#[tokio::test]
+async fn a_withdrawal_while_a_request_runs_makes_its_answer_dead() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    let kept = probed.own.kept.as_ref().unwrap();
+    probed.own.track = Track::Publishing {
+        attempt: 4,
+        track: kept.track.clone(),
+        source: kept.source.clone(),
+    };
+    assert!(!probed.own.withdraw(Some(sid("TR_any"))));
+    assert_eq!(probed.own.refused, Some(4));
+    assert_eq!(probed.own.stale, None);
+    assert!(probed.own.withdrawn);
+    assert!(
+        !probed.own.allow_again(),
+        "the return waits for the answer of the request"
+    );
+    probed.own.answered();
+    let late = sid("TR_late");
+    assert!(probed.own.withdraw(Some(late.clone())));
+    assert_eq!(probed.own.stale, Some(late));
+    assert!(probed.own.allow_again());
+}
+
+#[tokio::test]
+async fn a_withdrawal_of_a_waiting_prepare_is_published_at_the_return() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.track = Track::Waiting {
+        until: later(Instant::now(), WAIT_LIMIT),
+    };
+    probed.own.prepared = true;
+    assert!(!probed.own.withdraw(None));
+    assert!(matches!(probed.own.track, Track::None));
+    assert!(probed.own.allow_again());
+    assert!(probed.own.prepared);
+}
+
+#[tokio::test]
+async fn the_end_of_a_connection_forgets_a_withdrawal() {
+    let probe = Probe::new();
+    let mut probed = Probed::of(&probe);
+    probed.own.keep();
+    probed.own.withdraw(Some(sid("TR_gone")));
+    probed.own.reset();
+    assert_eq!(probed.own.stale, None);
+    assert!(!probed.own.withdrawn);
+    assert_eq!(probed.own.refused, None);
+    assert!(!probed.own.allow_again());
+}

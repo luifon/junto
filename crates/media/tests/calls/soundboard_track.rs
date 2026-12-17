@@ -2637,3 +2637,164 @@ async fn the_shown_call_withholds_the_soundboard_until_the_media_server_allows_i
     })
     .await;
 }
+
+/// Ann's track is prepared, and Ben hears a first sound on it: the identifier of the
+/// publication and of its track object.
+async fn heard_once(ann: &App, ben: &App) -> (TrackSid, Option<String>) {
+    prepared(ann, ben).await;
+    ann.until_check("the soundboard track is published", |check| {
+        check.soundboard.len() == 1 && check.track.is_some()
+    })
+    .await;
+    let before = ann.check().await;
+    let (_, opened) = ben.announce(ann);
+    ann.engine
+        .soundboard(Soundboard::Play(sound(8_000), tokio::time::Instant::now()));
+    ben.until_level_within(SHORT, SOUND_HZ, "Ben hears the first sound", |level| {
+        level > HEARD_DBFS
+    })
+    .await;
+    inside_gate(opened, "the first sound");
+    ann.engine.soundboard(Soundboard::Stop);
+    ann.until_check("the track is muted after the stop", |check| {
+        soundboard_tracks(check) == [&muted_track()]
+    })
+    .await;
+    before.soundboard[0].clone()
+}
+
+/// After the source came back: one soundboard publication under a new identifier with the
+/// track object of before, muted after its priming, and Ben hears the first sound on it.
+async fn heard_after_the_return(ann: &App, ben: &App, old: &(TrackSid, Option<String>)) {
+    ann.until_check_within(
+        PATIENCE,
+        "one soundboard publication again, under a new identifier",
+        |check| check.soundboard.len() == 1 && check.soundboard[0].0 != old.0,
+    )
+    .await;
+    let check = ann.check().await;
+    assert_eq!(
+        check.soundboard[0].1, old.1,
+        "the same track object: {check:?}"
+    );
+    assert_eq!(check.track, old.1, "{check:?}");
+    ann.until_check("the track is muted after its priming", |check| {
+        soundboard_tracks(check) == [&muted_track()] && !check.priming
+    })
+    .await;
+    let new = ann.check().await.soundboard[0].0.clone();
+    received_by(ben, ann, &new).await;
+    let (_, opened) = ben.announce(ann);
+    ann.engine.soundboard(Soundboard::Play(
+        tone(LATER_HZ, 8_000),
+        tokio::time::Instant::now(),
+    ));
+    let level = ben
+        .until_level_within(
+            SHORT,
+            LATER_HZ,
+            "Ben hears the first sound after the return",
+            |level| level > HEARD_DBFS,
+        )
+        .await;
+    step(format!(
+        "Ben hears the first sound after the return at {level} dBFS"
+    ));
+    inside_gate(opened, "the first sound after the return");
+    let check = ann.check().await;
+    assert_eq!(check.soundboard.len(), 1, "{check:?}");
+    ann.engine.soundboard(Soundboard::Stop);
+}
+
+/// The room service takes the source Unknown away or gives it back, and the engine follows.
+async fn sources_of(app: &App, room: &str, identity: &str, unknown: bool) {
+    let sources: &[&str] = if unknown {
+        &["MICROPHONE", "UNKNOWN"]
+    } else {
+        &["MICROPHONE"]
+    };
+    set_sources(room, identity, sources).await;
+    until_allowed(app, unknown, "the engine follows the permission").await;
+}
+
+fn identity_of(app: &App) -> String {
+    format!("{}:{FIRST_SEAT}", app.account)
+}
+
+/// The media server ends the soundboard track when its source is taken away. Given back in the
+/// same connection, the engine publishes the same track object again, muted and primed, and
+/// the other person hears the first sound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_source_taken_away_and_given_back_is_heard_at_the_first_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        sources_of(&ann, &room, &identity, false).await;
+        ann.until_check("the withdrawn publication is unpublished", |check| {
+            soundboard_tracks(check).is_empty() && check.track.is_none()
+        })
+        .await;
+        ben.until_check("Ben dropped it", |check| check.received.is_empty())
+            .await;
+        sources_of(&ann, &room, &identity, true).await;
+        heard_after_the_return(&ann, &ben, &old).await;
+    })
+    .await;
+}
+
+/// A withdrawal and a return that the engine handles one after the other: the engine is held
+/// while the media server applies both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_quick_withdrawal_and_return_are_heard_at_the_first_sound() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        let (waits, held) = ann.engine.hold();
+        waits.await.unwrap();
+        set_sources(&room, &identity, &["MICROPHONE"]).await;
+        assert!(!server_allows_unknown(&room, &identity).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+        assert!(server_allows_unknown(&room, &identity).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+        heard_after_the_return(&ann, &ben, &old).await;
+    })
+    .await;
+}
+
+/// A withdrawal, a full new connection of the call library, and then the return: one
+/// soundboard publication at the end, of the same track object, and the first sound is heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_withdrawal_before_a_full_new_connection_is_heard_after_the_return() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        sources_of(&ann, &room, &identity, false).await;
+        ann.engine.simulate_full_reconnect();
+        reconnected(&ann).await;
+        if as_the_server_states(&ann, &room, &identity).await {
+            sources_of(&ann, &room, &identity, false).await;
+        }
+        ann.until_check(
+            "no soundboard publication while the source is taken",
+            |check| soundboard_tracks(check).is_empty(),
+        )
+        .await;
+        sources_of(&ann, &room, &identity, true).await;
+        heard_after_the_return(&ann, &ben, &old).await;
+    })
+    .await;
+}
