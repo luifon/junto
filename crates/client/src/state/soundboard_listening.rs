@@ -618,7 +618,7 @@ mod tests {
         });
     }
 
-    /// Fix round 1 of S3b, item 9: a write of a muted person fails, and the next one succeeds:
+    /// A write of a muted person fails, and the next one succeeds:
     /// the error of the first is gone, and both people are stored.
     #[gpui::test]
     fn a_successful_mute_write_clears_the_error_of_a_failed_one(cx: &mut TestAppContext) {
@@ -636,7 +636,7 @@ mod tests {
         assert!(stored.sounds_muted(server_id, first) && stored.sounds_muted(server_id, second));
     }
 
-    /// Fix round 1 of S3b, item 9: a write of the volume fails, and a later write of a muted
+    /// A write of the volume fails, and a later write of a muted
     /// person succeeds. The volume is still not in the file, so its error stays.
     #[gpui::test]
     fn a_successful_mute_write_keeps_the_error_of_a_failed_volume_write(cx: &mut TestAppContext) {
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(store.load().unwrap().volume_percent, 100);
     }
 
-    /// Fix round 1 of S3b, item 9: the file holds the most muted people, which the window did
+    /// The file holds the most muted people, which the window did
     /// not read. A new muted person passes the bound of the window, and the merge with the
     /// file refuses it: the window states the error.
     #[gpui::test]
@@ -675,7 +675,7 @@ mod tests {
         assert!(!store.load().unwrap().sounds_muted(server_id, newest));
     }
 
-    /// Fix round 2 of S3b, item 8: the file holds the most muted people, and the unmute of one
+    /// The file holds the most muted people, and the unmute of one
     /// of them was not written. A new mute of a person who sorts before that one is written
     /// with it: the unmute first, so that the mute finds room.
     #[gpui::test]
@@ -713,7 +713,7 @@ mod tests {
         assert!(!stored.sounds_muted(server_id, held));
     }
 
-    /// Fix round 2 of S3b, item 8: the write of a first muted person fails, the write of a
+    /// The write of a first muted person fails, the write of a
     /// second one succeeds, and the result of the first reaches the window last: no error.
     #[gpui::test]
     fn a_late_result_of_an_older_failed_mute_write_shows_no_error(cx: &mut TestAppContext) {
@@ -731,7 +731,7 @@ mod tests {
         assert!(stored.sounds_muted(server_id, first) && stored.sounds_muted(server_id, second));
     }
 
-    /// Fix round 3 of S3b, item 4: the window holds one muted person fewer than its bound. A
+    /// The window holds one muted person fewer than its bound. A
     /// mute of A is queued, and a mute of B is refused as full: the later success of the write
     /// of A keeps the error for B.
     #[gpui::test]

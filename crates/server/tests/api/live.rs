@@ -853,7 +853,7 @@ impl FedClient {
     }
 }
 
-/// C4 of ADR 0524: a holder of `use_soundboard` publishes the track of the soundboard on
+/// A holder of `use_soundboard` publishes the track of the soundboard on
 /// LiveKit and loses the permission. The room check orders the update without `unknown`,
 /// LiveKit ends the track by itself, and the holder stays in the call, with the microphone,
 /// across the room checks after it.

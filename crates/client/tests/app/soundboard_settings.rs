@@ -426,7 +426,7 @@ fn refusal(window: &mut Window) -> Option<String> {
     })
 }
 
-/// Step 7b picture finding 2: a sound without an emoji shows the general sign of a sound in
+/// A sound without an emoji shows the general sign of a sound in
 /// its row, as the panel of a call does; a sound with an emoji shows its emoji.
 #[gpui::test]
 fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAppContext) {

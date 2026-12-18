@@ -697,7 +697,7 @@ fn a_name_is_made_only_of_the_server_identifier_and_a_sha256() {
     assert_eq!(parts(&format!("{server_id}.{sha}.wav.tmp")), None);
 }
 
-/// Step 7a fix 7: a file whose download answers a server fault, or whose connection is cut,
+/// A file whose download answers a server fault, or whose connection is cut,
 /// is failed, and the fetch goes on with the files after it; the list is returned.
 #[tokio::test]
 async fn a_failed_download_fails_its_sound_and_the_fetch_goes_on() {

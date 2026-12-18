@@ -499,7 +499,7 @@ fn bounds(window: &mut Window, name: &'static str) -> gpui::Bounds<gpui::Pixels>
         .unwrap_or_else(|| panic!("{name} is not drawn"))
 }
 
-/// Step 7a fix 3: in the call window at its smallest size the panel and its list lie inside
+/// In the call window at its smallest size the panel and its list lie inside
 /// the window, the last of a dozen sounds can be scrolled into view, and a reason line that
 /// appears moves no control of the list.
 #[gpui::test]
@@ -571,7 +571,7 @@ fn focused(window: &mut Window) -> Option<gpui::Bounds<gpui::Pixels>> {
     window.cx.debug_bounds("focus-report")
 }
 
-/// Step 7a fix 4: Tab through a list that scrolls shows each focused sound inside the
+/// Tab through a list that scrolls shows each focused sound inside the
 /// panel, and the focus stays inside the open panel.
 #[gpui::test]
 fn tab_shows_each_sound_of_a_long_list_and_stays_inside_the_panel(cx: &mut TestAppContext) {
@@ -943,7 +943,7 @@ fn commands(window: &mut Window) -> Vec<BoardCommand> {
         .read_with(&window.cx, |state, _| state.soundboard_commands_for_test())
 }
 
-/// S3b C1: the panel opened in a call in which the person may play publishes the own track
+/// The panel opened in a call in which the person may play publishes the own track
 /// once for that call; a new call publishes it again at its first opening.
 #[gpui::test]
 fn opening_the_panel_prepares_the_own_track_once_for_each_call(cx: &mut TestAppContext) {
@@ -990,7 +990,7 @@ fn opening_the_panel_prepares_the_own_track_once_for_each_call(cx: &mut TestAppC
     assert_eq!(prepares(&mut window), 2);
 }
 
-/// S3b C1 and fix round 1, item 7: a call in which the panel is never opened and nobody plays
+/// A call in which the panel is never opened and nobody plays
 /// sends no command to the soundboard of the engine, also with a stored Soundboard volume and
 /// a stored muted person.
 #[gpui::test]
@@ -1019,7 +1019,7 @@ fn a_call_whose_panel_is_never_opened_sends_no_soundboard_command(cx: &mut TestA
     assert!(sent.is_empty(), "{sent:?}");
 }
 
-/// S3b C4 and fix round 1, item 7: the engine of a call takes the stored Soundboard volume
+/// The engine of a call takes the stored Soundboard volume
 /// right before the first command of the soundboard in that call, and each later change of
 /// the slider.
 #[gpui::test]
@@ -1060,7 +1060,7 @@ fn the_soundboard_volume_reaches_the_engine_before_the_first_command_and_at_each
     );
 }
 
-/// S3b E and fix round 1, item 7: the people whose sounds the person muted on the server of a
+/// The people whose sounds the person muted on the server of a
 /// call reach the engine after the Soundboard volume, right before the first command of the
 /// soundboard in that call; a later change reaches it at once.
 #[gpui::test]
@@ -1118,7 +1118,7 @@ fn the_stored_muted_people_reach_the_engine_before_the_first_command_of_a_call(
     });
 }
 
-/// S3b G: in a call Listen of the settings plays the sound of the person through the call,
+/// In a call Listen of the settings plays the sound of the person through the call,
 /// and leaving the call disables it again.
 #[gpui::test]
 fn in_a_call_listen_plays_the_sound_through_the_call(cx: &mut TestAppContext) {
@@ -1195,7 +1195,7 @@ fn hold_listen(window: &mut Window) -> futures_channel::oneshot::Sender<()> {
     })
 }
 
-/// Fix round 1 of S3b, item 5, and fix round 2, item 9d: the read of a Listen ends after the
+/// The read of a Listen ends after the
 /// person moved to another call, and the read of an unreadable file ends after the person left
 /// the call. The window drops each result at its last guard: neither plays in the next call
 /// nor states a refusal there.
@@ -1254,7 +1254,7 @@ fn a_listen_read_that_ends_in_another_call_or_after_the_call_does_nothing(cx: &m
     assert_eq!(listened(&mut window), Vec::<usize>::new());
 }
 
-/// Fix round 1 of S3b, item 5, and fix round 2, item 9d: two Listen presses whose reads end in
+/// Two Listen presses whose reads end in
 /// the other order: only the newest press plays, and the window drops the older read at its
 /// last guard.
 #[gpui::test]
@@ -1289,7 +1289,7 @@ fn of_two_listen_reads_that_end_out_of_order_only_the_newest_plays(cx: &mut Test
     assert_eq!(listened(&mut window), [48 * 500]);
 }
 
-/// Fix round 2 of S3b, item 6: on a server without a soundboard, Listen still plays through
+/// On a server without a soundboard, Listen still plays through
 /// the call, and the stored Soundboard volume reaches the engine before it; the muted people
 /// of the server do not.
 #[gpui::test]
@@ -1357,7 +1357,7 @@ fn open_and_read(window: &mut Window, call: &ActiveCall) {
     });
 }
 
-/// Fix round 1 of S3b, item 6: another layer replaces the open panel. A later notice of the
+/// Another layer replaces the open panel. A later notice of the
 /// sounds of the server reads no list.
 #[gpui::test]
 fn a_layer_that_replaces_the_panel_puts_it_away(cx: &mut TestAppContext) {
@@ -1380,7 +1380,7 @@ fn a_layer_that_replaces_the_panel_puts_it_away(cx: &mut TestAppContext) {
     assert_eq!(fetches(&mut window), 1);
 }
 
-/// Fix round 1 of S3b, item 6: the call window is closed by the system with the panel open in
+/// The call window is closed by the system with the panel open in
 /// it. A later notice of the sounds of the server reads no list.
 #[gpui::test]
 fn closing_the_call_window_with_the_panel_open_puts_it_away(cx: &mut TestAppContext) {
@@ -1409,7 +1409,7 @@ fn closing_the_call_window_with_the_panel_open_puts_it_away(cx: &mut TestAppCont
 /// The default keys of the Quick Switcher.
 const SWITCHER_KEYS: &str = "secondary-k";
 
-/// Fix round 2 of S3b, item 5: the Quick Switcher opened by its keys over the open panel puts
+/// The Quick Switcher opened by its keys over the open panel puts
 /// the panel away: a notice of the sounds of the server reads no list. Closing the switcher
 /// returns to the panel, which reads the list again as when it opens.
 #[gpui::test]
@@ -1488,7 +1488,7 @@ fn nothing_read(window: &mut Window, before: (u64, u64)) {
     assert_eq!(reads(window), before, "a read of the panel was started");
 }
 
-/// Fix round 3 of S3b, item 3: a place chosen in the Quick Switcher over the panel leaves it
+/// A place chosen in the Quick Switcher over the panel leaves it
 /// closed: no read of the sounds of the person and no fetch of the sounds of the server.
 #[gpui::test]
 fn a_place_chosen_in_the_switcher_over_the_panel_starts_no_read(cx: &mut TestAppContext) {
@@ -1507,7 +1507,7 @@ fn a_place_chosen_in_the_switcher_over_the_panel_starts_no_read(cx: &mut TestApp
     nothing_read(&mut window, before);
 }
 
-/// Fix round 3 of S3b, item 3: another layer that replaces the Quick Switcher over the panel
+/// Another layer that replaces the Quick Switcher over the panel
 /// starts no read of the panel.
 #[gpui::test]
 fn a_layer_that_replaces_the_switcher_over_the_panel_starts_no_read(cx: &mut TestAppContext) {
@@ -1527,7 +1527,7 @@ fn a_layer_that_replaces_the_switcher_over_the_panel_starts_no_read(cx: &mut Tes
     nothing_read(&mut window, before);
 }
 
-/// Fix round 3 of S3b, item 3: the call of the window changes while the Quick Switcher is over
+/// The call of the window changes while the Quick Switcher is over
 /// the panel. Escape shows no panel and starts no read.
 #[gpui::test]
 fn escape_after_the_call_changed_under_the_switcher_shows_no_panel(cx: &mut TestAppContext) {
@@ -1549,7 +1549,7 @@ fn escape_after_the_call_changed_under_the_switcher_shows_no_panel(cx: &mut Test
     nothing_read(&mut window, before);
 }
 
-/// Fix round 2 of S3b, item 5: the administration, opened by the event of the state that a
+/// The administration, opened by the event of the state that a
 /// notification of the system sends, replaces the open panel and puts it away: a notice of the
 /// sounds of the server reads no list.
 #[gpui::test]
@@ -1581,7 +1581,7 @@ fn the_administration_that_replaces_the_panel_puts_it_away(cx: &mut TestAppConte
 /// The requests of the window for the list of the sounds of the server.
 const LIST_PATH: &str = "/api/v1/server/sounds";
 
-/// Fix round 1 of S3b, item 6: the panel is put away while its read of the list of the server
+/// The panel is put away while its read of the list of the server
 /// waits for its answer. The read asks for no file after that, and a later notice of the
 /// sounds of the server reads no list.
 #[gpui::test]

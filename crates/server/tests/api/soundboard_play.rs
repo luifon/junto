@@ -513,7 +513,7 @@ fn typed_events(stream: &Stream, types: &[&str]) -> Vec<(String, Value)> {
     found
 }
 
-/// Review 18 of S3b, and fix round 2 of S3b, item 9b: the raw JSON of the call of a channel,
+/// The raw JSON of the call of a channel,
 /// of the snapshot and of the frames of the event stream names the participant who plays, and
 /// none of them states a sound. A participant state update arrives between the start and the
 /// end event of the play, and it has no field of a play.

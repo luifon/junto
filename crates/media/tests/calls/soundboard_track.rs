@@ -393,7 +393,7 @@ pub(super) fn soundboard_tracks(check: &SoundboardCheck) -> Vec<&(String, TrackS
         .collect()
 }
 
-/// Test 3 of the acceptance (C6): two clients in a call send no soundboard command, and each
+/// Two clients in a call send no soundboard command, and each
 /// publishes and receives the tracks that it does on `main`: its microphone, and the
 /// microphone of the other. The list of `main` is what this test gave on the base commit,
 /// whose media engine is that of `main`, before the soundboard was added.
@@ -2076,7 +2076,7 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// S3b T3: a sound is held until its announce. Nothing of it is heard before its announce, and
+/// A sound is held until its announce. Nothing of it is heard before its announce, and
 /// the onset of its tone comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
 /// the lead-in of the play, the rising tone is heard from its start to its end; announced
 /// 700 ms after it, only the part before the last 500 ms can be lost.
@@ -2145,7 +2145,7 @@ fn gaps_of(samples: &[f32], rate: u32, hz: f32, other: f32) -> Vec<f32> {
         .collect()
 }
 
-/// F2 of the review of the hold: Ann stops a sound that Ben holds, and plays another one
+/// Ann stops a sound that Ben holds, and plays another one
 /// 200 ms later. Ben hears the delayed end of the first sound whole (what the player sent of it
 /// after its lead-in), and nothing of the second before its own announce, after which he hears
 /// it whole; each sound plays with no gap inside it.
@@ -2241,7 +2241,7 @@ async fn hushed(ann: &App, ben: &App) {
     tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
-/// N1 of S3b T3: the voice of a person whose soundboard sound is held is not delayed. Ann's
+/// The voice of a person whose soundboard sound is held is not delayed. Ann's
 /// voice starts together with a sound whose announce comes 400 ms later: Ben hears the voice
 /// before the announce, and its onset is that of a voice without a sound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2325,7 +2325,7 @@ async fn sees_picture(ben: &App, of: &App, left: (u8, u8, u8), right: (u8, u8, u
     .expect("the engine runs");
 }
 
-/// N2 of S3b T3: the camera of a person whose soundboard sound is held goes on. Ann's picture
+/// The camera of a person whose soundboard sound is held goes on. Ann's picture
 /// changes after her sound started; Ben sees the new picture while the sound is still held,
 /// before its announce. The delay of the picture is not measured.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

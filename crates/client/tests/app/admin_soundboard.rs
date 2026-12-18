@@ -477,7 +477,7 @@ fn every_action_of_the_page_is_taken_from_the_keyboard(cx: &mut TestAppContext) 
     window.until("removed", |_| listed(&world, &admin).is_empty());
 }
 
-/// Step 7b picture finding 2: a sound without an emoji shows the general sign of a sound in
+/// A sound without an emoji shows the general sign of a sound in
 /// its row, as the panel of a call does.
 #[gpui::test]
 fn a_sound_without_an_emoji_shows_the_sign_of_a_sound_in_its_row(cx: &mut TestAppContext) {
@@ -518,7 +518,7 @@ fn row_refusal(window: &mut Window, sound: &ServerSound) -> Option<String> {
         .and_then(|view| view.refused(AskKind::ChangeSound(id)).map(str::to_owned))
 }
 
-/// Step 7b picture finding 3: the server refuses a change with `conflict` for a name that
+/// The server refuses a change with `conflict` for a name that
 /// another sound has and for a sound that another person changed meanwhile. The row states
 /// which of the two it is, and no control moves.
 #[gpui::test]
@@ -589,7 +589,7 @@ fn a_conflicting_change_states_whether_the_name_is_taken_or_the_sound_changed(
     assert_eq!(bounds_of(&mut window, "admin-form-send"), send);
 }
 
-/// Review W3: a holder of "use soundboard" receives the change of another person while the
+/// A holder of "use soundboard" receives the change of another person while the
 /// form of a new name or the emoji choices are open. The request names the name and emoji
 /// that the person saw when they opened, so the change is refused as made meanwhile and does
 /// not overwrite the other person's; sent again, it names what the page now shows.
@@ -674,7 +674,7 @@ fn patches(proxy: &crate::support::FaultProxy, sound: &ServerSound) -> usize {
         .count()
 }
 
-/// Review W5: while the change of an emoji is on its way, the emoji choices of the sound take
+/// While the change of an emoji is on its way, the emoji choices of the sound take
 /// no press: a second emoji and "No emoji" send nothing, and the first change is kept.
 #[gpui::test]
 fn the_emoji_choices_take_no_press_while_a_change_of_the_sound_is_on_its_way(
@@ -727,7 +727,7 @@ fn the_emoji_choices_take_no_press_while_a_change_of_the_sound_is_on_its_way(
     assert_eq!(patches(&proxy, &gong), 1);
 }
 
-/// Review W4 (a) and (c): the server checks `replaces` before the names, so a refused change
+/// The server checks `replaces` before the names, so a refused change
 /// of a sound that changed meanwhile is stated as such even when the wanted name is now on
 /// another sound. The one read of the list that tells which is the list the page shows.
 #[gpui::test]
@@ -769,7 +769,7 @@ fn a_change_made_meanwhile_is_stated_before_a_taken_name_from_one_read(cx: &mut 
     assert_eq!(list_requests(&proxy), reads + 1, "one read of the list");
 }
 
-/// Review W4 (b): when the read that tells which conflict it is fails, the page states that,
+/// When the read that tells which conflict it is fails, the page states that,
 /// claims no new list, and reads no second time.
 #[gpui::test]
 fn a_conflict_whose_list_is_not_read_says_so(cx: &mut TestAppContext) {
@@ -807,7 +807,7 @@ fn a_conflict_whose_list_is_not_read_says_so(cx: &mut TestAppContext) {
     assert_eq!(page_sounds(&mut window).unwrap()[0].name, "Gong");
 }
 
-/// Review W4 (d): a person who holds only "manage soundboard" gets no event, so a name that
+/// A person who holds only "manage soundboard" gets no event, so a name that
 /// the page lists can be free on the server. The local refusal of a taken name reads the
 /// list, and the next try is checked against what it read.
 #[gpui::test]

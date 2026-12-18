@@ -2870,7 +2870,7 @@ fn the_fifty_first_frame_drops_the_oldest_and_then_the_quiet_frames_at_the_front
     assert_eq!(hold.give(7), 7);
 }
 
-/// F4: a frame waits at most 500 ms by the time at which it was received, also when no frame
+/// A frame waits at most 500 ms by the time at which it was received, also when no frame
 /// came in between.
 #[test]
 fn a_waiting_frame_received_more_than_500_ms_before_is_not_released() {
@@ -3003,7 +3003,7 @@ fn the_close_removes_the_granted_frames() {
     assert_eq!(hold.held(), waiting(&[300]));
 }
 
-/// F3: a close and a new grant that both fall between two reads of the task are seen by the
+/// A close and a new grant that both fall between two reads of the task are seen by the
 /// number: the frames that wait are released before the frames that come after.
 #[test]
 fn a_close_and_a_new_grant_between_two_reads_release_the_frames_that_wait() {
@@ -3147,7 +3147,7 @@ fn the_grant_number_rises_at_each_change_to_passing_and_at_each_new_play() {
     assert_eq!(grant.shared.get(now), (3, Phase::Running));
 }
 
-/// F5: the task reads the grant as closed from the close of the gate on, before the engine
+/// The task reads the grant as closed from the close of the gate on, before the engine
 /// handles the close.
 #[test]
 fn the_task_reads_the_grant_as_closed_from_the_close_of_the_gate() {
@@ -3204,7 +3204,7 @@ async fn the_close_of_an_announce_counts_the_lead_in_of_the_sender() {
     );
 }
 
-/// F5: an end that leaves the close of the gate unchanged sets no timer.
+/// An end that leaves the close of the gate unchanged sets no timer.
 #[tokio::test(start_paused = true)]
 async fn an_end_that_leaves_the_close_unchanged_tells_no_close() {
     let ann = AccountId::generate();
@@ -3432,7 +3432,7 @@ async fn without_an_announce_only_quiet_frames_reach_the_source() {
     assert!(mixed.iter().all(|value| *value == 0), "{mixed:?}");
 }
 
-/// F11 through the task: a frame whose one loud sample is at any place waits for the announce.
+/// A frame whose one loud sample is at any place waits for the announce.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frame_whose_one_loud_sample_is_at_any_place_waits_for_the_announce() {
     for place in PLACES {
@@ -3551,7 +3551,7 @@ async fn after_the_end_event_the_gate_closes_after_the_margin_and_the_close_empt
     assert_eq!(heard[1..], values(6_000..6_007));
 }
 
-/// F2: the frames of a second sound of the person, received after the end event of the first
+/// The frames of a second sound of the person, received after the end event of the first
 /// and a boundary, wait for their own announce and are then mixed whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_sound_after_an_end_event_and_eight_quiet_frames_waits_for_its_announce() {
@@ -3575,7 +3575,7 @@ async fn a_second_sound_after_an_end_event_and_eight_quiet_frames_waits_for_its_
     assert_eq!(heard, expected);
 }
 
-/// F1: a listener that has no announce of a sound and the announce of the next one, after a
+/// A listener that has no announce of a sound and the announce of the next one, after a
 /// boundary, mixes only the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listener_without_the_announce_of_a_sound_mixes_only_the_announced_one_after_it() {
@@ -3608,7 +3608,7 @@ async fn an_announce_after_a_full_quiet_run_and_before_the_next_sound_mixes_only
     assert_eq!(heard, values(2_000..2_038));
 }
 
-/// N3: while another person's sound is held, the first frame of an own play reaches the own
+/// While another person's sound is held, the first frame of an own play reaches the own
 /// ear in the same step as the source: the own ear never passes through a hold. The first
 /// blocks of the ear are the first samples of the sound in order, with no lead-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

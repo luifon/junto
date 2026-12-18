@@ -2059,7 +2059,7 @@ mod tests {
         }
     }
 
-    /// Review finding 2 of round 2 of the S2a rewrite: the older of two fetches stalls inside
+    /// The older of two fetches stalls inside
     /// its first poll, just before its list turn, and the window aborts it and starts a newer
     /// one. The older takes its turn when it goes on, before its task ends; the newer takes its
     /// turn after that, so that the cache lets it change the files of the server and its list

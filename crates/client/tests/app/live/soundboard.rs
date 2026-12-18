@@ -655,7 +655,7 @@ fn pitched(millis: u32, hz: f32) -> Vec<u8> {
 /// The pitch of a sound that the person listens to in the settings.
 const LISTENED_HZ: f32 = 1_000.0;
 
-/// Step 7b, test 2: a sound added in the settings is in "My sounds" of the panel.
+/// A sound added in the settings is in "My sounds" of the panel.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_sound_added_in_the_settings_is_in_my_sounds_of_the_panel(cx: &mut TestAppContext) {
@@ -692,7 +692,7 @@ fn a_sound_added_in_the_settings_is_in_my_sounds_of_the_panel(cx: &mut TestAppCo
     scene.leave();
 }
 
-/// Step 7b, test 8: a holder of "use soundboard" with the panel open sees each change of the
+/// A holder of "use soundboard" with the panel open sees each change of the
 /// sounds of the server that another client makes, through the events of the server.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -750,7 +750,7 @@ fn no_play_listed(world: &World, window: &mut Window) {
     }
 }
 
-/// Step 7a fix 2 and 9: a moderator moves the person to another call while the panel is
+/// A moderator moves the person to another call while the panel is
 /// open with a refusal. A press on a sound as it was drawn for the first call plays nothing
 /// in the second; the next drawing puts the panel away, and the refusal is not shown in the
 /// new call.
@@ -810,7 +810,7 @@ fn a_move_to_another_call_puts_the_panel_away_and_a_press_drawn_before_plays_not
     scene.leave();
 }
 
-/// Step 7a fix 1: "use soundboard" is taken from a member who also holds "manage soundboard"
+/// The permission "use soundboard" is taken from a member who also holds "manage soundboard"
 /// while the panel fetches the files of several sounds into an empty cache. After the window
 /// holds the permission no longer, the cache asks for no further file.
 #[gpui::test]
@@ -858,7 +858,7 @@ fn a_revoked_use_soundboard_stops_the_fetch_of_the_server_sounds(cx: &mut TestAp
     scene.leave();
 }
 
-/// Step 7a fix 7: one file of the server answers a fault. The other sounds can be played,
+/// One file of the server answers a fault. The other sounds can be played,
 /// and the failed one is disabled with its reason.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -901,7 +901,7 @@ fn one_failed_file_disables_its_sound_and_the_others_can_be_played(cx: &mut Test
     scene.leave();
 }
 
-/// Step 7a fix 13: without "use soundboard" the window asks the server for no list and no
+/// Without "use soundboard" the window asks the server for no list and no
 /// file of its sounds, in the call and with the call window.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -935,7 +935,7 @@ fn without_use_soundboard_the_window_asks_for_no_sound_list_and_no_file(cx: &mut
     scene.leave();
 }
 
-/// Step 7a fix 13: an open panel stays when "use soundboard" is taken, in the main window
+/// An open panel stays when "use soundboard" is taken, in the main window
 /// and in the call window: it states the reason and shows no server sound, and nothing more
 /// is asked of the server. When the permission returns, the open panel reads the list again.
 #[gpui::test]
@@ -1298,7 +1298,7 @@ fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
     })
 }
 
-/// Fix round 2 of S2a: "use soundboard" is taken while the first read of the list waits at
+/// The permission "use soundboard" is taken while the first read of the list waits at
 /// the proxy, and given again with the panel still open. The grant reads the list exactly
 /// once.
 #[gpui::test]
@@ -1355,7 +1355,7 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
     scene.leave();
 }
 
-/// Fix round 2 of S2a: between the notice of changed permissions and the snapshot with the
+/// Between the notice of changed permissions and the snapshot with the
 /// new permissions, which waits at the proxy, the window asks for no list and no file of
 /// the server sounds, after a revoke and after a grant. After the snapshot a revoke asks
 /// for nothing and a grant reads the list once.
@@ -1464,7 +1464,7 @@ fn no_sound_is_asked_for_between_a_permission_notice_and_its_snapshot(cx: &mut T
     scene.leave();
 }
 
-/// Review finding A of S2a: "use soundboard" is given while the panel is open, and the
+/// The permission "use soundboard" is given while the panel is open, and the
 /// snapshot with the new permissions is installed while the event stream still connects,
 /// because its subscription waits at the proxy. The list is read exactly once, after the
 /// stream is live.
@@ -1570,7 +1570,7 @@ fn seat(window: &mut Window) -> Option<String> {
         .map(|call| call.identity)
 }
 
-/// Fix round 1 of the S2a rewrite, item 3: the list that the panel read in one seat of a
+/// The list that the panel read in one seat of a
 /// call stays in that seat. In a new seat on the same server, a snapshot reads no list
 /// before the panel opens, and the panel that opens shows no row of the earlier seat before
 /// its own list is read.
@@ -1645,7 +1645,7 @@ fn a_new_seat_on_the_same_server_reads_and_shows_no_list_of_the_seat_before(
     scene.leave();
 }
 
-/// Fix round 1 of the S2a rewrite, the ready rows after a notice of changed permissions: a
+/// A
 /// fetch of the server sounds deleted the file of a listed sound and waits for the file of
 /// another at the proxy when a notice of changed permissions stops it. The fetch started with
 /// no fetch running, so only that notice ends it, and the panel draws the list that it read
@@ -1881,7 +1881,7 @@ fn denied_before_the_notice(scene: &mut Scene, step: Step) {
     );
 }
 
-/// Fix round 2 of the S2a rewrite, item 1 (a): a fetch deleted the file of a sound that the
+/// A fetch deleted the file of a sound that the
 /// panel lists, and the window handles the state that denies "use soundboard" before the
 /// notice of changed permissions, which stops the fetch. After the grant, while the list is
 /// read again, the panel shows no sound of the earlier list as ready.
@@ -1969,7 +1969,7 @@ fn take_newer_turn(scene: &mut Scene, step: Step) {
         .unwrap();
 }
 
-/// Fix round 2 of the S2a rewrite, item 1 (b), and review finding 2 of its round 2: the cache
+/// The cache
 /// itself ends the fetch that deleted the file of a listed sound with `stopped`, before any
 /// notice, because a newer list turn of the server started meanwhile. The administration page
 /// reads the list without a turn of the cache: the turn that the test takes stands for a newer
@@ -2071,7 +2071,8 @@ fn a_fetch_that_the_cache_stopped_leaves_no_sound_ready(cx: &mut TestAppContext)
     scene.leave();
 }
 
-/// Fix round 2 of the S2a rewrite, item 1 (c): as in (a), and the list request that the grant
+/// As in `a_fetch_stopped_by_a_denying_state_before_its_notice_leaves_no_sound_ready`, and the
+/// list request that the grant
 /// makes is refused. The panel states the failure, not the list of before the stopped fetch.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -2129,7 +2130,7 @@ fn a_failed_read_after_a_stopped_fetch_shows_the_failure_and_not_the_earlier_lis
     scene.leave();
 }
 
-/// Review finding 1 of round 2 of the S2a rewrite: a fetch runs for the list that the panel
+/// A fetch runs for the list that the panel
 /// read, and deleted the file of a listed sound, when a notice of a changed sound starts a new
 /// fetch, whose list request waits at the proxy. The new fetch stops the running one, and the
 /// window draws the panel again in that update: with no other change of the state, the drawn
@@ -2262,7 +2263,7 @@ fn press_sends_a_play(cx: &mut TestAppContext, before_join: impl FnOnce(&mut Win
     scene.leave();
 }
 
-/// S3b B: a muted person may play.
+/// A muted person may play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_muted_person_sees_the_soundboard_enabled_and_a_press_sends_the_play(cx: &mut TestAppContext) {
@@ -2274,7 +2275,7 @@ fn a_muted_person_sees_the_soundboard_enabled_and_a_press_sends_the_play(cx: &mu
     });
 }
 
-/// S3b B: a person whose system gives no microphone may play.
+/// A person whose system gives no microphone may play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_person_without_a_microphone_sees_the_soundboard_enabled_and_a_press_sends_the_play(
@@ -2287,7 +2288,7 @@ fn a_person_without_a_microphone_sees_the_soundboard_enabled_and_a_press_sends_t
     });
 }
 
-/// S3b B: a person at the permission prompt of the system may play.
+/// A person at the permission prompt of the system may play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sends_the_play(
@@ -2301,7 +2302,7 @@ fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sen
     });
 }
 
-/// S3b C2: a press sends one play request, and after its answer the samples of the sound
+/// A press sends one play request, and after its answer the samples of the sound
 /// play on the own track once. The answer is held for less than the length of the sound.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -2333,7 +2334,7 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     scene.leave();
 }
 
-/// S3b C2: of quick presses one request is sent at a time, and only the newest press plays.
+/// Of quick presses one request is sent at a time, and only the newest press plays.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn quick_presses_send_one_request_at_a_time_and_play_the_newest(cx: &mut TestAppContext) {
@@ -2376,7 +2377,7 @@ fn quick_presses_send_one_request_at_a_time_and_play_the_newest(cx: &mut TestApp
     scene.leave();
 }
 
-/// S3b C2: a refused play states the reason of the server in the panel, plays nothing and
+/// A refused play states the reason of the server in the panel, plays nothing and
 /// moves no control.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -2418,7 +2419,7 @@ fn a_refused_press_plays_nothing_and_states_the_reason(cx: &mut TestAppContext) 
     scene.leave();
 }
 
-/// S3b C3: Stop ends the play on the server and stops the own track.
+/// Stop ends the play on the server and stops the own track.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContext) {
@@ -2447,7 +2448,7 @@ fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContex
     scene.leave();
 }
 
-/// S3b C5: a play of another person in the call of this device reaches the gate of the
+/// A play of another person in the call of this device reaches the gate of the
 /// engine with its call; a play of another call does not.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -2539,7 +2540,7 @@ fn tile_mark(window: &mut Window, person: AccountId) -> bool {
     )))
 }
 
-/// S3b D: the tile of a person who plays shows the mark from the start event until the end
+/// The tile of a person who plays shows the mark from the start event until the end
 /// event; a snapshot that replaces the state of the server drops it. Each end is required
 /// within 3 s of its cause, well before the clock of the device would end the mark of a sound
 /// of 8 s.
@@ -2605,7 +2606,7 @@ fn the_tile_of_a_player_shows_the_mark_from_the_start_event_until_the_end_event(
     scene.leave();
 }
 
-/// S3b D: the own play is marked on the own tile, and a sound without an emoji shows the
+/// The own play is marked on the own tile, and a sound without an emoji shows the
 /// general sound sign.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -2660,7 +2661,7 @@ fn admin_plays_samples(
     play_id
 }
 
-/// The real check of S3b: the administrator plays a server sound; the window hears it on the
+/// The administrator plays a server sound; the window hears it on the
 /// second track of the administrator and marks the tile until the end. A stop ends the mark
 /// at once. After the window mutes the sounds of the administrator, a play is marked and not
 /// heard.
@@ -2737,7 +2738,7 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     scene.leave();
 }
 
-/// S3b H1 and H2: after Escape puts the panel away, a later change of the server sounds reads
+/// After Escape puts the panel away, a later change of the server sounds reads
 /// no list, although the window holds the list that the panel read; opening the panel again
 /// reads it.
 #[gpui::test]
@@ -2812,7 +2813,7 @@ fn ready_sounds(scene: &mut Scene, sounds: &[(&str, u32)]) -> Vec<ServerSound> {
     added
 }
 
-/// Fix round 1 of S3b, item 1: the server takes a play while a newer press waits, and the
+/// The server takes a play while a newer press waits, and the
 /// request of the newer press is refused. The play that the server took is ended on the
 /// server, nothing plays, and the refusal is stated.
 #[gpui::test]
@@ -2843,7 +2844,7 @@ fn a_play_taken_while_a_newer_press_waits_is_ended_when_the_newer_request_fails(
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 2: while A plays, the request of B waits at the proxy; Stop and
+/// While A plays, the request of B waits at the proxy; Stop and
 /// then a press on C. C is sent only after the answer of B, the play of B is ended, and C
 /// plays.
 #[gpui::test]
@@ -2976,7 +2977,7 @@ fn ended_on_the_server(
     );
 }
 
-/// Fix round 1 of S3b, item 3, fix round 2, item 3, and fix round 3, item 7: the answer of a
+/// The answer of a
 /// play arrives while the window shows that the call reconnects, with the same identity:
 /// nothing plays, the end of that play succeeds on the server, and the server's end event of
 /// that play states a time before the length of the sound after the press.
@@ -3014,7 +3015,7 @@ fn an_answer_that_arrives_while_the_call_reconnects_plays_nothing(cx: &mut TestA
     scene.leave();
 }
 
-/// Fix round 2 of S3b, item 2: a press waits while the request of an earlier press is out,
+/// A press waits while the request of an earlier press is out,
 /// and the answer of that request arrives while the call reconnects. The waiting press is
 /// dropped; once the call is connected again a fresh press sends its request and plays.
 #[gpui::test]
@@ -3097,7 +3098,7 @@ fn a_press_that_waited_asks_for_no_play_once_the_grant_is_taken(cx: &mut TestApp
     scene.leave();
 }
 
-/// Fix round 2 of S3b, item 1, and fix round 3, items 6 and 7: while a sound plays, the
+/// While a sound plays, the
 /// request of A waits for its answer; Stop ends the shown play on the server and stops the own
 /// track, then a press on B. The server took A, and the request of B fails. The end of A
 /// succeeds on the server, and the server's end event of A states a time before the length of
@@ -3153,7 +3154,7 @@ fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fa
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 3: the answer of a play arrives after a moderator moved the
+/// The answer of a play arrives after a moderator moved the
 /// person to another call: nothing plays in the new call, and the play is ended on the
 /// server.
 #[gpui::test]
@@ -3199,7 +3200,7 @@ fn own_listed(window: &mut Window) -> Option<SoundPlayId> {
     })
 }
 
-/// Fix round 1 of S3b, item 4: the play is ended on the server, and its start and end events
+/// The play is ended on the server, and its start and end events
 /// reach the window, before the answer: the answer plays nothing and shows no progress and no
 /// refusal.
 #[gpui::test]
@@ -3230,7 +3231,7 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 4, and fix round 2, item 9c: the server ends the play by its time,
+/// The server ends the play by its time,
 /// and the start and end events reach the window before the answer: no progress and no Stop
 /// are shown.
 #[gpui::test]
@@ -3255,7 +3256,7 @@ fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppCo
     scene.leave();
 }
 
-/// Fix round 3 of S3b, item 1: the request of a press reaches the server only after the length
+/// The request of a press reaches the server only after the length
 /// of the sound and the margin of the server have passed since it was sent, so the server
 /// keeps the play past its answer, and no event of the play has reached the window: the answer
 /// plays the sound on the own track.
@@ -3295,7 +3296,7 @@ fn an_answer_after_the_length_of_the_sound_plays_while_the_server_keeps_the_play
     scene.leave();
 }
 
-/// Fix round 3 of S3b, item 1: while the own track plays a sound, an end event of an older own
+/// While the own track plays a sound, an end event of an older own
 /// play stops nothing; the end event of the play that the track plays stops the track.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -3686,7 +3687,7 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 7: the stored volume and muted people reach the engine of a call
+/// The stored volume and muted people reach the engine of a call
 /// only right before the first announce of the play of another person, and a later change of
 /// the slider reaches it at once.
 #[gpui::test]
@@ -3739,7 +3740,7 @@ fn the_first_announce_of_a_call_comes_after_the_volume_and_the_muted_people(
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 8: the request that ends the play fails. The own track stops at
+/// The request that ends the play fails. The own track stops at
 /// once, the panel states the reason, and Stop stays for that play: a second Stop sends the
 /// end again.
 #[gpui::test]
@@ -3772,7 +3773,7 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 10 (review 20): after Stop of the window, the end of the play
+/// After Stop of the window, the end of the play
 /// succeeds on the server, and the administrator, whose engine was told of the play, hears the
 /// sound of the window go silent within a deadline measured from the Stop.
 #[gpui::test]
@@ -3838,7 +3839,7 @@ fn stop_ends_the_play_on_the_server_and_silences_it_for_the_others(cx: &mut Test
     scene.leave();
 }
 
-/// Fix round 1 of S3b, item 10 (review 26): Enter on Stop stops the play, and the focus
+/// Enter on Stop stops the play, and the focus
 /// returns to the button of the sound after that stop and after the natural end of a play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -3881,7 +3882,7 @@ fn top_of(window: &mut Window, selector: &'static str) -> gpui::Pixels {
     window.cx.debug_bounds(selector).unwrap().origin.y
 }
 
-/// Item E of S3b: the tile menu of another person in a call with the soundboard offers to
+/// The tile menu of another person in a call with the soundboard offers to
 /// mute the sounds of that person, below the volume and the pin. Choosing it stores the mute
 /// and passes it to the engine of the call; the menu of the person's row in the channel list
 /// offers the same item, which then unmutes.
@@ -4000,7 +4001,7 @@ fn share_menu(window: &mut Window, person: AccountId) -> Vec<&'static str> {
     menu_order(window)
 }
 
-/// Fix round 3 of S3b, item 5: in the menu of the share of another person, the item for the
+/// In the menu of the share of another person, the item for the
 /// sounds of the person comes right after the pin, before Watch or Stop watching and the mute
 /// of the sound of the share. On a server without a soundboard the menu has the same items
 /// without it.
@@ -4074,7 +4075,7 @@ fn the_share_menu_offers_the_sounds_item_right_after_the_pin(cx: &mut TestAppCon
     scene.leave();
 }
 
-/// Item E of S3b: in a call on a server without a soundboard, the menus of another person
+/// In a call on a server without a soundboard, the menus of another person
 /// offer no item for the sounds of that person.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -4108,7 +4109,7 @@ fn without_a_soundboard_the_menus_of_a_person_offer_no_item_for_the_sounds(
     scene.leave();
 }
 
-/// Fix round 2 of S3b, item 7: with the event stream held, A plays, and its Stop fails only
+/// With the event stream held, A plays, and its Stop fails only
 /// later; B replaces it and its Stop succeeds. The failure of the Stop of A arrives within the
 /// length of A: the panel shows no Stop for A, which the server has replaced.
 #[gpui::test]
@@ -4194,7 +4195,7 @@ fn stop_restored(
     assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
 }
 
-/// Fix round 3 of S3b, item 2, in the order of the review: with the event stream held, A and
+/// With the event stream held, A and
 /// then B are answered and play; Stop of B, whose end is refused later. The start event of A,
 /// an earlier play, reaches the window after the Stop and before the refusal: Stop and the
 /// reason are shown for B.
@@ -4226,7 +4227,7 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
     scene.leave();
 }
 
-/// Fix round 3 of S3b, item 2: the answer of A, pressed in an earlier call, waits while the
+/// The answer of A, pressed in an earlier call, waits while the
 /// person is moved to another call, where B plays. After the Stop of B the answer of A
 /// arrives and its play is ended; then the end of B is refused: Stop and the reason are shown
 /// for B.
@@ -4333,7 +4334,7 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     scene.leave();
 }
 
-/// Fix round 3 of S3b, item 2: after the Stop of B, a press on C is sent, and its answer
+/// After the Stop of B, a press on C is sent, and its answer
 /// waits. The start event of C reaches the window before the refusal of the end of B: C
 /// replaced B on the server, so no Stop and no reason are shown for B. C plays after its
 /// answer.
@@ -4499,7 +4500,7 @@ fn sounds_muted(window: &mut Window, server_id: ServerId, person: AccountId) -> 
     })
 }
 
-/// Fix round 2 of S3b, item 10: in a call of a direct message or of a group, the tile menu of
+/// In a call of a direct message or of a group, the tile menu of
 /// another person offers to mute the sounds of that person, right after the volume and the
 /// pin; choosing it mutes the person on the server of the call and stores it, and the item
 /// then reads "Unmute". The own tile has no such item.
