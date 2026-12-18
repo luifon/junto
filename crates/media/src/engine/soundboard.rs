@@ -258,6 +258,10 @@ pub struct SoundboardCheck {
     pub remote_muted: Vec<(TrackSid, bool)>,
     /// The reads of dead entries that `UnsettledReads` has still to make unsettled.
     pub unsettled_reads: u32,
+    /// The mute events of a person with two or more received tracks that started a ranking.
+    pub mute_events: u64,
+    /// The rankings that such mute events started and that have run.
+    pub mute_rankings: u64,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -1748,6 +1752,10 @@ pub(super) struct State {
     unsettled_reads: u32,
     #[cfg(feature = "test-support")]
     mute_delay: Option<Duration>,
+    #[cfg(feature = "test-support")]
+    mute_events: u64,
+    #[cfg(feature = "test-support")]
+    mute_rankings: u64,
 }
 
 impl State {
@@ -1796,6 +1804,10 @@ impl State {
             unsettled_reads: 0,
             #[cfg(feature = "test-support")]
             mute_delay: None,
+            #[cfg(feature = "test-support")]
+            mute_events: 0,
+            #[cfg(feature = "test-support")]
+            mute_rankings: 0,
         }
     }
 
@@ -2551,7 +2563,10 @@ impl Actor {
             Message::Tick(at) => self.soundboard_tick(at),
             Message::GateDue => self.soundboard.gate_due(),
             #[cfg(feature = "test-support")]
-            Message::MuteChanged => self.soundboard.sync_gains(),
+            Message::MuteChanged => {
+                self.soundboard.mute_rankings += 1;
+                self.soundboard.sync_gains();
+            }
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
             Message::Check(reply) => {
@@ -3250,9 +3265,13 @@ impl Actor {
             return;
         }
         #[cfg(feature = "test-support")]
-        if let Some(delay) = self.soundboard.mute_delay {
-            self.soundboard.tell_later(delay, Message::MuteChanged);
-            return;
+        {
+            self.soundboard.mute_events += 1;
+            if let Some(delay) = self.soundboard.mute_delay {
+                self.soundboard.tell_later(delay, Message::MuteChanged);
+                return;
+            }
+            self.soundboard.mute_rankings += 1;
         }
         self.soundboard.sync_gains();
     }
@@ -3394,6 +3413,8 @@ impl Actor {
             dead_unpublished: self.soundboard.dead_unpublished.clone(),
             remote_muted,
             unsettled_reads: self.soundboard.unsettled_reads,
+            mute_events: self.soundboard.mute_events,
+            mute_rankings: self.soundboard.mute_rankings,
         }
     }
 }

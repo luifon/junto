@@ -1988,18 +1988,32 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
 /// Ann plays the rising tone, and Ben is given its announce `after` its lead-in. Returns what
 /// Ben heard, timed from the play; the gate of Ann is closed again at the end.
 async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
-    held_play_when(ann, ben, after, None).await.0
+    held_play_when(ann, ben, after, None, false).await.0
 }
 
 /// As `held_play`; with `unmuted`, the announce waits until Ben sees that publication unmuted.
-/// Also returns the check of Ben right after the announce.
+/// With `ranking_waits`, Ben's engine has taken the mute event of the unmute before the
+/// announce and has not yet run the ranking that it started, as a ranking delayed by
+/// `soundboard_delay_mute_changes` does. Also returns the check of Ben right after the
+/// announce.
 async fn held_play_when(
     ann: &App,
     ben: &App,
     after: Duration,
     unmuted: Option<&TrackSid>,
+    ranking_waits: bool,
 ) -> (Heard, SoundboardCheck) {
     let rise = Duration::from_millis(u64::from(RISE_MS));
+    let before = if ranking_waits {
+        ben.until_check(
+            "the rankings of the earlier mute events have run",
+            |check| check.mute_rankings == check.mute_events,
+        )
+        .await;
+        Some(ben.check().await)
+    } else {
+        None
+    };
     ben.host.record_played();
     let started = tokio::time::Instant::now();
     ann.engine
@@ -2011,6 +2025,13 @@ async fn held_play_when(
         })
         .await;
     }
+    if let Some(before) = &before {
+        ben.until_check(
+            "Ben's engine has taken the mute event of the unmute",
+            |check| check.mute_events > before.mute_events,
+        )
+        .await;
+    }
     let play = SoundPlayId::generate();
     ben.engine.soundboard(Soundboard::Announce {
         person: ann.account,
@@ -2018,6 +2039,16 @@ async fn held_play_when(
         length: rise,
     });
     let at_announce = ben.check().await;
+    if let Some(before) = &before {
+        assert!(
+            at_announce.mute_events > before.mute_events
+                && at_announce.mute_rankings == before.mute_rankings,
+            "the ranking of the unmute does not wait at the announce: before the play {} events \
+             and {} rankings, at the announce {at_announce:?}",
+            before.mute_events,
+            before.mute_rankings
+        );
+    }
     tokio::time::sleep_until(started + rise + Duration::from_millis(1_500)).await;
     ben.engine.soundboard(Soundboard::Ended {
         person: ann.account,
@@ -3186,6 +3217,10 @@ async fn a_dead_entry_over_a_full_new_connection_while_the_source_is_taken_is_no
         reconnected(&ann).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let after = ann.check().await;
+        assert!(
+            !as_the_server_states(&ann, &room, &identity).await,
+            "the media server allows the source Unknown to Ann in the new session"
+        );
         let held = server_audio(&room, &identity).await;
         eprintln!(
             "after the full new connection: {:?}; the media server holds {held:?}",
@@ -3500,7 +3535,14 @@ async fn a_return_between_two_withdrawals_held_in_the_engine_keeps_the_recovery(
 async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
     let (ann, ben, new, dead) = beside_a_dead_subscription(delay).await;
     for press in ["the first press", "the next press"] {
-        let heard = held_play(&ann, &ben, Duration::from_millis(100)).await;
+        let (heard, _) = held_play_when(
+            &ann,
+            &ben,
+            Duration::from_millis(100),
+            None,
+            delay.is_some(),
+        )
+        .await;
         eprintln!("Ben heard {press} beside the dead subscription: {heard:?}");
         assert!(heard.lost_by_level_ms[1] < 150.0, "{press}: {heard:?}");
         assert!(heard.lost_by_length_ms < 60.0, "{press}: {heard:?}");
@@ -3567,7 +3609,7 @@ async fn an_announce_before_the_ranking_of_an_unmute_gives_the_gain_to_the_unmut
         let (ann, ben, new, dead) =
             beside_a_dead_subscription(Some(Duration::from_millis(900))).await;
         let (heard, at_announce) =
-            held_play_when(&ann, &ben, Duration::from_millis(100), Some(&new.0)).await;
+            held_play_when(&ann, &ben, Duration::from_millis(100), Some(&new.0), true).await;
         eprintln!(
             "Ben heard the press beside the dead subscription: {heard:?}; at the announce: \
              valid {:?}, dead {:?}",
