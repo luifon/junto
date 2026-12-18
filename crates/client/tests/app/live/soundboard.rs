@@ -4304,7 +4304,10 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
 /// The answer of A, pressed in an earlier call, waits while the
 /// person is moved to another call, where B plays. After the Stop of B the answer of A
 /// arrives and its play is ended; then the end of B is refused: Stop and the reason are shown
-/// for B.
+/// for B. From before the press of B the clock of the own play is held, and from its start
+/// event the events and the clock of the window, so that B is still current at the refusal
+/// however long the steps take: neither its time nor its end event nor the end of its mark
+/// has come.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut TestAppContext) {
@@ -4345,13 +4348,19 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     open_panel(&mut scene.window);
     ready(&mut scene.window, &sounds[1]);
     let window = &mut scene.window;
-    window.click(server_key(&sounds[1]));
-    window.until("B plays", |window| {
-        window.shows("soundboard-stop") && own_play(window).is_some()
+    let held_at = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at));
     });
-    let (second, started) = own_play(window)
-        .map(|play| (play.play_id, play.started))
-        .unwrap();
+    window.click(server_key(&sounds[1]));
+    window.until("B plays and its start event is handled", |window| {
+        window.shows("soundboard-stop")
+            && own_play(window).is_some_and(|play| play.seen)
+            && own_listed(window) == own_play(window).map(|play| play.play_id)
+    });
+    proxy.hold_events();
+    window.hold_clock();
+    let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_answers_except(usize::MAX);
     window.until("the answer of A passed the proxy", |_| {
@@ -4363,7 +4372,27 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
         !ends_of(proxy, first).is_empty()
     });
     proxy.release_requests();
-    stop_restored(window, proxy, second, started);
+    window.until("the end of the play failed", |_| {
+        ends_of(proxy, second) == [Some(400)]
+    });
+    window.until("Stop and the reason are shown", |window| {
+        window.shows("soundboard-stop") && window.shows("soundboard-refused")
+    });
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(second));
+    assert_eq!(
+        own_listed(window),
+        Some(second),
+        "B is still the listed play"
+    );
+    assert!(
+        !own_ended(window).contains(&second),
+        "the end event of B was handled"
+    );
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
