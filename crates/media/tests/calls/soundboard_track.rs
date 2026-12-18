@@ -1948,6 +1948,9 @@ struct Heard {
     /// From the level of the 2nd and of the 6th heard block against the end of the ramp: the
     /// time into the sound at that block minus the blocks before it.
     lost_by_level_ms: [f32; 2],
+    /// From the start of the recording to when the announce was given to the engine of the
+    /// listener, and to when the engine answered the check that it took after the announce.
+    announce_ms: [f32; 2],
 }
 
 fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
@@ -1982,6 +1985,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         onset_ms: heard[0].0 as f32 * BLOCK_MS,
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
         lost_by_level_ms: [lost_at(2), lost_at(6)],
+        announce_ms: [0.0; 2],
     }
 }
 
@@ -2033,12 +2037,14 @@ async fn held_play_when(
         .await;
     }
     let play = SoundPlayId::generate();
+    let given = started.elapsed();
     ben.engine.soundboard(Soundboard::Announce {
         person: ann.account,
         play,
         length: rise,
     });
     let at_announce = ben.check().await;
+    let taken = started.elapsed();
     if let Some(before) = &before {
         assert!(
             at_announce.mute_events > before.mute_events
@@ -2060,10 +2066,11 @@ async fn held_play_when(
         check.unclosed.is_empty()
     })
     .await;
-    let heard = heard_of(
+    let mut heard = heard_of(
         &block_levels(&played, rate, SOUND_HZ),
         &block_levels(&played, rate, OFF_HZ),
     );
+    heard.announce_ms = [given, taken].map(|at| at.as_secs_f32() * 1_000.0);
     (heard, at_announce)
 }
 
@@ -2076,10 +2083,12 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// A sound is held until its announce. Nothing of it is heard before its announce, and
-/// the onset of its tone comes within `RELEASE_BOUND_MS` after it. Announced 100 ms and 300 ms after
-/// the lead-in of the play, the rising tone is heard from its start to its end; announced
-/// 700 ms after it, only the part before the last 500 ms can be lost.
+/// A sound is held until its announce. Nothing of it is heard before the announce is given
+/// to the engine of the listener, and the onset of its tone comes within `RELEASE_BOUND_MS`
+/// after the engine has taken it. Announced 100 ms and 300 ms after the lead-in of the play,
+/// the rising tone is heard from its start to its end; announced 700 ms after it, only the
+/// part before the last 500 ms can be lost. The times are those of the announce as it was
+/// given and taken, so a late wake of the test on a busy machine moves the bounds with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -2087,30 +2096,44 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
         prepared(&ann, &ben).await;
+        // What of the sound is older than 500 ms when the engine takes the announce.
+        let past_hold = |heard: &Heard| (heard.announce_ms[1] - LEAD_MS as f32 - 500.0).max(0.0);
         for after in [100, 300] {
             let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
-            let announced = (LEAD_MS + after) as f32;
-            assert!(heard.first_loud_ms >= announced, "{after} ms: {heard:?}");
+            let [given, taken] = heard.announce_ms;
+            assert!(heard.first_loud_ms >= given, "{after} ms: {heard:?}");
             assert!(
-                heard.tone_onset_ms <= announced + RELEASE_BOUND_MS,
+                heard.tone_onset_ms <= taken + RELEASE_BOUND_MS,
                 "{after} ms: {heard:?}"
             );
-            assert!(heard.onset_ms >= announced, "{after} ms: {heard:?}");
-            assert!(heard.lost_by_level_ms[1] < 150.0, "{after} ms: {heard:?}");
-            assert!(heard.lost_by_length_ms < 60.0, "{after} ms: {heard:?}");
+            assert!(heard.onset_ms >= given, "{after} ms: {heard:?}");
+            assert!(
+                heard.lost_by_level_ms[1] < 150.0 + past_hold(&heard),
+                "{after} ms: {heard:?}"
+            );
+            assert!(
+                heard.lost_by_length_ms < 60.0 + past_hold(&heard),
+                "{after} ms: {heard:?}"
+            );
         }
-        // At most the 200 ms before the last 500 ms are lost; less when the sound reached Ben
-        // later after its play, as it does under load.
+        // At most the part before the last 500 ms is lost, 200 ms when the announce comes on
+        // time; less when the sound reached Ben later after its play, as it does under load.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
-        let announced = (LEAD_MS + 700) as f32;
-        assert!(heard.first_loud_ms >= announced, "700 ms: {heard:?}");
+        let [given, taken] = heard.announce_ms;
+        assert!(heard.first_loud_ms >= given, "700 ms: {heard:?}");
         assert!(
-            heard.tone_onset_ms <= announced + RELEASE_BOUND_MS,
+            heard.tone_onset_ms <= taken + RELEASE_BOUND_MS,
             "700 ms: {heard:?}"
         );
-        assert!(heard.onset_ms >= announced, "700 ms: {heard:?}");
-        assert!(heard.lost_by_level_ms[1] < 250.0, "700 ms: {heard:?}");
-        assert!(heard.lost_by_length_ms < 260.0, "700 ms: {heard:?}");
+        assert!(heard.onset_ms >= given, "700 ms: {heard:?}");
+        assert!(
+            heard.lost_by_level_ms[1] < 50.0 + past_hold(&heard),
+            "700 ms: {heard:?}"
+        );
+        assert!(
+            heard.lost_by_length_ms < 60.0 + past_hold(&heard),
+            "700 ms: {heard:?}"
+        );
     })
     .await;
 }
