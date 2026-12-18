@@ -1317,11 +1317,13 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
         "the first list request waits at the proxy",
         |_| list_requests(proxy) == 1,
     );
+    // The request is held from here; its step ends before the time limit of the request.
+    let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
-    scene.change_role_in(ServerPermission::UseSoundboard, false, step);
+    scene.change_role_in(ServerPermission::UseSoundboard, false, held);
     within(
         &mut scene.window,
-        step,
+        held,
         "the panel states the reason",
         |window| on_screen(window, "soundboard-panel") && on_screen(window, "soundboard-reason"),
     );
@@ -3259,12 +3261,14 @@ fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppCo
 /// The request of a press reaches the server only after the length
 /// of the sound and the margin of the server have passed since it was sent, so the server
 /// keeps the play past its answer, and no event of the play has reached the window: the answer
-/// plays the sound on the own track.
+/// plays the sound on the own track. The end of the stored play by the server is held until
+/// the Play command, so the server keeps the play however long the answer takes.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_length_of_the_sound_plays_while_the_server_keeps_the_play(
     cx: &mut TestAppContext,
 ) {
+    use sqlx::Connection;
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
     let length = Duration::from_millis(1_000);
     let sounds = ready_sounds(&mut scene, &[("Click", 1_000)]);
@@ -3277,23 +3281,54 @@ fn an_answer_after_the_length_of_the_sound_plays_while_the_server_keeps_the_play
     let sent = std::time::Instant::now();
     window.pass(length + Duration::from_millis(400));
     assert!(sent.elapsed() > length + Duration::from_millis(370));
-    let released = std::time::Instant::now();
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
     proxy.release_requests();
+    // The server ends the play by its timer the length and 370 ms after it took the request.
+    // The test holds that end: it locks the row of the play as soon as the play is stored,
+    // until the window has given the Play command.
+    let kept = scene.world.run(hold_the_stored_play(&mut database));
+    let window = &mut scene.window;
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
-    // The server took the request after it was let through and keeps the play for its length
-    // and 370 ms from then: the Play command came while the server kept the play.
-    assert!(
-        released.elapsed() < length + Duration::from_millis(370),
-        "the Play command came {:?} after the request was let through",
-        released.elapsed()
-    );
     assert_eq!(own_listed(window), None, "an event of the play came first");
+    let answered = the_answered_play(window, proxy);
     assert_eq!(
-        own_play(window).map(|play| play.play_id),
-        Some(the_answered_play(window, proxy))
+        kept,
+        answered.to_string(),
+        "the stored play is the answered one"
     );
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(answered));
+    scene
+        .world
+        .run(sqlx::query("rollback").execute(&mut database))
+        .unwrap();
     proxy.release_events();
     scene.leave();
+}
+
+/// Waits until a play is stored, and locks its row in a transaction that stays open, so that
+/// the server cannot end the play until the transaction ends. Returns the play.
+async fn hold_the_stored_play(database: &mut sqlx::PgConnection) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        sqlx::query("begin").execute(&mut *database).await.unwrap();
+        let stored: Option<(String,)> =
+            sqlx::query_as("select play_id::text from call_sound_plays for update")
+                .fetch_optional(&mut *database)
+                .await
+                .unwrap();
+        if let Some((play,)) = stored {
+            return play;
+        }
+        sqlx::query("rollback")
+            .execute(&mut *database)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < PATIENCE, "the server stores no play");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// While the own track plays a sound, an end event of an older own
@@ -3395,10 +3430,10 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
 }
 
 /// The mark of the own play ends by the clock of the device before the end event comes: the
-/// window puts the play away and stops the posted sound before the length of the sound and the
-/// margin have passed since its Play command; the late end event sends nothing. The answer of
-/// the play is held until the window took the start event, so that the mark starts before the
-/// own play.
+/// window puts the play away and stops the posted sound when its mark ends, while the clock of
+/// the window has not reached the timer that puts the play away by its own time; the late end
+/// event sends nothing. The answer of the play is held until the window took the start event,
+/// so that the mark starts before the own play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
@@ -3413,39 +3448,42 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     window.until("the start event comes before the answer", |window| {
         proxy.answers_waiting() == 1 && own_listed(window).is_some()
     });
-    // The mark ends 3,370 ms after the start event, by a timer of the window and the clock of
-    // the device: from the start event on, the test keeps the clock of the window level with
-    // real time. Its condition reads the view of the window, which can draw a frame at each
-    // step, so a step can grow long on a busy machine.
+    // The timer of the mark was made at the start event, and the mark ends the length and the
+    // margin of 370 ms after it, on the clock of the device. The own play is put away by its
+    // own time the length and END_GRACE after its Play command: by a timer of the window, and
+    // by the clock of the device when the mark ends. The waits of the window move its clock
+    // by no more than real time; once the play is seen, the test keeps the clock of the window
+    // level with real time from the answer on, but short of the own time of the play.
     let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     proxy.release();
     window.until("the play is seen", |window| {
         own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
     });
+    window.hold_clock();
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
-    let (play_id, started) = own_play(window)
-        .map(|play| (play.play_id, play.started))
-        .unwrap();
-    let by_time = Duration::from_millis(3_000) + END_GRACE;
+    let play_id = own_play(window).unwrap().play_id;
+    let short_of_own_time =
+        clock + Duration::from_millis(3_000) + END_GRACE - Duration::from_millis(1);
     proxy.hold_events();
     while own_listed(window).is_some() {
-        assert!(real.elapsed() < Duration::from_secs(15), "the mark stays");
+        assert!(real.elapsed() < PATIENCE, "the mark stays");
         window.pass(Duration::from_millis(20));
-        let moved = window.cx.executor().now().duration_since(clock);
-        window
-            .cx
-            .executor()
-            .advance_clock(real.elapsed().saturating_sub(moved));
+        let level = (clock + real.elapsed()).min(short_of_own_time);
+        let now = window.cx.executor().now();
+        if level > now {
+            window.cx.executor().advance_clock(level - now);
+        }
         window.park();
     }
-    assert_eq!(own_play(window), None, "the play is put away with its mark");
-    assert_eq!(commands(window)[sent..], stop_play);
-    let stopped = command_times(window)[sent].duration_since(started);
-    assert!(
-        stopped < by_time,
-        "the stop of the play was sent {stopped:?} after its Play command: by its time"
+    assert!(window.cx.executor().now() <= short_of_own_time);
+    assert_eq!(
+        own_play(window),
+        None,
+        "the play is put away with its mark, before the timer of its own time"
     );
+    assert_eq!(commands(window)[sent..], stop_play);
+    window.release_clock();
     proxy.release_events();
     window.until("the end event of the play is handled", |window| {
         own_ended(window).contains(&play_id)
@@ -4557,6 +4595,9 @@ fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
 ) {
     let mut scene = scene_joined(cx, &[ServerPermission::UseSoundboard], true, |_| {});
     let joined_at = scene.joined_at;
+    // The join has its own wait; the wait for the grant starts once the call is connected
+    // and lists the member.
+    let connected_at = std::time::Instant::now();
     let window = &mut scene.window;
     let mut waiting_from = None;
     let usable_at = loop {
@@ -4576,8 +4617,8 @@ fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
             ),
         }
         assert!(
-            joined_at.elapsed() < PATIENCE,
-            "the soundboard is not usable: {:?}",
+            connected_at.elapsed() < PATIENCE,
+            "after {PATIENCE:?} from the connected call the soundboard is not usable: {:?}",
             drawn_unusable(window)
         );
         window.pass(Duration::from_millis(10));

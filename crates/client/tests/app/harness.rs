@@ -820,6 +820,11 @@ impl Window {
         self.clock_held = true;
     }
 
+    /// The waits move the clock with real time again, from where the test left it.
+    pub fn release_clock(&mut self) {
+        self.clock_held = false;
+    }
+
     /// Waits until `holds`, and draws the window while it waits, as a running application
     /// does.
     #[track_caller]
