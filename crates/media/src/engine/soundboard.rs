@@ -266,7 +266,7 @@ pub struct SoundboardCheck {
     /// The rankings that such mute events started and that have run.
     pub mute_rankings: u64,
     /// For each of those mute events, in their order: the identifier of the publication and
-    /// whether it was muted.
+    /// whether the event was a mute (true) or an unmute (false), as the actor handled it.
     pub mute_changes: Vec<(TrackSid, bool)>,
     /// For each announce that the actor handled: the person, the play and when.
     pub announced: Vec<(AccountId, SoundPlayId, Instant)>,
@@ -1771,6 +1771,10 @@ pub(super) struct State {
     mute_rankings: u64,
     #[cfg(feature = "test-support")]
     mute_changes: Vec<(TrackSid, bool)>,
+    /// The room event that the actor handles now is a mute event: true for a mute, false for
+    /// an unmute.
+    #[cfg(feature = "test-support")]
+    pub(super) mute_event: Option<bool>,
     #[cfg(feature = "test-support")]
     announced: Vec<(AccountId, SoundPlayId, Instant)>,
 }
@@ -1827,6 +1831,8 @@ impl State {
             mute_rankings: 0,
             #[cfg(feature = "test-support")]
             mute_changes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            mute_event: None,
             #[cfg(feature = "test-support")]
             announced: Vec::new(),
         }
@@ -3298,9 +3304,11 @@ impl Actor {
         #[cfg(feature = "test-support")]
         {
             self.soundboard.mute_events += 1;
-            self.soundboard
-                .mute_changes
-                .push((publication.sid(), publication.is_muted()));
+            if let Some(muted) = self.soundboard.mute_event {
+                self.soundboard
+                    .mute_changes
+                    .push((publication.sid(), muted));
+            }
             if let Some(delay) = self.soundboard.mute_delay {
                 self.soundboard.tell_later(delay, Message::MuteChanged);
                 return;
