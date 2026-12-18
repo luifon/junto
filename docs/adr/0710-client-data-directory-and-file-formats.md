@@ -30,12 +30,16 @@ Files:
 | `voice.json` | The sound settings: the chosen devices, the processing of the microphone, the input mode and its key, the sensitivity of voice activation (ADR 0733), the volume per account of a server (ADR 0734), and the settings of shares: resolution, frame rate, the volume of a watched share, "hide people without video" (ADR 0738), the sound that a new share starts with and the sound that the person chose for their last share (ADR 0502), and the switches of the sounds of the application: all sounds and each sound (ADR 0707) |
 | `saved-exports.json` | The exports whose file this device saved: the server identifier, the account identifier of the account that saved it, the export identifier and the path of the saved file of each (ADR 0761) |
 | `emoji-fonts.json` | The emoji of the table that the fonts of the system do not draw whole and those that a font without colour draws, with the key of the fonts that they were measured with (ADR 0758) |
+| `soundboard-settings.json` | The Soundboard volume and, per server, the accounts whose sounds the person muted (ADR 0524) |
+| `soundboard.json` | The index of the soundboard of the person: the name, emoji and file of each own sound (ADR 0524) |
+| `soundboard/<sound identifier>.wav` | One own sound in the canonical form (ADR 0524) |
+| `sound-cache/<server identifier>.<SHA-256>.wav` | One cached sound of a server, named by the server and the SHA-256 of the file (ADR 0524) |
 | `keys/<server identifier>.key` | The device key of one server (ADR 0711) |
 | `lock` | An empty file that carries the lock of the directory |
 | `desktop-instance.lock` | An empty file whose exclusive lock belongs to the running desktop process |
 | `desktop-instance.json` | The running desktop process's loopback port and random activation token; replaced on each start |
 
-- A file name is fixed text or a server identifier written as a UUID. No file name contains text that a server sent.
+- A file name is fixed text, a server identifier written as a UUID, the identifier of an own sound written as a UUID with `.wav`, or a server identifier and the SHA-256 of a sound in lowercase hexadecimal with `.wav`. The cache checks that the SHA-256 that a server sent is 64 hexadecimal digits before it names a file with it (`sound_cache::file_name`); no file name contains other text that a server sent.
 - Every file is created with access for the user only.
 
 Server book:
@@ -86,6 +90,8 @@ Unreadable files:
 - A change of one setting reads the file again under the lock, changes that setting and writes the file, as a change of the server book does.
 - `voice.json` is read and replaced by the same rules as `settings.json`.
 - `saved-exports.json` is read and replaced by the same rules as `settings.json`: the window starts with no saved export when the file cannot be read. The window reads it at its start and writes each change on a background thread (ADR 0730). It is a separate file and not a field of the entries of `servers.json`, because a corrupted server book stops the start of the client and a list of saved exports holds nothing that justifies that. The window removes the exports of a server that the client does not hold any more at its next change of state, which includes its start, so the exports of a server that the command-line tool removed leave the file at the next start of the window.
+- `soundboard-settings.json` is at version 1 and holds at most 256 KiB. `volume_percent` is 0 to 100, default 100; `muted` holds at most 2,048 accounts over every server, and a new account beyond that is refused. It is read and replaced by the rules of `settings.json`: a change replaces a damaged file with the defaults and the change, and fails on a file of a newer format or a larger file, which stay; a file that cannot be read gives the defaults (`junto_client_core::soundboard_settings`, ADR 0524).
+- `soundboard.json` is at version 1 and holds at most 256 KiB; it and the files of `soundboard/` are written as ADR 0524 states: the file, then the index by a temporary file and a rename, under the lock. `sound-cache/` holds only files that passed their SHA-256 and the canonical form (ADR 0524); the client deletes the cached files of a server that leaves the book.
 - `emoji-fonts.json` is at version 1 and holds at most 512 KiB. It holds nothing that a person set: a file that cannot be read, or whose key differs from the key of the fonts, is measured again and replaced. A file of a newer format is not replaced.
 - The client can move a corrupted server book aside under the name `servers.json.corrupt-<time>` and start with an empty book. This is an explicit call, never an automatic step. The key files stay, so a server that is added again finds its key.
 
