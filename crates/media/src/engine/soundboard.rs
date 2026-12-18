@@ -245,6 +245,9 @@ pub struct SoundboardCheck {
     /// For each received soundboard track, by its identifier: the length in frames of each
     /// run of quiet frames that its task received and that a frame that is not quiet ended.
     pub quiet_runs: Vec<Vec<usize>>,
+    /// For each received soundboard track, by its identifier: the frames that are not quiet
+    /// and wait for a grant in its hold now.
+    pub held_loud: Vec<usize>,
     /// For each answer to a publication of the own track: whether the microphone publication
     /// started after its request, while no microphone publication ran at the request.
     pub microphone_during: Vec<bool>,
@@ -801,6 +804,9 @@ struct Grant {
     /// The quiet runs that the task received, each ended by a frame that is not quiet.
     #[cfg(feature = "test-support")]
     runs: std::sync::Mutex<Vec<usize>>,
+    /// The frames that are not quiet and wait for a grant in the hold of the task.
+    #[cfg(feature = "test-support")]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// The close in the value of a grant that the task does not read: none, or one past it.
@@ -813,6 +819,8 @@ impl Grant {
             value: AtomicU64::new(NO_CLOSE << 34),
             #[cfg(feature = "test-support")]
             runs: std::sync::Mutex::default(),
+            #[cfg(feature = "test-support")]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2171,6 +2179,14 @@ async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
         {
             runs.push(run);
         }
+        #[cfg(feature = "test-support")]
+        grant.waiting.store(
+            hold.frames
+                .iter()
+                .filter(|stored| !stored.granted && !stored.quiet)
+                .count(),
+            Ordering::Relaxed,
+        );
         source.push(&frame);
     }
 }
@@ -3420,6 +3436,10 @@ impl Actor {
                         .map(|runs| runs.clone())
                         .unwrap_or_default()
                 })
+                .collect(),
+            held_loud: by_sid
+                .iter()
+                .map(|(_, received)| received.grant.shared.waiting.load(Ordering::Relaxed))
                 .collect(),
             microphone_during: self.soundboard.microphone_during.clone(),
             primings: self

@@ -46,6 +46,8 @@ struct Voice {
     /// Mono samples at the rate of the device, delivered before the tone.
     queued: VecDeque<f32>,
     hushed: bool,
+    /// When the stream delivered the first samples of the tone after the last pause.
+    sounding: Option<Instant>,
 }
 
 struct State {
@@ -183,7 +185,21 @@ impl SyntheticHost {
     /// or lets it sound again.
     pub fn hush(&self, id: &str, hushed: bool) {
         let voice = Self::voice(&mut self.lock(), id);
-        voice.lock().unwrap_or_else(PoisonError::into_inner).hushed = hushed;
+        let mut voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
+        voice.hushed = hushed;
+        if hushed {
+            voice.sounding = None;
+        }
+    }
+
+    /// When the open stream of a microphone delivered the first samples of its tone since the
+    /// last [`SyntheticHost::hush`], taken at that tick.
+    pub fn sounding_since(&self, id: &str) -> Option<Instant> {
+        let voice = Self::voice(&mut self.lock(), id);
+        voice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sounding
     }
 
     /// How long the queued speech of a microphone still lasts.
@@ -402,7 +418,11 @@ impl AudioHost for SyntheticHost {
             ticks += 1;
             let due = ticks * rate / 100;
             buffer.clear();
+            let ticked = Instant::now();
             let mut voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
+            if !voice.hushed && voice.queued.is_empty() && voice.sounding.is_none() {
+                voice.sounding = Some(ticked);
+            }
             while position < due {
                 let sample = match voice.queued.pop_front() {
                     Some(spoken) => spoken,
