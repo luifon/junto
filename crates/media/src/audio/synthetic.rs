@@ -64,7 +64,7 @@ struct State {
     played_format: Option<Format>,
     /// The sink keeps everything that is played, not only the last seconds.
     played_whole: bool,
-    /// While the sink keeps everything: when each block of 10 ms was filled.
+    /// While the sink keeps everything: when the fill of each block of 10 ms started.
     filled: Vec<Instant>,
     /// Reports a failure of the open input stream, as a disconnected device does.
     input_failed: Option<Failed>,
@@ -274,8 +274,8 @@ impl SyntheticHost {
         state.filled.clear();
     }
 
-    /// Since [`SyntheticHost::record_played`]: when the sink had filled each block of 10 ms
-    /// of what [`SyntheticHost::played_since_clear`] gives. The ticks of the sink follow the
+    /// Since [`SyntheticHost::record_played`]: when the sink started to fill each block of
+    /// 10 ms of what [`SyntheticHost::played_since_clear`] gives. The ticks of the sink follow the
     /// clock and make up a late tick, so blocks can be filled together.
     pub fn filled_since_record(&self) -> Vec<Instant> {
         self.lock().filled.clone()
@@ -479,12 +479,13 @@ impl AudioHost for SyntheticHost {
         let mut buffer = vec![0.0f32; 480 * 2];
         let kept = KEPT_SECONDS * 48_000 * 2;
         let ticker = Ticker::start(move || {
+            let filling = Instant::now();
             buffer.fill(0.0);
             fill(&mut buffer, format);
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.played.extend(buffer.iter().copied());
             if state.played_whole {
-                state.filled.push(Instant::now());
+                state.filled.push(filling);
             } else {
                 let surplus = state.played.len().saturating_sub(kept);
                 state.played.drain(..surplus);

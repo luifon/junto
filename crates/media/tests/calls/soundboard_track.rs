@@ -1943,6 +1943,9 @@ fn block_levels(samples: &[f32], rate: u32, hz: f32) -> Vec<f32> {
 struct Heard {
     /// From the start of the recording to the first block that holds the tone at any level.
     first_loud_ms: f32,
+    /// From when the actor handled the announce to when the sink started to fill the first
+    /// 10 ms that hold the tone at any level: below zero when they were filled before.
+    loud_after_handled_ms: f32,
     /// From the start of the recording to the first block that holds the wanted tone: 10 dB
     /// above the band of `OFF_HZ`.
     tone_onset_ms: f32,
@@ -1961,8 +1964,8 @@ struct Heard {
     /// The first block whose sound the sink filled wholly after the actor handled the
     /// announce: no block before it can hold a granted frame.
     handled_block: usize,
-    /// From when the actor handled the announce to when the sink filled the first 10 ms of the
-    /// first block of the wanted tone.
+    /// From when the actor handled the announce to when the sink started to fill the first
+    /// 10 ms that hold the wanted tone.
     release_ms: f32,
 }
 
@@ -1994,6 +1997,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
     };
     Heard {
         first_loud_ms: loud[0].0 as f32 * BLOCK_MS,
+        loud_after_handled_ms: 0.0,
         tone_onset_ms: tone_onset as f32 * BLOCK_MS,
         onset_ms: heard[0].0 as f32 * BLOCK_MS,
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
@@ -2112,10 +2116,29 @@ async fn held_play_when(
         .chunks(ticks)
         .position(|block| block.iter().all(|at| *at >= handled))
         .unwrap_or(filled.len() / ticks);
-    let onset_tick = (heard.tone_onset_ms / BLOCK_MS) as usize * ticks;
-    heard.release_ms = filled.get(onset_tick).map_or(f32::MAX, |at| {
-        at.saturating_duration_since(handled).as_secs_f32() * 1_000.0
-    });
+    let since_handled = |tick: Option<usize>| {
+        tick.and_then(|tick| filled.get(tick))
+            .map_or(f32::MAX, |at| {
+                if *at >= handled {
+                    at.duration_since(handled).as_secs_f32() * 1_000.0
+                } else {
+                    -handled.duration_since(*at).as_secs_f32() * 1_000.0
+                }
+            })
+    };
+    let tick_levels = |hz: f32| {
+        played
+            .chunks_exact(rate as usize / 100)
+            .map(|tick| tone_level(tick, rate, hz))
+            .collect::<Vec<f32>>()
+    };
+    let (tone, off) = (tick_levels(SOUND_HZ), tick_levels(OFF_HZ));
+    heard.loud_after_handled_ms = since_handled(tone.iter().position(|level| *level > BLOCK_DBFS));
+    heard.release_ms = since_handled(
+        tone.iter()
+            .zip(&off)
+            .position(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0),
+    );
     (heard, at_announce)
 }
 
@@ -2128,12 +2151,13 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// A sound is held until its announce. Nothing of it is heard in a block that the sink filled
-/// before the actor of the listener handled the announce, and the onset of its tone is filled
-/// within `RELEASE_BOUND_MS` after the actor handled it. Announced 100 ms and 300 ms after the
-/// lead-in of the play, the rising tone is heard from its start to its end; announced 700 ms
-/// after it, only the part before the last 500 ms can be lost. The times are those of the
-/// actor and of the sink, so a late wake of the test on a busy machine does not move them.
+/// A sound is held until its announce. Nothing of it is heard in the 10 ms that the sink
+/// started to fill before the actor of the listener handled the announce, and the first 10 ms
+/// that hold its tone are filled within `RELEASE_BOUND_MS` after the actor handled it.
+/// Announced 100 ms and 300 ms after the lead-in of the play, the rising tone is heard from its
+/// start to its end; announced 700 ms after it, only the part before the last 500 ms can be
+/// lost. The times are those of the actor and of the sink, so a late wake of the test on a busy
+/// machine does not move them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -2147,10 +2171,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
             |at_ms: f32, heard: &Heard| at_ms >= heard.handled_block as f32 * BLOCK_MS;
         for after in [100, 300] {
             let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
-            assert!(
-                after_handled(heard.first_loud_ms, &heard),
-                "{after} ms: {heard:?}"
-            );
+            assert!(heard.loud_after_handled_ms >= 0.0, "{after} ms: {heard:?}");
             assert!(
                 heard.release_ms <= RELEASE_BOUND_MS,
                 "{after} ms: {heard:?}"
@@ -2171,10 +2192,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         // At most the part before the last 500 ms is lost, 200 ms when the announce comes on
         // time; less when the sound reached Ben later after its play, as it does under load.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
-        assert!(
-            after_handled(heard.first_loud_ms, &heard),
-            "700 ms: {heard:?}"
-        );
+        assert!(heard.loud_after_handled_ms >= 0.0, "700 ms: {heard:?}");
         assert!(heard.release_ms <= RELEASE_BOUND_MS, "700 ms: {heard:?}");
         assert!(after_handled(heard.onset_ms, &heard), "700 ms: {heard:?}");
         assert!(
