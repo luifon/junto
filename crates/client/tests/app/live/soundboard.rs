@@ -4459,6 +4459,8 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     window.until("the start event of C reached the window", |window| {
         own_listed(window).is_some_and(|play| play != second)
     });
+    // The server ends C by its time; its end event before the answer would play nothing.
+    proxy.hold_events();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4467,10 +4469,11 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
-    proxy.release();
+    proxy.release_answers();
     window.until("C plays", |window| {
         plays(window).last() == Some(&(48 * 3_000))
     });
+    proxy.release();
     scene.leave();
 }
 
