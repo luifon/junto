@@ -1633,3 +1633,84 @@ fn a_read_that_waits_when_the_panel_is_put_away_asks_for_nothing_more(cx: &mut T
     assert_eq!((proxy.seen(LIST_PATH).len(), files), (1, 0));
     assert_eq!(fetches(&mut window), 1);
 }
+
+/// The own controls that stay in view on a narrow stage, with the soundboard button and "⋮".
+const NARROW_ROW: [&str; 7] = [
+    "own-microphone",
+    "own-sound",
+    "own-camera",
+    "own-share",
+    "own-soundboard",
+    "own-more",
+    "own-leave",
+];
+
+/// The row of own controls with the soundboard button is narrow, and each of its controls
+/// lies inside the window.
+#[track_caller]
+fn the_narrow_row_fits(window: &mut Window, place: &str) {
+    window.settle();
+    window.settle();
+    let width = window.cx.update(|window, _| window.viewport_size().width);
+    for control in NARROW_ROW {
+        let placed = bounds(window, control);
+        assert!(
+            placed.left() >= gpui::px(0.0) && placed.right() <= width,
+            "{place}: {control} at {placed:?} lies past an edge of the window of width {width:?}"
+        );
+    }
+    for control in ["own-view", "own-devices"] {
+        assert!(
+            !window.shows(control),
+            "{place}: {control} in the narrow row"
+        );
+    }
+}
+
+/// With the soundboard button in the row, the row turns narrow at the least size of the main
+/// window, also on the stage of a watched share that the window entered at its first size, and
+/// in the call window at its least size: Leave and the soundboard button stay inside the
+/// window (ADR 0735).
+#[gpui::test]
+fn the_row_with_the_soundboard_fits_the_least_size_of_each_window(cx: &mut TestAppContext) {
+    use junto_client_core::protocol::call::ShareAudio;
+    use junto_media::engine::{ShareId, ShareInfo, ShareState};
+    use junto_media::share::ShareKind;
+
+    let Scene {
+        mut window,
+        mut call,
+        keep: _keep,
+        ..
+    } = scene(cx);
+    show(&mut window, &call);
+    window.until("the soundboard button in the row", |window| {
+        window.shows("own-soundboard")
+    });
+    window.settle();
+    assert!(window.shows("own-view") && !window.shows("own-more"));
+    call.own_shares = std::collections::BTreeMap::from([(
+        0,
+        ShareState::Running(ShareInfo {
+            id: uuid::Uuid::from_u128(2),
+            kind: ShareKind::Window,
+            sound: ShareAudio::None,
+            sound_held: false,
+            size: (1280, 720),
+            frame_rate: 30,
+            shows_the_client: false,
+        }),
+    )]);
+    call.watched = Some(ShareId::own(0));
+    show(&mut window, &call);
+    window.until("the stage of the watched share", |window| {
+        window.shows("share-viewport")
+    });
+    window.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(720.0), gpui::px(480.0))));
+    the_narrow_row_fits(&mut window, "the main window at 720 × 480");
+
+    window.click("detach-call");
+    let mut detached = window.call_window();
+    detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(480.0), gpui::px(320.0))));
+    the_narrow_row_fits(&mut detached, "the call window at 480 × 320");
+}
