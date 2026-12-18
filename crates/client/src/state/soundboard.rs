@@ -323,6 +323,9 @@ pub(super) struct SoundboardWork {
     handled: HashMap<ServerId, HandledNotices>,
     #[cfg(feature = "test-support")]
     ended: HashMap<ServerId, FetchEnds>,
+    /// A window test: the time that the own play reads in place of real time.
+    #[cfg(feature = "test-support")]
+    own_clock: Option<Instant>,
 }
 
 /// A window test: the ends of the running fetch of the sounds of a server that the window has
@@ -816,7 +819,7 @@ impl super::AppState {
                     held.seen = true;
                 }
                 let ended = (play.seen && !listed_now)
-                    || play.started.elapsed() > play.duration + END_GRACE;
+                    || self.own_play_elapsed(&play) > play.duration + END_GRACE;
                 (ended, ended)
             }
             _ => (true, false),
@@ -1426,7 +1429,7 @@ impl super::AppState {
                     key,
                     play_id,
                     identity,
-                    started: Instant::now(),
+                    started: self.own_play_now(),
                     duration,
                     seen,
                 });
@@ -1529,7 +1532,7 @@ impl super::AppState {
         error: &ApiError,
         cx: &mut Context<Self>,
     ) {
-        let remaining = play.duration.saturating_sub(play.started.elapsed());
+        let remaining = play.duration.saturating_sub(self.own_play_elapsed(&play));
         let same_call = self
             .known
             .media
@@ -1565,6 +1568,22 @@ impl super::AppState {
         cx.notify();
     }
 
+    /// The time of the own play.
+    #[cfg(not(feature = "test-support"))]
+    fn own_play_now(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// The time of the own play: real time, or the time that a window test holds.
+    #[cfg(feature = "test-support")]
+    fn own_play_now(&self) -> Instant {
+        self.soundboard.own_clock.unwrap_or_else(Instant::now)
+    }
+
+    fn own_play_elapsed(&self, play: &OwnPlay) -> Duration {
+        self.own_play_now().saturating_duration_since(play.started)
+    }
+
     /// Ends on the server of the press a play that plays nothing on this device.
     fn stop_stale_play(&self, server_id: ServerId, play_id: SoundPlayId) {
         let Some(server) = self.client.server(server_id) else {
@@ -1588,6 +1607,13 @@ impl super::AppState {
     #[cfg(feature = "test-support")]
     pub fn soundboard_command_times_for_test(&self) -> Vec<Instant> {
         self.soundboard.sent_at.clone()
+    }
+
+    /// A window test: the own play reads this time in place of real time, from its answer to
+    /// its end by its time and a failed Stop; `None` gives it real time again.
+    #[cfg(feature = "test-support")]
+    pub fn hold_own_play_clock_for_test(&mut self, at: Option<Instant>) {
+        self.soundboard.own_clock = at;
     }
 
     /// A window test: the own plays whose end event the window handled after it put them

@@ -3430,10 +3430,10 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
 }
 
 /// The mark of the own play ends by the clock of the device before the end event comes: the
-/// window puts the play away and stops the posted sound when its mark ends, while the clock of
-/// the window has not reached the timer that puts the play away by its own time; the late end
-/// event sends nothing. The answer of the play is held until the window took the start event,
-/// so that the mark starts before the own play.
+/// window puts the play away and stops the posted sound when its mark ends, while neither the
+/// clock of the window nor the clock of the own play has reached the own time of the play; the
+/// late end event sends nothing. The answer of the play is held until the window took the start
+/// event, so that the mark starts before the own play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
@@ -3451,10 +3451,14 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     // The timer of the mark was made at the start event, and the mark ends the length and the
     // margin of 370 ms after it, on the clock of the device. The own play is put away by its
     // own time the length and END_GRACE after its Play command: by a timer of the window, and
-    // by the clock of the device when the mark ends. The waits of the window move its clock
-    // by no more than real time; once the play is seen, the test keeps the clock of the window
-    // level with real time from the answer on, but short of the own time of the play.
+    // by the clock of the own play when the mark ends. The clock of the own play is held at the
+    // answer. The waits of the window move its clock by no more than real time; once the play
+    // is seen, the test keeps the clock of the window level with real time from the answer on,
+    // but short of the own time of the play.
     let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(real));
+    });
     proxy.release();
     window.until("the play is seen", |window| {
         own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
@@ -3484,6 +3488,9 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     );
     assert_eq!(commands(window)[sent..], stop_play);
     window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     proxy.release_events();
     window.until("the end event of the play is handled", |window| {
         own_ended(window).contains(&play_id)
