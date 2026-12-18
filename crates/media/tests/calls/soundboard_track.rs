@@ -3158,15 +3158,16 @@ async fn the_end_of_a_block_during_the_soundboard_request_keeps_the_voice_and_th
 }
 
 /// A withdrawal whose dead entry is still in the map when a full new connection of the call
-/// library starts (the check of dead entries is held): the call library can publish the dead
-/// object again in the new session. Once the check runs, no entry of the dead object stays, a
-/// dead entry published again is unpublished and not taken, and after the return one
-/// publication of a new track object is heard. While the source is taken the media server
-/// refuses the dead object published again, so this order gives no such entry; the test after
-/// it gives the source back first.
+/// library starts while the source is taken (the check of dead entries is held, so the engine
+/// unpublishes nothing): the call library withdraws the entry and publishes the dead object
+/// again, and the media server refuses it, so no entry of the dead object stays and the media
+/// server holds no soundboard track. After the return one publication of a new track object is
+/// heard. A full new connection after the return publishes the dead object again; the test after
+/// this one covers that order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
-async fn a_dead_entry_that_a_full_new_connection_publishes_again_is_unpublished_and_not_taken() {
+async fn a_dead_entry_over_a_full_new_connection_while_the_source_is_taken_is_not_published_again()
+{
     limited(async {
         let _media = media_server_shared().await;
         let room = room_name();
@@ -3184,31 +3185,26 @@ async fn a_dead_entry_that_a_full_new_connection_publishes_again_is_unpublished_
         reconnected(&ann).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let after = ann.check().await;
-        let again: Vec<TrackSid> = after
-            .soundboard
-            .iter()
-            .filter(|(sid, track)| *track == old.1 && *sid != old.0)
-            .map(|(sid, _)| sid.clone())
-            .collect();
-        eprintln!("after the full new connection: {:?}", after.soundboard);
+        let held = server_audio(&room, &identity).await;
+        eprintln!(
+            "after the full new connection: {:?}; the media server holds {held:?}",
+            after.soundboard
+        );
+        assert!(
+            after.soundboard.iter().all(|(_, track)| *track != old.1),
+            "an entry of the dead object stays while the check is held: {after:?}"
+        );
+        assert!(
+            held.iter().all(|(name, _)| name != "soundboard"),
+            "the media server holds a soundboard track: {held:?}"
+        );
+        assert!(after.track.is_none(), "{after:?}");
         ann.engine.soundboard_hold_dead(false);
-        ann.until_check("no entry of the dead object stays", |check| {
-            check.soundboard.iter().all(|(_, track)| *track != old.1)
-        })
-        .await;
-        let check = ann.check().await;
-        for sid in &again {
-            assert!(check.dead_unpublished.contains(sid), "{check:?}");
-        }
         set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
         until_allowed(&ann, true, "the end of the block gives it back").await;
         let new = heard_after_the_return(&ann, &ben, &old).await;
         let check = ann.check().await;
         assert_eq!(check.soundboard, [new], "{check:?}");
-        eprintln!(
-            "the full new connection published the dead entry again: {}",
-            !again.is_empty()
-        );
     })
     .await;
 }
@@ -3497,8 +3493,9 @@ async fn a_return_between_two_withdrawals_held_in_the_engine_keeps_the_recovery(
 /// check of dead entries is held, as when its removal reaches the listener late). Ben holds both
 /// subscriptions, the dead one arrived last and is seen muted. Each ranking after a change of a
 /// mute state waits `delay`. A play is announced after its lead-in: Ben hears the rising tone
-/// whole, from the subscription that is not muted. Once that one is muted again nothing is heard
-/// of the dead one, and the next play is heard whole too.
+/// from the subscription that is not muted, with less than 150 ms of its onset lost by its
+/// level and at most two blocks of 20 ms fewer than its length. Once that one is muted again
+/// nothing is heard of the dead one, and the next play is heard by the same measure.
 async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
     let (ann, ben, new, dead) = beside_a_dead_subscription(delay).await;
     for press in ["the first press", "the next press"] {
@@ -3560,7 +3557,7 @@ fn gain_of(check: &SoundboardCheck, sid: &TrackSid) -> Option<f32> {
 /// A dead subscription beside the valid one, each ranking after a change of a mute state 900 ms
 /// late, and the announce of a play once Ben sees the valid publication unmuted: the gain goes
 /// to the valid subscription at the announce, by the mute state that the publication shows,
-/// and the press is heard whole.
+/// and the press is heard by the measure of the test without delay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn an_announce_before_the_ranking_of_an_unmute_gives_the_gain_to_the_unmuted_subscription() {
@@ -3598,7 +3595,9 @@ async fn a_dead_subscription_that_arrives_after_the_valid_one_does_not_take_the_
     .await;
 }
 
-/// As the test before, with each ranking after a change of a mute state 300 ms late.
+/// As the test before, with the reaction of Ben's engine to each mute event 300 ms late. The
+/// media server sends the mute update at once, and the publications that Ben reads show it at
+/// once; only the ranking that the event starts waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_dead_subscription_beside_the_valid_one_with_a_late_unmute_does_not_take_the_press() {
