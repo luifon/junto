@@ -2871,9 +2871,11 @@ async fn a_source_taken_away_and_given_back_is_heard_at_the_first_sound() {
 }
 
 /// The microphone and the source Unknown taken away and given back together, as a block of a
-/// moderator and its end do: both tracks are published again, the soundboard track without a
-/// wait for the answer of the microphone. The listener hears the first sound and the voice
-/// again, and the media server holds the microphone track and the soundboard track.
+/// moderator and its end do: the listener stops hearing the voice, and after the return the
+/// soundboard track is published again under a new identifier and a new track object, the
+/// listener hears the first sound and the voice again, and the media server holds the
+/// microphone track and the soundboard track. The test does not set the order of the two
+/// publications.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_block_and_its_end_are_heard_at_the_first_sound() {
