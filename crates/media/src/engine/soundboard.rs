@@ -155,7 +155,7 @@ pub(super) enum Message {
     /// The ranking after a change of the mute state of a received soundboard track, as
     /// `DelayMuteChanges` delays it.
     #[cfg(feature = "test-support")]
-    MuteChanged(AccountId),
+    MuteChanged,
     /// The engine takes the held subscription of an identifier now, or every held one in its
     /// order and ends the hold.
     #[cfg(feature = "test-support")]
@@ -654,8 +654,9 @@ impl Gates {
 }
 
 /// The rank of a received track among those of its person: the join time of its participant,
-/// the identity of that participant, whether its publication is not muted, as the media server
-/// last told it, and its arrival at this device. The track of the greatest rank is played.
+/// the identity of that participant, whether its publication is not muted, as the publication
+/// shows it at the ranking, and its arrival at this device. The track of the greatest rank is
+/// played.
 type Rank = (i64, String, bool, Arrival);
 
 /// A track is numbered when the engine handles its own subscription event. A track without a
@@ -718,7 +719,9 @@ fn arrivals(
 }
 
 /// The played track of a person: the one of the greatest rank.
-fn played<'a>(ranks: impl IntoIterator<Item = (&'a TrackSid, &'a Rank)>) -> Option<&'a TrackSid> {
+fn played<'a, 'b>(
+    ranks: impl IntoIterator<Item = (&'a TrackSid, &'b Rank)>,
+) -> Option<&'a TrackSid> {
     ranks
         .into_iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
@@ -727,13 +730,44 @@ fn played<'a>(ranks: impl IntoIterator<Item = (&'a TrackSid, &'a Rank)>) -> Opti
 
 struct Received {
     person: AccountId,
-    rank: Rank,
+    joined: i64,
+    identity: String,
+    arrival: Arrival,
+    muted: MuteOf,
     /// The only strong handle of the source: the source leaves the mix when this is dropped.
     source: Arc<SourceHandle>,
     task: JoinHandle<()>,
     /// The gain that the source was given last.
     gain: f32,
     grant: Granting,
+}
+
+impl Received {
+    fn rank(&self) -> Rank {
+        (
+            self.joined,
+            self.identity.clone(),
+            self.muted.unmuted(),
+            self.arrival,
+        )
+    }
+}
+
+/// Where a ranking reads the mute state of a received track: its publication, at each ranking.
+enum MuteOf {
+    Publication(RemoteTrackPublication),
+    #[cfg(test)]
+    Fixed(bool),
+}
+
+impl MuteOf {
+    fn unmuted(&self) -> bool {
+        match self {
+            Self::Publication(publication) => !publication.is_muted(),
+            #[cfg(test)]
+            Self::Fixed(unmuted) => *unmuted,
+        }
+    }
 }
 
 /// What a received track may pass, as its task reads it.
@@ -1826,12 +1860,21 @@ impl State {
         let playing: Vec<(TrackSid, f32, Option<Open>)> = people
             .into_iter()
             .filter_map(|person| {
-                let of_person = self
+                let of_person: Vec<(&TrackSid, &Received)> = self
                     .received
                     .iter()
                     .filter(|(_, received)| received.person == person)
-                    .map(|(sid, received)| (sid, &received.rank));
-                played(of_person).map(|sid| {
+                    .collect();
+                let chosen = if let [(sid, _)] = of_person.as_slice() {
+                    Some(*sid)
+                } else {
+                    let ranks: Vec<(&TrackSid, Rank)> = of_person
+                        .iter()
+                        .map(|(sid, received)| (*sid, received.rank()))
+                        .collect();
+                    played(ranks.iter().map(|(sid, rank)| (*sid, rank)))
+                };
+                chosen.map(|sid| {
                     (
                         sid.clone(),
                         self.gain_of(person, now),
@@ -2111,9 +2154,9 @@ async fn carry<S: Stream<Item = AudioFrame<'static>> + Unpin>(
 struct Current {
     sid: TrackSid,
     track: RemoteAudioTrack,
+    publication: RemoteTrackPublication,
     joined: i64,
     identity: String,
-    unmuted: bool,
 }
 
 fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
@@ -2138,24 +2181,13 @@ fn current_tracks(room: Option<&Room>, person: AccountId) -> Vec<Current> {
                     Some(Current {
                         sid: publication.sid(),
                         track,
+                        publication,
                         joined,
                         identity: identity.as_str().to_owned(),
-                        unmuted: !publication.is_muted(),
                     })
                 })
         })
         .collect()
-}
-
-/// The received tracks of a person take the mute state of their publications in the room.
-fn remark(received: &mut HashMap<TrackSid, Received>, person: AccountId, current: &[Current]) {
-    for (sid, received) in received.iter_mut() {
-        if received.person == person
-            && let Some(current) = current.iter().find(|current| current.sid == *sid)
-        {
-            received.rank.2 = current.unmuted;
-        }
-    }
 }
 
 /// The own publication in the map of the participant now.
@@ -2519,7 +2551,7 @@ impl Actor {
             Message::Tick(at) => self.soundboard_tick(at),
             Message::GateDue => self.soundboard.gate_due(),
             #[cfg(feature = "test-support")]
-            Message::MuteChanged(person) => self.soundboard_rank(person),
+            Message::MuteChanged => self.soundboard.sync_gains(),
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
             Message::Check(reply) => {
@@ -3146,7 +3178,7 @@ impl Actor {
         let mut dropped = HashMap::new();
         for sid in &plan.drop {
             if let Some(received) = board.received.remove(sid) {
-                dropped.insert(sid.clone(), received.rank.3);
+                dropped.insert(sid.clone(), received.arrival);
             }
         }
         let (given, counter) = arrivals(&plan, event, &dropped, board.arrivals);
@@ -3175,12 +3207,10 @@ impl Actor {
                 sid,
                 Received {
                     person,
-                    rank: (
-                        current.joined,
-                        current.identity.clone(),
-                        current.unmuted,
-                        arrival,
-                    ),
+                    joined: current.joined,
+                    identity: current.identity.clone(),
+                    arrival,
+                    muted: MuteOf::Publication(current.publication.clone()),
                     source,
                     task,
                     gain: 0.0,
@@ -3188,7 +3218,6 @@ impl Actor {
                 },
             );
         }
-        remark(&mut board.received, person, &current);
         board.sync_gains();
     }
 
@@ -3222,17 +3251,9 @@ impl Actor {
         }
         #[cfg(feature = "test-support")]
         if let Some(delay) = self.soundboard.mute_delay {
-            self.soundboard
-                .tell_later(delay, Message::MuteChanged(person));
+            self.soundboard.tell_later(delay, Message::MuteChanged);
             return;
         }
-        self.soundboard_rank(person);
-    }
-
-    /// Ranks the received tracks of a person again by the mute state of their publications now.
-    fn soundboard_rank(&mut self, person: AccountId) {
-        let current = current_tracks(self.room.as_ref(), person);
-        remark(&mut self.soundboard.received, person, &current);
         self.soundboard.sync_gains();
     }
 
@@ -3294,7 +3315,7 @@ impl Actor {
             .collect();
         let arrivals = by_sid
             .iter()
-            .map(|(_, received)| match received.rank.3 {
+            .map(|(_, received)| match received.arrival {
                 Arrival::Seen => None,
                 Arrival::Told(number) => Some(number),
             })

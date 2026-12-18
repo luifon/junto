@@ -1007,9 +1007,13 @@ fn a_release_by_identifier_takes_the_first_held_entry_only() {
 }
 
 fn received(person: AccountId, rank: Rank, mixer: &Arc<Mixer>) -> Received {
+    let (joined, identity, unmuted, arrival) = rank;
     Received {
         person,
-        rank,
+        joined,
+        identity,
+        arrival,
+        muted: MuteOf::Fixed(unmuted),
         source: Arc::new(mixer.add(0.0)),
         task: tokio::spawn(async {}),
         gain: 0.0,
@@ -1099,7 +1103,10 @@ async fn a_dropped_track_leaves_the_mix_at_once_while_its_task_still_holds_its_s
         first.clone(),
         Received {
             person: ann,
-            rank: (1, "ann:0".to_owned(), true, Arrival::Told(1)),
+            joined: 1,
+            identity: "ann:0".to_owned(),
+            arrival: Arrival::Told(1),
+            muted: MuteOf::Fixed(true),
             source,
             task,
             gain: 0.0,
@@ -3276,11 +3283,15 @@ impl Listener {
             grant.shared.clone(),
             clock,
         ));
+        let (joined, identity, unmuted, arrival) = rank;
         self.state.received.insert(
             sid(name),
             Received {
                 person,
-                rank,
+                joined,
+                identity,
+                arrival,
+                muted: MuteOf::Fixed(unmuted),
                 source,
                 task,
                 gain: 0.0,

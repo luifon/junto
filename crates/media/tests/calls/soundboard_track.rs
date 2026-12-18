@@ -1988,18 +1988,36 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
 /// Ann plays the rising tone, and Ben is given its announce `after` its lead-in. Returns what
 /// Ben heard, timed from the play; the gate of Ann is closed again at the end.
 async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
+    held_play_when(ann, ben, after, None).await.0
+}
+
+/// As `held_play`; with `unmuted`, the announce waits until Ben sees that publication unmuted.
+/// Also returns the check of Ben right after the announce.
+async fn held_play_when(
+    ann: &App,
+    ben: &App,
+    after: Duration,
+    unmuted: Option<&TrackSid>,
+) -> (Heard, SoundboardCheck) {
     let rise = Duration::from_millis(u64::from(RISE_MS));
     ben.host.record_played();
     let started = tokio::time::Instant::now();
     ann.engine
         .soundboard(Soundboard::Play(rising(RISE_MS), started));
     tokio::time::sleep_until(started + Duration::from_millis(LEAD_MS) + after).await;
+    if let Some(sid) = unmuted {
+        ben.until_check("Ben sees the publication unmuted", |check| {
+            check.remote_muted.contains(&(sid.clone(), false))
+        })
+        .await;
+    }
     let play = SoundPlayId::generate();
     ben.engine.soundboard(Soundboard::Announce {
         person: ann.account,
         play,
         length: rise,
     });
+    let at_announce = ben.check().await;
     tokio::time::sleep_until(started + rise + Duration::from_millis(1_500)).await;
     ben.engine.soundboard(Soundboard::Ended {
         person: ann.account,
@@ -2011,10 +2029,11 @@ async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
         check.unclosed.is_empty()
     })
     .await;
-    heard_of(
+    let heard = heard_of(
         &block_levels(&played, rate, SOUND_HZ),
         &block_levels(&played, rate, OFF_HZ),
-    )
+    );
+    (heard, at_announce)
 }
 
 /// Ann's track is published and Ben receives it.
@@ -3481,21 +3500,7 @@ async fn a_return_between_two_withdrawals_held_in_the_engine_keeps_the_recovery(
 /// whole, from the subscription that is not muted. Once that one is muted again nothing is heard
 /// of the dead one, and the next play is heard whole too.
 async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
-    let room = room_name();
-    let (ann, ben) = two_in(&room, Controls::default()).await;
-    let identity = identity_of(&ann);
-    let old = heard_once(&ann, &ben).await;
-    sources_of(&ann, &room, &identity, false).await;
-    ann.until_check("the withdrawn publication is unpublished", |check| {
-        soundboard_tracks(check).is_empty() && check.track.is_none()
-    })
-    .await;
-    sources_of(&ann, &room, &identity, true).await;
-    let new = heard_after_the_return(&ann, &ben, &old).await;
-    if let Some(delay) = delay {
-        ben.engine.soundboard_delay_mute_changes(delay);
-    }
-    let dead = beside_the_valid_one(&ann, &ben, &new).await;
+    let (ann, ben, new, dead) = beside_a_dead_subscription(delay).await;
     for press in ["the first press", "the next press"] {
         let heard = held_play(&ann, &ben, Duration::from_millis(100)).await;
         eprintln!("Ben heard {press} beside the dead subscription: {heard:?}");
@@ -3513,6 +3518,72 @@ async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
     ann.engine.soundboard_hold_dead(false);
     ann.until_check("the dead object is unpublished again", |check| {
         check.soundboard == [new.clone()]
+    })
+    .await;
+}
+
+/// Ann's track is withdrawn and given back, and her dead track object is published again
+/// beside the new one, with the check of dead entries held. Ben holds both subscriptions, the
+/// dead one arrived last and seen muted; each of his rankings after a change of a mute state
+/// waits `delay`. Returns both people, the new publication and the dead one.
+async fn beside_a_dead_subscription(
+    delay: Option<Duration>,
+) -> (App, App, (TrackSid, Option<String>), TrackSid) {
+    let room = room_name();
+    let (ann, ben) = two_in(&room, Controls::default()).await;
+    let identity = identity_of(&ann);
+    let old = heard_once(&ann, &ben).await;
+    sources_of(&ann, &room, &identity, false).await;
+    ann.until_check("the withdrawn publication is unpublished", |check| {
+        soundboard_tracks(check).is_empty() && check.track.is_none()
+    })
+    .await;
+    sources_of(&ann, &room, &identity, true).await;
+    let new = heard_after_the_return(&ann, &ben, &old).await;
+    if let Some(delay) = delay {
+        ben.engine.soundboard_delay_mute_changes(delay);
+    }
+    let dead = beside_the_valid_one(&ann, &ben, &new).await;
+    (ann, ben, new, dead)
+}
+
+/// The gain of each received track of a check, by its identifier.
+fn gain_of(check: &SoundboardCheck, sid: &TrackSid) -> Option<f32> {
+    check
+        .received_tracks
+        .iter()
+        .zip(&check.received)
+        .find(|((_, held), _)| held == sid)
+        .map(|(_, (_, gain))| *gain)
+}
+
+/// A dead subscription beside the valid one, each ranking after a change of a mute state 900 ms
+/// late, and the announce of a play once Ben sees the valid publication unmuted: the gain goes
+/// to the valid subscription at the announce, by the mute state that the publication shows,
+/// and the press is heard whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn an_announce_before_the_ranking_of_an_unmute_gives_the_gain_to_the_unmuted_subscription() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben, new, dead) =
+            beside_a_dead_subscription(Some(Duration::from_millis(900))).await;
+        let (heard, at_announce) =
+            held_play_when(&ann, &ben, Duration::from_millis(100), Some(&new.0)).await;
+        eprintln!(
+            "Ben heard the press beside the dead subscription: {heard:?}; at the announce: \
+             valid {:?}, dead {:?}",
+            gain_of(&at_announce, &new.0),
+            gain_of(&at_announce, &dead)
+        );
+        assert!(
+            gain_of(&at_announce, &new.0).is_some_and(|gain| gain > 0.0)
+                && gain_of(&at_announce, &dead) == Some(0.0),
+            "the gain at the announce: {at_announce:?}"
+        );
+        assert!(heard.lost_by_level_ms[1] < 150.0, "{heard:?}");
+        assert!(heard.lost_by_length_ms < 60.0, "{heard:?}");
+        ann.engine.soundboard_hold_dead(false);
     })
     .await;
 }
