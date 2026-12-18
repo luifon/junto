@@ -1298,9 +1298,34 @@ fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
     })
 }
 
+/// The time limit of a request of the client (`REQUEST_TIMEOUT` of `api::transport`), 40 s
+/// from before the proxy sees the request, less a margin for the time before it arrives.
+const OUTSTANDING: Duration = Duration::from_secs(35);
+
+/// The one list request of the window waits at the proxy unanswered, the window has handled
+/// no end of its fetch, and the request is younger than the time limit of the client: the
+/// request is still out.
+#[track_caller]
+fn first_list_outstanding(window: &mut Window, admin: &Admin, proxy: &crate::support::FaultProxy) {
+    let seen = proxy.seen("/api/v1/server/sounds");
+    let ends = fetch_ends(window, admin);
+    assert!(
+        seen.len() == 1
+            && seen[0].answer.is_none()
+            && seen[0].arrived.elapsed() < OUTSTANDING
+            && ends == FetchEnds::default(),
+        "the first list request is no longer out when the revoke is handled, so the test does \
+         not show a revoke during the first read: {} list requests, the first unanswered: {}, \
+         {:?} after it arrived; the ends of the fetch: {ends:?}",
+        seen.len(),
+        seen.first().is_some_and(|seen| seen.answer.is_none()),
+        seen.first().map(|seen| seen.arrived.elapsed())
+    );
+}
+
 /// The permission "use soundboard" is taken while the first read of the list waits at
-/// the proxy, and given again with the panel still open. The grant reads the list exactly
-/// once.
+/// the proxy, and given again with the panel still open. The revoke is handled while that
+/// request is still out. The grant reads the list exactly once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mut TestAppContext) {
@@ -1317,10 +1342,14 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
         "the first list request waits at the proxy",
         |_| list_requests(proxy) == 1,
     );
-    // The request is held from here; its step ends before the time limit of the request.
     let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
     scene.change_role_in(ServerPermission::UseSoundboard, false, held);
+    first_list_outstanding(
+        &mut scene.window,
+        &scene.admin,
+        scene.proxy.as_ref().unwrap(),
+    );
     within(
         &mut scene.window,
         held,
@@ -4595,6 +4624,8 @@ fn a_group_call_offers_to_mute_the_sounds_of_another_person(cx: &mut TestAppCont
 /// until the media server allows the track, and no play is asked for in that time. Then it is
 /// usable by itself, the first opening of the panel prepares the track, and the other person
 /// hears the first sound. Prints the time from the press of Join to the usable button.
+/// That a press asks for nothing while the grant is withheld is checked by
+/// `a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one`.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
