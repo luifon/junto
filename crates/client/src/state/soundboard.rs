@@ -323,6 +323,8 @@ pub(super) struct SoundboardWork {
     handled: HashMap<ServerId, HandledNotices>,
     #[cfg(feature = "test-support")]
     ended: HashMap<ServerId, FetchEnds>,
+    #[cfg(feature = "test-support")]
+    stopped: Vec<StoppedFetch>,
     /// A window test: the time that the own play reads in place of real time.
     #[cfg(feature = "test-support")]
     own_clock: Option<Instant>,
@@ -336,6 +338,18 @@ pub struct FetchEnds {
     pub read: usize,
     pub stopped: usize,
     pub failed: usize,
+}
+
+/// A window test: a running fetch of the sounds of a server that a notice of changed
+/// permissions or a replaced state stopped, as it was then.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedFetch {
+    pub server_id: ServerId,
+    /// Its work had ended, and the window had not handled its result.
+    pub ended: bool,
+    /// The numbers of the requests of the client that were on their way.
+    pub open: Vec<u64>,
 }
 
 /// A window test: the notices of a server that can change its list of sounds or the
@@ -954,6 +968,12 @@ impl super::AppState {
         else {
             return false;
         };
+        #[cfg(feature = "test-support")]
+        self.soundboard.stopped.push(StoppedFetch {
+            server_id,
+            ended: refresh.work.is_finished(),
+            open: self.client.requests().open_since(0),
+        });
         refresh.work.abort();
         if let Some(sounds) = self.known.soundboard.server.get_mut(&server_id) {
             *sounds = ServerSounds::Reading;
@@ -1671,6 +1691,13 @@ impl super::AppState {
             .get(&server_id)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// A window test: the running fetches that a notice of changed permissions or a replaced
+    /// state stopped, oldest first.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_stopped_fetches_for_test(&self) -> Vec<StoppedFetch> {
+        self.soundboard.stopped.clone()
     }
 
     /// A window test: the fetches of the server sounds that the window started.

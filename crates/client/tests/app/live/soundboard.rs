@@ -1344,9 +1344,28 @@ fn first_list_outstanding(window: &mut Window, admin: &Admin, proxy: &crate::sup
     );
 }
 
+/// The revoke stopped the running fetch of the list while its work ran and the client still
+/// waited for the answer of `request`, the first list request: in the client it had not
+/// ended, by its time limit or otherwise.
+#[track_caller]
+fn first_list_pending_at_the_revoke(window: &mut Window, admin: &Admin, request: u64) {
+    let stopped = window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_stopped_fetches_for_test()
+    });
+    assert!(
+        stopped.first().is_some_and(|fetch| {
+            fetch.server_id == admin.handle.id() && !fetch.ended && fetch.open.contains(&request)
+        }),
+        "the client no longer waited for the first list request ({request}) when the revoke \
+         stopped the fetch, so the test does not show a revoke during the first read: \
+         {stopped:?}"
+    );
+}
+
 /// The permission "use soundboard" is taken while the first read of the list waits at
 /// the proxy, and given again with the panel still open. The revoke is handled while that
-/// request is still out. The grant reads the list exactly once.
+/// request is still out, in the client and at the proxy. The grant reads the list exactly
+/// once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mut TestAppContext) {
@@ -1361,11 +1380,13 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
         &mut scene.window,
         step,
         "the first list request waits at the proxy",
-        |_| list_requests(proxy) == 1,
+        |_| list_requests(proxy) == 1 && crate::support::held_by_proxies().len() == 1,
     );
+    let request = crate::support::held_by_proxies()[0];
     let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
     scene.change_role_in(ServerPermission::UseSoundboard, false, held);
+    first_list_pending_at_the_revoke(&mut scene.window, &scene.admin, request);
     first_list_outstanding(
         &mut scene.window,
         &scene.admin,
