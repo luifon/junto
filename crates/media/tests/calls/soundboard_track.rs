@@ -2300,11 +2300,33 @@ async fn a_stop_during_a_held_sound_keeps_its_end_and_a_replay_waits_for_its_ann
 
 /// When Ben's recording first holds the voice of Ann.
 fn voice_onset(ann: &App, ben: &App) -> Option<f32> {
+    voice_block(ann, ben).map(|block| block as f32 * BLOCK_MS)
+}
+
+/// The first block of Ben's recording that holds the voice of Ann.
+fn voice_block(ann: &App, ben: &App) -> Option<usize> {
     let (played, rate) = ben.host.played_since_clear();
     block_levels(&played, rate, ann.hz)
         .iter()
         .position(|level| *level > BLOCK_DBFS)
-        .map(|block| block as f32 * BLOCK_MS)
+}
+
+/// The time that Ben's engine adds to the first sound of Ann's voice since `recorded`, when
+/// Ben's recording started: from when the engine took the first frame of that sound to when
+/// the sink filled the first block that holds it.
+async fn voice_delay(ann: &App, ben: &App, recorded: std::time::Instant) -> f32 {
+    let block = voice_block(ann, ben).expect("Ben hears the voice");
+    let filled = ben.host.filled_since_record();
+    let played = filled[block * (BLOCK_MS / 10.0) as usize];
+    let check = ben.engine.sound_check_now().await.expect("the engine runs");
+    let taken = check
+        .voice_onsets
+        .iter()
+        .filter(|(person, _)| *person == Some(ann.account))
+        .flat_map(|(_, onsets)| onsets.iter().copied())
+        .find(|at| *at >= recorded)
+        .expect("Ben's engine took the voice of Ann");
+    played.saturating_duration_since(taken).as_secs_f32() * 1_000.0
 }
 
 /// Ann's microphone is silent, and Ben hears nothing of it.
@@ -2317,7 +2339,9 @@ async fn hushed(ann: &App, ben: &App) {
 
 /// The voice of a person whose soundboard sound is held is not delayed. Ann's
 /// voice starts together with a sound whose announce comes 400 ms later: Ben hears the voice
-/// before the announce, and its onset is that of a voice without a sound.
+/// before the announce, and the time that Ben's engine adds to it, from when it takes the
+/// first frame of the voice to when the sink fills the first block of it, is that of a voice
+/// without a sound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
@@ -2327,12 +2351,14 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
         prepared(&ann, &ben).await;
 
         hushed(&ann, &ben).await;
+        let recorded = std::time::Instant::now();
         ben.host.record_played();
         ann.host.hush("tone", false);
         tokio::time::sleep(Duration::from_millis(1_000)).await;
-        let alone = voice_onset(&ann, &ben).expect("Ben hears the voice alone");
+        let alone = voice_delay(&ann, &ben, recorded).await;
 
         hushed(&ann, &ben).await;
+        let recorded = std::time::Instant::now();
         ben.host.record_played();
         let started = tokio::time::Instant::now();
         ann.engine
@@ -2353,14 +2379,16 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
             play,
             length: Duration::from_millis(u64::from(RISE_MS)),
         });
-        let with_sound = before_announce.expect("Ben hears the voice before the announce");
+        before_announce.expect("Ben hears the voice before the announce");
+        let with_sound = voice_delay(&ann, &ben, recorded).await;
         assert!(
             sound_before < ABSENT_DBFS,
             "the sound is held: {sound_before}"
         );
         assert!(
             (with_sound - alone).abs() <= VOICE_BOUND_MS,
-            "the voice starts after {with_sound} ms with the held sound and {alone} ms alone"
+            "Ben's engine adds {with_sound} ms to the voice with the held sound and {alone} ms \
+             alone"
         );
         ben.until_level_within(SHORT, SOUND_HZ, "the sound after the announce", |level| {
             level > HEARD_DBFS

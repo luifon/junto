@@ -58,12 +58,21 @@ pub fn segments(value: f32, segments: usize) -> usize {
 #[derive(Debug)]
 pub struct LevelCell {
     bits: AtomicU32,
+    /// A test: when each frame above [`ONSET_DBFS`] after a frame below it was taken.
+    #[cfg(feature = "test-support")]
+    onsets: std::sync::Mutex<(bool, Vec<std::time::Instant>)>,
 }
+
+/// A test: the level of a frame from which [`LevelCell::onsets`] counts a sound as begun.
+#[cfg(feature = "test-support")]
+pub const ONSET_DBFS: f32 = -40.0;
 
 impl Default for LevelCell {
     fn default() -> Self {
         Self {
             bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
+            #[cfg(feature = "test-support")]
+            onsets: std::sync::Mutex::default(),
         }
     }
 }
@@ -76,6 +85,8 @@ impl LevelCell {
     /// Takes the level of the next frame.
     pub fn frame(&self, samples: &[i16]) -> f32 {
         let now = dbfs(samples);
+        #[cfg(feature = "test-support")]
+        self.mark_onset(now);
         let held = self.read();
         let next = now.max(held - RELEASE_DB_PER_FRAME).max(SILENCE_DBFS);
         self.bits.store(next.to_bits(), Ordering::Relaxed);
@@ -88,6 +99,30 @@ impl LevelCell {
 
     pub fn silence(&self) {
         self.bits.store(SILENCE_DBFS.to_bits(), Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn mark_onset(&self, level_dbfs: f32) {
+        let mut onsets = self
+            .onsets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loud = level_dbfs > ONSET_DBFS;
+        if loud && !onsets.0 {
+            onsets.1.push(std::time::Instant::now());
+        }
+        onsets.0 = loud;
+    }
+
+    /// A test: when each frame above [`ONSET_DBFS`] that followed a frame below it was taken,
+    /// the oldest first.
+    #[cfg(feature = "test-support")]
+    pub fn onsets(&self) -> Vec<std::time::Instant> {
+        self.onsets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .clone()
     }
 }
 

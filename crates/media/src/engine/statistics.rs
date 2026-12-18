@@ -58,6 +58,13 @@ pub struct SoundCheck {
     pub queues_cut: u64,
     /// Each queue of a track: played now, and the frames that wait.
     pub queues: Vec<(bool, usize)>,
+    /// For each received microphone track, by its person: when the engine took each frame
+    /// that began a sound (`LevelCell::onsets`).
+    #[cfg(feature = "test-support")]
+    pub voice_onsets: Vec<(
+        Option<junto_client_core::protocol::ids::AccountId>,
+        Vec<std::time::Instant>,
+    )>,
 }
 
 impl std::fmt::Display for SoundCheck {
@@ -148,6 +155,13 @@ impl Engine {
 
     pub(crate) fn sound_check(&self, reply: SoundReply) {
         let _ = self.commands.send(Command::SoundCheck(reply));
+    }
+
+    /// What the engine knows of its sound now. Nothing when the engine has ended.
+    pub fn sound_check_now(&self) -> impl Future<Output = Option<SoundCheck>> + Send + 'static {
+        let (reply, check) = oneshot::channel();
+        self.sound_check(reply);
+        async move { check.await.ok() }
     }
 
     /// What the engine knows of the camera of its device now. Nothing when the engine has
@@ -322,6 +336,12 @@ impl Actor {
             queues_ran_empty: passed.ran_empty.load(order),
             queues_cut: passed.cut.load(order),
             queues: self.mixer.queues(),
+            #[cfg(feature = "test-support")]
+            voice_onsets: self
+                .remotes
+                .values()
+                .map(|remote| (remote.account_id, remote.level.onsets()))
+                .collect(),
         }
     }
 }
