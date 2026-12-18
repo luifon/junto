@@ -14,7 +14,8 @@ use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
 use livekit::prelude::{
     ConnectionState, LocalAudioTrack, LocalTrack, LocalTrackPublication, RemoteAudioTrack,
-    RemoteTrack, RemoteTrackPublication, Room, TrackKind, TrackSid, TrackSource,
+    RemoteParticipant, RemoteTrack, RemoteTrackPublication, Room, TrackKind, TrackPublication,
+    TrackSid, TrackSource,
 };
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -151,8 +152,9 @@ pub(super) enum Message {
     HoldSubscription {
         every: bool,
     },
-    /// The mute state of a soundboard publication of this person changed: its received tracks
-    /// are ranked again.
+    /// The ranking after a change of the mute state of a received soundboard track, as
+    /// `DelayMuteChanges` delays it.
+    #[cfg(feature = "test-support")]
     MuteChanged(AccountId),
     /// The engine takes the held subscription of an identifier now, or every held one in its
     /// order and ends the hold.
@@ -262,6 +264,26 @@ pub struct SoundboardCheck {
 /// reaches the voice path.
 pub(super) fn takes(source: TrackSource) -> bool {
     source == TrackSource::Unknown
+}
+
+/// Whether a person has two or more of these received tracks.
+fn two_of_one(people: impl Iterator<Item = AccountId> + Clone) -> bool {
+    people
+        .clone()
+        .enumerate()
+        .any(|(index, person)| people.clone().skip(index + 1).any(|other| other == person))
+}
+
+/// The person whose received soundboard tracks a change of a mute state ranks again. The
+/// publication is read only while a person has two or more received tracks.
+fn ranked_on_mute(
+    people: impl Iterator<Item = AccountId> + Clone,
+    read: impl FnOnce() -> Option<AccountId>,
+) -> Option<AccountId> {
+    if !two_of_one(people) {
+        return None;
+    }
+    read()
 }
 
 fn volume_of(volume: f32) -> f32 {
@@ -2496,6 +2518,7 @@ impl Actor {
             }
             Message::Tick(at) => self.soundboard_tick(at),
             Message::GateDue => self.soundboard.gate_due(),
+            #[cfg(feature = "test-support")]
             Message::MuteChanged(person) => self.soundboard_rank(person),
             Message::Listened(number) => self.soundboard.listened(number),
             #[cfg(feature = "test-support")]
@@ -3171,8 +3194,22 @@ impl Actor {
 
     /// The mute state of a soundboard publication of another person changed. Only a person
     /// with more than one received track is ranked again.
-    pub(super) fn soundboard_mute_changed(&mut self, identity: &str) {
-        let Some(person) = account_of(identity) else {
+    pub(super) fn soundboard_mute_changed(
+        &mut self,
+        participant: &RemoteParticipant,
+        publication: &TrackPublication,
+    ) {
+        let people = self
+            .soundboard
+            .received
+            .values()
+            .map(|received| received.person);
+        let read = || {
+            (publication.kind() == TrackKind::Audio && takes(publication.source()))
+                .then(|| account_of(participant.identity().as_str()))
+                .flatten()
+        };
+        let Some(person) = ranked_on_mute(people, read) else {
             return;
         };
         let mut of_person = self

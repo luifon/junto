@@ -1604,11 +1604,7 @@ impl Actor {
             | RoomEvent::TrackUnmuted {
                 participant: Participant::Remote(participant),
                 publication,
-            } if publication.kind() == livekit::prelude::TrackKind::Audio
-                && soundboard::takes(publication.source()) =>
-            {
-                self.soundboard_mute_changed(participant.identity().as_str());
-            }
+            } => self.soundboard_mute_changed(&participant, &publication),
             _ => {}
         }
     }

@@ -636,6 +636,33 @@ fn the_receive_plan_follows_the_room_and_not_the_event() {
 }
 
 #[test]
+fn a_change_of_a_mute_state_reads_the_publication_only_for_a_person_with_two_received_tracks() {
+    let (ann, ben) = (AccountId::generate(), AccountId::generate());
+    for (what, people, read) in [
+        ("no received track", vec![], false),
+        ("one received track", vec![ann], false),
+        (
+            "one received track of each of two people",
+            vec![ann, ben],
+            false,
+        ),
+        (
+            "two received tracks of one person",
+            vec![ann, ben, ann],
+            true,
+        ),
+    ] {
+        let reads = AtomicUsize::new(0);
+        let ranked = ranked_on_mute(people.iter().copied(), || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Some(ann)
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), usize::from(read), "{what}");
+        assert_eq!(ranked, read.then_some(ann), "{what}");
+    }
+}
+
+#[test]
 fn the_newest_track_of_a_person_is_the_played_one() {
     let (first, second) = (sid("TR_first"), sid("TR_second"));
     let rank = |joined: i64, identity: &str, arrival: Arrival| {
