@@ -221,6 +221,19 @@ fn scene_joined(
     proxied: bool,
     before_join: impl FnOnce(&mut Window),
 ) -> Scene {
+    let mut scene = scene_before_join(cx, permissions, proxied, before_join);
+    scene.press_join();
+    scene.until_connected();
+    scene
+}
+
+/// As [`scene_joined`], before the member presses Join.
+fn scene_before_join(
+    cx: &mut TestAppContext,
+    permissions: &[ServerPermission],
+    proxied: bool,
+    before_join: impl FnOnce(&mut Window),
+) -> Scene {
     let world = World::new();
     let server = world.server_with_media("Acme Studio");
     let admin = world.owner(&server);
@@ -262,14 +275,6 @@ fn scene_joined(
     before_join(&mut window);
     window.click_channel(ROOM);
     let joined_at = std::time::Instant::now();
-    window.click("join-call");
-    window.until("the call is connected and lists the member", |window| {
-        window
-            .view()
-            .call
-            .is_some_and(|call| call.phase == Phase::Connected)
-            && own(window).is_some_and(|occupant| occupant.presence == Presence::Here)
-    });
     Scene {
         world,
         _server: server,
@@ -285,6 +290,22 @@ fn scene_joined(
 }
 
 impl Scene {
+    fn press_join(&mut self) {
+        self.joined_at = std::time::Instant::now();
+        self.window.click("join-call");
+    }
+
+    fn until_connected(&mut self) {
+        self.window
+            .until("the call is connected and lists the member", |window| {
+                window
+                    .view()
+                    .call
+                    .is_some_and(|call| call.phase == Phase::Connected)
+                    && own(window).is_some_and(|occupant| occupant.presence == Presence::Here)
+            });
+    }
+
     fn leave(self) {
         let Scene {
             world,
@@ -4658,25 +4679,111 @@ fn a_group_call_offers_to_mute_the_sounds_of_another_person(cx: &mut TestAppCont
     the_sounds_item_in_a_call_place(cx, true);
 }
 
+/// Locks the row of the member in `call_members` in a transaction that stays open: the
+/// admission check of the server, which lists the member in the call and lets its device send
+/// the soundboard track, cannot change the row until the transaction ends.
+async fn hold_the_admission(database: &mut sqlx::PgConnection, member: AccountId) {
+    sqlx::query("begin").execute(&mut *database).await.unwrap();
+    let locked: Vec<(i32,)> =
+        sqlx::query_as("select 1 from call_members where account_id::text = $1 for update")
+            .bind(member.to_string())
+            .fetch_all(&mut *database)
+            .await
+            .unwrap();
+    assert_eq!(locked.len(), 1, "the member has one seat");
+}
+
+/// The requests of the window that name a sound: the list, a file or a play.
+fn sound_requests(proxy: &crate::support::FaultProxy) -> usize {
+    proxy
+        .all()
+        .iter()
+        .filter(|seen| seen.path.contains("/sound"))
+        .count()
+}
+
 /// The grant of the soundboard track (ADR 0524, ADR 0709): after the join of a member who
 /// holds "use soundboard", the Soundboard button is disabled with the reason of the grant
-/// until the media server allows the track, and no play is asked for in that time. Then it is
-/// usable by itself, the first opening of the panel prepares the track, and the other person
-/// hears the first sound. Prints the time from the press of Join to the usable button.
-/// That a press asks for nothing while the grant is withheld is checked by
-/// `a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one`.
+/// until the media server allows the track, a press of it opens no panel and asks for
+/// nothing, and no play is asked for in that time. Then it is usable by itself, the first
+/// opening of the panel prepares the track, and the other person hears the first sound. The
+/// test holds the admission of the member on the server until the media connection of the
+/// window is made, and then the task of its media engine, so that the window lists the
+/// member while the grant of the media server waits for the engine. Prints the time from the
+/// press of Join to the usable button.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = scene_joined(cx, &[ServerPermission::UseSoundboard], true, |_| {});
+    use sqlx::Connection;
+    let mut scene = scene_before_join(cx, &[ServerPermission::UseSoundboard], true, |_| {});
+    let member = own_account(&mut scene.window);
+    scene.proxy().hold_answer_ending("POST", "/call/join");
+    scene.press_join();
     let joined_at = scene.joined_at;
-    // The join has its own wait; the wait for the grant starts once the call is connected
-    // and lists the member.
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene
+        .window
+        .until("the answer of the join waits at the proxy", |_| {
+            proxy.answers_waiting() == 1
+        });
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(hold_the_admission(&mut database, member));
+    proxy.release_answers();
+    let calls = scene
+        .window
+        .state
+        .read_with(&scene.window.cx, |state, _| state.calls().clone());
+    scene
+        .window
+        .until("the media connection is made before the admission", |_| {
+            calls
+                .view()
+                .call
+                .is_some_and(|call| call.phase == Phase::Entering)
+        });
+    let held = scene.world.run(calls.hold_engine()).unwrap();
+    assert!(
+        calls
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Entering && call.withheld.soundboard),
+        "{:?}",
+        calls.view().call
+    );
+    scene
+        .world
+        .run(sqlx::query("rollback").execute(&mut database))
+        .unwrap();
+    scene.until_connected();
     let connected_at = std::time::Instant::now();
+    let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
-    let mut waiting_from = None;
+    window.until("the soundboard states the reason of the grant", |window| {
+        drawn_unusable(window) == Some(Some(NOT_GRANTED))
+    });
+    let mut waiting_from = Some(std::time::Instant::now());
+    let (label, disabled) = control(window, "own-soundboard").unwrap();
+    assert!(disabled, "{label}");
+    assert_eq!(label, words::button_label(Some(NOT_GRANTED)));
+    window.click("own-soundboard");
+    window.pass(Duration::from_secs(3));
+    assert_eq!(drawn_unusable(window), Some(Some(NOT_GRANTED)));
+    assert!(!window.shows("soundboard-panel"));
+    assert_eq!(sound_requests(proxy), 0);
+    let sent = commands(window);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(
+        calls
+            .view()
+            .call
+            .is_some_and(|call| call.withheld.soundboard)
+    );
+    drop(held);
     let usable_at = loop {
         match drawn_unusable(window) {
             Some(Some(NOT_GRANTED)) => {
