@@ -45,11 +45,12 @@ jobs:
       - name: Rust on Linux
         # The hosted runner of a public repository has 4 processors and 16 GB. Without these
         # settings tools/serial.sh gives the command the worker pair 0-1 and 6 GiB, one Cargo
-        # job (ADR 0905).
+        # job; its new machine has no volumes to keep within limits (ADR 0905).
         env:
           JUNTO_LINUX_CPU_FIRST: "0"
           JUNTO_LINUX_CPUS: "4"
           JUNTO_LINUX_MEMORY: 11g
+          JUNTO_LINUX_VOLUME_CHECK: none
         run: tools/ci/rust-linux.sh
 
   rust-other-systems:

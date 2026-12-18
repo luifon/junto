@@ -159,6 +159,23 @@ class LinuxCpuBudget(unittest.TestCase):
                 self.assertEqual(probe.read_text(), expected)
 
 
+    def test_the_linux_jobs_leave_their_volumes_to_the_cache_check(self):
+        # tools/ci/caches.py keeps the volumes of junto-ci; the build runner must not check them.
+        for job, script in [("rust-linux", "tools/ci/rust-linux.sh"), ("licences", "tools/linux-container.sh")]:
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                probe = root / "volume-check"
+                body = '#!/bin/sh\nprintf "%s %s" "$JUNTO_LINUX_PREFIX" "${JUNTO_LINUX_VOLUME_CHECK:-unset}" > "$VOLUME_PROBE"\n'
+                source = repository_with(root, SERIAL.format(check=""), {script: body})
+                directory = str(root / "ci")
+                environment = prepared(directory, dict(os.environ, VOLUME_PROBE=str(probe)))
+                environment.pop("JUNTO_LINUX_VOLUME_CHECK", None)
+                result = subprocess.run(["sh", RUNNER, directory, "sample-run", "linux", str(source), job],
+                                        env=environment, capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(probe.read_text(), "junto-ci none")
+
+
 class Checkout(unittest.TestCase):
     def assert_ran(self, directory):
         """The locked part ran the job in the checkout and recorded it."""

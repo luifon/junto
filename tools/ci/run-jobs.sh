@@ -315,6 +315,8 @@ if [ "$runner" = linux ]; then
     export JUNTO_LINUX_SERVICE_CPU_FIRST=$service_first
     # tools/ci/budget.py adds the processors of free worker locks on a host of 16 or more.
     export JUNTO_CI_HOST_CPUS=$total_cpus
+    # caches.py keeps the volumes of junto-ci; the build runner leaves them (tools/linux/volumes.py).
+    export JUNTO_LINUX_VOLUME_CHECK=none
 fi
 linux_container() {
     JUNTO_LINUX_PREFIX=junto-ci JUNTO_LINUX_BUILDER=limited JUNTO_LINUX_CPUS=$rust_cpus \

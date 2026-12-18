@@ -91,6 +91,8 @@ exit 0
                                SCENARIO=scenario, JUNTO_LINUX_MEMORY=memory, JUNTO_LINUX_CPUS=processors,
                                JUNTO_LINUX_ARTIFACTS=str(root / "artifacts"),
                                COMMAND_LOG=str(root / "commands"),
+                               # The check of the volumes has its own tests (test_volumes.py).
+                               JUNTO_LINUX_VOLUME_CHECK="none",
                                JUNTO_DOCKER_SOCKET="/tmp/junto-linux-test-docker.sock",
                                # The lock script under test takes a file of this test,
                                # never the lock of the machine.

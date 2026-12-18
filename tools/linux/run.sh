@@ -57,6 +57,23 @@ fi
 # that needs none of them.
 services=${JUNTO_LINUX_SERVICES:-all}
 case "$services" in all|none) ;; *) echo "JUNTO_LINUX_SERVICES is all or none: $services" >&2; exit 2 ;; esac
+# Outside CI, the volumes of the prefix are kept within limits (tools/linux/volumes.py); CI sets
+# JUNTO_LINUX_VOLUME_CHECK=none, because tools/ci/caches.py or a new hosted machine keeps its volumes.
+volume_check=${JUNTO_LINUX_VOLUME_CHECK:-all}
+case "$volume_check" in all|none) ;; *) echo "JUNTO_LINUX_VOLUME_CHECK is all or none: $volume_check" >&2; exit 2 ;; esac
+target_limit=${JUNTO_LINUX_TARGET_LIMIT_GIB:-60}
+cargo_limit=${JUNTO_LINUX_CARGO_LIMIT_GIB:-8}
+free_level=${JUNTO_LINUX_FREE_GIB:-20}
+unused_days=${JUNTO_LINUX_UNUSED_DAYS:-7}
+if [ "$volume_check" = all ]; then
+    for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit" \
+        "JUNTO_LINUX_FREE_GIB=$free_level" "JUNTO_LINUX_UNUSED_DAYS=$unused_days"; do
+        case "${setting#*=}" in ''|*[!0-9]*) echo "${setting%%=*} is not a whole number: ${setting#*=}" >&2; exit 2 ;; esac
+    done
+    for setting in "JUNTO_LINUX_TARGET_LIMIT_GIB=$target_limit" "JUNTO_LINUX_CARGO_LIMIT_GIB=$cargo_limit"; do
+        case "${setting#*=}" in *[!0]*) ;; *) echo "${setting%%=*} is not a whole number above 0: ${setting#*=}" >&2; exit 2 ;; esac
+    done
+fi
 printf 'Build budget: CPUs %s, services %s, %s memory, %s Cargo jobs\n' "$build_set" "$service_set" "$memory" "$jobs"
 if [ "$(uname -s)" = Linux ]; then
     if [ "$(id -u)" -eq 0 ]; then
@@ -93,6 +110,12 @@ done
 if docker network inspect "$network" >/dev/null 2>&1; then
     echo "network $network already exists; inspect and remove the interrupted run before retrying" >&2
     exit 1
+fi
+# volumes.py writes the time of this run of the prefix and removes the volumes and the image chain
+# of other prefixes without a run for JUNTO_LINUX_UNUSED_DAYS days; a fault gives a warning.
+if [ "$volume_check" = all ]; then
+    python3 "$root/tools/linux/volumes.py" unused "$prefix" "$unused_days" ||
+        echo "warning: the volumes of unused prefixes were not examined" >&2
 fi
 # The image is built only when the key of its inputs (the files of tools/linux and the build
 # arguments) differs from the label of the existing image. The classic builder enforces the same
@@ -132,8 +155,14 @@ else
         docker image rm --no-prune $replaced >/dev/null || echo "some replaced images of $prefix are still in use" >&2
     fi
 fi
-docker volume create "$cargo_volume" >/dev/null
-docker volume create "$target_volume" >/dev/null
+# The label names the prefix whose runs keep the volume within its limits; the volumes of CI have none.
+if [ "$volume_check" = all ]; then
+    docker volume create --label "junto-linux-volume=$prefix" "$cargo_volume" >/dev/null
+    docker volume create --label "junto-linux-volume=$prefix" "$target_volume" >/dev/null
+else
+    docker volume create "$cargo_volume" >/dev/null
+    docker volume create "$target_volume" >/dev/null
+fi
 docker network create "$network" >/dev/null
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -186,6 +215,12 @@ if "$own_checkout"; then
 else
     set -- /target /usr/local/cargo/registry -- /opt/junto-linux/session.sh "$@"
 fi
+set -- /opt/junto-linux/run-as-user.sh "$build_uid" "$build_gid" "$@"
+# The wrapper keeps the volumes within their limits, as root, before the command (ADR 0905).
+if [ "$volume_check" = all ]; then
+    set -- /opt/junto-linux/within-limits.sh /target "$target_volume" "$target_limit" \
+        /usr/local/cargo/registry "$cargo_volume" "$cargo_limit" "$free_level" -- "$@"
+fi
 status=0
 run_build() {
     if [ "${JUNTO_LINUX_CAMERA:-}" = 1 ]; then
@@ -216,7 +251,7 @@ run_build docker run --name "$build" --user 0 --network "$network" --memory "$me
     -e JUNTO_TEST_LIVEKIT_CONTAINER="$livekit" \
     -e JUNTO_TEST_WEBHOOK_ADDRESS=0.0.0.0:17890 \
     -e JUNTO_TEST_VIRTUAL_AUDIO=1 -e TZ=UTC -e "JUNTO_LINUX_SERVICES=$services" \
-    "$image" /opt/junto-linux/run-as-user.sh "$build_uid" "$build_gid" "$@" &
+    "$image" "$@" &
 client=$!
 (
     trap - EXIT TERM

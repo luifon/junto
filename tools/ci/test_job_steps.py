@@ -310,6 +310,14 @@ class JobSteps(unittest.TestCase):
         self.assertIn("Block-TestLiveKit", block)
         self.assertIn("function Block-TestLiveKit", (REPOSITORY / "tools" / "windows" / "ci-setup.ps1").read_text())
 
+    def test_the_hosted_linux_job_leaves_its_volumes_to_its_new_machine(self):
+        # A hosted runner starts each run on a new machine; the check of the volumes of
+        # tools/linux/run.sh would stop a step below its level of free space.
+        workflow = (REPOSITORY / ".github" / "workflows" / "ci.yml").read_text()
+        job = workflow.index("run: tools/ci/rust-linux.sh")
+        step = workflow.rindex("- name: ", 0, job)
+        self.assertRegex(workflow[step:job], r"(?m)^ *JUNTO_LINUX_VOLUME_CHECK: none$")
+
     def test_the_setup_and_the_hosted_windows_job_turn_off_the_prompts_of_the_firewall(self):
         setup = (REPOSITORY / "tools" / "windows" / "ci-setup.ps1").read_text()
         function = setup.index("function Disable-FirewallPrompts")
