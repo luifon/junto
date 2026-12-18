@@ -1967,6 +1967,9 @@ struct Heard {
     /// From when the actor handled the announce to when the sink started to fill the first
     /// 10 ms that hold the wanted tone.
     release_ms: f32,
+    /// The part of the sound that Ben received more than 500 ms before the actor handled the
+    /// announce: the frames that are not quiet, each timed from its arrival at Ben's task.
+    past_hold_ms: f32,
 }
 
 fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
@@ -2006,6 +2009,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         handled_ms: 0.0,
         handled_block: 0,
         release_ms: 0.0,
+        past_hold_ms: 0.0,
     }
 }
 
@@ -2139,6 +2143,16 @@ async fn held_play_when(
             .zip(&off)
             .position(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0),
     );
+    let started = started.into_std();
+    let past = handled.checked_sub(Duration::from_millis(500));
+    heard.past_hold_ms = closed
+        .loud_at
+        .iter()
+        .flatten()
+        .map(|at| at.into_std())
+        .filter(|at| *at >= started && past.is_some_and(|past| *at < past))
+        .count() as f32
+        * 10.0;
     (heard, at_announce)
 }
 
@@ -2155,9 +2169,10 @@ async fn prepared(ann: &App, ben: &App) {
 /// started to fill before the actor of the listener handled the announce, and the first 10 ms
 /// that hold its tone are filled within `RELEASE_BOUND_MS` after the actor handled it.
 /// Announced 100 ms and 300 ms after the lead-in of the play, the rising tone is heard from its
-/// start to its end; announced 700 ms after it, only the part before the last 500 ms can be
-/// lost. The times are those of the actor and of the sink, so a late wake of the test on a busy
-/// machine does not move them.
+/// start to its end; announced 700 ms after it, only the part that reached the listener more
+/// than 500 ms before the actor handled the announce can be lost. The times are those of the
+/// actor, of the task of the received track and of the sink, so a late wake of the test on a
+/// busy machine does not move them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -2165,8 +2180,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         let _media = media_server_shared().await;
         let (ann, ben) = two(Controls::default()).await;
         prepared(&ann, &ben).await;
-        // What of the sound is older than 500 ms when the engine takes the announce.
-        let past_hold = |heard: &Heard| (heard.handled_ms - LEAD_MS as f32 - 500.0).max(0.0);
+        let past_hold = |heard: &Heard| heard.past_hold_ms;
         let after_handled =
             |at_ms: f32, heard: &Heard| at_ms >= heard.handled_block as f32 * BLOCK_MS;
         for after in [100, 300] {
@@ -2189,8 +2203,7 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
                 "{after} ms: {heard:?}"
             );
         }
-        // At most the part before the last 500 ms is lost, 200 ms when the announce comes on
-        // time; less when the sound reached Ben later after its play, as it does under load.
+        // At most the part that Ben received more than 500 ms before the announce is lost.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
         assert!(heard.loud_after_handled_ms >= 0.0, "700 ms: {heard:?}");
         assert!(heard.release_ms <= RELEASE_BOUND_MS, "700 ms: {heard:?}");
