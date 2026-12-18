@@ -298,8 +298,13 @@ impl App {
         }
     }
 
-    pub(super) async fn until_check(&self, what: &str, holds: impl Fn(&SoundboardCheck) -> bool) {
-        self.until_check_within(STEP, what, holds).await;
+    /// Waits until `holds` accepts a check of the engine, and returns that check.
+    pub(super) async fn until_check(
+        &self,
+        what: &str,
+        holds: impl Fn(&SoundboardCheck) -> bool,
+    ) -> SoundboardCheck {
+        self.until_check_within(STEP, what, holds).await
     }
 
     async fn until_check_within(
@@ -307,7 +312,7 @@ impl App {
         patience: Duration,
         what: &str,
         holds: impl Fn(&SoundboardCheck) -> bool,
-    ) {
+    ) -> SoundboardCheck {
         step(what);
         let started = tokio::time::Instant::now();
         loop {
@@ -318,7 +323,7 @@ impl App {
                 "{what} held only after {elapsed:?}, past {patience:?}: {check:?}"
             );
             if holds(&check) {
-                return;
+                return check;
             }
             assert!(
                 elapsed < patience,
@@ -1951,6 +1956,14 @@ struct Heard {
     /// From the start of the recording to when the announce was given to the engine of the
     /// listener, and to when the engine answered the check that it took after the announce.
     announce_ms: [f32; 2],
+    /// From the start of the recording to when the actor of the listener handled the announce.
+    handled_ms: f32,
+    /// The first block whose sound the sink filled wholly after the actor handled the
+    /// announce: no block before it can hold a granted frame.
+    handled_block: usize,
+    /// From when the actor handled the announce to when the sink filled the first 10 ms of the
+    /// first block of the wanted tone.
+    release_ms: f32,
 }
 
 fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
@@ -1986,37 +1999,49 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
         lost_by_level_ms: [lost_at(2), lost_at(6)],
         announce_ms: [0.0; 2],
+        handled_ms: 0.0,
+        handled_block: 0,
+        release_ms: 0.0,
     }
 }
 
 /// Ann plays the rising tone, and Ben is given its announce `after` its lead-in. Returns what
 /// Ben heard, timed from the play; the gate of Ann is closed again at the end.
 async fn held_play(ann: &App, ben: &App, after: Duration) -> Heard {
-    held_play_when(ann, ben, after, None, false).await.0
+    held_play_when(ann, ben, after, None, None).await.0
 }
 
 /// As `held_play`; with `unmuted`, the announce waits until Ben sees that publication unmuted.
-/// With `ranking_waits`, Ben's engine has taken the mute event of the unmute before the
-/// announce and has not yet run the ranking that it started, as a ranking delayed by
-/// `soundboard_delay_mute_changes` does. Also returns the check of Ben right after the
-/// announce.
+/// With `ranking_waits`, Ben's engine has taken the mute event of the unmute of that
+/// publication before the announce and has not yet run the ranking that it started, as a
+/// ranking delayed by `soundboard_delay_mute_changes` does. Also returns the check of Ben right
+/// after the announce.
 async fn held_play_when(
     ann: &App,
     ben: &App,
     after: Duration,
     unmuted: Option<&TrackSid>,
-    ranking_waits: bool,
+    ranking_waits: Option<&TrackSid>,
 ) -> (Heard, SoundboardCheck) {
     let rise = Duration::from_millis(u64::from(RISE_MS));
-    let before = if ranking_waits {
-        ben.until_check(
-            "the rankings of the earlier mute events have run",
-            |check| check.mute_rankings == check.mute_events,
+    let before = if ranking_waits.is_some() {
+        Some(
+            ben.until_check(
+                "the rankings of the earlier mute events have run",
+                |check| check.mute_rankings == check.mute_events,
+            )
+            .await,
         )
-        .await;
-        Some(ben.check().await)
     } else {
         None
+    };
+    let unmute_since = |before: &SoundboardCheck, check: &SoundboardCheck| {
+        ranking_waits.is_some_and(|sid| {
+            check
+                .mute_changes
+                .get(before.mute_changes.len()..)
+                .is_some_and(|changes| changes.contains(&(sid.clone(), false)))
+        })
     };
     ben.host.record_played();
     let started = tokio::time::Instant::now();
@@ -2031,8 +2056,8 @@ async fn held_play_when(
     }
     if let Some(before) = &before {
         ben.until_check(
-            "Ben's engine has taken the mute event of the unmute",
-            |check| check.mute_events > before.mute_events,
+            "Ben's engine has taken the mute event of the unmute of the publication",
+            |check| unmute_since(before, check),
         )
         .await;
     }
@@ -2047,8 +2072,7 @@ async fn held_play_when(
     let taken = started.elapsed();
     if let Some(before) = &before {
         assert!(
-            at_announce.mute_events > before.mute_events
-                && at_announce.mute_rankings == before.mute_rankings,
+            unmute_since(before, &at_announce) && at_announce.mute_rankings == before.mute_rankings,
             "the ranking of the unmute does not wait at the announce: before the play {} events \
              and {} rankings, at the announce {at_announce:?}",
             before.mute_events,
@@ -2061,16 +2085,37 @@ async fn held_play_when(
         play,
     });
     let (played, rate) = ben.host.played_since_clear();
+    let filled = ben.host.filled_since_record();
     ben.host.clear_played();
-    ben.until_check("the gate of Ann is closed", |check| {
-        check.unclosed.is_empty()
-    })
-    .await;
+    let closed = ben
+        .until_check("the gate of Ann is closed", |check| {
+            check.unclosed.is_empty()
+        })
+        .await;
+    let handled = closed
+        .announced
+        .iter()
+        .find(|(_, announced, _)| *announced == play)
+        .map(|(.., at)| at.into_std())
+        .expect("the actor handled the announce");
     let mut heard = heard_of(
         &block_levels(&played, rate, SOUND_HZ),
         &block_levels(&played, rate, OFF_HZ),
     );
     heard.announce_ms = [given, taken].map(|at| at.as_secs_f32() * 1_000.0);
+    heard.handled_ms = handled
+        .saturating_duration_since(started.into_std())
+        .as_secs_f32()
+        * 1_000.0;
+    let ticks = (BLOCK_MS / 10.0) as usize;
+    heard.handled_block = filled
+        .chunks(ticks)
+        .position(|block| block.iter().all(|at| *at >= handled))
+        .unwrap_or(filled.len() / ticks);
+    let onset_tick = (heard.tone_onset_ms / BLOCK_MS) as usize * ticks;
+    heard.release_ms = filled.get(onset_tick).map_or(f32::MAX, |at| {
+        at.saturating_duration_since(handled).as_secs_f32() * 1_000.0
+    });
     (heard, at_announce)
 }
 
@@ -2083,12 +2128,12 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// A sound is held until its announce. Nothing of it is heard before the announce is given
-/// to the engine of the listener, and the onset of its tone comes within `RELEASE_BOUND_MS`
-/// after the engine has taken it. Announced 100 ms and 300 ms after the lead-in of the play,
-/// the rising tone is heard from its start to its end; announced 700 ms after it, only the
-/// part before the last 500 ms can be lost. The times are those of the announce as it was
-/// given and taken, so a late wake of the test on a busy machine moves the bounds with it.
+/// A sound is held until its announce. Nothing of it is heard in a block that the sink filled
+/// before the actor of the listener handled the announce, and the onset of its tone is filled
+/// within `RELEASE_BOUND_MS` after the actor handled it. Announced 100 ms and 300 ms after the
+/// lead-in of the play, the rising tone is heard from its start to its end; announced 700 ms
+/// after it, only the part before the last 500 ms can be lost. The times are those of the
+/// actor and of the sink, so a late wake of the test on a busy machine does not move them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
@@ -2097,16 +2142,23 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         let (ann, ben) = two(Controls::default()).await;
         prepared(&ann, &ben).await;
         // What of the sound is older than 500 ms when the engine takes the announce.
-        let past_hold = |heard: &Heard| (heard.announce_ms[1] - LEAD_MS as f32 - 500.0).max(0.0);
+        let past_hold = |heard: &Heard| (heard.handled_ms - LEAD_MS as f32 - 500.0).max(0.0);
+        let after_handled =
+            |at_ms: f32, heard: &Heard| at_ms >= heard.handled_block as f32 * BLOCK_MS;
         for after in [100, 300] {
             let heard = held_play(&ann, &ben, Duration::from_millis(after)).await;
-            let [given, taken] = heard.announce_ms;
-            assert!(heard.first_loud_ms >= given, "{after} ms: {heard:?}");
             assert!(
-                heard.tone_onset_ms <= taken + RELEASE_BOUND_MS,
+                after_handled(heard.first_loud_ms, &heard),
                 "{after} ms: {heard:?}"
             );
-            assert!(heard.onset_ms >= given, "{after} ms: {heard:?}");
+            assert!(
+                heard.release_ms <= RELEASE_BOUND_MS,
+                "{after} ms: {heard:?}"
+            );
+            assert!(
+                after_handled(heard.onset_ms, &heard),
+                "{after} ms: {heard:?}"
+            );
             assert!(
                 heard.lost_by_level_ms[1] < 150.0 + past_hold(&heard),
                 "{after} ms: {heard:?}"
@@ -2119,13 +2171,12 @@ async fn a_sound_held_until_its_announce_is_heard_whole_within_500_ms() {
         // At most the part before the last 500 ms is lost, 200 ms when the announce comes on
         // time; less when the sound reached Ben later after its play, as it does under load.
         let heard = held_play(&ann, &ben, Duration::from_millis(700)).await;
-        let [given, taken] = heard.announce_ms;
-        assert!(heard.first_loud_ms >= given, "700 ms: {heard:?}");
         assert!(
-            heard.tone_onset_ms <= taken + RELEASE_BOUND_MS,
+            after_handled(heard.first_loud_ms, &heard),
             "700 ms: {heard:?}"
         );
-        assert!(heard.onset_ms >= given, "700 ms: {heard:?}");
+        assert!(heard.release_ms <= RELEASE_BOUND_MS, "700 ms: {heard:?}");
+        assert!(after_handled(heard.onset_ms, &heard), "700 ms: {heard:?}");
         assert!(
             heard.lost_by_level_ms[1] < 50.0 + past_hold(&heard),
             "700 ms: {heard:?}"
@@ -3565,7 +3616,7 @@ async fn heard_beside_a_dead_subscription(delay: Option<Duration>) {
             &ben,
             Duration::from_millis(100),
             None,
-            delay.is_some(),
+            delay.is_some().then_some(&new.0),
         )
         .await;
         eprintln!("Ben heard {press} beside the dead subscription: {heard:?}");
@@ -3633,8 +3684,14 @@ async fn an_announce_before_the_ranking_of_an_unmute_gives_the_gain_to_the_unmut
         let _media = media_server_shared().await;
         let (ann, ben, new, dead) =
             beside_a_dead_subscription(Some(Duration::from_millis(900))).await;
-        let (heard, at_announce) =
-            held_play_when(&ann, &ben, Duration::from_millis(100), Some(&new.0), true).await;
+        let (heard, at_announce) = held_play_when(
+            &ann,
+            &ben,
+            Duration::from_millis(100),
+            Some(&new.0),
+            Some(&new.0),
+        )
+        .await;
         eprintln!(
             "Ben heard the press beside the dead subscription: {heard:?}; at the announce: \
              valid {:?}, dead {:?}",
