@@ -369,7 +369,7 @@ fn open_panel(window: &mut Window) {
     });
 }
 
-/// Test 1: the panel opens from the call controls and from the call window, and shows both
+/// The panel opens from the call controls and from the call window, and shows both
 /// parts with their empty states.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -409,7 +409,7 @@ fn the_soundboard_opens_from_the_call_controls_and_the_call_window_with_its_empt
     scene.leave();
 }
 
-/// Test 2: both parts list their sounds with emoji and name, and the panel fetches the files
+/// Both parts list their sounds with emoji and name, and the panel fetches the files
 /// of the server's sounds into the cache when it opens.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -444,7 +444,7 @@ fn the_soundboard_lists_both_parts_and_fetches_the_server_sounds_into_the_cache(
     scene.leave();
 }
 
-/// Test 4a: without "use soundboard" the call controls and the call window show the
+/// Without "use soundboard" the call controls and the call window show the
 /// Soundboard button disabled with its reason (ADR 0790), and the server's sounds are not
 /// requested.
 #[gpui::test]
@@ -485,7 +485,7 @@ fn without_use_soundboard_the_soundboard_button_is_disabled_and_no_server_sound_
     scene.leave();
 }
 
-/// Test 4b to 4e: a microphone that the system refuses and a muted one leave the soundboard
+/// A microphone that the system refuses and a muted one leave the soundboard
 /// usable; a blocked microphone and a server without a soundboard each disable the button
 /// with its reason, and the open panel states it.
 #[gpui::test]
@@ -600,7 +600,7 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// Test 6: the panel opens by keyboard, Tab reaches the button of a sound, Space plays it, and
+/// The panel opens by keyboard, Tab reaches the button of a sound, Space plays it, and
 /// Escape closes the panel.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
