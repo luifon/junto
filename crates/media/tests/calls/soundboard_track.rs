@@ -1941,14 +1941,9 @@ fn block_levels(samples: &[f32], rate: u32, hz: f32) -> Vec<f32> {
 /// What a listener heard of a rising tone of `RISE_MS`.
 #[derive(Debug)]
 struct Heard {
-    /// From the start of the recording to the first block that holds the tone at any level.
-    first_loud_ms: f32,
     /// From when the actor handled the announce to when the sink started to fill the first
     /// 10 ms that hold the tone at any level: below zero when they were filled before.
     loud_after_handled_ms: f32,
-    /// From the start of the recording to the first block that holds the wanted tone: 10 dB
-    /// above the band of `OFF_HZ`.
-    tone_onset_ms: f32,
     /// From the start of the recording to the first heard block.
     onset_ms: f32,
     /// The length of the sound minus the length of the heard blocks.
@@ -1973,11 +1968,13 @@ struct Heard {
 }
 
 fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
-    let tone_onset = levels
-        .iter()
-        .zip(off)
-        .position(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0)
-        .expect("the wanted tone is heard");
+    assert!(
+        levels
+            .iter()
+            .zip(off)
+            .any(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0),
+        "the wanted tone is heard: {levels:?}"
+    );
     let loud: Vec<(usize, f32)> = levels
         .iter()
         .copied()
@@ -1999,9 +1996,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         RISE_MS as f32 * (ratio - 0.25) / 0.75 - BLOCK_MS * (nth - 1) as f32
     };
     Heard {
-        first_loud_ms: loud[0].0 as f32 * BLOCK_MS,
         loud_after_handled_ms: 0.0,
-        tone_onset_ms: tone_onset as f32 * BLOCK_MS,
         onset_ms: heard[0].0 as f32 * BLOCK_MS,
         lost_by_length_ms: RISE_MS as f32 - heard.len() as f32 * BLOCK_MS,
         lost_by_level_ms: [lost_at(2), lost_at(6)],
