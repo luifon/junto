@@ -4371,6 +4371,9 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     window.until("the window ended the play of A", |_| {
         !ends_of(proxy, first).is_empty()
     });
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at + Duration::from_secs(4)));
+    });
     proxy.release_requests();
     window.until("the end of the play failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4378,7 +4381,11 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     window.until("Stop and the reason are shown", |window| {
         window.shows("soundboard-stop") && window.shows("soundboard-refused")
     });
-    assert_eq!(own_play(window).map(|play| play.play_id), Some(second));
+    assert_eq!(
+        own_play(window).map(|play| (play.play_id, play.started)),
+        Some((second, held_at)),
+        "B is restored 4 s into its time"
+    );
     assert_eq!(
         own_listed(window),
         Some(second),
