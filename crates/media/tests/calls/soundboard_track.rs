@@ -2798,8 +2798,8 @@ async fn a_source_taken_away_and_given_back_is_heard_at_the_first_sound() {
 }
 
 /// The microphone and the source Unknown taken away and given back together, as a block of a
-/// moderator and its end do: the microphone is published again first and the soundboard
-/// track after its answer, and the listener hears the first sound.
+/// moderator and its end do: both tracks are published again, the soundboard track without a
+/// wait for the answer of the microphone, and the listener hears the voice and the first sound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_block_and_its_end_are_heard_at_the_first_sound() {
@@ -3142,7 +3142,9 @@ async fn the_end_of_a_block_during_the_soundboard_request_keeps_the_voice_and_th
 /// library starts (the check of dead entries is held): the call library can publish the dead
 /// object again in the new session. Once the check runs, no entry of the dead object stays, a
 /// dead entry published again is unpublished and not taken, and after the return one
-/// publication of a new track object is heard.
+/// publication of a new track object is heard. While the source is taken the media server
+/// refuses the dead object published again, so this order gives no such entry; the test after
+/// it gives the source back first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_dead_entry_that_a_full_new_connection_publishes_again_is_unpublished_and_not_taken() {
@@ -3187,6 +3189,89 @@ async fn a_dead_entry_that_a_full_new_connection_publishes_again_is_unpublished_
         eprintln!(
             "the full new connection published the dead entry again: {}",
             !again.is_empty()
+        );
+    })
+    .await;
+}
+
+/// A withdrawal whose dead entry is still in the map (the check of dead entries is held) when
+/// the source is given back and a full new connection of the call library starts: the call
+/// library publishes the dead object again under a new identifier, and the engine takes no
+/// entry of it. Once the check runs, every entry of the dead object is unpublished, one
+/// publication of a new track object is primed, and Ben hears the next play whole, also when
+/// he still holds a subscription of the dead object beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_dead_entry_published_again_after_the_return_is_unpublished_and_the_next_play_heard() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        ann.engine.soundboard_hold_dead(true);
+        set_sources(&room, &identity, &["CAMERA"]).await;
+        until_allowed(&ann, false, "the block takes both sources away").await;
+        ann.until_check("the dead entry stays while the check is held", |check| {
+            check.soundboard == [old.clone()] && check.track.is_none()
+        })
+        .await;
+        set_sources(&room, &identity, &["MICROPHONE", "UNKNOWN"]).await;
+        until_allowed(&ann, true, "the end of the block gives it back").await;
+        ann.engine.simulate_full_reconnect();
+        reconnected(&ann).await;
+        if !as_the_server_states(&ann, &room, &identity).await {
+            sources_of(&ann, &room, &identity, true).await;
+        }
+        let again = |check: &SoundboardCheck| -> Vec<TrackSid> {
+            check
+                .soundboard
+                .iter()
+                .filter(|(sid, track)| *track == old.1 && *sid != old.0)
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        ann.until_check(
+            "the full new connection published the dead object again",
+            |check| !again(check).is_empty(),
+        )
+        .await;
+        let after = ann.check().await;
+        let republished = again(&after);
+        assert_eq!(after.track, None, "the dead entry was taken: {after:?}");
+        ann.engine.soundboard_hold_dead(false);
+        ann.until_check_within(
+            PATIENCE,
+            "every dead entry is unpublished, and a new track object is primed and muted",
+            |check| {
+                check.soundboard.len() == 1
+                    && check.soundboard[0].1 != old.1
+                    && check.track == check.soundboard[0].1
+                    && soundboard_tracks(check) == [&muted_track()]
+                    && check
+                        .primings
+                        .iter()
+                        .any(|(id, ended)| Some(id) == check.track.as_ref() && *ended)
+            },
+        )
+        .await;
+        let check = ann.check().await;
+        for sid in &republished {
+            assert!(check.dead_unpublished.contains(sid), "{check:?}");
+        }
+        let new = check.soundboard[0].0.clone();
+        ben.until_check("Ben receives the new publication", |check| {
+            check.received_tracks.iter().any(|(_, sid)| *sid == new)
+        })
+        .await;
+        let heard = held_play(&ann, &ben, Duration::from_millis(100)).await;
+        assert!(heard.lost_by_level_ms[1] < 150.0, "{heard:?}");
+        assert!(heard.lost_by_length_ms < 60.0, "{heard:?}");
+        eprintln!(
+            "the dead object was published again as {republished:?}; Ben holds {:?}; the media \
+             server holds {:?}",
+            ben.check().await.received_tracks,
+            server_audio(&room, &identity).await
         );
     })
     .await;
@@ -3488,4 +3573,30 @@ async fn beside_the_valid_one(ann: &App, ben: &App, new: &(TrackSid, Option<Stri
     )
     .await;
     dead
+}
+
+/// The first reads of the dead entry after a withdrawal find the room not settled: the tick
+/// reads it again until a settled read unpublishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_dead_entry_read_while_the_room_is_not_settled_is_unpublished_by_the_tick() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let room = room_name();
+        let (ann, ben) = two_in(&room, Controls::default()).await;
+        let identity = identity_of(&ann);
+        let old = heard_once(&ann, &ben).await;
+        ann.engine.soundboard_unsettled_reads(5);
+        sources_of(&ann, &room, &identity, false).await;
+        ann.until_check(
+            "the tick read the dead entry again until it was unpublished",
+            |check| {
+                check.unsettled_reads == 0
+                    && check.dead_unpublished.contains(&old.0)
+                    && soundboard_tracks(check).is_empty()
+            },
+        )
+        .await;
+    })
+    .await;
 }

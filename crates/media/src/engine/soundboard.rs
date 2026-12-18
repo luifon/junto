@@ -181,6 +181,9 @@ pub(super) enum Message {
     /// answer once released, as a request task that panicked.
     #[cfg(feature = "test-support")]
     SilenceAnswer,
+    /// The next reads of dead entries, this many, find each one in a room that is not settled.
+    #[cfg(feature = "test-support")]
+    UnsettledReads(u32),
     /// The ranking after a change of the mute state of a received soundboard track waits this
     /// long, as when the event reaches this device late.
     #[cfg(feature = "test-support")]
@@ -251,6 +254,8 @@ pub struct SoundboardCheck {
     /// Every audio publication of source Unknown of the other people: its identifier, and
     /// whether this device sees it muted.
     pub remote_muted: Vec<(TrackSid, bool)>,
+    /// The reads of dead entries that `UnsettledReads` has still to make unsettled.
+    pub unsettled_reads: u32,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -1684,6 +1689,8 @@ pub(super) struct State {
     #[cfg(feature = "test-support")]
     answer_silent: bool,
     #[cfg(feature = "test-support")]
+    unsettled_reads: u32,
+    #[cfg(feature = "test-support")]
     mute_delay: Option<Duration>,
 }
 
@@ -1729,6 +1736,8 @@ impl State {
             dead_unpublished: Vec::new(),
             #[cfg(feature = "test-support")]
             answer_silent: false,
+            #[cfg(feature = "test-support")]
+            unsettled_reads: 0,
             #[cfg(feature = "test-support")]
             mute_delay: None,
         }
@@ -2296,6 +2305,13 @@ impl Engine {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn soundboard_unsettled_reads(&self, reads: u32) {
+        let _ = self
+            .commands
+            .send(Command::Soundboard(Message::UnsettledReads(reads)));
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn soundboard_drop_received(&self, sid: TrackSid) {
         let _ = self
             .commands
@@ -2414,6 +2430,12 @@ impl Actor {
             }
             #[cfg(feature = "test-support")]
             if self.soundboard.dead_held {
+                stays = true;
+                continue;
+            }
+            #[cfg(feature = "test-support")]
+            if self.soundboard.unsettled_reads > 0 {
+                self.soundboard.unsettled_reads -= 1;
                 stays = true;
                 continue;
             }
@@ -2575,6 +2597,8 @@ impl Actor {
             }
             #[cfg(feature = "test-support")]
             Message::SilenceAnswer => self.soundboard.answer_silent = true,
+            #[cfg(feature = "test-support")]
+            Message::UnsettledReads(reads) => self.soundboard.unsettled_reads = reads,
             #[cfg(feature = "test-support")]
             Message::DelayMuteChanges(delay) => self.soundboard.mute_delay = Some(delay),
         }
@@ -3311,6 +3335,7 @@ impl Actor {
                 .collect(),
             dead_unpublished: self.soundboard.dead_unpublished.clone(),
             remote_muted,
+            unsettled_reads: self.soundboard.unsettled_reads,
         }
     }
 }
