@@ -2343,6 +2343,40 @@ fn voice_delay(ann: &App, ben: &App) -> Option<f32> {
     Some(filled.saturating_duration_since(sounding).as_secs_f32() * 1_000.0)
 }
 
+/// The longest that a received frame waits in the queue of the mix before the sink takes it:
+/// the queue keeps at most 20 blocks of 10 ms.
+const MIX_QUEUE: Duration = Duration::from_millis(200);
+
+/// When Ben's sink started to fill the first 10 ms that hold Ann's voice, `MIX_QUEUE` or more
+/// after Ben's task received the first frame of a sound of Ann that is not quiet at or after
+/// `since`, the start of the hold of that sound: a voice that Ben received after the hold
+/// began.
+fn voice_after_hold_began(
+    ann: &App,
+    ben: &App,
+    check: &SoundboardCheck,
+    since: tokio::time::Instant,
+) -> Option<std::time::Instant> {
+    let began = check
+        .loud_at
+        .iter()
+        .flatten()
+        .filter(|at| **at >= since)
+        .min()?
+        .into_std()
+        + MIX_QUEUE;
+    let (played, rate) = ben.host.played_since_clear();
+    if rate == 0 {
+        return None;
+    }
+    let filled = ben.host.filled_since_record();
+    played
+        .chunks_exact(rate as usize / 100)
+        .zip(&filled)
+        .find(|(tick, at)| **at >= began && tone_level(tick, rate, ann.hz) > BLOCK_DBFS)
+        .map(|(_, at)| *at)
+}
+
 /// Waits until Ben hears Ann's voice, checking every 10 ms, and returns its delay.
 async fn heard_voice_delay(ann: &App, ben: &App) -> f32 {
     let started = tokio::time::Instant::now();
@@ -2365,8 +2399,10 @@ async fn hushed(ann: &App, ben: &App) {
 
 /// The voice of a person whose soundboard sound is held is not delayed. Ann's voice starts
 /// together with a sound. While Ben's hold keeps frames of the sound that are not quiet and
-/// Ben has heard nothing of the sound, Ben hears the voice, and only then is the announce
-/// given. The time from when Ann's microphone gave the first samples of the voice to when Ben's
+/// Ben has heard nothing of the sound, Ben hears the voice: in 10 ms that Ben's sink started
+/// to fill `MIX_QUEUE` or more after Ben's task received the first frame of the sound that is
+/// not quiet, so a voice that Ben received after the hold began, with the hold still keeping
+/// such frames after them. Only then is the announce given. The time from when Ann's microphone gave the first samples of the voice to when Ben's
 /// sink filled the first 10 ms of it is that of the voice without a sound in the same run,
 /// within `VOICE_BOUND_MS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2384,20 +2420,28 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
 
         hushed(&ann, &ben).await;
         ben.host.record_played();
-        ann.engine.soundboard(Soundboard::Play(
-            rising(RISE_MS),
-            tokio::time::Instant::now(),
-        ));
+        let since = tokio::time::Instant::now();
+        ann.engine
+            .soundboard(Soundboard::Play(rising(RISE_MS), since));
         ann.host.hush("tone", false);
         let holding = ben
             .until_check(
-                "Ben holds sound of Ann's play and hears her voice",
+                "Ben holds sound of Ann's play and hears her voice after the hold began",
                 |check| {
                     check.held_loud.iter().any(|frames| *frames > 0)
                         && voice_delay(&ann, &ben).is_some()
+                        && voice_after_hold_began(&ann, &ben, check, since).is_some()
                 },
             )
             .await;
+        let in_hold = voice_after_hold_began(&ann, &ben, &holding, since)
+            .expect("Ben hears the voice after the hold began");
+        let still = ben.check().await;
+        assert!(
+            still.held_loud.iter().any(|frames| *frames > 0),
+            "the hold keeps the sound after the voice heard at {in_hold:?}: {:?}",
+            still.held_loud
+        );
         let with_sound = voice_delay(&ann, &ben).expect("Ben hears the voice before the announce");
         let (played, rate) = ben.host.played_since_clear();
         let sound_before = tone_level(&played, rate, SOUND_HZ);
