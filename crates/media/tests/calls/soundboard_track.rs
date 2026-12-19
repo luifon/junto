@@ -2160,9 +2160,10 @@ async fn prepared(ann: &App, ben: &App) {
     .await;
 }
 
-/// A sound is held until its announce. Nothing of it is heard in the 10 ms that the sink
-/// started to fill before the actor of the listener handled the announce, and the first 10 ms
-/// that hold its tone are filled within `RELEASE_BOUND_MS` after the actor handled it.
+/// A sound is held until its announce. No 10 ms that the sink started to fill before the
+/// actor of the listener handled the announce hold its tone above `BLOCK_DBFS`, and the
+/// first 10 ms that hold its tone are filled within `RELEASE_BOUND_MS` after the actor
+/// handled it.
 /// Announced 100 ms and 300 ms after the lead-in of the play, the rising tone is heard from its
 /// start to its end; announced 700 ms after it, only the part that reached the listener more
 /// than 500 ms before the actor handled the announce can be lost. The times are those of the
