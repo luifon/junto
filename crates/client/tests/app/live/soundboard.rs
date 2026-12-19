@@ -4873,17 +4873,57 @@ fn prepared_once(window: &mut Window) {
     assert!(prepares == 1 && plays(window).is_empty(), "{sent:?}");
 }
 
-/// The member presses `sound` in the open panel, and the administrator hears it.
+/// The member presses `sound` in the open panel, and the administrator hears it. The server
+/// ends the play by its length after it took the request, and the other person hears the sound
+/// only while its announce holds the gate open, while a press, a drawing or the media of a
+/// loaded machine can take longer than the sound. So the answer of the play waits at the proxy
+/// until the press has returned, the play is announced to the other person once the other
+/// person receives the soundboard track of the member unmuted, and the events of the server
+/// and the clock of the own play are held until the other person hears it: neither the end
+/// event nor the time of the play puts the play away before Stop is drawn.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
+    let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
     ready(window, sound);
-    window.click(server_key(sound));
-    window.until("the button shows Stop", |window| {
-        window.shows("soundboard-stop")
-    });
-    let play_id = own_play(window).unwrap().play_id;
     let call = call_id(window, &scene.target);
     let member = own_account(window);
+    let identity = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().view().call)
+        .unwrap()
+        .identity;
+    let given = plays(window).len();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.click(server_key(sound));
+    window.until("the answer of the play waits at the proxy", |_| {
+        proxy.answers_waiting() == 1
+    });
+    proxy.release_answers();
+    window.until(
+        "the answer of the play gives the sound to the own track",
+        |window| plays(window).len() > given,
+    );
+    let play_id = own_play(window).unwrap().play_id;
+    let started = std::time::Instant::now();
+    loop {
+        let check = scene.world.run(scene.caller.calls.sound_check());
+        let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
+        if tracks.iter().any(|(of, source, subscribed, muted)| {
+            *of == identity && source == "Unknown" && *subscribed && !*muted
+        }) {
+            break;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the other person does not receive the soundboard track of the member unmuted: \
+             {tracks:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     scene.caller.calls.soundboard_announce(
         scene.target.server_id,
         call,
@@ -4891,6 +4931,12 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         play_id,
         Duration::from_secs(3),
     );
+    let window = &mut scene.window;
+    window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
+    assert_eq!(answered_plays(proxy).last(), Some(&play_id));
     let started = std::time::Instant::now();
     while heard(&scene.caller.sound, BOARD_TONE_HZ) <= HEARD_DBFS {
         assert!(
@@ -4900,6 +4946,10 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         );
         scene.window.pass(Duration::from_millis(20));
     }
+    proxy.release_events();
+    scene.window.state.update(&mut scene.window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
 }
 
 /// A grant that a block of a moderator took away, with the panel opened before the block:
