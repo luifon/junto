@@ -4943,25 +4943,25 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         .unwrap();
     let play_id = own_play(window).unwrap().play_id;
     loop {
-        let checked_at = std::time::Instant::now();
         let check = scene.world.run(scene.caller.calls.sound_check());
+        let seen_at = std::time::Instant::now();
         let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
+        assert!(
+            seen_at - given_at < GRANT_OF_A_LISTENER,
+            "{:?} after the play the other person does not receive the soundboard track of the \
+             member unmuted by an answer within the bound: {tracks:?}",
+            seen_at - given_at
+        );
         if tracks.iter().any(|(of, source, subscribed, muted)| {
             *of == identity && source == "Unknown" && *subscribed && !*muted
         }) {
             eprintln!(
                 "the other person receives the soundboard track of the member unmuted {:?} \
                  after the play",
-                given_at.elapsed()
+                seen_at - given_at
             );
             break;
         }
-        assert!(
-            checked_at - given_at < GRANT_OF_A_LISTENER,
-            "{:?} after the play the other person does not receive the soundboard track of the \
-             member unmuted: {tracks:?}",
-            checked_at - given_at
-        );
         std::thread::sleep(Duration::from_millis(10));
     }
     scene.caller.calls.soundboard_announce(
