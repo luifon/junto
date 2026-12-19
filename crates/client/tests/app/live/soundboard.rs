@@ -4880,7 +4880,9 @@ fn prepared_once(window: &mut Window) {
 /// until the press has returned, the play is announced to the other person once the other
 /// person receives the soundboard track of the member unmuted, and the events of the server
 /// and the clock of the own play are held until the other person hears it: neither the end
-/// event nor the time of the play puts the play away before Stop is drawn.
+/// event nor the time of the play puts the play away before Stop is drawn. The other person
+/// receives the track unmuted within `GRANT_OF_A_LISTENER` of the play given to the engine:
+/// a listener whose announce came with that play would have closed its gate by then.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
     let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
@@ -4907,20 +4909,27 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         "the answer of the play gives the sound to the own track",
         |window| plays(window).len() > given,
     );
+    let given_at = std::time::Instant::now();
     let play_id = own_play(window).unwrap().play_id;
-    let started = std::time::Instant::now();
     loop {
+        let checked_at = std::time::Instant::now();
         let check = scene.world.run(scene.caller.calls.sound_check());
         let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
         if tracks.iter().any(|(of, source, subscribed, muted)| {
             *of == identity && source == "Unknown" && *subscribed && !*muted
         }) {
+            eprintln!(
+                "the other person receives the soundboard track of the member unmuted {:?} \
+                 after the play",
+                given_at.elapsed()
+            );
             break;
         }
         assert!(
-            started.elapsed() < PATIENCE,
-            "the other person does not receive the soundboard track of the member unmuted: \
-             {tracks:?}"
+            checked_at - given_at < GRANT_OF_A_LISTENER,
+            "{:?} after the play the other person does not receive the soundboard track of the \
+             member unmuted: {tracks:?}",
+            checked_at - given_at
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -5035,6 +5044,10 @@ fn a_grant_taken_away_disables_the_soundboard_until_the_engine_has_the_next_one(
     assert_eq!(play_requests(scene.proxy.as_ref().unwrap()).len(), 2);
     scene.leave();
 }
+
+/// The time from an announce to the close of the gate of a listener for the sound of 3 s of
+/// `sound_heard`: the lead-in of 120 ms, the sound and the margin of 1 s (ADR 0709).
+const GRANT_OF_A_LISTENER: Duration = Duration::from_millis(4_120);
 
 /// As `sound_heard`: the highest level of the sound at the other person over a second from
 /// when it is first heard.
