@@ -4906,8 +4906,9 @@ fn prepared_once(window: &mut Window) {
 /// person receives the soundboard track of the member unmuted, and the events of the server
 /// and the clock of the own play are held until the other person hears it: neither the end
 /// event nor the time of the play puts the play away before Stop is drawn. The other person
-/// receives the track unmuted within `GRANT_OF_A_LISTENER` of the play given to the engine:
-/// a listener whose announce came with that play would have closed its gate by then.
+/// receives the track unmuted within `GRANT_OF_A_LISTENER` of when the window gave the play
+/// to the engine: a listener whose announce came with that play would have closed its gate
+/// by then.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
     let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
@@ -4934,7 +4935,12 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         "the answer of the play gives the sound to the own track",
         |window| plays(window).len() > given,
     );
-    let given_at = std::time::Instant::now();
+    let given_at = commands(window)
+        .iter()
+        .zip(command_times(window))
+        .rev()
+        .find_map(|(command, at)| matches!(command, BoardCommand::Play(_)).then_some(at))
+        .unwrap();
     let play_id = own_play(window).unwrap().play_id;
     loop {
         let checked_at = std::time::Instant::now();
