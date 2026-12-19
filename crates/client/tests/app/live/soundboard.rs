@@ -4287,6 +4287,13 @@ fn stop_with_a_held_refusal(
     window.until("Stop is gone", |window| !window.shows("soundboard-stop"));
 }
 
+/// The own plays whose failed Stop the window handled, newest last.
+fn stop_failures(window: &mut Window) -> Vec<SoundPlayId> {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_stop_failures_for_test()
+    })
+}
+
 /// The refused end of `play_id`, a play of 10 seconds that started at `started`, reached the
 /// window before the end of its time, and the window shows Stop for that play with the
 /// reason.
@@ -4488,8 +4495,9 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
 
 /// After the Stop of B, a press on C is sent, and its answer
 /// waits. The start event of C reaches the window before the refusal of the end of B: C
-/// replaced B on the server, so no Stop and no reason are shown for B. C plays after its
-/// answer.
+/// replaced B on the server, so no Stop and no reason are shown for B once the window has
+/// handled the refusal. The clock of the own play is held from before the press of B, so the
+/// time of B does not end it. C plays after its answer.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut TestAppContext) {
@@ -4497,11 +4505,17 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     let sounds = ready_sounds(&mut scene, &[("B", 10_000), ("C", 3_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    let held_at = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at));
+    });
     window.click(server_key(&sounds[0]));
     window.until("B plays", |window| {
         window.shows("soundboard-stop") && own_listed(window).is_some()
     });
-    let second = own_play(window).unwrap().play_id;
+    let (second, started) = own_play(window)
+        .map(|play| (play.play_id, play.started))
+        .unwrap();
     stop_with_a_held_refusal(window, proxy, second);
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[1]));
@@ -4514,10 +4528,21 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
     });
+    window.until("the window handled the refusal of the end of B", |window| {
+        stop_failures(window).contains(&second)
+    });
     window.pass(Duration::from_millis(500));
+    let elapsed = held_at.saturating_duration_since(started);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "B is {elapsed:?} into its 10 s on the held clock"
+    );
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     proxy.release_answers();
     window.until("C plays", |window| {
         plays(window).last() == Some(&(48 * 3_000))

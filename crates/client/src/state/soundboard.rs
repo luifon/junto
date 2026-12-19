@@ -328,6 +328,9 @@ pub(super) struct SoundboardWork {
     /// A window test: the time that the own play reads in place of real time.
     #[cfg(feature = "test-support")]
     own_clock: Option<Instant>,
+    /// A window test: the newest own plays whose failed Stop the window handled.
+    #[cfg(feature = "test-support")]
+    stop_failures: Vec<SoundPlayId>,
 }
 
 /// A window test: the ends of the running fetch of the sounds of a server that the window has
@@ -1552,6 +1555,8 @@ impl super::AppState {
         error: &ApiError,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "test-support")]
+        keep_newest(&mut self.soundboard.stop_failures, play.play_id);
         let remaining = play.duration.saturating_sub(self.own_play_elapsed(&play));
         let same_call = self
             .known
@@ -1634,6 +1639,13 @@ impl super::AppState {
     #[cfg(feature = "test-support")]
     pub fn hold_own_play_clock_for_test(&mut self, at: Option<Instant>) {
         self.soundboard.own_clock = at;
+    }
+
+    /// A window test: the newest own plays whose failed Stop the window handled, whether it
+    /// showed Stop again or not, newest last.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_stop_failures_for_test(&self) -> Vec<SoundPlayId> {
+        self.soundboard.stop_failures.clone()
     }
 
     /// A window test: the own plays whose end event the window handled after it put them
