@@ -331,6 +331,9 @@ pub(super) struct SoundboardWork {
     /// A window test: the newest own plays whose failed Stop the window handled.
     #[cfg(feature = "test-support")]
     stop_failures: Vec<SoundPlayId>,
+    /// A window test: the newest own plays whose Stop the window restored at a failed Stop.
+    #[cfg(feature = "test-support")]
+    stop_restores: Vec<SoundPlayId>,
 }
 
 /// A window test: the ends of the running fetch of the sounds of a server that the window has
@@ -1587,6 +1590,8 @@ impl super::AppState {
         {
             return;
         }
+        #[cfg(feature = "test-support")]
+        keep_newest(&mut self.soundboard.stop_restores, play.play_id);
         self.known.soundboard.refused = Some(text::flow_error(&FlowError::from(error)));
         self.known.soundboard.play = Some(play);
         self.follow_own_play(remaining, cx);
@@ -1646,6 +1651,13 @@ impl super::AppState {
     #[cfg(feature = "test-support")]
     pub fn soundboard_stop_failures_for_test(&self) -> Vec<SoundPlayId> {
         self.soundboard.stop_failures.clone()
+    }
+
+    /// A window test: the newest own plays whose Stop the window restored at a failed Stop,
+    /// newest last.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_stop_restores_for_test(&self) -> Vec<SoundPlayId> {
+        self.soundboard.stop_restores.clone()
     }
 
     /// A window test: the own plays whose end event the window handled after it put them

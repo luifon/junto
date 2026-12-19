@@ -4294,6 +4294,13 @@ fn stop_failures(window: &mut Window) -> Vec<SoundPlayId> {
     })
 }
 
+/// The own plays whose Stop the window restored at a failed Stop, newest last.
+fn stop_restores(window: &mut Window) -> Vec<SoundPlayId> {
+    window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_stop_restores_for_test()
+    })
+}
+
 /// The refused end of `play_id`, a play of 10 seconds that started at `started`, reached the
 /// window before the end of its time, and the window shows Stop for that play with the
 /// reason.
@@ -4531,6 +4538,10 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     window.until("the window handled the refusal of the end of B", |window| {
         stop_failures(window).contains(&second)
     });
+    assert!(
+        !stop_restores(window).contains(&second),
+        "the window restored Stop for B at the refusal of its end"
+    );
     window.pass(Duration::from_millis(500));
     let elapsed = held_at.saturating_duration_since(started);
     assert!(
@@ -4540,6 +4551,10 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
+    assert!(
+        !stop_restores(window).contains(&second),
+        "the window restored Stop for B at the refusal of its end"
+    );
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(None);
     });
