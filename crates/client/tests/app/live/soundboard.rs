@@ -221,6 +221,19 @@ fn scene_joined(
     proxied: bool,
     before_join: impl FnOnce(&mut Window),
 ) -> Scene {
+    let mut scene = scene_before_join(cx, permissions, proxied, before_join);
+    scene.press_join();
+    scene.until_connected();
+    scene
+}
+
+/// As [`scene_joined`], before the member presses Join.
+fn scene_before_join(
+    cx: &mut TestAppContext,
+    permissions: &[ServerPermission],
+    proxied: bool,
+    before_join: impl FnOnce(&mut Window),
+) -> Scene {
     let world = World::new();
     let server = world.server_with_media("Acme Studio");
     let admin = world.owner(&server);
@@ -262,14 +275,6 @@ fn scene_joined(
     before_join(&mut window);
     window.click_channel(ROOM);
     let joined_at = std::time::Instant::now();
-    window.click("join-call");
-    window.until("the call is connected and lists the member", |window| {
-        window
-            .view()
-            .call
-            .is_some_and(|call| call.phase == Phase::Connected)
-            && own(window).is_some_and(|occupant| occupant.presence == Presence::Here)
-    });
     Scene {
         world,
         _server: server,
@@ -285,6 +290,22 @@ fn scene_joined(
 }
 
 impl Scene {
+    fn press_join(&mut self) {
+        self.joined_at = std::time::Instant::now();
+        self.window.click("join-call");
+    }
+
+    fn until_connected(&mut self) {
+        self.window
+            .until("the call is connected and lists the member", |window| {
+                window
+                    .view()
+                    .call
+                    .is_some_and(|call| call.phase == Phase::Connected)
+                    && own(window).is_some_and(|occupant| occupant.presence == Presence::Here)
+            });
+    }
+
     fn leave(self) {
         let Scene {
             world,
@@ -369,7 +390,7 @@ fn open_panel(window: &mut Window) {
     });
 }
 
-/// Test 1: the panel opens from the call controls and from the call window, and shows both
+/// The panel opens from the call controls and from the call window, and shows both
 /// parts with their empty states.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -409,7 +430,7 @@ fn the_soundboard_opens_from_the_call_controls_and_the_call_window_with_its_empt
     scene.leave();
 }
 
-/// Test 2: both parts list their sounds with emoji and name, and the panel fetches the files
+/// Both parts list their sounds with emoji and name, and the panel fetches the files
 /// of the server's sounds into the cache when it opens.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -444,7 +465,7 @@ fn the_soundboard_lists_both_parts_and_fetches_the_server_sounds_into_the_cache(
     scene.leave();
 }
 
-/// Test 4a: without "use soundboard" the call controls and the call window show the
+/// Without "use soundboard" the call controls and the call window show the
 /// Soundboard button disabled with its reason (ADR 0790), and the server's sounds are not
 /// requested.
 #[gpui::test]
@@ -485,7 +506,7 @@ fn without_use_soundboard_the_soundboard_button_is_disabled_and_no_server_sound_
     scene.leave();
 }
 
-/// Test 4b to 4e: a microphone that the system refuses and a muted one leave the soundboard
+/// A microphone that the system refuses and a muted one leave the soundboard
 /// usable; a blocked microphone and a server without a soundboard each disable the button
 /// with its reason, and the open panel states it.
 #[gpui::test]
@@ -600,7 +621,7 @@ fn each_state_that_refuses_a_sound_disables_the_soundboard_with_its_reason(
     scene.leave();
 }
 
-/// Test 6: the panel opens by keyboard, Tab reaches the button of a sound, Space plays it, and
+/// The panel opens by keyboard, Tab reaches the button of a sound, Space plays it, and
 /// Escape closes the panel.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -1298,8 +1319,52 @@ fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
     })
 }
 
+/// The time limit of a request of the client (`REQUEST_TIMEOUT` of `api::transport`), 40 s
+/// from before the proxy sees the request, less a margin for the time before it arrives.
+const OUTSTANDING: Duration = Duration::from_secs(35);
+
+/// The one list request of the window waits at the proxy unanswered, the window has handled
+/// no end of its fetch, and the request is younger than the time limit of the client: the
+/// request is still out.
+#[track_caller]
+fn first_list_outstanding(window: &mut Window, admin: &Admin, proxy: &crate::support::FaultProxy) {
+    let seen = proxy.seen("/api/v1/server/sounds");
+    let ends = fetch_ends(window, admin);
+    assert!(
+        seen.len() == 1
+            && seen[0].answer.is_none()
+            && seen[0].arrived.elapsed() < OUTSTANDING
+            && ends == FetchEnds::default(),
+        "the first list request is no longer out when the revoke is handled, so the test does \
+         not show a revoke during the first read: {} list requests, the first unanswered: {}, \
+         {:?} after it arrived; the ends of the fetch: {ends:?}",
+        seen.len(),
+        seen.first().is_some_and(|seen| seen.answer.is_none()),
+        seen.first().map(|seen| seen.arrived.elapsed())
+    );
+}
+
+/// The revoke stopped the running fetch of the list while its work ran and the client still
+/// waited for the answer of `request`, the first list request: in the client it had not
+/// ended, by its time limit or otherwise.
+#[track_caller]
+fn first_list_pending_at_the_revoke(window: &mut Window, admin: &Admin, request: u64) {
+    let stopped = window.state.read_with(&window.cx, |state, _| {
+        state.soundboard_stopped_fetches_for_test()
+    });
+    assert!(
+        stopped.first().is_some_and(|fetch| {
+            fetch.server_id == admin.handle.id() && !fetch.ended && fetch.open.contains(&request)
+        }),
+        "the client no longer waited for the first list request ({request}) when the revoke \
+         stopped the fetch, so the test does not show a revoke during the first read: \
+         {stopped:?}"
+    );
+}
+
 /// The permission "use soundboard" is taken while the first read of the list waits at
-/// the proxy, and given again with the panel still open. The grant reads the list exactly
+/// the proxy, and given again with the panel still open. The revoke is handled while that
+/// request is still out, in the client and at the proxy. The grant reads the list exactly
 /// once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
@@ -1315,12 +1380,18 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
         &mut scene.window,
         step,
         "the first list request waits at the proxy",
-        |_| list_requests(proxy) == 1,
+        |_| list_requests(proxy) == 1 && crate::support::held_by_proxies().len() == 1,
     );
-    // The request is held from here; its step ends before the time limit of the request.
+    let request = crate::support::held_by_proxies()[0];
     let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
     scene.change_role_in(ServerPermission::UseSoundboard, false, held);
+    first_list_pending_at_the_revoke(&mut scene.window, &scene.admin, request);
+    first_list_outstanding(
+        &mut scene.window,
+        &scene.admin,
+        scene.proxy.as_ref().unwrap(),
+    );
     within(
         &mut scene.window,
         held,
@@ -3430,10 +3501,10 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
 }
 
 /// The mark of the own play ends by the clock of the device before the end event comes: the
-/// window puts the play away and stops the posted sound when its mark ends, while the clock of
-/// the window has not reached the timer that puts the play away by its own time; the late end
-/// event sends nothing. The answer of the play is held until the window took the start event,
-/// so that the mark starts before the own play.
+/// window puts the play away and stops the posted sound when its mark ends, while neither the
+/// clock of the window nor the clock of the own play has reached the own time of the play; the
+/// late end event sends nothing. The answer of the play is held until the window took the start
+/// event, so that the mark starts before the own play.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
@@ -3451,10 +3522,14 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     // The timer of the mark was made at the start event, and the mark ends the length and the
     // margin of 370 ms after it, on the clock of the device. The own play is put away by its
     // own time the length and END_GRACE after its Play command: by a timer of the window, and
-    // by the clock of the device when the mark ends. The waits of the window move its clock
-    // by no more than real time; once the play is seen, the test keeps the clock of the window
-    // level with real time from the answer on, but short of the own time of the play.
+    // by the clock of the own play when the mark ends. The clock of the own play is held at the
+    // answer. The waits of the window move its clock by no more than real time; once the play
+    // is seen, the test keeps the clock of the window level with real time from the answer on,
+    // but short of the own time of the play.
     let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(real));
+    });
     proxy.release();
     window.until("the play is seen", |window| {
         own_play(window).is_some_and(|play| play.seen) && own_listed(window).is_some()
@@ -3484,6 +3559,9 @@ fn the_own_play_whose_mark_ends_before_its_end_event_stops_the_posted_sound(
     );
     assert_eq!(commands(window)[sent..], stop_play);
     window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     proxy.release_events();
     window.until("the end event of the play is handled", |window| {
         own_ended(window).contains(&play_id)
@@ -4268,7 +4346,10 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
 /// The answer of A, pressed in an earlier call, waits while the
 /// person is moved to another call, where B plays. After the Stop of B the answer of A
 /// arrives and its play is ended; then the end of B is refused: Stop and the reason are shown
-/// for B.
+/// for B. From before the press of B the clock of the own play is held, and from its start
+/// event the events and the clock of the window, so that B is still current at the refusal
+/// however long the steps take: neither its time nor its end event nor the end of its mark
+/// has come.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut TestAppContext) {
@@ -4309,13 +4390,19 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     open_panel(&mut scene.window);
     ready(&mut scene.window, &sounds[1]);
     let window = &mut scene.window;
-    window.click(server_key(&sounds[1]));
-    window.until("B plays", |window| {
-        window.shows("soundboard-stop") && own_play(window).is_some()
+    let held_at = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at));
     });
-    let (second, started) = own_play(window)
-        .map(|play| (play.play_id, play.started))
-        .unwrap();
+    window.click(server_key(&sounds[1]));
+    window.until("B plays and its start event is handled", |window| {
+        window.shows("soundboard-stop")
+            && own_play(window).is_some_and(|play| play.seen)
+            && own_listed(window) == own_play(window).map(|play| play.play_id)
+    });
+    proxy.hold_events();
+    window.hold_clock();
+    let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_answers_except(usize::MAX);
     window.until("the answer of A passed the proxy", |_| {
@@ -4326,8 +4413,35 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
     window.until("the window ended the play of A", |_| {
         !ends_of(proxy, first).is_empty()
     });
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at + Duration::from_secs(4)));
+    });
     proxy.release_requests();
-    stop_restored(window, proxy, second, started);
+    window.until("the end of the play failed", |_| {
+        ends_of(proxy, second) == [Some(400)]
+    });
+    window.until("Stop and the reason are shown", |window| {
+        window.shows("soundboard-stop") && window.shows("soundboard-refused")
+    });
+    assert_eq!(
+        own_play(window).map(|play| (play.play_id, play.started)),
+        Some((second, held_at)),
+        "B is restored 4 s into its time"
+    );
+    assert_eq!(
+        own_listed(window),
+        Some(second),
+        "B is still the listed play"
+    );
+    assert!(
+        !own_ended(window).contains(&second),
+        "the end event of B was handled"
+    );
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
@@ -4394,6 +4508,8 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     window.until("the start event of C reached the window", |window| {
         own_listed(window).is_some_and(|play| play != second)
     });
+    // The server ends C by its time; its end event before the answer would play nothing.
+    proxy.hold_events();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4402,10 +4518,11 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
-    proxy.release();
+    proxy.release_answers();
     window.until("C plays", |window| {
         plays(window).last() == Some(&(48 * 3_000))
     });
+    proxy.release();
     scene.leave();
 }
 
@@ -4583,23 +4700,111 @@ fn a_group_call_offers_to_mute_the_sounds_of_another_person(cx: &mut TestAppCont
     the_sounds_item_in_a_call_place(cx, true);
 }
 
+/// Locks the row of the member in `call_members` in a transaction that stays open: the
+/// admission check of the server, which lists the member in the call and lets its device send
+/// the soundboard track, cannot change the row until the transaction ends.
+async fn hold_the_admission(database: &mut sqlx::PgConnection, member: AccountId) {
+    sqlx::query("begin").execute(&mut *database).await.unwrap();
+    let locked: Vec<(i32,)> =
+        sqlx::query_as("select 1 from call_members where account_id::text = $1 for update")
+            .bind(member.to_string())
+            .fetch_all(&mut *database)
+            .await
+            .unwrap();
+    assert_eq!(locked.len(), 1, "the member has one seat");
+}
+
+/// The requests of the window that name a sound: the list, a file or a play.
+fn sound_requests(proxy: &crate::support::FaultProxy) -> usize {
+    proxy
+        .all()
+        .iter()
+        .filter(|seen| seen.path.contains("/sound"))
+        .count()
+}
+
 /// The grant of the soundboard track (ADR 0524, ADR 0709): after the join of a member who
 /// holds "use soundboard", the Soundboard button is disabled with the reason of the grant
-/// until the media server allows the track, and no play is asked for in that time. Then it is
-/// usable by itself, the first opening of the panel prepares the track, and the other person
-/// hears the first sound. Prints the time from the press of Join to the usable button.
+/// until the media server allows the track, a press of it opens no panel and asks for
+/// nothing, and no play is asked for in that time. Then it is usable by itself, the first
+/// opening of the panel prepares the track, and the other person hears the first sound. The
+/// test holds the admission of the member on the server until the media connection of the
+/// window is made, and then the task of its media engine, so that the window lists the
+/// member while the grant of the media server waits for the engine. Prints the time from the
+/// press of Join to the usable button.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn the_soundboard_turns_on_by_itself_once_the_media_server_allows_its_track(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = scene_joined(cx, &[ServerPermission::UseSoundboard], true, |_| {});
+    use sqlx::Connection;
+    let mut scene = scene_before_join(cx, &[ServerPermission::UseSoundboard], true, |_| {});
+    let member = own_account(&mut scene.window);
+    scene.proxy().hold_answer_ending("POST", "/call/join");
+    scene.press_join();
     let joined_at = scene.joined_at;
-    // The join has its own wait; the wait for the grant starts once the call is connected
-    // and lists the member.
+    let proxy = scene.proxy.as_ref().unwrap();
+    scene
+        .window
+        .until("the answer of the join waits at the proxy", |_| {
+            proxy.answers_waiting() == 1
+        });
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(hold_the_admission(&mut database, member));
+    proxy.release_answers();
+    let calls = scene
+        .window
+        .state
+        .read_with(&scene.window.cx, |state, _| state.calls().clone());
+    scene
+        .window
+        .until("the media connection is made before the admission", |_| {
+            calls
+                .view()
+                .call
+                .is_some_and(|call| call.phase == Phase::Entering)
+        });
+    let held = scene.world.run(calls.hold_engine()).unwrap();
+    assert!(
+        calls
+            .view()
+            .call
+            .is_some_and(|call| call.phase == Phase::Entering && call.withheld.soundboard),
+        "{:?}",
+        calls.view().call
+    );
+    scene
+        .world
+        .run(sqlx::query("rollback").execute(&mut database))
+        .unwrap();
+    scene.until_connected();
     let connected_at = std::time::Instant::now();
+    let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
-    let mut waiting_from = None;
+    window.until("the soundboard states the reason of the grant", |window| {
+        drawn_unusable(window) == Some(Some(NOT_GRANTED))
+    });
+    let mut waiting_from = Some(std::time::Instant::now());
+    let (label, disabled) = control(window, "own-soundboard").unwrap();
+    assert!(disabled, "{label}");
+    assert_eq!(label, words::button_label(Some(NOT_GRANTED)));
+    window.click("own-soundboard");
+    window.pass(Duration::from_secs(3));
+    assert_eq!(drawn_unusable(window), Some(Some(NOT_GRANTED)));
+    assert!(!window.shows("soundboard-panel"));
+    assert_eq!(sound_requests(proxy), 0);
+    let sent = commands(window);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(
+        calls
+            .view()
+            .call
+            .is_some_and(|call| call.withheld.soundboard)
+    );
+    drop(held);
     let usable_at = loop {
         match drawn_unusable(window) {
             Some(Some(NOT_GRANTED)) => {
@@ -4668,17 +4873,57 @@ fn prepared_once(window: &mut Window) {
     assert!(prepares == 1 && plays(window).is_empty(), "{sent:?}");
 }
 
-/// The member presses `sound` in the open panel, and the administrator hears it.
+/// The member presses `sound` in the open panel, and the administrator hears it. The server
+/// ends the play by its length after it took the request, and the other person hears the sound
+/// only while its announce holds the gate open, while a press, a drawing or the media of a
+/// loaded machine can take longer than the sound. So the answer of the play waits at the proxy
+/// until the press has returned, the play is announced to the other person once the other
+/// person receives the soundboard track of the member unmuted, and the events of the server
+/// and the clock of the own play are held until the other person hears it: neither the end
+/// event nor the time of the play puts the play away before Stop is drawn.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
+    let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
     ready(window, sound);
-    window.click(server_key(sound));
-    window.until("the button shows Stop", |window| {
-        window.shows("soundboard-stop")
-    });
-    let play_id = own_play(window).unwrap().play_id;
     let call = call_id(window, &scene.target);
     let member = own_account(window);
+    let identity = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().view().call)
+        .unwrap()
+        .identity;
+    let given = plays(window).len();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
+    proxy.hold_answer_ending("POST", "/call/sound");
+    window.click(server_key(sound));
+    window.until("the answer of the play waits at the proxy", |_| {
+        proxy.answers_waiting() == 1
+    });
+    proxy.release_answers();
+    window.until(
+        "the answer of the play gives the sound to the own track",
+        |window| plays(window).len() > given,
+    );
+    let play_id = own_play(window).unwrap().play_id;
+    let started = std::time::Instant::now();
+    loop {
+        let check = scene.world.run(scene.caller.calls.sound_check());
+        let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
+        if tracks.iter().any(|(of, source, subscribed, muted)| {
+            *of == identity && source == "Unknown" && *subscribed && !*muted
+        }) {
+            break;
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the other person does not receive the soundboard track of the member unmuted: \
+             {tracks:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     scene.caller.calls.soundboard_announce(
         scene.target.server_id,
         call,
@@ -4686,6 +4931,12 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         play_id,
         Duration::from_secs(3),
     );
+    let window = &mut scene.window;
+    window.until("the button shows Stop", |window| {
+        window.shows("soundboard-stop")
+    });
+    assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
+    assert_eq!(answered_plays(proxy).last(), Some(&play_id));
     let started = std::time::Instant::now();
     while heard(&scene.caller.sound, BOARD_TONE_HZ) <= HEARD_DBFS {
         assert!(
@@ -4695,6 +4946,10 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         );
         scene.window.pass(Duration::from_millis(20));
     }
+    proxy.release_events();
+    scene.window.state.update(&mut scene.window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
 }
 
 /// A grant that a block of a moderator took away, with the panel opened before the block:

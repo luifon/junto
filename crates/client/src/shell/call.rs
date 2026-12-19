@@ -97,9 +97,18 @@ pub(crate) struct OutsideRow {
     invite: Option<Option<junto_client_core::protocol::ids::CallInvitationId>>,
 }
 
-/// Below this width of the stage, in design pixels, the row of own controls moves its less
-/// used controls into its "⋮".
-const OWN_CONTROLS_WIDE: f32 = 520.0;
+/// The room of one control of the row of own controls, in design pixels: its least width
+/// and the gap after it.
+const OWN_CONTROL_ROOM: f32 = 46.0;
+
+/// The width of the stage beyond the room of the controls of the wide row, in design pixels.
+const OWN_CONTROLS_MARGIN: f32 = 106.0;
+
+/// The width of the stage, in design pixels, below which the row of own controls with
+/// `controls` controls in its wide form moves its less used controls into its "⋮".
+fn own_controls_wide(controls: usize) -> f32 {
+    OWN_CONTROLS_MARGIN + OWN_CONTROL_ROOM * controls as f32
+}
 
 /// The sound of the soundboard that the person of a tile plays (ADR 0524).
 pub(crate) fn tile_sound(occupant: &Occupant) -> Option<crate::ui::TileSound> {
@@ -2069,10 +2078,6 @@ impl Shell {
         let view = self.view.clone()?;
         let strip = view.call.clone()?;
         let controls = view.controls.clone();
-        let narrow = self
-            .stage_area
-            .get()
-            .is_some_and(|(width, _)| width < OWN_CONTROLS_WIDE);
         let microphone = match controls.microphone {
             crate::state::view::MicrophoneButton::Open => Button::new("own-microphone")
                 .kind(ButtonKind::CallOn)
@@ -2214,6 +2219,17 @@ impl Shell {
                         .update(cx, |state, cx| state.set_hand(!raised, cx));
                 }))
         });
+        // Microphone, sound, the soundboard and the others of the wide row, with View, the
+        // devices, the separate window and Leave.
+        let wide = 6
+            + usize::from(camera.is_some())
+            + usize::from(share.is_some())
+            + usize::from(soundboard.is_some())
+            + usize::from(hand.is_some());
+        let narrow = self
+            .own_controls_width
+            .get()
+            .is_some_and(|width| width < own_controls_wide(wide));
         // The View menu opens at its button, or at "⋮" when a narrow stage put View there.
         let view_menu =
             (matches!(self.layer, Layer::ViewMenu) && !narrow).then(|| self.render_view_menu(cx));
@@ -3158,12 +3174,34 @@ impl Shell {
                     .into_any_element()
             }
         };
+        let measured = self.own_controls_width.clone();
+        let shell = cx.weak_entity();
+        // The width of the stage with its row of own controls, in design pixels: the row
+        // turns narrow when its controls do not fit across it.
+        let measure = gpui::canvas(
+            move |bounds, window, cx| {
+                let scale = f32::from(window.rem_size()) / 16.0;
+                let width = (f32::from(bounds.size.width) / scale).floor();
+                if width <= 0.0 || measured.get() == Some(width) {
+                    return;
+                }
+                measured.set(Some(width));
+                window.defer(cx, move |_, cx| {
+                    let _ = shell.update(cx, |_, cx| cx.notify());
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
+            .child(measure)
             .children(self.render_pin_bar(panel, theme, cx))
             .child(body)
             .children(self.render_own_camera_hidden_note(cx))

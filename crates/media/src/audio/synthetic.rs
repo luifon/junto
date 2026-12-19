@@ -62,6 +62,8 @@ struct State {
     played_format: Option<Format>,
     /// The sink keeps everything that is played, not only the last seconds.
     played_whole: bool,
+    /// While the sink keeps everything: when each block of 10 ms was filled.
+    filled: Vec<Instant>,
     /// Reports a failure of the open input stream, as a disconnected device does.
     input_failed: Option<Failed>,
     output_failed: Option<Failed>,
@@ -97,6 +99,7 @@ impl SyntheticHost {
                 played: VecDeque::new(),
                 played_format: None,
                 played_whole: false,
+                filled: Vec::new(),
                 input_failed: None,
                 output_failed: None,
                 input_stall: None,
@@ -242,6 +245,7 @@ impl SyntheticHost {
         let mut state = self.lock();
         state.played.clear();
         state.played_whole = false;
+        state.filled.clear();
     }
 
     /// Forgets what was played so far, and from now on keeps everything that is played until
@@ -251,6 +255,14 @@ impl SyntheticHost {
         let mut state = self.lock();
         state.played.clear();
         state.played_whole = true;
+        state.filled.clear();
+    }
+
+    /// Since [`SyntheticHost::record_played`]: when the sink had filled each block of 10 ms
+    /// of what [`SyntheticHost::played_since_clear`] gives. The ticks of the sink follow the
+    /// clock and make up a late tick, so blocks can be filled together.
+    pub fn filled_since_record(&self) -> Vec<Instant> {
+        self.lock().filled.clone()
     }
 
     /// The left channel of what was played in the last `duration`, with its rate. Empty
@@ -439,6 +451,7 @@ impl AudioHost for SyntheticHost {
         };
         state.played_format = Some(format);
         state.played.clear();
+        state.filled.clear();
         state.output_failed = Some(failed);
         let stall = state.output_stall.take();
         drop(state);
@@ -450,7 +463,9 @@ impl AudioHost for SyntheticHost {
             fill(&mut buffer, format);
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.played.extend(buffer.iter().copied());
-            if !state.played_whole {
+            if state.played_whole {
+                state.filled.push(Instant::now());
+            } else {
                 let surplus = state.played.len().saturating_sub(kept);
                 state.played.drain(..surplus);
             }

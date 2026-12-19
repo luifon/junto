@@ -474,6 +474,9 @@ pub struct Shell {
     /// The size of the area of the tiles of the stage when it was drawn last, in design
     /// pixels: the tiles of the next drawing fill it (`ui::tile::grid`).
     stage_area: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    /// The width of the stage with its row of own controls when it was drawn last, in
+    /// design pixels: the row of the next drawing turns narrow when its controls do not fit.
+    own_controls_width: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     /// The person chose push to talk in the settings, and the settings ask before the
     /// switch (ADR 0507).
     push_to_talk_question: bool,
@@ -1216,6 +1219,7 @@ impl Shell {
             hovered_message: None,
             focused_camera: std::cell::Cell::new(None),
             stage_area: std::rc::Rc::default(),
+            own_controls_width: std::rc::Rc::default(),
             push_to_talk_question: false,
             permission_steps: Vec::new(),
             keys: keybinds::WindowKeys::default(),

@@ -262,6 +262,11 @@ pub struct SoundboardCheck {
     pub mute_events: u64,
     /// The rankings that such mute events started and that have run.
     pub mute_rankings: u64,
+    /// For each of those mute events, in their order: the identifier of the publication and
+    /// whether it was muted.
+    pub mute_changes: Vec<(TrackSid, bool)>,
+    /// For each announce that the actor handled: the person, the play and when.
+    pub announced: Vec<(AccountId, SoundPlayId, Instant)>,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -1756,6 +1761,10 @@ pub(super) struct State {
     mute_events: u64,
     #[cfg(feature = "test-support")]
     mute_rankings: u64,
+    #[cfg(feature = "test-support")]
+    mute_changes: Vec<(TrackSid, bool)>,
+    #[cfg(feature = "test-support")]
+    announced: Vec<(AccountId, SoundPlayId, Instant)>,
 }
 
 impl State {
@@ -1808,6 +1817,10 @@ impl State {
             mute_events: 0,
             #[cfg(feature = "test-support")]
             mute_rankings: 0,
+            #[cfg(feature = "test-support")]
+            mute_changes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            announced: Vec::new(),
         }
     }
 
@@ -2747,6 +2760,8 @@ impl Actor {
                 play,
                 length,
             } => {
+                #[cfg(feature = "test-support")]
+                board.announced.push((person, play, Instant::now()));
                 board.announce(person, play, length);
                 self.soundboard_settle(person, None);
             }
@@ -3267,6 +3282,9 @@ impl Actor {
         #[cfg(feature = "test-support")]
         {
             self.soundboard.mute_events += 1;
+            self.soundboard
+                .mute_changes
+                .push((publication.sid(), publication.is_muted()));
             if let Some(delay) = self.soundboard.mute_delay {
                 self.soundboard.tell_later(delay, Message::MuteChanged);
                 return;
@@ -3415,6 +3433,8 @@ impl Actor {
             unsettled_reads: self.soundboard.unsettled_reads,
             mute_events: self.soundboard.mute_events,
             mute_rankings: self.soundboard.mute_rankings,
+            mute_changes: self.soundboard.mute_changes.clone(),
+            announced: self.soundboard.announced.clone(),
         }
     }
 }

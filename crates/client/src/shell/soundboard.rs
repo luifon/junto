@@ -262,6 +262,9 @@ impl Shell {
                             .debug_selector(|| "soundboard-panel".to_owned())
                             .track_focus(self.layer_focus())
                             .occlude()
+                            .relative()
+                            // The panel is a layer: the areas under it are not measured (ADR 0730).
+                            .child(crate::ui::cover())
                             .flex()
                             .flex_col()
                             .gap(u(6.0))

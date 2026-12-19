@@ -24,6 +24,9 @@ fn tooltip_box(text: SharedString, cx: &App) -> gpui::Div {
     let theme = theme(cx);
     let colors = theme.colors;
     div()
+        .relative()
+        // A tooltip is a layer: the areas that it lies over are not measured (ADR 0730).
+        .child(super::cover())
         .max_w(u(340.0))
         .px(u(10.0))
         .pt(u(7.0))
