@@ -46,6 +46,8 @@ struct Voice {
     /// Mono samples at the rate of the device, delivered before the tone.
     queued: VecDeque<f32>,
     hushed: bool,
+    /// When the stream delivered the first samples of the tone after the last pause.
+    sounding: Option<Instant>,
 }
 
 struct State {
@@ -62,7 +64,7 @@ struct State {
     played_format: Option<Format>,
     /// The sink keeps everything that is played, not only the last seconds.
     played_whole: bool,
-    /// While the sink keeps everything: when each block of 10 ms was filled.
+    /// While the sink keeps everything: when the fill of each block of 10 ms started.
     filled: Vec<Instant>,
     /// Reports a failure of the open input stream, as a disconnected device does.
     input_failed: Option<Failed>,
@@ -183,7 +185,21 @@ impl SyntheticHost {
     /// or lets it sound again.
     pub fn hush(&self, id: &str, hushed: bool) {
         let voice = Self::voice(&mut self.lock(), id);
-        voice.lock().unwrap_or_else(PoisonError::into_inner).hushed = hushed;
+        let mut voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
+        voice.hushed = hushed;
+        if hushed {
+            voice.sounding = None;
+        }
+    }
+
+    /// When the open stream of a microphone delivered the first samples of its tone since the
+    /// last [`SyntheticHost::hush`], taken at that tick.
+    pub fn sounding_since(&self, id: &str) -> Option<Instant> {
+        let voice = Self::voice(&mut self.lock(), id);
+        voice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sounding
     }
 
     /// How long the queued speech of a microphone still lasts.
@@ -258,8 +274,8 @@ impl SyntheticHost {
         state.filled.clear();
     }
 
-    /// Since [`SyntheticHost::record_played`]: when the sink had filled each block of 10 ms
-    /// of what [`SyntheticHost::played_since_clear`] gives. The ticks of the sink follow the
+    /// Since [`SyntheticHost::record_played`]: when the sink started to fill each block of
+    /// 10 ms of what [`SyntheticHost::played_since_clear`] gives. The ticks of the sink follow the
     /// clock and make up a late tick, so blocks can be filled together.
     pub fn filled_since_record(&self) -> Vec<Instant> {
         self.lock().filled.clone()
@@ -402,7 +418,11 @@ impl AudioHost for SyntheticHost {
             ticks += 1;
             let due = ticks * rate / 100;
             buffer.clear();
+            let ticked = Instant::now();
             let mut voice = voice.lock().unwrap_or_else(PoisonError::into_inner);
+            if !voice.hushed && voice.queued.is_empty() && voice.sounding.is_none() {
+                voice.sounding = Some(ticked);
+            }
             while position < due {
                 let sample = match voice.queued.pop_front() {
                     Some(spoken) => spoken,
@@ -459,12 +479,13 @@ impl AudioHost for SyntheticHost {
         let mut buffer = vec![0.0f32; 480 * 2];
         let kept = KEPT_SECONDS * 48_000 * 2;
         let ticker = Ticker::start(move || {
+            let filling = Instant::now();
             buffer.fill(0.0);
             fill(&mut buffer, format);
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.played.extend(buffer.iter().copied());
             if state.played_whole {
-                state.filled.push(Instant::now());
+                state.filled.push(filling);
             } else {
                 let surplus = state.played.len().saturating_sub(kept);
                 state.played.drain(..surplus);

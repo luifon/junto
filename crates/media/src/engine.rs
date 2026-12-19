@@ -1413,6 +1413,14 @@ impl Actor {
             }
             _ => {}
         }
+        #[cfg(feature = "test-support")]
+        {
+            self.soundboard.mute_event = match &event {
+                RoomEvent::TrackMuted { .. } => Some(true),
+                RoomEvent::TrackUnmuted { .. } => Some(false),
+                _ => None,
+            };
+        }
         match event {
             RoomEvent::Reconnecting => {
                 self.change(|state| state.connection = Connection::Reconnecting);
