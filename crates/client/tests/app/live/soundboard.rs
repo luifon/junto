@@ -3545,28 +3545,42 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
     let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    // The window puts the own play away by its time, and at the end of its mark: the clock of
+    // the own play is held from the press, and the clock of the window from the release of
+    // the events, so that only the end event can put the play away.
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
     proxy.hold_events();
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 3_000]);
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
-    let (play_id, started) = own_play(window)
-        .map(|play| (play.play_id, play.started))
+    let play_id = own_play(window).unwrap().play_id;
+    let play = commands(window)
+        .iter()
+        .rposition(|command| matches!(command, BoardCommand::Play(_)))
         .unwrap();
+    let played_at = command_times(window)[play];
     // The server took the request before its answer and ends the play 3,370 ms after that.
-    while started.elapsed() < length + Duration::from_millis(500) {
+    while played_at.elapsed() < length + Duration::from_millis(500) {
         window.pass(Duration::from_millis(20));
     }
     assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
+    window.hold_clock();
     proxy.release_events();
     window.until("the end event puts the play away", |window| {
         own_play(window).is_none()
     });
-    let elapsed = started.elapsed();
+    window.pass(Duration::from_millis(500));
     assert!(
-        elapsed < length + Duration::from_secs(3),
-        "the play was put away {elapsed:?} after its Play command: by its time, not by the event"
+        !own_ended(window).contains(&play_id),
+        "the play was put away before its end event"
     );
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     assert_eq!(the_answered_play(window, proxy), play_id);
     assert_eq!(commands(window)[sent..], stop_play);
     scene.leave();
