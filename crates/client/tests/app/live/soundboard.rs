@@ -3560,8 +3560,10 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
 
 /// The server ends the play by its time,
 /// and the start and end events reach the window before the answer: no progress and no Stop
-/// are shown. The test locks the row of the play from when it is stored until the window lists
-/// the play, so that the end by its time comes after the start event was handled.
+/// are shown. The server stores the end of the play an hour late, so that its timer does not
+/// end it; once the window lists the play, the test gives the play back the end that the
+/// server gave it, waits until that time has passed and has the administrator play a sound in
+/// the call, which ends the plays of the call whose time has passed.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
@@ -3572,20 +3574,40 @@ fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppCo
         .world
         .run(sqlx::PgConnection::connect(scene._server.database_url()))
         .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[0]));
-    let stored = scene.world.run(hold_the_stored_play(&mut database));
+    window.until("the answer of the play waits", |_| {
+        proxy.answers_waiting() == 1
+    });
+    let stored = scene.world.run(async {
+        sqlx::query_scalar::<_, String>("select play_id::text from call_sound_plays")
+            .fetch_one(&mut database)
+            .await
+            .unwrap()
+    });
     let window = &mut scene.window;
     window.until("the start event names the play", |window| {
         own_listed(window).is_some_and(|play| play.to_string() == stored)
     });
-    scene
-        .world
-        .run(sqlx::query("rollback").execute(&mut database))
-        .unwrap();
+    let ends_at: time::OffsetDateTime = scene.world.run(async {
+        sqlx::query_scalar(
+            "update call_sound_plays set ends_at = ends_at - interval '1 hour' \
+             where play_id::text = $1 returning ends_at",
+        )
+        .bind(&stored)
+        .fetch_one(&mut database)
+        .await
+        .unwrap()
+    });
+    while time::OffsetDateTime::now_utc() <= ends_at {
+        scene.window.pass(Duration::from_millis(20));
+    }
+    admin_plays(&mut scene, &sounds[0]);
     let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
     window.until("the end event reached the window", |window| {
         !own_ended(window).is_empty() && own_listed(window).is_none()
     });
