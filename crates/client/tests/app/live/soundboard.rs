@@ -4147,43 +4147,50 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_events();
+    // The window puts the play away at a timer of its clock and reads the time of the device
+    // then. The clock of the window is held from before the press, so that it stands at the
+    // Play command where it stood at the press; from the Play command on, the test keeps it
+    // level with real time since that command, in steps that draw no frame, and never moves
+    // it past the length and the margin since that command, so a later timer cannot run out
+    // inside a step and an earlier one runs out before the clock reaches that point.
+    window.hold_clock();
+    let clock = window.cx.executor().now();
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
-    // The window puts the play away at a timer of its clock and reads the time of the device
-    // then: from the Play command on, the test keeps the clock of the window level with real
-    // time, and its steps draw no frame. The clock moves only by the test, and never past the
-    // length and the margin since the sound played, so a later timer cannot run out inside a
-    // step.
-    window.hold_clock();
-    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
-    let sent = commands(window).len();
+    assert_eq!(window.cx.executor().now(), clock);
+    let play = commands(window)
+        .iter()
+        .rposition(|command| matches!(command, BoardCommand::Play(_)))
+        .unwrap();
+    let sent = play + 1;
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let started = own_play(window).unwrap().started;
+    let played_at = command_times(window)[play].max(started);
     let by_time = length + END_GRACE;
     while stops_of_the_play(&commands(window)[sent..]) == 0 {
-        // The timer of the window was made at the answer, before `clock`.
         let moved = window.cx.executor().now().duration_since(clock);
         assert!(
             moved < by_time,
             "no stop of the play when the clock of the window had moved {moved:?} since the \
-             sound played, {:?} of real time after its Play command: {:?}",
-            started.elapsed(),
+             Play command, {:?} of real time after it: {:?}",
+            played_at.elapsed(),
             commands(window)
         );
         assert!(
-            real.elapsed() < PATIENCE,
+            played_at.elapsed() < PATIENCE,
             "the clock of the window moved {moved:?} in {PATIENCE:?}"
         );
         window.pass(Duration::from_millis(20));
-        let step = real.elapsed().min(by_time).saturating_sub(moved);
+        let step = played_at.elapsed().min(by_time).saturating_sub(moved);
         window.cx.executor().advance_clock(step);
         window.park();
     }
     let moved = window.cx.executor().now().duration_since(clock);
     window.release_clock();
-    assert!(
-        moved <= by_time,
-        "the stop of the play came when the clock of the window had moved {moved:?}"
+    assert_eq!(
+        moved, by_time,
+        "the stop of the play came when the clock of the window had moved {moved:?} since the \
+         Play command"
     );
     assert!(own_play(window).is_none());
     let sent_after = command_times(window)[sent].duration_since(started);
