@@ -2762,6 +2762,18 @@ fn loudest_heard(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) 
         .fold(f32::MIN, f32::max)
 }
 
+/// How long a tone was heard in what the sink played since `record_played`, by blocks of
+/// 20 ms.
+fn heard_for(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) -> Duration {
+    let (played, rate) = sound.played_since_clear();
+    let block = (rate as usize / 50).max(1);
+    let blocks = played
+        .chunks(block)
+        .filter(|samples| junto_media::audio::synthetic::tone_level(samples, rate, hz) > HEARD_DBFS)
+        .count();
+    Duration::from_millis(20 * blocks as u64)
+}
+
 /// A tone whose amplitude rises from a quarter to the whole over its length, so that the
 /// level of the first part that arrives tells how far into the sound it is.
 fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
@@ -3767,7 +3779,7 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
     let window = &mut scene.window;
     let current = seat(window).unwrap();
-    let pressed = std::time::Instant::now();
+    window.sound.record_played();
     window.click(server_key(&sounds[0]));
     window.until("the posted sound is heard", |window| {
         heard(&window.sound, TONE_HZ) > HEARD_DBFS
@@ -3790,10 +3802,10 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     window.until("the posted sound is gone", |window| {
         heard(&window.sound, TONE_HZ) < ABSENT_DBFS
     });
+    let played = heard_for(&window.sound, TONE_HZ);
     assert!(
-        pressed.elapsed() < length,
-        "the posted sound ended by its length: {:?}",
-        pressed.elapsed()
+        played + Duration::from_millis(500) < length,
+        "the posted sound ended by its length: it was heard for {played:?}"
     );
     assert!(
         !commands(window)
