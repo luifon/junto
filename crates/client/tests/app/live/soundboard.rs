@@ -2842,6 +2842,19 @@ fn loudest_heard(
         .fold(f32::MIN, f32::max)
 }
 
+/// The level of a tone in the last half second of what the sink played from `from` on, or in
+/// all of it when that is shorter.
+#[track_caller]
+fn recently_heard(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: Played,
+) -> f32 {
+    let (played, rate, _) = played_from(sound, from);
+    let last = played.len().saturating_sub(rate as usize / 2);
+    junto_media::audio::synthetic::tone_level(&played[last..], rate, hz)
+}
+
 /// How long a tone was heard in what the sink played from `from` on, by blocks of 20 ms; a
 /// last shorter block counts by its length.
 #[track_caller]
@@ -2873,24 +2886,13 @@ fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
         .collect()
 }
 
-/// The administrator plays a server sound as a client does: the request, then the samples
-/// into the second track of its call.
-fn admin_plays_samples(
-    scene: &mut Scene,
-    sound: &ServerSound,
-    samples: std::sync::Arc<[i16]>,
-) -> SoundPlayId {
-    let play_id = admin_plays(scene, sound);
-    scene.caller.calls.soundboard_play(samples);
-    play_id
-}
-
 /// The administrator plays a server sound; the window hears it on the
-/// second track of the administrator and marks the tile until the end. A stop ends the mark.
-/// After the window mutes the sounds of the administrator, a play is marked and not heard while
-/// its sound is sent. From the second play on the server stores the end of each play an hour
-/// late and the clock of the window is held while a play runs, so that a mark ends neither by
-/// the time of the server nor by the time of the window.
+/// second track of the administrator and marks the tile until the end. A stop ends the mark
+/// within 3 s and the sound. After the window mutes the sounds of the administrator, a play is
+/// marked and not heard while its sound reaches the window, and heard once it is unmuted. The
+/// server stores the end of each play an hour late, and the samples are sent once the window
+/// has handled the start event, so that no play ends before its sound is sent; the clock of the
+/// window is held from the second play on, so that no mark ends by the time of the window.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppContext) {
@@ -2898,12 +2900,19 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     const LENGTH: u32 = 3_000;
     let mut scene = scene(cx, true);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), LENGTH);
-    let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 8_000);
+    let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 10_000);
     let admin_id = scene.admin.handle.account().unwrap();
     let server_id = scene.target.server_id;
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
+    let mut notices = server_notices(&scene);
+    let sender = scene.caller.calls.view().call.unwrap().identity;
+    // A sound that outlasts every step of the test: only a stop ends it.
+    let endless = || tone_samples(PATIENCE.as_millis() as u32 * 4, BOARD_TONE_HZ);
 
-    // The samples follow the start event that the window handled, and the window may look at
-    // the last half second only after the sound: the whole of what it played is kept.
     let start = record(&scene.window.sound);
     admin_plays(&mut scene, &fanfare);
     scene.window.until("the tile shows the mark", |window| {
@@ -2917,35 +2926,49 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         !tile_mark(window, admin_id)
     });
     scene.window.until("the sound ends", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+        recently_heard(&window.sound, BOARD_TONE_HZ, start) < ABSENT_DBFS
     });
 
-    let mut database = scene
-        .world
-        .run(sqlx::PgConnection::connect(scene._server.database_url()))
-        .unwrap();
-    scene.world.run(plays_end_an_hour_late(&mut database));
     let start = record(&scene.window.sound);
     scene.window.hold_clock();
-    let play_id = admin_plays_samples(&mut scene, &long, rising_tone(8_000));
+    let play_id = admin_plays(&mut scene, &long);
     scene
         .window
         .until("the tile shows the mark of the long play", |window| {
             tile_mark(window, admin_id)
-                && loudest_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
         });
+    scene.caller.calls.soundboard_play(endless());
+    scene
+        .window
+        .until("the window hears the long play", |window| {
+            recently_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
+        });
+    let stopped = std::time::Instant::now();
     scene
         .world
         .run(scene.admin.handle.api().stop_sound(play_id))
         .unwrap();
     scene.caller.calls.soundboard_stop();
+    assert!(
+        next_end_event(&scene.world, &mut notices, play_id).is_some(),
+        "the server sent no end event of the play"
+    );
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "the end event of the stopped play came {:?} after the stop",
+        stopped.elapsed()
+    );
     scene.window.until("the stop ends the mark", |window| {
         !tile_mark(window, admin_id)
     });
+    let world = &scene.world;
+    scene.window.until(
+        "the window receives the track of the sounds muted",
+        |window| board_track_muted(world, window, &sender) == Some(true),
+    );
     scene.window.until("the sound stops", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+        recently_heard(&window.sound, BOARD_TONE_HZ, start) < ABSENT_DBFS
     });
-    scene.window.release_clock();
 
     scene
         .window
@@ -2954,25 +2977,58 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
             state.set_person_sounds_muted(server_id, admin_id, true, cx);
         });
     let start = record(&scene.window.sound);
-    scene.window.hold_clock();
-    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
-    let posted = std::time::Instant::now();
+    let play_id = admin_plays(&mut scene, &long);
     scene.window.until("the muted play is marked", |window| {
         tile_mark(window, admin_id)
     });
-    // The sound is sent in real time: unmuted, the sink would play it within its length and
-    // the margins of the gate after the post.
-    let sent = Duration::from_millis(u64::from(LENGTH)) + Duration::from_secs(2);
-    scene.window.until("the muted sound was sent", |window| {
-        posted.elapsed() > sent && tile_mark(window, admin_id)
-    });
-    let loudest = loudest_heard(&scene.window.sound, BOARD_TONE_HZ, start);
-    assert!(loudest < ABSENT_DBFS, "{loudest}");
-    let (played, rate, _) = played_from(&scene.window.sound, start);
+    scene.caller.calls.soundboard_play(endless());
+    let world = &scene.world;
+    scene.window.until(
+        "the window receives the track of the sounds unmuted",
+        |window| board_track_muted(world, window, &sender) == Some(false),
+    );
+    // A second of what the sink played while the sound reached the window: the same sound is
+    // heard at once when the window unmutes the person.
+    let (_, rate, received) = played_from(&scene.window.sound, start);
+    scene
+        .window
+        .until("the sink played a second more", |window| {
+            played_from(&window.sound, received).0.len() >= rate as usize
+        });
+    let (played, rate, unmuted) = played_from(&scene.window.sound, received);
     let level = junto_media::audio::synthetic::tone_level(&played, rate, BOARD_TONE_HZ);
-    assert!(level < ABSENT_DBFS, "{level}");
+    assert!(level < ABSENT_DBFS, "the muted sound was heard: {level}");
+    assert!(tile_mark(&mut scene.window, admin_id));
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.set_person_sounds_muted(server_id, admin_id, false, cx);
+        });
+    scene.window.until("the unmuted sound is heard", |window| {
+        recently_heard(&window.sound, BOARD_TONE_HZ, unmuted) > HEARD_DBFS
+    });
+    scene
+        .world
+        .run(scene.admin.handle.api().stop_sound(play_id))
+        .unwrap();
+    scene.caller.calls.soundboard_stop();
     scene.window.release_clock();
     scene.leave();
+}
+
+/// The window's view of the soundboard track of the participant `identity`: whether it is
+/// muted, while the window receives it.
+fn board_track_muted(world: &World, window: &mut Window, identity: &str) -> Option<bool> {
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let check = world.run(calls.sound_check())?;
+    check
+        .remote_tracks
+        .iter()
+        .find(|(of, source, subscribed, _)| of == identity && source == "Unknown" && *subscribed)
+        .map(|(_, _, _, muted)| *muted)
 }
 
 /// After Escape puts the panel away, a later change of the server sounds reads
@@ -3200,12 +3256,22 @@ fn end_event_time(
     notices: &mut junto_client_core::live::Notices,
     play_id: SoundPlayId,
 ) -> time::OffsetDateTime {
-    use junto_client_core::live::Notice;
-    use junto_client_core::protocol::events::Event;
     window.until("the end of the play succeeded on the server", |_| {
         ends_of(proxy, play_id) == [Some(204)]
     });
-    let ended_at = world.run(async {
+    next_end_event(world, notices, play_id).expect("the server sent no end event of the play")
+}
+
+/// The time that the next end event of `play_id` among `notices` states, read as soon as it
+/// arrives; nothing when none comes within [`PATIENCE`].
+fn next_end_event(
+    world: &World,
+    notices: &mut junto_client_core::live::Notices,
+    play_id: SoundPlayId,
+) -> Option<time::OffsetDateTime> {
+    use junto_client_core::live::Notice;
+    use junto_client_core::protocol::events::Event;
+    world.run(async {
         tokio::time::timeout(PATIENCE, async {
             loop {
                 match notices.next().await {
@@ -3223,8 +3289,7 @@ fn end_event_time(
         .await
         .ok()
         .flatten()
-    });
-    ended_at.expect("the server sent no end event of the play")
+    })
 }
 
 /// The answer of a
