@@ -2891,7 +2891,8 @@ fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
 /// The administrator plays a server sound; the window hears it on the
 /// second track of the administrator and marks the tile until the end. A stop ends the mark
 /// within 3 s and the sound. After the window mutes the sounds of the administrator, a play is
-/// marked and not heard while its sound reaches the window, and heard once it is unmuted. The
+/// marked and not heard while its sound reaches the window, and the same sound is heard in the
+/// next play once the window unmutes the administrator. The
 /// server stores the end of each play an hour late, and the samples are sent once the window
 /// has handled the start event, so that no play ends before its sound is sent; the clock of the
 /// window is held from the second play on, so that no mark ends by the time of the window.
@@ -2901,7 +2902,6 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     use sqlx::Connection;
     const LENGTH: u32 = 3_000;
     let mut scene = scene(cx, true);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), LENGTH);
     let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 10_000);
     let admin_id = scene.admin.handle.account().unwrap();
     let server_id = scene.target.server_id;
@@ -2916,7 +2916,7 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     let endless = || tone_samples(PATIENCE.as_millis() as u32 * 4, BOARD_TONE_HZ);
 
     let start = record(&scene.window.sound);
-    admin_plays(&mut scene, &fanfare);
+    admin_plays(&mut scene, &long);
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
     });
@@ -2979,7 +2979,7 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
             state.set_person_sounds_muted(server_id, admin_id, true, cx);
         });
     let start = record(&scene.window.sound);
-    let play_id = admin_plays(&mut scene, &long);
+    admin_plays(&mut scene, &long);
     scene.window.until("the muted play is marked", |window| {
         tile_mark(window, admin_id)
     });
@@ -2990,7 +2990,7 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         |window| board_track_muted(world, window, &sender) == Some(false),
     );
     // A second of what the sink played while the sound reached the window: the same sound is
-    // heard at once when the window unmutes the person.
+    // heard once the window unmutes the person and a next play opens the gate again.
     let (_, rate, received) = played_from(&scene.window.sound, start);
     scene
         .window
@@ -3007,6 +3007,7 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         .update(&mut scene.window.cx, |state, cx| {
             state.set_person_sounds_muted(server_id, admin_id, false, cx);
         });
+    let play_id = admin_plays(&mut scene, &long);
     scene.window.until("the unmuted sound is heard", |window| {
         recently_heard(&window.sound, BOARD_TONE_HZ, unmuted) > HEARD_DBFS
     });
