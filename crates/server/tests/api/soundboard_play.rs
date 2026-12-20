@@ -386,29 +386,42 @@ async fn a_play_ends_at_its_time_by_the_timer_and_not_by_the_room_check() {
     server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
 
+    // The timer sleeps in real time from after the server took the request, so the time of
+    // the play is measured from before the request.
+    let sent = Instant::now();
     played(server, ann, user(50)).await;
-    let started = Instant::now();
     while stored_play(server, ann.account_id).await.is_some() {
         assert!(
-            started.elapsed() < Wait::from_secs(10),
+            sent.elapsed() < Wait::from_secs(10),
             "the timer did not end the play"
         );
         tokio::time::sleep(Wait::from_millis(20)).await;
     }
-    assert!(started.elapsed() >= Wait::from_millis(370));
+    assert!(sent.elapsed() >= Wait::from_millis(50 + 370));
 
-    let long = played(server, ann, user(10_000)).await;
-    let mut to_ben = server.full_stream(ben).await;
     // The timer of the play reads the clock once, after its reads of the database; when they
-    // come after the advance, it ends the play at once. The stored play takes another
-    // identifier, which no timer ends: only a check that ended the plays of their time would.
+    // come after the advance, it ends the play at once. The play is stored under another
+    // identifier from its insert on, which no timer ends: only a check that ended the plays of
+    // their time would.
     let kept = SoundPlayId::generate();
-    sqlx::query("update call_sound_plays set play_id = $1 where play_id = $2")
-        .bind(kept)
-        .bind(long)
-        .execute(&server.db)
-        .await
-        .unwrap();
+    for statement in [
+        format!(
+            "create function keep_the_play() returns trigger language plpgsql as \
+             $$ begin new.play_id := '{kept}'; return new; end $$"
+        ),
+        "create trigger keep_the_play before insert on call_sound_plays \
+         for each row execute function keep_the_play()"
+            .to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&server.db)
+            .await
+            .unwrap();
+    }
+    let long = played(server, ann, user(10_000)).await;
+    assert_ne!(long, kept);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(kept));
+    let mut to_ben = server.full_stream(ben).await;
     server.clock.advance(Duration::milliseconds(10_370));
     server.check().await;
     assert_eq!(stored_play(server, ann.account_id).await, Some(kept));
