@@ -2791,9 +2791,8 @@ struct Played {
 
 /// Forgets what the sink played and keeps all that it plays from now on: the start of that.
 fn record(sound: &junto_media::audio::synthetic::SyntheticHost) -> Played {
-    sound.record_played();
     Played {
-        opens: sound.opened_outputs().len(),
+        opens: sound.record_played_counted(),
         at: 0,
     }
 }
@@ -2805,8 +2804,7 @@ fn played_from(
     sound: &junto_media::audio::synthetic::SyntheticHost,
     from: Played,
 ) -> (Vec<f32>, u32, Played) {
-    let (mut played, rate) = sound.played_since_clear();
-    let opens = sound.opened_outputs().len();
+    let (mut played, rate, opens) = sound.played_since_clear_counted();
     assert_eq!(
         opens, from.opens,
         "the sink was opened again, which forgot what it played before"
