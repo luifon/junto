@@ -2762,12 +2762,18 @@ fn loudest_heard(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) 
         .fold(f32::MIN, f32::max)
 }
 
-/// How long a tone was heard in what the sink played since `record_played`, by blocks of
-/// 20 ms.
-fn heard_for(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) -> Duration {
+/// How long a tone was heard in what the sink played since `record_played`, from the sample
+/// `from` on, by blocks of 20 ms.
+fn heard_for(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: usize,
+) -> Duration {
     let (played, rate) = sound.played_since_clear();
     let block = (rate as usize / 50).max(1);
     let blocks = played
+        .get(from..)
+        .unwrap_or_default()
         .chunks(block)
         .filter(|samples| junto_media::audio::synthetic::tone_level(samples, rate, hz) > HEARD_DBFS)
         .count();
@@ -3755,13 +3761,15 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
 /// A stop of the own play is taken only by the media
 /// session of the identity that it names. A stop for the identity of an ended session of the
 /// device leaves the posted sound of the newer session playing; one for the identity of that
-/// session stops it.
+/// session stops it. The events and the clock of the own play are held from the press, so
+/// that the window itself stops nothing, and the sound must be heard after the first stop and
+/// for less than its length in all.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = scene(cx, true);
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
     let length = Duration::from_millis(8_000);
     let first = seat(&mut scene.window).unwrap();
     scene.window.click("own-leave");
@@ -3778,7 +3786,12 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     });
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
     let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
     let current = seat(window).unwrap();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
     window.sound.record_played();
     window.click(server_key(&sounds[0]));
     window.until("the posted sound is heard", |window| {
@@ -3792,17 +3805,16 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
     calls.soundboard_stop_play(&first);
-    window.pass(Duration::from_millis(800));
-    assert!(
-        heard(&window.sound, TONE_HZ) > HEARD_DBFS,
-        "a stop for the ended session stopped the posted sound: {}",
-        heard(&window.sound, TONE_HZ)
+    let after_the_first = window.sound.played_since_clear().0.len();
+    window.until(
+        "the posted sound is heard after the stop of the first seat",
+        |window| heard_for(&window.sound, TONE_HZ, after_the_first) >= Duration::from_millis(300),
     );
     calls.soundboard_stop_play(&current);
     window.until("the posted sound is gone", |window| {
         heard(&window.sound, TONE_HZ) < ABSENT_DBFS
     });
-    let played = heard_for(&window.sound, TONE_HZ);
+    let played = heard_for(&window.sound, TONE_HZ, 0);
     assert!(
         played + Duration::from_millis(500) < length,
         "the posted sound ended by its length: it was heard for {played:?}"
@@ -3814,6 +3826,10 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
         "{:?}",
         commands(window)
     );
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
