@@ -1385,7 +1385,25 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
     let request = crate::support::held_by_proxies()[0];
     let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
-    scene.change_role_in(ServerPermission::UseSoundboard, false, held);
+    // The state that the notice loads waits at the proxy until the window has handled the
+    // notice: otherwise a slow window can take the new state first, which ends the fetch
+    // before the notice does.
+    scene.proxy().hold_answer_ending("GET", "/snapshot");
+    scene.change_role_by(ServerPermission::UseSoundboard, false, held);
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        held,
+        "the window handled the notice of the revoke",
+        |window| handled(window, admin).permissions > before.permissions,
+    );
+    scene.proxy().release_answers();
+    within(
+        &mut scene.window,
+        held,
+        "the window holds the new permissions",
+        |window| !holds(window, admin, ServerPermission::UseSoundboard),
+    );
     first_list_pending_at_the_revoke(&mut scene.window, &scene.admin, request);
     first_list_outstanding(
         &mut scene.window,
