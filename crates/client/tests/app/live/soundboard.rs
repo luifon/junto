@@ -4453,8 +4453,13 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut TestAppContext) {
+    use junto_client_core::api::ReqwestTransport;
     use sqlx::Connection;
+    // The answer of A waits from its press to after the Stop of B, which took more than the
+    // 40 s limit of a request of the client on a loaded machine.
+    ReqwestTransport::set_request_limit_for_test(Some(Duration::from_secs(600)));
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    ReqwestTransport::set_request_limit_for_test(None);
     let focus = second_room(&scene.world, &scene.admin, &mut scene.window, "Focus");
     let sounds = ready_sounds(&mut scene, &[("A", 4_000), ("B", 10_000)]);
     let proxy = scene.proxy.as_ref().unwrap();

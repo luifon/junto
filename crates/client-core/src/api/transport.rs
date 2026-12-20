@@ -288,13 +288,32 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .user_agent(concat!("junto-client/", env!("CARGO_PKG_VERSION")))
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static REQUEST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 impl ReqwestTransport {
+    /// A window test: the transports made on this thread from now on give a request this
+    /// time limit in place of the one of the client; `None` gives them that one again.
+    #[cfg(feature = "test-support")]
+    pub fn set_request_limit_for_test(limit: Option<Duration>) {
+        REQUEST_LIMIT.set(limit);
+    }
+
     pub fn new() -> Result<Self, TransportError> {
         let built = |client: reqwest::Result<reqwest::Client>| {
             client.map_err(|error| {
                 TransportError::new(TransportErrorKind::Connect, error.without_url().to_string())
             })
         };
+        #[cfg(feature = "test-support")]
+        if let Some(limit) = REQUEST_LIMIT.get() {
+            return Ok(Self {
+                client: built(client_builder().timeout(limit).build())?,
+                files: built(client_builder().read_timeout(READ_TIMEOUT).build())?,
+            });
+        }
         Ok(Self {
             client: built(client_builder().timeout(REQUEST_TIMEOUT).build())?,
             files: built(client_builder().read_timeout(READ_TIMEOUT).build())?,
