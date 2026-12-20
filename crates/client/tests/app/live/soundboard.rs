@@ -4553,16 +4553,27 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
 
 /// As below, with B not yet seen when it is stopped: the events wait until the request of C
 /// reached the server. Only the start event of C, which no kept answer names, keeps the
-/// refused Stop of B from being restored.
+/// refused Stop of B from being restored. The server stores the end of each play an hour late,
+/// so that its end of C comes neither with the start event of C nor before the answer of C.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_no_stop(
     cx: &mut TestAppContext,
 ) {
+    use sqlx::Connection;
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("B", 10_000), ("C", 3_000)]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    let held_at = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at));
+    });
     proxy.hold_events();
     window.click(server_key(&sounds[0]));
     window.until("B plays, not seen", |window| {
@@ -4581,10 +4592,16 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
     });
+    window.until("the window handled the refusal of the end of B", |window| {
+        stop_failures(window).contains(&second)
+    });
     window.pass(Duration::from_millis(500));
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     proxy.release();
     window.until("C plays", |window| {
         plays(window).last() == Some(&(48 * 3_000))
