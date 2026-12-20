@@ -3942,7 +3942,10 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
 /// session stops it. The events and the clock of the own play are held from the press, so
 /// that the window itself stops nothing. Once the sound of the press is heard, the test posts
 /// through the calls of the window a sound longer than the waits of the test, so that neither
-/// its end nor the cut of the engine at its length comes before the sound is gone.
+/// its end nor the cut of the engine at its length comes before the stop. After each stop the
+/// test asks the engine for its soundboard, which it answers once it has taken the commands
+/// given before: the play runs on after the first stop and is heard from then on, and it has
+/// ended after the second, while the sink goes on playing.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
@@ -3983,16 +3986,27 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     let calls = window
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
+    let playing = |world: &World| {
+        world
+            .run(calls.soundboard_check())
+            .expect("the engine of the call answers")
+            .playing
+    };
     let posted = std::time::Instant::now();
     calls.soundboard_play(tone_samples(length.as_millis() as u32, BOARD_TONE_HZ));
     window.until(
         "the long sound is heard in place of the sound of the press",
         |window| {
-            heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
-                && heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+            recently_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
+                && recently_heard(&window.sound, TONE_HZ, start) < ABSENT_DBFS
         },
     );
     calls.soundboard_stop_play(&first);
+    assert!(
+        playing(&scene.world),
+        "the engine took the stop for the ended session"
+    );
+    let window = &mut scene.window;
     let (_, _, after_the_first) = played_from(&window.sound, start);
     window.until(
         "the posted sound is heard after the stop of the first seat",
@@ -4000,9 +4014,21 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
             heard_for(&window.sound, BOARD_TONE_HZ, after_the_first) >= Duration::from_millis(300)
         },
     );
+    assert!(
+        recently_heard(&window.sound, BOARD_TONE_HZ, after_the_first) > HEARD_DBFS,
+        "the posted sound is not heard right before the stop of the current seat"
+    );
     calls.soundboard_stop_play(&current);
+    assert!(
+        !playing(&scene.world),
+        "the engine plays on after the stop for the current session"
+    );
+    let window = &mut scene.window;
+    let (_, rate, stopped) = played_from(&window.sound, start);
     window.until("the posted sound is gone", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+        let (played, _, _) = played_from(&window.sound, stopped);
+        played.len() >= rate as usize / 2
+            && recently_heard(&window.sound, BOARD_TONE_HZ, stopped) < ABSENT_DBFS
     });
     assert!(
         posted.elapsed() < length,

@@ -389,6 +389,8 @@ enum SessionCommand {
     #[cfg(feature = "test-support")]
     SoundCheck(crate::engine::statistics::SoundReply),
     #[cfg(feature = "test-support")]
+    SoundboardCheck(oneshot::Sender<crate::engine::soundboard::SoundboardCheck>),
+    #[cfg(feature = "test-support")]
     CameraCheck(crate::engine::statistics::CameraReply),
     #[cfg(feature = "test-support")]
     HoldEngine(oneshot::Sender<(oneshot::Receiver<()>, crate::engine::HeldEngine)>),
@@ -1502,6 +1504,19 @@ impl Calls {
     {
         let (reply, check) = oneshot::channel();
         self.inner.tell(SessionCommand::SoundCheck(reply));
+        async move { check.await.ok() }
+    }
+
+    /// The soundboard of the engine of the call of this device, once the engine has taken the
+    /// commands given before, also each soundboard command, for a live test. Nothing when this
+    /// device has no call.
+    #[cfg(feature = "test-support")]
+    pub fn soundboard_check(
+        &self,
+    ) -> impl Future<Output = Option<crate::engine::soundboard::SoundboardCheck>> + Send + 'static + use<>
+    {
+        let (reply, check) = oneshot::channel();
+        self.inner.tell(SessionCommand::SoundboardCheck(reply));
         async move { check.await.ok() }
     }
 
@@ -3472,6 +3487,8 @@ impl Session {
             SessionCommand::Statistics(reply) => self.engine.statistics(reply),
             #[cfg(feature = "test-support")]
             SessionCommand::SoundCheck(reply) => self.engine.sound_check(reply),
+            #[cfg(feature = "test-support")]
+            SessionCommand::SoundboardCheck(reply) => self.engine.soundboard_check_to(reply),
             #[cfg(feature = "test-support")]
             SessionCommand::CameraCheck(reply) => self.engine.camera_check_to(reply),
             #[cfg(feature = "test-support")]

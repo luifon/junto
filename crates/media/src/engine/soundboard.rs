@@ -2309,10 +2309,17 @@ impl Engine {
         &self,
     ) -> impl Future<Output = Option<SoundboardCheck>> + Send + 'static + use<> {
         let (reply, check) = oneshot::channel();
+        self.soundboard_check_to(reply);
+        async move { check.await.ok() }
+    }
+
+    /// Sends the soundboard of this engine to `reply` once the engine has taken every command
+    /// that was given to it before.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn soundboard_check_to(&self, reply: oneshot::Sender<SoundboardCheck>) {
         let _ = self
             .commands
             .send(Command::Soundboard(Message::Check(reply)));
-        async move { check.await.ok() }
     }
 
     #[cfg(feature = "test-support")]
