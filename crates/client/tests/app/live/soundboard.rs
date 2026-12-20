@@ -2406,29 +2406,42 @@ fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sen
 }
 
 /// A press sends one play request, and after its answer the samples of the sound
-/// play on the own track once. The answer is held for less than the length of the sound.
+/// play on the own track once. The start event of the play reaches the window while the answer
+/// is held, and plays nothing. The server stores the end of the play an hour late, and the
+/// clocks of the own play and of the window are held from the press, so that neither the end
+/// event, nor the time of the own play, nor the end of its mark puts the play away before Stop
+/// is checked.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 4_000);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     open_panel(window);
     ready(window, &fanfare);
     let proxy = scene.proxy.as_ref().unwrap();
-    // The server ends the play by its length after it took the request: its end event and the
-    // time of the own play wait, so that neither puts the play away before Stop is checked.
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
     });
-    proxy.hold_events();
+    window.hold_clock();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&fanfare));
-    window.until("the play request waits for its answer", |_| {
-        proxy.answers_waiting() == 1
-    });
+    window.until(
+        "the start event of the play reached the window while its answer waits",
+        |window| proxy.answers_waiting() == 1 && own_listed(window).is_some(),
+    );
     window.pass(Duration::from_millis(300));
-    assert!(plays(window).is_empty(), "a sound played before the answer");
+    assert!(
+        plays(window).is_empty(),
+        "a sound played before the answer, at the start event"
+    );
+    let listed = own_listed(window);
     proxy.release_answers();
     window.until("the sound plays", |window| !plays(window).is_empty());
     window.pass(Duration::from_millis(300));
@@ -2437,13 +2450,14 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     let request = play_requests(proxy).remove(0);
     assert_eq!(request.call_id, call_id(window, &scene.target));
     assert_eq!(request.kind, SoundKind::Server);
+    assert_eq!(listed, Some(the_answered_play(window, proxy)));
     window.until("the button shows the progress and Stop", |window| {
         window.shows("soundboard-stop")
     });
+    window.release_clock();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(None);
     });
-    proxy.release_events();
     scene.leave();
 }
 
