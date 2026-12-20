@@ -399,9 +399,19 @@ async fn a_play_ends_at_its_time_by_the_timer_and_not_by_the_room_check() {
 
     let long = played(server, ann, user(10_000)).await;
     let mut to_ben = server.full_stream(ben).await;
+    // The timer of the play reads the clock once, after its reads of the database; when they
+    // come after the advance, it ends the play at once. The stored play takes another
+    // identifier, which no timer ends: only a check that ended the plays of their time would.
+    let kept = SoundPlayId::generate();
+    sqlx::query("update call_sound_plays set play_id = $1 where play_id = $2")
+        .bind(kept)
+        .bind(long)
+        .execute(&server.db)
+        .await
+        .unwrap();
     server.clock.advance(Duration::milliseconds(10_370));
     server.check().await;
-    assert_eq!(stored_play(server, ann.account_id).await, Some(long));
+    assert_eq!(stored_play(server, ann.account_id).await, Some(kept));
     let events = server.call_events(ben, &mut to_ben).await;
     assert_eq!(announced(&events, ann.account_id), []);
 }
