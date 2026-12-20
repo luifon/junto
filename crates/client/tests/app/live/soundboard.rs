@@ -3422,24 +3422,38 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
 
 /// The server ends the play by its time,
 /// and the start and end events reach the window before the answer: no progress and no Stop
-/// are shown.
+/// are shown. The test locks the row of the play from when it is stored until the window lists
+/// the play, so that the end by its time comes after the start event was handled.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    // Long enough that the start is seen before the end under load.
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[0]));
-    // The window takes the end event, after the start event, as the end of an own play that
-    // it does not hold: a slow window can handle both between two looks.
-    window.until("the start and the end event reached the window", |window| {
+    let stored = scene.world.run(hold_the_stored_play(&mut database));
+    let window = &mut scene.window;
+    window.until("the start event names the play", |window| {
+        own_listed(window).is_some_and(|play| play.to_string() == stored)
+    });
+    scene
+        .world
+        .run(sqlx::query("rollback").execute(&mut database))
+        .unwrap();
+    let window = &mut scene.window;
+    window.until("the end event reached the window", |window| {
         !own_ended(window).is_empty() && own_listed(window).is_none()
     });
     proxy.release();
     let play_id = the_answered_play(window, proxy);
+    assert_eq!(play_id.to_string(), stored);
     assert_eq!(own_ended(window), [play_id]);
     plays_nothing(window);
     scene.leave();
