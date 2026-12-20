@@ -3904,10 +3904,18 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     let started = own_play(window).unwrap().started;
     let by_time = length + END_GRACE;
     while stops_of_the_play(&commands(window)[sent..]) == 0 {
+        // The timer of the window was made at the answer, before `clock`.
+        let moved = window.cx.executor().now().duration_since(clock);
         assert!(
-            started.elapsed() < by_time + Duration::from_secs(10),
-            "no stop of the play: {:?}",
+            moved < by_time,
+            "no stop of the play when the clock of the window had moved {moved:?} since the \
+             sound played, {:?} of real time after its Play command: {:?}",
+            started.elapsed(),
             commands(window)
+        );
+        assert!(
+            real.elapsed() < PATIENCE,
+            "the clock of the window moved {moved:?} in {PATIENCE:?}"
         );
         window.pass(Duration::from_millis(20));
         let moved = window.cx.executor().now().duration_since(clock);
