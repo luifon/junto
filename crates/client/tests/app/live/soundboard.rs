@@ -4028,7 +4028,10 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
     // The window puts the play away at a timer of its clock and reads the time of the device
     // then: from the Play command on, the test keeps the clock of the window level with real
-    // time, and its steps draw no frame.
+    // time, and its steps draw no frame. The clock moves only by the test, and never past the
+    // length and the margin since the sound played, so a later timer cannot run out inside a
+    // step.
+    window.hold_clock();
     let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
@@ -4049,13 +4052,16 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
             "the clock of the window moved {moved:?} in {PATIENCE:?}"
         );
         window.pass(Duration::from_millis(20));
-        let moved = window.cx.executor().now().duration_since(clock);
-        window
-            .cx
-            .executor()
-            .advance_clock(real.elapsed().saturating_sub(moved));
+        let step = real.elapsed().min(by_time).saturating_sub(moved);
+        window.cx.executor().advance_clock(step);
         window.park();
     }
+    let moved = window.cx.executor().now().duration_since(clock);
+    window.release_clock();
+    assert!(
+        moved <= by_time,
+        "the stop of the play came when the clock of the window had moved {moved:?}"
+    );
     assert!(own_play(window).is_none());
     let sent_after = command_times(window)[sent].duration_since(started);
     assert!(
