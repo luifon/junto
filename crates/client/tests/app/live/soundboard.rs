@@ -24,13 +24,17 @@ const TONE_HZ: f32 = 660.0;
 
 /// A sound of `millis` milliseconds that the test makes: a tone of 660 Hz.
 fn tone(millis: u32) -> Vec<u8> {
-    let samples: Vec<i16> = (0..48 * millis)
+    encode(&tone_samples(millis, TONE_HZ))
+}
+
+/// The samples of a tone of `hz` of the level of [`tone`], at 48 kHz.
+fn tone_samples(millis: u32, hz: f32) -> std::sync::Arc<[i16]> {
+    (0..48 * millis)
         .map(|index| {
-            let phase = index as f32 * std::f32::consts::TAU * TONE_HZ / 48_000.0;
+            let phase = index as f32 * std::f32::consts::TAU * hz / 48_000.0;
             (phase.sin() * 6_000.0) as i16
         })
-        .collect();
-    encode(&samples)
+        .collect()
 }
 
 fn data_dir(window: &mut Window) -> DataDir {
@@ -2773,37 +2777,87 @@ fn the_own_tile_shows_the_own_play_and_a_sound_without_an_emoji_shows_the_sound_
 /// tones of the two microphones.
 const BOARD_TONE_HZ: f32 = 1_000.0;
 
-/// The loudest level of a tone in a half second of what the sink played since
-/// `record_played`.
-fn loudest_heard(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) -> f32 {
-    let (played, rate) = sound.played_since_clear();
+/// A place in what a sink played since `record_played`. It holds while the sink is not opened
+/// again: an open forgets what the sink played before.
+#[derive(Debug, Clone, Copy)]
+struct Played {
+    opens: usize,
+    at: usize,
+}
+
+/// Forgets what the sink played and keeps all that it plays from now on: the start of that.
+fn record(sound: &junto_media::audio::synthetic::SyntheticHost) -> Played {
+    sound.record_played();
+    Played {
+        opens: sound.opened_outputs().len(),
+        at: 0,
+    }
+}
+
+/// What the sink played from `from` on, with its rate, and the place where that ends. Fails
+/// when the sink was opened again since `from`.
+#[track_caller]
+fn played_from(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    from: Played,
+) -> (Vec<f32>, u32, Played) {
+    let (mut played, rate) = sound.played_since_clear();
+    let opens = sound.opened_outputs().len();
+    assert_eq!(
+        opens, from.opens,
+        "the sink was opened again, which forgot what it played before"
+    );
+    assert!(
+        played.len() >= from.at,
+        "the sink played {} samples, fewer than at the place {from:?}",
+        played.len()
+    );
+    let end = Played {
+        opens,
+        at: played.len(),
+    };
+    played.drain(..from.at);
+    (played, rate, end)
+}
+
+/// The loudest level of a tone in a half second of what the sink played from `from` on, the
+/// last half second included.
+#[track_caller]
+fn loudest_heard(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: Played,
+) -> f32 {
+    let (played, rate, _) = played_from(sound, from);
     let span = rate as usize / 2;
     let step = (rate as usize / 4).max(1);
-    (0..played.len().saturating_sub(span).max(1))
+    let level = |samples: &[f32]| junto_media::audio::synthetic::tone_level(samples, rate, hz);
+    let Some(last) = played.len().checked_sub(span) else {
+        return level(&played);
+    };
+    (0..=last)
         .step_by(step)
-        .map(|start| {
-            let end = (start + span).min(played.len());
-            junto_media::audio::synthetic::tone_level(&played[start..end], rate, hz)
-        })
+        .chain(std::iter::once(last))
+        .map(|start| level(&played[start..start + span]))
         .fold(f32::MIN, f32::max)
 }
 
-/// How long a tone was heard in what the sink played since `record_played`, from the sample
-/// `from` on, by blocks of 20 ms.
+/// How long a tone was heard in what the sink played from `from` on, by blocks of 20 ms; a
+/// last shorter block counts by its length.
+#[track_caller]
 fn heard_for(
     sound: &junto_media::audio::synthetic::SyntheticHost,
     hz: f32,
-    from: usize,
+    from: Played,
 ) -> Duration {
-    let (played, rate) = sound.played_since_clear();
+    let (played, rate, _) = played_from(sound, from);
     let block = (rate as usize / 50).max(1);
-    let blocks = played
-        .get(from..)
-        .unwrap_or_default()
+    let samples: usize = played
         .chunks(block)
         .filter(|samples| junto_media::audio::synthetic::tone_level(samples, rate, hz) > HEARD_DBFS)
-        .count();
-    Duration::from_millis(20 * blocks as u64)
+        .map(<[f32]>::len)
+        .sum();
+    Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)))
 }
 
 /// A tone whose amplitude rises from a quarter to the whole over its length, so that the
@@ -2832,12 +2886,15 @@ fn admin_plays_samples(
 }
 
 /// The administrator plays a server sound; the window hears it on the
-/// second track of the administrator and marks the tile until the end. A stop ends the mark
-/// at once. After the window mutes the sounds of the administrator, a play is marked and not
-/// heard.
+/// second track of the administrator and marks the tile until the end. A stop ends the mark.
+/// After the window mutes the sounds of the administrator, a play is marked and not heard while
+/// its sound is sent. From the second play on the server stores the end of each play an hour
+/// late and the clock of the window is held while a play runs, so that a mark ends neither by
+/// the time of the server nor by the time of the window.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppContext) {
+    use sqlx::Connection;
     const LENGTH: u32 = 3_000;
     let mut scene = scene(cx, true);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), LENGTH);
@@ -2847,14 +2904,14 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
 
     // The samples follow the start event that the window handled, and the window may look at
     // the last half second only after the sound: the whole of what it played is kept.
-    scene.window.sound.record_played();
+    let start = record(&scene.window.sound);
     admin_plays(&mut scene, &fanfare);
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
     });
     scene.caller.calls.soundboard_play(rising_tone(LENGTH));
     scene.window.until("the window hears the sound", |window| {
-        loudest_heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+        loudest_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
     });
     scene.window.until("the mark ends with the play", |window| {
         !tile_mark(window, admin_id)
@@ -2863,13 +2920,20 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
     });
 
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
+    let start = record(&scene.window.sound);
+    scene.window.hold_clock();
     let play_id = admin_plays_samples(&mut scene, &long, rising_tone(8_000));
     scene
         .window
         .until("the tile shows the mark of the long play", |window| {
-            tile_mark(window, admin_id) && heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+            tile_mark(window, admin_id)
+                && loudest_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
         });
-    let stopped = std::time::Instant::now();
     scene
         .world
         .run(scene.admin.handle.api().stop_sound(play_id))
@@ -2878,14 +2942,10 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     scene.window.until("the stop ends the mark", |window| {
         !tile_mark(window, admin_id)
     });
-    assert!(
-        stopped.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        stopped.elapsed()
-    );
     scene.window.until("the sound stops", |window| {
         heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
     });
+    scene.window.release_clock();
 
     scene
         .window
@@ -2893,22 +2953,25 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         .update(&mut scene.window.cx, |state, cx| {
             state.set_person_sounds_muted(server_id, admin_id, true, cx);
         });
-    scene.window.sound.record_played();
+    let start = record(&scene.window.sound);
+    scene.window.hold_clock();
     admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    let posted = std::time::Instant::now();
     scene.window.until("the muted play is marked", |window| {
         tile_mark(window, admin_id)
     });
-    let mut loudest = f32::MIN;
-    while tile_mark(&mut scene.window, admin_id) {
-        loudest = loudest.max(heard(&scene.window.sound, BOARD_TONE_HZ));
-        scene
-            .world
-            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
-    }
+    // The sound is sent in real time: unmuted, the sink would play it within its length and
+    // the margins of the gate after the post.
+    let sent = Duration::from_millis(u64::from(LENGTH)) + Duration::from_secs(2);
+    scene.window.until("the muted sound was sent", |window| {
+        posted.elapsed() > sent && tile_mark(window, admin_id)
+    });
+    let loudest = loudest_heard(&scene.window.sound, BOARD_TONE_HZ, start);
     assert!(loudest < ABSENT_DBFS, "{loudest}");
-    let (played, rate) = scene.window.sound.played_since_clear();
+    let (played, rate, _) = played_from(&scene.window.sound, start);
     let level = junto_media::audio::synthetic::tone_level(&played, rate, BOARD_TONE_HZ);
     assert!(level < ABSENT_DBFS, "{level}");
+    scene.window.release_clock();
     scene.leave();
 }
 
@@ -3802,15 +3865,16 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
 /// session of the identity that it names. A stop for the identity of an ended session of the
 /// device leaves the posted sound of the newer session playing; one for the identity of that
 /// session stops it. The events and the clock of the own play are held from the press, so
-/// that the window itself stops nothing, and the sound must be heard after the first stop and
-/// for less than its length in all.
+/// that the window itself stops nothing. Once the sound of the press is heard, the test posts
+/// through the calls of the window a sound longer than the waits of the test, so that neither
+/// its end nor the cut of the engine at its length comes before the sound is gone.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     cx: &mut TestAppContext,
 ) {
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let length = Duration::from_millis(8_000);
+    let length = PATIENCE * 4;
     let first = seat(&mut scene.window).unwrap();
     scene.window.click("own-leave");
     scene
@@ -3832,10 +3896,10 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
         state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
     });
     proxy.hold_events();
-    window.sound.record_played();
+    let start = record(&window.sound);
     window.click(server_key(&sounds[0]));
     window.until("the posted sound is heard", |window| {
-        heard(&window.sound, TONE_HZ) > HEARD_DBFS
+        heard_for(&window.sound, TONE_HZ, start) >= Duration::from_millis(300)
     });
     assert_eq!(
         own_play(window).map(|play| play.identity),
@@ -3844,20 +3908,31 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     let calls = window
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
+    let posted = std::time::Instant::now();
+    calls.soundboard_play(tone_samples(length.as_millis() as u32, BOARD_TONE_HZ));
+    window.until(
+        "the long sound is heard in place of the sound of the press",
+        |window| {
+            heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+                && heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+        },
+    );
     calls.soundboard_stop_play(&first);
-    let after_the_first = window.sound.played_since_clear().0.len();
+    let (_, _, after_the_first) = played_from(&window.sound, start);
     window.until(
         "the posted sound is heard after the stop of the first seat",
-        |window| heard_for(&window.sound, TONE_HZ, after_the_first) >= Duration::from_millis(300),
+        |window| {
+            heard_for(&window.sound, BOARD_TONE_HZ, after_the_first) >= Duration::from_millis(300)
+        },
     );
     calls.soundboard_stop_play(&current);
     window.until("the posted sound is gone", |window| {
-        heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
     });
-    let played = heard_for(&window.sound, TONE_HZ, 0);
     assert!(
-        played + Duration::from_millis(500) < length,
-        "the posted sound ended by its length: it was heard for {played:?}"
+        posted.elapsed() < length,
+        "the posted sound ended by its length: {:?}",
+        posted.elapsed()
     );
     assert!(
         !commands(window)
