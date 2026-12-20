@@ -35,6 +35,8 @@ pub use notices::{SearchQuery, SettingsScope};
 pub use proof::{ChallengeMismatch, ExpectedAccount};
 pub use retry::RetryPolicy;
 pub use session::{AvatarImage, Changed, ServerApi};
+#[cfg(feature = "test-support")]
+pub use transport::RequestLimitForTest;
 pub use transport::{
     BodyStream, HttpRequest, HttpResponse, MAX_RESPONSE_BYTES, Method, OpenFuture, OpenedResponse,
     Receipt, RequestBody, ReqwestTransport, Transport, TransportError, TransportErrorKind,

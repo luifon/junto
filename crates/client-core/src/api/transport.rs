@@ -293,12 +293,30 @@ thread_local! {
     static REQUEST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
+/// A window test: while this value lives, the transports made on its thread give a request
+/// another time limit; its drop, also in a panic, gives them the limit of before.
+#[cfg(feature = "test-support")]
+#[must_use = "the limit holds only while the value lives"]
+#[derive(Debug)]
+pub struct RequestLimitForTest {
+    before: Option<Duration>,
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for RequestLimitForTest {
+    fn drop(&mut self) {
+        REQUEST_LIMIT.set(self.before);
+    }
+}
+
 impl ReqwestTransport {
-    /// A window test: the transports made on this thread from now on give a request this
-    /// time limit in place of the one of the client; `None` gives them that one again.
+    /// A window test: the transports made on this thread while the returned value lives give
+    /// a request this time limit in place of the one of the client.
     #[cfg(feature = "test-support")]
-    pub fn set_request_limit_for_test(limit: Option<Duration>) {
-        REQUEST_LIMIT.set(limit);
+    pub fn request_limit_for_test(limit: Duration) -> RequestLimitForTest {
+        RequestLimitForTest {
+            before: REQUEST_LIMIT.replace(Some(limit)),
+        }
     }
 
     pub fn new() -> Result<Self, TransportError> {
@@ -701,5 +719,21 @@ mod tests {
             headers[junto_protocol::message::GROUP_NAMES_HEADER],
             junto_protocol::message::GROUP_NAMES_OPTIONAL
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_request_limit_of_a_test_gives_the_limit_of_before_at_its_drop_also_in_a_panic() {
+        assert_eq!(REQUEST_LIMIT.get(), None);
+        let outer = ReqwestTransport::request_limit_for_test(Duration::from_secs(600));
+        let unwound = std::panic::catch_unwind(|| {
+            let _inner = ReqwestTransport::request_limit_for_test(Duration::from_secs(5));
+            assert_eq!(REQUEST_LIMIT.get(), Some(Duration::from_secs(5)));
+            panic!("a setup that fails");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(REQUEST_LIMIT.get(), Some(Duration::from_secs(600)));
+        drop(outer);
+        assert_eq!(REQUEST_LIMIT.get(), None);
     }
 }
