@@ -2747,6 +2747,21 @@ fn the_own_tile_shows_the_own_play_and_a_sound_without_an_emoji_shows_the_sound_
 /// tones of the two microphones.
 const BOARD_TONE_HZ: f32 = 1_000.0;
 
+/// The loudest level of a tone in a half second of what the sink played since
+/// `record_played`.
+fn loudest_heard(sound: &junto_media::audio::synthetic::SyntheticHost, hz: f32) -> f32 {
+    let (played, rate) = sound.played_since_clear();
+    let span = rate as usize / 2;
+    let step = (rate as usize / 4).max(1);
+    (0..played.len().saturating_sub(span).max(1))
+        .step_by(step)
+        .map(|start| {
+            let end = (start + span).min(played.len());
+            junto_media::audio::synthetic::tone_level(&played[start..end], rate, hz)
+        })
+        .fold(f32::MIN, f32::max)
+}
+
 /// A tone whose amplitude rises from a quarter to the whole over its length, so that the
 /// level of the first part that arrives tells how far into the sound it is.
 fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
@@ -2786,12 +2801,16 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
     let admin_id = scene.admin.handle.account().unwrap();
     let server_id = scene.target.server_id;
 
-    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    // The samples follow the start event that the window handled, and the window may look at
+    // the last half second only after the sound: the whole of what it played is kept.
+    scene.window.sound.record_played();
+    admin_plays(&mut scene, &fanfare);
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
     });
+    scene.caller.calls.soundboard_play(rising_tone(LENGTH));
     scene.window.until("the window hears the sound", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+        loudest_heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
     });
     scene.window.until("the mark ends with the play", |window| {
         !tile_mark(window, admin_id)
