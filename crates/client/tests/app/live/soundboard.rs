@@ -3046,6 +3046,24 @@ fn ended_on_the_server(
     pressed: time::OffsetDateTime,
     length: Duration,
 ) {
+    let ended_at = end_event_time(window, world, proxy, notices, play_id);
+    let after = ended_at - pressed;
+    assert!(
+        after < length,
+        "the server ended the play {after} after its press, by its time"
+    );
+}
+
+/// The window waits until the end of `play_id` succeeded on the server, and the time that the
+/// server's end event of that play states.
+#[track_caller]
+fn end_event_time(
+    window: &mut Window,
+    world: &World,
+    proxy: &crate::support::FaultProxy,
+    notices: &mut junto_client_core::live::Notices,
+    play_id: SoundPlayId,
+) -> time::OffsetDateTime {
     use junto_client_core::live::Notice;
     use junto_client_core::protocol::events::Event;
     window.until("the end of the play succeeded on the server", |_| {
@@ -3070,12 +3088,7 @@ fn ended_on_the_server(
         .ok()
         .flatten()
     });
-    let ended_at = ended_at.expect("the server sent no end event of the play");
-    let after = ended_at - pressed;
-    assert!(
-        after < length,
-        "the server ended the play {after} after its press, by its time"
-    );
+    ended_at.expect("the server sent no end event of the play")
 }
 
 /// The answer of a
@@ -3202,17 +3215,22 @@ fn a_press_that_waited_asks_for_no_play_once_the_grant_is_taken(cx: &mut TestApp
 /// While a sound plays, the
 /// request of A waits for its answer; Stop ends the shown play on the server and stops the own
 /// track, then a press on B. The server took A, and the request of B fails. The end of A
-/// succeeds on the server, and the server's end event of A states a time before the length of
-/// A after its press.
+/// succeeds on the server, and the server's end event of A states a time before the end that
+/// the server stored for A. The server stores that end an hour later than the length of A, so
+/// its timer does not end A while the steps of the test run.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fails(
     cx: &mut TestAppContext,
 ) {
+    use sqlx::Connection;
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let length = Duration::from_secs(10);
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000), ("A", 10_000), ("B", 3_000)]);
     let mut notices = server_notices(&scene);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     window.click(server_key(&sounds[0]));
@@ -3220,14 +3238,15 @@ fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fa
         window.shows("soundboard-stop") && own_listed(window).is_some()
     });
     let rain = own_listed(window).unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     proxy.hold_answer_ending("POST", "/call/sound");
-    let pressed = time::OffsetDateTime::now_utc();
     window.press_as_drawn(server_key(&sounds[1]));
     window.until("the start event names the play of A", |window| {
         own_listed(window).is_some_and(|play| play != rain)
     });
     let taken = own_listed(window).unwrap();
     window.until("the answer of A waits", |_| proxy.answers_waiting() == 1);
+    let stored_end = scene.world.run(stored_end_of(&mut database, taken));
     let sent = commands(window).len();
     window.press_as_drawn("soundboard-stop");
     window.until("Stop ends the shown play on the server", |_| {
@@ -3241,14 +3260,10 @@ fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fa
         window.shows("soundboard-refused")
     });
     assert_eq!(answered_plays(proxy)[1], taken);
-    ended_on_the_server(
-        window,
-        &scene.world,
-        proxy,
-        &mut notices,
-        taken,
-        pressed,
-        length,
+    let ended_at = end_event_time(window, &scene.world, proxy, &mut notices, taken);
+    assert!(
+        ended_at < stored_end,
+        "the server ended the play at {ended_at}, its stored end {stored_end}: by its time"
     );
     assert_eq!(play_requests(proxy).len(), 3);
     assert_eq!(plays(window), [48 * 8_000]);
@@ -3428,6 +3443,35 @@ async fn hold_the_stored_play(database: &mut sqlx::PgConnection) -> String {
         assert!(started.elapsed() < PATIENCE, "the server stores no play");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// From now on the server stores the end of each play that it takes an hour later than the
+/// length of its sound and its margin, so that its timer does not end the play while the test
+/// runs, however long its steps take. The events of the play state the length of the sound.
+async fn plays_end_an_hour_late(database: &mut sqlx::PgConnection) {
+    for statement in [
+        "create function end_an_hour_late() returns trigger language plpgsql as \
+         $$ begin new.ends_at := new.ends_at + interval '1 hour'; return new; end $$",
+        "create trigger end_an_hour_late before insert on call_sound_plays \
+         for each row execute function end_an_hour_late()",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *database)
+            .await
+            .unwrap();
+    }
+}
+
+/// The end of `play_id` that the server stored, at which its timer ends the play.
+async fn stored_end_of(
+    database: &mut sqlx::PgConnection,
+    play_id: SoundPlayId,
+) -> time::OffsetDateTime {
+    sqlx::query_scalar("select ends_at from call_sound_plays where play_id::text = $1")
+        .bind(play_id.to_string())
+        .fetch_one(database)
+        .await
+        .unwrap()
 }
 
 /// While the own track plays a sound, an end event of an older own
