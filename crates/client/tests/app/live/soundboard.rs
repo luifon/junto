@@ -2520,7 +2520,9 @@ fn a_refused_press_plays_nothing_and_states_the_reason(cx: &mut TestAppContext) 
     scene.leave();
 }
 
-/// Stop ends the play on the server and stops the own track.
+/// Stop ends the play on the server and stops the own track. The events and the clock of the
+/// own play are held from the press, so that neither the server's end of the play nor its time
+/// puts the play away before Stop is pressed.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContext) {
@@ -2529,6 +2531,10 @@ fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContex
     let window = &mut scene.window;
     open_panel(window);
     ready(window, &fanfare);
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    scene.proxy.as_ref().unwrap().hold_events();
     window.click(server_key(&fanfare));
     window.until("the button shows Stop", |window| {
         window.shows("soundboard-stop")
@@ -2546,6 +2552,10 @@ fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContex
     });
     assert_eq!(commands(window).last(), Some(&BoardCommand::Stop));
     assert!(!window.shows("soundboard-stop"));
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
