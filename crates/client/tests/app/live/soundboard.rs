@@ -4762,14 +4762,16 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
 /// As below, with B not yet seen when it is stopped: the events wait until the request of C
 /// reached the server. Only the start event of C, which no kept answer names, keeps the
 /// refused Stop of B from being restored. The server stores the end of each play an hour late,
-/// so that its end of C comes neither with the start event of C nor before the answer of C.
+/// so that its end of C comes neither with the start event of C nor before the answer of C, and
+/// the clock of the window is held from the press of C to the checks, so that the mark of C does
+/// not end before them.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_no_stop(
     cx: &mut TestAppContext,
 ) {
     use sqlx::Connection;
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("B", 10_000), ("C", 3_000)]);
     let mut database = scene
         .world
@@ -4790,6 +4792,7 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.hold_answer_ending("POST", "/call/sound");
+    window.hold_clock();
     window.press_as_drawn(server_key(&sounds[1]));
     window.until("the answer of C waits", |_| proxy.answers_waiting() == 1);
     proxy.release_events();
@@ -4807,6 +4810,7 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
+    window.release_clock();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(None);
     });
