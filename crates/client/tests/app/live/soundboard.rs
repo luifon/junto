@@ -3389,14 +3389,14 @@ fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppCo
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[0]));
-    window.until("the start event names the play", |window| {
-        own_listed(window).is_some()
-    });
-    window.until("the end event reached the window", |window| {
-        own_listed(window).is_none()
+    // The window takes the end event, after the start event, as the end of an own play that
+    // it does not hold: a slow window can handle both between two looks.
+    window.until("the start and the end event reached the window", |window| {
+        !own_ended(window).is_empty() && own_listed(window).is_none()
     });
     proxy.release();
-    the_answered_play(window, proxy);
+    let play_id = the_answered_play(window, proxy);
+    assert_eq!(own_ended(window), [play_id]);
     plays_nothing(window);
     scene.leave();
 }
