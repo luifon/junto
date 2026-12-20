@@ -2411,7 +2411,7 @@ fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sen
 
 /// A press sends one play request, and after its answer the samples of the sound
 /// play on the own track once. The start event of the play reaches the window while the answer
-/// is held, and plays nothing. The server stores the end of the play an hour late, and the
+/// is held, and plays nothing, also when the clock of the window then moves 2 s. The server stores the end of the play an hour late, and the
 /// clocks of the own play and of the window are held from the press, so that neither the end
 /// event, nor the time of the own play, nor the end of its mark puts the play away before Stop
 /// is checked.
@@ -2440,10 +2440,14 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
         "the start event of the play reached the window while its answer waits",
         |window| proxy.answers_waiting() == 1 && own_listed(window).is_some(),
     );
+    // A timer of the window that played the sound some time after the start event runs out
+    // here, within the length of the sound, which no timer of the play reaches.
+    window.cx.executor().advance_clock(Duration::from_secs(2));
+    window.park();
     window.pass(Duration::from_millis(300));
     assert!(
         plays(window).is_empty(),
-        "a sound played before the answer, at the start event"
+        "a sound played before the answer, after the start event"
     );
     let listed = own_listed(window);
     proxy.release_answers();
