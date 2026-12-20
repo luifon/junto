@@ -2404,6 +2404,12 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     open_panel(window);
     ready(window, &fanfare);
     let proxy = scene.proxy.as_ref().unwrap();
+    // The server ends the play by its length after it took the request: its end event and the
+    // time of the own play wait, so that neither puts the play away before Stop is checked.
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&fanfare));
     window.until("the play request waits for its answer", |_| {
@@ -2411,7 +2417,7 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     });
     window.pass(Duration::from_millis(300));
     assert!(plays(window).is_empty(), "a sound played before the answer");
-    proxy.release();
+    proxy.release_answers();
     window.until("the sound plays", |window| !plays(window).is_empty());
     window.pass(Duration::from_millis(300));
     assert_eq!(plays(window), vec![48 * 4_000]);
@@ -2422,6 +2428,10 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     window.until("the button shows the progress and Stop", |window| {
         window.shows("soundboard-stop")
     });
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
