@@ -4001,6 +4001,12 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    // Neither the server's end of the play nor its time puts the play away while the cut
+    // ends run: the events and the clock of the own play are held from the press.
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
     window.click(server_key(&sounds[0]));
     window.until("the button shows Stop", |window| {
         window.shows("soundboard-stop")
@@ -4021,6 +4027,10 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     window.until("Stop and the reason are gone", |window| {
         !window.shows("soundboard-stop") && !window.shows("soundboard-refused")
     });
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
