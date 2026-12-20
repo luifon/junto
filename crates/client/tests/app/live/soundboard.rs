@@ -3206,7 +3206,7 @@ fn end_event_time(
         ends_of(proxy, play_id) == [Some(204)]
     });
     let ended_at = world.run(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 match notices.next().await {
                     Some(Ok(Notice::Event { at, event, .. })) => {
@@ -3352,29 +3352,35 @@ fn a_press_that_waited_asks_for_no_play_once_the_grant_is_taken(cx: &mut TestApp
 /// request of A waits for its answer; Stop ends the shown play on the server and stops the own
 /// track, then a press on B. The server took A, and the request of B fails. The end of A
 /// succeeds on the server, and the server's end event of A states a time before the end that
-/// the server stored for A. The server stores that end an hour later than the length of A, so
-/// its timer does not end A while the steps of the test run.
+/// the server stored for A. The server stores the end of each play an hour later than its
+/// length, and the clocks of the own play and of the window are held from the first press, so
+/// that neither the timer of the server, nor the time of the own play, nor the end of its mark
+/// ends the first sound or A while the steps of the test run.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fails(
     cx: &mut TestAppContext,
 ) {
     use sqlx::Connection;
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000), ("A", 10_000), ("B", 3_000)]);
     let mut notices = server_notices(&scene);
     let mut database = scene
         .world
         .run(sqlx::PgConnection::connect(scene._server.database_url()))
         .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    window.hold_clock();
     window.click(server_key(&sounds[0]));
     window.until("the first sound plays", |window| {
         window.shows("soundboard-stop") && own_listed(window).is_some()
     });
     let rain = own_listed(window).unwrap();
-    scene.world.run(plays_end_an_hour_late(&mut database));
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[1]));
     window.until("the start event names the play of A", |window| {
@@ -3403,6 +3409,10 @@ fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fa
     );
     assert_eq!(play_requests(proxy).len(), 3);
     assert_eq!(plays(window), [48 * 8_000]);
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     scene.leave();
 }
 
