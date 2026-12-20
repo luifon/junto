@@ -4446,13 +4446,14 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
 /// The answer of A, pressed in an earlier call, waits while the
 /// person is moved to another call, where B plays. After the Stop of B the answer of A
 /// arrives and its play is ended; then the end of B is refused: Stop and the reason are shown
-/// for B. From before the press of B the clock of the own play is held, and from its start
-/// event the events and the clock of the window, so that B is still current at the refusal
-/// however long the steps take: neither its time nor its end event nor the end of its mark
-/// has come.
+/// for B. From before the press of B the clock of the own play and the clock of the window are
+/// held, the server stores the end of B an hour late, and from the start event of B the events
+/// wait, so that B is still current at the refusal however long the steps take: neither its
+/// time nor its end event nor the end of its mark has come.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut TestAppContext) {
+    use sqlx::Connection;
     let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
     let focus = second_room(&scene.world, &scene.admin, &mut scene.window, "Focus");
     let sounds = ready_sounds(&mut scene, &[("A", 4_000), ("B", 10_000)]);
@@ -4489,11 +4490,17 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
         });
     open_panel(&mut scene.window);
     ready(&mut scene.window, &sounds[1]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let held_at = std::time::Instant::now();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(Some(held_at));
     });
+    window.hold_clock();
     window.click(server_key(&sounds[1]));
     window.until("B plays and its start event is handled", |window| {
         window.shows("soundboard-stop")
@@ -4501,7 +4508,6 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
             && own_listed(window) == own_play(window).map(|play| play.play_id)
     });
     proxy.hold_events();
-    window.hold_clock();
     let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_answers_except(usize::MAX);
