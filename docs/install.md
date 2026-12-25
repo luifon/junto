@@ -545,7 +545,7 @@ Remaining limits:
 - The source-specific API firewall rule was added on the public host and health passed, but a pre-existing broader rule for port 7880 matched the observed connection first. Effectiveness with that broader rule absent remains unverified.
 - The address that the server sees for a request of the entry was not observed on a Linux host. `JUNTO_TRUSTED_PROXIES` names the address of the host in the container network. The setting also takes a network; the forms name one address, because the recorder and Redis are containers of the same network.
 - Upgrade and `deploy/database-user.sh` have been run in the local form only (`deploy/tests/upgrade.sh`), with recordings represented by test rows and files. Public one-host backup and restore remain unverified.
-- The way back to a release that has the command `unnamed-files` was run with a copy that the test made by hand, because no later release exists. The scripts of an earlier checkout were not run on a deployment that has the role `junto_server`, except the server of that checkout and `upgrade-undo.sh`.
+- The scripts `backup.sh` and `upgrade-undo.sh` of an earlier release were run on a deployment with the role `junto_server` in the local form only (`JUNTO_UPGRADE_FROM=v0.4.0 deploy/tests/upgrade.sh`), and `restore.sh` of an earlier release was not run after an upgrade.
 - In the local form, `rtc.stun_servers` stopped the recorder's requests to public STUN servers of third parties. The one-host form names its TURN port in the same setting; it was not observed there (ADR 0007).
 
 ### Invite download page

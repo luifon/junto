@@ -21,6 +21,11 @@ JUNTO_CI_ACTIONLINT_IMAGE=rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e
 JUNTO_CI_BUILDKIT_IMAGE=moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368
 JUNTO_CI_SHELLCHECK_IMAGE=koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 
+# The commit of the release before the workspace version, here v0.5.0: the deployment job
+# upgrades from it (deploy/tests/upgrade.sh, ADR 0911). A commit and not a tag, because the
+# checkout of tools/ci/run-jobs.sh has no tags.
+JUNTO_CI_PREVIOUS_RELEASE=f7c750262704a58d1161ca891df86cc32acfb78c
+
 # The tool versions that the jobs install when the runner does not provide them.
 JUNTO_CI_CARGO_DENY_VERSION=0.20.2
 JUNTO_CI_UV_VERSION=0.11.13

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The job "Images and the Compose deployment" (ADR 0905). Needs Docker with Compose, and a
-# clone with the whole history: deploy/tests/upgrade.sh reads the files of an earlier commit.
+# clone with the whole history: deploy/tests/upgrade.sh reads the files of two earlier commits.
 # The server refuses new files while its disk has 5 GiB or less of free space (ADR 0605),
 # and the images of this job take several GB.
 set -eu
@@ -84,8 +84,10 @@ step "The local form starts, with the worker image"
 deploy/tests/smoke.sh junto-ci
 step "Backup of a running server, and restore into an empty deployment"
 deploy/tests/backup-restore.sh junto-ci-backup
-step "Upgrade from an earlier release, and the way back"
+step "Upgrade from a release without the database role of the server, and the way back"
 deploy/tests/upgrade.sh junto-ci-upgrade
+step "Upgrade from the previous release, and the way back"
+JUNTO_UPGRADE_FROM="$JUNTO_CI_PREVIOUS_RELEASE" deploy/tests/upgrade.sh junto-ci-upgrade-release
 step "The one-host form starts behind the entry"
 deploy/tests/one-host.sh junto-ci-one
 step "The two-host form starts as two projects joined by the link"
