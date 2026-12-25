@@ -386,22 +386,77 @@ async fn a_play_ends_at_its_time_by_the_timer_and_not_by_the_room_check() {
     server.enter_call(ann, voice).await;
     server.enter_call(ben, voice).await;
 
-    played(server, ann, user(50)).await;
-    let started = Instant::now();
+    // The timer sleeps in real time from after the server stored the play, so the time of
+    // the play is measured from right before its request, and from its insert to its delete
+    // on the clock of the database.
+    for statement in [
+        "create table play_times (inserted boolean not null, at timestamptz not null)",
+        "create function note_the_play() returns trigger language plpgsql as \
+         $$ begin insert into play_times values (tg_op = 'INSERT', clock_timestamp()); \
+         return null; end $$",
+        "create trigger note_the_play after insert or delete on call_sound_plays \
+         for each row execute function note_the_play()",
+    ] {
+        sqlx::query(statement).execute(&server.db).await.unwrap();
+    }
+    let mut short = user(50);
+    short["call_id"] = json!(server.own_call(ann).await.call.unwrap().call.id);
+    let sent = Instant::now();
+    played(server, ann, short).await;
     while stored_play(server, ann.account_id).await.is_some() {
         assert!(
-            started.elapsed() < Wait::from_secs(10),
+            sent.elapsed() < Wait::from_secs(10),
             "the timer did not end the play"
         );
         tokio::time::sleep(Wait::from_millis(20)).await;
     }
-    assert!(started.elapsed() >= Wait::from_millis(370));
+    assert!(
+        sent.elapsed() >= Wait::from_millis(50 + 370),
+        "{:?}",
+        sent.elapsed()
+    );
+    let stored_for: f64 = sqlx::query_scalar(
+        "select extract(epoch from max(at) filter (where not inserted) \
+         - max(at) filter (where inserted))::float8 from play_times",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert!(
+        stored_for >= 0.050 + 0.370,
+        "the play was stored for {stored_for} s"
+    );
+    sqlx::query("drop trigger note_the_play on call_sound_plays")
+        .execute(&server.db)
+        .await
+        .unwrap();
 
+    // The timer of the play reads the clock once, after its reads of the database; when they
+    // come after the advance, it ends the play at once. The play is stored under another
+    // identifier from its insert on, which no timer ends: only a check that ended the plays of
+    // their time would.
+    let kept = SoundPlayId::generate();
+    for statement in [
+        format!(
+            "create function keep_the_play() returns trigger language plpgsql as \
+             $$ begin new.play_id := '{kept}'; return new; end $$"
+        ),
+        "create trigger keep_the_play before insert on call_sound_plays \
+         for each row execute function keep_the_play()"
+            .to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&server.db)
+            .await
+            .unwrap();
+    }
     let long = played(server, ann, user(10_000)).await;
+    assert_ne!(long, kept);
+    assert_eq!(stored_play(server, ann.account_id).await, Some(kept));
     let mut to_ben = server.full_stream(ben).await;
     server.clock.advance(Duration::milliseconds(10_370));
     server.check().await;
-    assert_eq!(stored_play(server, ann.account_id).await, Some(long));
+    assert_eq!(stored_play(server, ann.account_id).await, Some(kept));
     let events = server.call_events(ben, &mut to_ben).await;
     assert_eq!(announced(&events, ann.account_id), []);
 }

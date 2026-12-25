@@ -276,6 +276,19 @@ pub struct SoundboardCheck {
     pub mute_changes: Vec<(TrackSid, bool)>,
     /// For each announce that the actor handled: the person, the play and when.
     pub announced: Vec<(AccountId, SoundPlayId, Instant)>,
+    /// For each play that the actor started on the own track, in their order: from when it
+    /// unmuted the track for that play, and whether the track was unmuted already, as by a
+    /// priming that the play cut.
+    pub play_unmutes: Vec<(Instant, bool)>,
+    /// Every mute event of an audio publication of source Unknown of another person: its
+    /// identifier, whether it was a mute (true) or an unmute (false), and when the actor
+    /// handled it.
+    pub remote_mutes: Vec<(TrackSid, bool, Instant)>,
+    /// The tokens that the media server sent in the place of the one of the join, in their
+    /// order: the last one is the token of the next full new connection.
+    pub refreshed_tokens: Vec<String>,
+    /// When the actor read this check.
+    pub at: Instant,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -1777,12 +1790,18 @@ pub(super) struct State {
     mute_rankings: u64,
     #[cfg(feature = "test-support")]
     mute_changes: Vec<(TrackSid, bool)>,
+    #[cfg(feature = "test-support")]
+    pub(super) refreshed_tokens: Vec<String>,
     /// The room event that the actor handles now is a mute event: true for a mute, false for
     /// an unmute.
     #[cfg(feature = "test-support")]
     pub(super) mute_event: Option<bool>,
     #[cfg(feature = "test-support")]
     announced: Vec<(AccountId, SoundPlayId, Instant)>,
+    #[cfg(feature = "test-support")]
+    play_unmutes: Vec<(Instant, bool)>,
+    #[cfg(feature = "test-support")]
+    remote_mutes: Vec<(TrackSid, bool, Instant)>,
 }
 
 impl State {
@@ -1838,9 +1857,15 @@ impl State {
             #[cfg(feature = "test-support")]
             mute_changes: Vec::new(),
             #[cfg(feature = "test-support")]
+            refreshed_tokens: Vec::new(),
+            #[cfg(feature = "test-support")]
             mute_event: None,
             #[cfg(feature = "test-support")]
             announced: Vec::new(),
+            #[cfg(feature = "test-support")]
+            play_unmutes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            remote_mutes: Vec::new(),
         }
     }
 
@@ -2307,10 +2332,17 @@ impl Engine {
         &self,
     ) -> impl Future<Output = Option<SoundboardCheck>> + Send + 'static + use<> {
         let (reply, check) = oneshot::channel();
+        self.soundboard_check_to(reply);
+        async move { check.await.ok() }
+    }
+
+    /// Sends the soundboard of this engine to `reply` once the engine has taken every command
+    /// that was given to it before.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn soundboard_check_to(&self, reply: oneshot::Sender<SoundboardCheck>) {
         let _ = self
             .commands
             .send(Command::Soundboard(Message::Check(reply)));
-        async move { check.await.ok() }
     }
 
     #[cfg(feature = "test-support")]
@@ -3126,9 +3158,18 @@ impl Actor {
         }
         let room = self.room.as_ref();
         let mut settled = true;
+        #[cfg(feature = "test-support")]
+        let unmuted = own
+            .track_id()
+            .and_then(|id| our_publication(room?, id))
+            .is_some_and(|publication| !publication.is_muted());
         let started = own.start(self.mixer.add(board.volume), now, |own| {
             settled = set_mute(own, room);
         });
+        #[cfg(feature = "test-support")]
+        if started {
+            board.play_unmutes.push((now, unmuted));
+        }
         self.settle_soundboard_mute(settled);
         started
     }
@@ -3288,6 +3329,14 @@ impl Actor {
         participant: &RemoteParticipant,
         publication: &TrackPublication,
     ) {
+        #[cfg(feature = "test-support")]
+        if publication.kind() == TrackKind::Audio
+            && takes(publication.source())
+            && let Some(muted) = self.soundboard.mute_event
+        {
+            let event = (publication.sid(), muted, Instant::now());
+            self.soundboard.remote_mutes.push(event);
+        }
         let people = self
             .soundboard
             .received
@@ -3488,6 +3537,10 @@ impl Actor {
             mute_rankings: self.soundboard.mute_rankings,
             mute_changes: self.soundboard.mute_changes.clone(),
             announced: self.soundboard.announced.clone(),
+            play_unmutes: self.soundboard.play_unmutes.clone(),
+            remote_mutes: self.soundboard.remote_mutes.clone(),
+            refreshed_tokens: self.soundboard.refreshed_tokens.clone(),
+            at: Instant::now(),
         }
     }
 }

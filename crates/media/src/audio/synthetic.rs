@@ -268,10 +268,17 @@ impl SyntheticHost {
     /// the next [`SyntheticHost::clear_played`]. A test that examines all the sound of a
     /// step does not depend on how long the step took.
     pub fn record_played(&self) {
+        self.record_played_counted();
+    }
+
+    /// As [`SyntheticHost::record_played`], and how many times an output was opened so far,
+    /// read at the same moment.
+    pub fn record_played_counted(&self) -> usize {
         let mut state = self.lock();
         state.played.clear();
         state.played_whole = true;
         state.filled.clear();
+        state.opened_outputs.len()
     }
 
     /// Since [`SyntheticHost::record_played`]: when the sink started to fill each block of
@@ -291,13 +298,21 @@ impl SyntheticHost {
     /// output was opened, with its rate. The sink keeps the last seconds only, unless
     /// [`SyntheticHost::record_played`] asked for everything.
     pub fn played_since_clear(&self) -> (Vec<f32>, u32) {
+        let (samples, rate, _) = self.played_since_clear_counted();
+        (samples, rate)
+    }
+
+    /// As [`SyntheticHost::played_since_clear`], and how many times an output was opened so
+    /// far, read at the same moment.
+    pub fn played_since_clear_counted(&self) -> (Vec<f32>, u32, usize) {
         let state = self.lock();
+        let opens = state.opened_outputs.len();
         let Some(format) = state.played_format else {
-            return (Vec::new(), 0);
+            return (Vec::new(), 0, opens);
         };
         let channels = usize::from(format.channels);
         let samples = state.played.iter().step_by(channels).copied().collect();
-        (samples, format.sample_rate)
+        (samples, format.sample_rate, opens)
     }
 
     /// One channel of what was played in the last `duration`, with its rate: 0 is the

@@ -66,6 +66,34 @@ fn base64url(bytes: &[u8]) -> String {
     text
 }
 
+/// The sources that a token lets its participant send.
+fn sources_of_token(token: &str) -> Vec<String> {
+    let claims = token.split('.').nth(1).expect("the claims of the token");
+    let (mut bytes, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for letter in claims.bytes().filter(|letter| *letter != b'=') {
+        let value = match letter {
+            b'A'..=b'Z' => letter - b'A',
+            b'a'..=b'z' => letter - b'a' + 26,
+            b'0'..=b'9' => letter - b'0' + 52,
+            b'-' => 62,
+            _ => 63,
+        };
+        held = (held << 6 | u32::from(value)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits & 0xff) as u8);
+        }
+    }
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("the claims");
+    claims["video"]["canPublishSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|source| source.as_str().map(str::to_lowercase))
+        .collect()
+}
+
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut block = [0u8; 64];
     if key.len() > 64 {
@@ -1971,13 +1999,15 @@ struct Heard {
     past_hold_ms: f32,
 }
 
-fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
+/// What the levels of a recording hold of the rising tone; `tracks` states the tracks of the
+/// play for a failure.
+fn heard_of(levels: &[f32], off: &[f32], tracks: &str) -> Heard {
     assert!(
         levels
             .iter()
             .zip(off)
             .any(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0),
-        "the wanted tone is heard: {levels:?}"
+        "the wanted tone is heard: {levels:?}; {tracks}"
     );
     let loud: Vec<(usize, f32)> = levels
         .iter()
@@ -1985,7 +2015,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         .enumerate()
         .filter(|(_, level)| *level > BLOCK_DBFS)
         .collect();
-    assert!(loud.len() > 20, "{levels:?}");
+    assert!(loud.len() > 20, "{levels:?}; {tracks}");
     let reference = loud[loud.len() - 10..]
         .iter()
         .map(|(_, level)| *level)
@@ -2105,9 +2135,27 @@ async fn held_play_when(
         .find(|(_, announced, _)| *announced == play)
         .map(|(.., at)| at.into_std())
         .expect("the actor handled the announce");
+    let own = ann.check().await;
+    let tracks = format!(
+        "Ben at the announce: received {:?} with the arrivals {:?} and the gains {:?}, muted {:?}; \
+         at the end: received {:?} with the arrivals {:?}, muted {:?}, the mute events {:?}, not \
+         quiet frames {:?}; Ann: her publications {:?}, the track {:?}",
+        at_announce.received_tracks,
+        at_announce.arrivals,
+        at_announce.received,
+        at_announce.remote_muted,
+        closed.received_tracks,
+        closed.arrivals,
+        closed.remote_muted,
+        closed.remote_mutes,
+        closed.loud_at.iter().map(Vec::len).collect::<Vec<_>>(),
+        own.soundboard,
+        own.track
+    );
     let mut heard = heard_of(
         &block_levels(&played, rate, SOUND_HZ),
         &block_levels(&played, rate, OFF_HZ),
+        &tracks,
     );
     heard.announce_ms = [given, taken].map(|at| at.as_secs_f32() * 1_000.0);
     heard.handled_ms = handled
@@ -2750,6 +2798,23 @@ async fn as_the_server_states(app: &App, room: &str, identity: &str) -> bool {
     let now = app.engine.state().borrow().clone();
     assert_eq!(now.soundboard_allowed, server, "{now:?}");
     server
+}
+
+/// The token of the next full new connection of the app has exactly these sources. The media
+/// server sends it after the update of the permission, so an app that follows the permission
+/// can still hold the token from before the update, and would join again with the permission
+/// from before it (ADR 0709).
+async fn until_token_has(app: &App, sources: &[&str]) {
+    app.until_check(
+        "the media server sent the token with the new permission",
+        |check| {
+            check
+                .refreshed_tokens
+                .last()
+                .is_some_and(|token| sources_of_token(token) == sources)
+        },
+    )
+    .await;
 }
 
 /// A full new connection of the call library has started and ended.
@@ -3512,6 +3577,7 @@ async fn a_dead_entry_over_a_full_new_connection_while_the_source_is_taken_is_no
             check.soundboard == [old.clone()] && check.track.is_none()
         })
         .await;
+        until_token_has(&ann, &["camera"]).await;
         ann.engine.simulate_full_reconnect();
         reconnected(&ann).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
