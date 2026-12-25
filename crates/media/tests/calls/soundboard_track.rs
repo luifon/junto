@@ -2377,6 +2377,65 @@ fn voice_after_hold_began(
         .map(|(_, at)| *at)
 }
 
+/// How long Ben holds the sound of Ann at least before its announce is given: twice the longest
+/// time that the hold keeps a frame.
+const HOLD_CHECKED: Duration = Duration::from_secs(1);
+/// The longest time in a hold without a received frame of the voice, and the longest part of
+/// the output of the listener without the voice.
+const VOICE_GAP: Duration = Duration::from_millis(100);
+
+/// When Ben's task received the first and the last frame of a sound of Ann that is not quiet
+/// at or after `since`.
+fn sound_received(
+    check: &SoundboardCheck,
+    since: tokio::time::Instant,
+) -> Option<(std::time::Instant, std::time::Instant)> {
+    let at = || check.loud_at.iter().flatten().filter(|at| **at >= since);
+    Some((at().min()?.into_std(), at().max()?.into_std()))
+}
+
+/// The longest time between `from` and `to` that holds none of the times `at`, and when it
+/// starts after `from`.
+fn longest_gap(
+    from: std::time::Instant,
+    to: std::time::Instant,
+    at: &[std::time::Instant],
+) -> (Duration, Duration) {
+    let mut last = from;
+    let mut longest = (Duration::ZERO, Duration::ZERO);
+    let inside = at.iter().copied().filter(|at| *at > from && *at < to);
+    for next in inside.chain([to]) {
+        longest = longest.max((next.saturating_duration_since(last), last - from));
+        last = next;
+    }
+    longest
+}
+
+/// The longest part without a tone of the 10 ms blocks that a sink started to fill at or after
+/// `from`, in the time of the output, so that blocks filled late together count in full.
+fn longest_silence(
+    played: &[f32],
+    rate: u32,
+    filled: &[std::time::Instant],
+    from: std::time::Instant,
+    hz: f32,
+) -> Duration {
+    let (mut run, mut longest) = (0, 0);
+    for (tick, _) in played
+        .chunks_exact(rate as usize / 100)
+        .zip(filled)
+        .filter(|(_, at)| **at >= from)
+    {
+        run = if tone_level(tick, rate, hz) > BLOCK_DBFS {
+            0
+        } else {
+            run + 1
+        };
+        longest = longest.max(run);
+    }
+    Duration::from_millis(10) * longest
+}
+
 /// Waits until Ben hears Ann's voice, checking every 10 ms, and returns its delay.
 async fn heard_voice_delay(ann: &App, ben: &App) -> f32 {
     let started = tokio::time::Instant::now();
@@ -2402,9 +2461,12 @@ async fn hushed(ann: &App, ben: &App) {
 /// Ben has heard nothing of the sound, Ben hears the voice: in 10 ms that Ben's sink started
 /// to fill `MIX_QUEUE` or more after Ben's task received the first frame of the sound that is
 /// not quiet, so a voice that Ben received after the hold began, with the hold still keeping
-/// such frames after them. Only then is the announce given. The time from when Ann's microphone gave the first samples of the voice to when Ben's
-/// sink filled the first 10 ms of it is that of the voice without a sound in the same run,
-/// within `VOICE_BOUND_MS`.
+/// such frames after them. Only then, and once the hold has lasted `HOLD_CHECKED`, is the
+/// announce given. From the first held frame to when Ben's actor handled the announce, Ben's
+/// task received frames of the voice with no gap above `VOICE_GAP`, and what Ben's sink played
+/// from that frame to the announce has no longer part without the voice. The time from when
+/// Ann's microphone gave the first samples of the voice to when Ben's sink filled the first
+/// 10 ms of it is that of the voice without a sound in the same run, within `VOICE_BOUND_MS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
@@ -2431,6 +2493,8 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
                     check.held_loud.iter().any(|frames| *frames > 0)
                         && voice_delay(&ann, &ben).is_some()
                         && voice_after_hold_began(&ann, &ben, check, since).is_some()
+                        && sound_received(check, since)
+                            .is_some_and(|(first, last)| last - first >= HOLD_CHECKED)
                 },
             )
             .await;
@@ -2444,6 +2508,7 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
         );
         let with_sound = voice_delay(&ann, &ben).expect("Ben hears the voice before the announce");
         let (played, rate) = ben.host.played_since_clear();
+        let filled = ben.host.filled_since_record();
         let sound_before = tone_level(&played, rate, SOUND_HZ);
         let play = SoundPlayId::generate();
         ben.engine.soundboard(Soundboard::Announce {
@@ -2455,6 +2520,37 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
             sound_before < ABSENT_DBFS,
             "the sound is held: {sound_before}, {:?}",
             holding.held_loud
+        );
+        let after = ben.check().await;
+        let handled = after
+            .announced
+            .iter()
+            .find(|(_, announced, _)| *announced == play)
+            .map(|(.., at)| at.into_std())
+            .expect("the actor handled the announce");
+        let (began, _) = sound_received(&holding, since).expect("Ben holds the sound");
+        let (_, voice) = after
+            .voice_at
+            .iter()
+            .find(|(person, _)| *person == ann.account)
+            .expect("Ben receives Ann's voice");
+        let (gap, at) = longest_gap(began, handled, voice);
+        let silence = longest_silence(&played, rate, &filled, began, ann.hz);
+        println!(
+            "a hold of {:?}: the longest gap of the received voice {gap:?}, {at:?} after its \
+             start; the longest part of the output without it {silence:?}",
+            handled - began
+        );
+        assert!(
+            gap <= VOICE_GAP,
+            "Ben received no voice for {gap:?} from {at:?} after the first held frame on, in a \
+             hold of {:?}",
+            handled - began
+        );
+        assert!(
+            silence <= VOICE_GAP,
+            "Ben's sink played {silence:?} without the voice in a hold of {:?}",
+            handled - began
         );
         assert!(
             (with_sound - alone).abs() <= VOICE_BOUND_MS,
@@ -2471,6 +2567,30 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
         });
     })
     .await;
+}
+
+#[test]
+fn a_voice_that_stops_at_the_hold_and_one_with_a_gap_inside_it_have_long_gaps() {
+    let began = std::time::Instant::now();
+    let at = |millis: u64| began + Duration::from_millis(millis);
+    let frames = |from: u64, to: u64| (from..to).step_by(10).map(at).collect::<Vec<_>>();
+    let ms = Duration::from_millis;
+    let whole = frames(0, 1_200);
+    assert_eq!(longest_gap(at(100), at(1_100), &whole).0, ms(10));
+    // Frames received before the hold only.
+    assert_eq!(
+        longest_gap(at(100), at(1_100), &frames(0, 100)),
+        (ms(1_000), ms(0))
+    );
+    // A gap that ends inside the hold.
+    let mut cut = frames(0, 310);
+    cut.extend(frames(800, 1_200));
+    assert_eq!(longest_gap(at(100), at(1_100), &cut), (ms(500), ms(200)));
+    // A voice that ends inside the hold.
+    assert_eq!(
+        longest_gap(at(100), at(1_100), &frames(0, 910)),
+        (ms(200), ms(800))
+    );
 }
 
 /// The picture of a person's camera that a listener sees holds these colours on its left and

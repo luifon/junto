@@ -251,6 +251,9 @@ pub struct SoundboardCheck {
     /// For each received soundboard track, by its identifier: when its task received each
     /// frame that is not quiet.
     pub loud_at: Vec<Vec<Instant>>,
+    /// For each received voice: the person, and when its task received each of the last frames
+    /// that hold sound (`LevelCell::loud_at`).
+    pub voice_at: Vec<(AccountId, Vec<std::time::Instant>)>,
     /// For each answer to a publication of the own track: whether the microphone publication
     /// started after its request, while no microphone publication ran at the request.
     pub microphone_during: Vec<bool>,
@@ -3474,6 +3477,11 @@ impl Actor {
                         .map(|loud_at| loud_at.clone())
                         .unwrap_or_default()
                 })
+                .collect(),
+            voice_at: self
+                .remotes
+                .values()
+                .filter_map(|remote| Some((remote.account_id?, remote.level.loud_at())))
                 .collect(),
             microphone_during: self.soundboard.microphone_during.clone(),
             primings: self
