@@ -41,6 +41,8 @@ pub struct SoundCheck {
     pub remote_share_tracks: Vec<(String, String, bool, bool)>,
     #[cfg(feature = "test-support")]
     pub remote_participants: Vec<livekit::prelude::RemoteParticipant>,
+    #[cfg(feature = "test-support")]
+    pub local_participant: Option<livekit::prelude::LocalParticipant>,
     /// The frames that the thread of the microphone made.
     pub captured: String,
     /// The frames that the media connection took with sound, and as silence.
@@ -326,6 +328,8 @@ impl Actor {
                 .iter()
                 .flat_map(|room| room.remote_participants().into_values())
                 .collect(),
+            #[cfg(feature = "test-support")]
+            local_participant: self.room.as_ref().map(|room| room.local_participant()),
             captured: self.link.captured.line(SPAN),
             sent: self.link.taken.sound.line(SPAN),
             sent_as_silence: self.link.taken.silence.line(SPAN),

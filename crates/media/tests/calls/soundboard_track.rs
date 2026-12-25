@@ -129,7 +129,7 @@ fn signed(identity: &str, video: serde_json::Value) -> String {
 
 /// Sets the sources that a participant may publish, with the call of the API of the media
 /// server that the room check of the server of this repository makes.
-async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
+pub(super) async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
     let body = serde_json::json!({
         "room": room,
         "identity": identity,
@@ -158,7 +158,11 @@ async fn server_allows_unknown(room: &str, identity: &str) -> bool {
 }
 
 /// One call of the room service of the media server, as an administrator of the room.
-async fn room_service(room: &str, method: &str, body: serde_json::Value) -> serde_json::Value {
+pub(super) async fn room_service(
+    room: &str,
+    method: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let api = std::env::var("JUNTO_TEST_LIVEKIT_API_URL").expect("the API of the media server");
     let api = url::Url::parse(&api).unwrap();
@@ -3366,8 +3370,8 @@ async fn the_end_of_a_block_during_the_soundboard_request_keeps_the_voice_and_th
 
 /// A withdrawal whose dead entry is still in the map when a full new connection of the call
 /// library starts while the source is taken (the check of dead entries is held, so the engine
-/// unpublishes nothing): the call library withdraws the entry and publishes the dead object
-/// again, and the media server refuses it, so no entry of the dead object stays and the media
+/// unpublishes nothing): the call library withdraws the entry and does not publish the dead
+/// object again without the permission, so no entry of the dead object stays and the media
 /// server holds no soundboard track. After the return one publication of a new track object is
 /// heard. A full new connection after the return publishes the dead object again; the test after
 /// this one covers that order.

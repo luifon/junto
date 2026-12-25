@@ -416,17 +416,12 @@ fn settled(
         && engine == Connection::Connected
 }
 
-/// An entry of a dead object is unpublished now only when a settled read of it holds and the
-/// entry has the identifier of its track; otherwise it waits and is read again.
-fn unpublish_now(
-    entry: &TrackSid,
-    sid_before: &TrackSid,
-    before: ConnectionState,
-    after: ConnectionState,
-    sid_after: &TrackSid,
-    engine: Connection,
-) -> bool {
-    entry == sid_before && settled(sid_before, before, after, sid_after, engine)
+/// An entry of a dead object is unpublished now only when it has the identifier of its track,
+/// before and after the read; otherwise it waits and is read again. The connection does not
+/// count: the call library publishes an entry again after a full new connection only when it
+/// takes the entry itself, so an entry that is unpublished before that does not return.
+fn unpublish_now(entry: &TrackSid, sid_before: &TrackSid, sid_after: &TrackSid) -> bool {
+    entry == sid_before && sid_before == sid_after
 }
 
 /// The own publication is lost only when a settled read finds it absent.
@@ -2503,12 +2498,10 @@ impl Actor {
         self.arm_soundboard_tick();
     }
 
-    /// Unpublishes every entry of the map whose track is a dead object. Each is read in a
-    /// settled read and unpublished with no wait between the read and
-    /// `LocalParticipant::unpublish_track`, so that a full new connection of the call library
-    /// does not copy the entry while it is unpublished. Returns whether such an entry stays.
+    /// Unpublishes every entry of the map whose track is a dead object, also while the call
+    /// library connects anew, before it publishes the entry again. Returns whether such an
+    /// entry stays.
     fn soundboard_dead(&mut self) -> bool {
-        let engine = self.connection();
         let (Some(room), Some(own)) = (&self.room, &mut self.soundboard.own) else {
             return false;
         };
@@ -2531,10 +2524,8 @@ impl Actor {
         let mut stays = false;
         for track in found {
             let sid_before = track.sid();
-            let before = room.connection_state();
             let entry =
                 our_publication(room, &track.rtc_track().id()).map(|publication| publication.sid());
-            let after = room.connection_state();
             let sid_after = track.sid();
             let Some(entry) = entry else {
                 continue;
@@ -2554,7 +2545,7 @@ impl Actor {
                 stays = true;
                 continue;
             }
-            if !unpublish_now(&entry, &sid_before, before, after, &sid_after, engine) {
+            if !unpublish_now(&entry, &sid_before, &sid_after) {
                 stays = true;
                 continue;
             }
