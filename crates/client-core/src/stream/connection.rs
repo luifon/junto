@@ -1253,6 +1253,7 @@ impl Client {
             model.own_seat = own_seat;
         }
         model.cursor.position = id;
+        let epoch = model.cursor.epoch;
         self.model_changed = true;
         self.messages.overtake_marks(&event, model);
         self.messages.keep_for_searches(&event, model);
@@ -1274,7 +1275,12 @@ impl Client {
                 }
             }
         }
-        self.untold.push(Notice::Event { id, at, event });
+        self.untold.push(Notice::Event {
+            epoch,
+            id,
+            at,
+            event,
+        });
         self.follow(follow);
         for part in again {
             self.start(Load::Part(part));

@@ -28,6 +28,7 @@ impl Window {
     /// Gives the state one event of a server, as the stream of the server tells it.
     pub fn event(&mut self, server_id: ServerId, event: Event) {
         let notice = Notice::Event {
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             id: 1,
             at: time::OffsetDateTime::now_utc(),
             event: Arc::new(event),

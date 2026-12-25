@@ -495,6 +495,7 @@ fn each_unsuccessful_move_outcome_is_shown_and_dismissible(cx: &mut gpui::TestAp
         ),
     ] {
         let notice = junto_client_core::live::Notice::Event {
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             id: 1,
             at: time::OffsetDateTime::now_utc(),
             event: std::sync::Arc::new(Event::CallMoveResolved {

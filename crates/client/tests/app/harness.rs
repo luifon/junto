@@ -50,6 +50,15 @@ impl World {
         self.runtime.block_on(crate::limit::limited_step(work))
     }
 
+    /// Starts work on the runtime of the test and does not wait for it.
+    #[allow(dead_code)]
+    pub fn spawn<F>(&self, work: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        self.runtime.spawn(work)
+    }
+
     /// Runs work that takes longer than a live test may, with its own limit. The native
     /// targets use it to write a long channel.
     #[allow(dead_code)]

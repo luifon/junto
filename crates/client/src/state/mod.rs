@@ -3793,10 +3793,12 @@ impl AppState {
         let forgetting = server.dispatch_when_free(action);
         cx.spawn(async move |this, cx| {
             let forgotten = forgetting.await;
+            // Another action of this server, such as a check that waited for its turn, can
+            // run next: the removal waits for it.
             let removed = match &forgotten {
                 Ok(()) => Some(
                     cx.background_executor()
-                        .spawn(async move { client.remove_server(server_id) })
+                        .spawn(client.remove_server_when_free(server_id))
                         .await,
                 ),
                 Err(_) => None,

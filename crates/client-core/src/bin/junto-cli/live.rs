@@ -1317,7 +1317,9 @@ async fn watching(
                     None => return Ok(()),
                 };
                 let covered = match (&notice, printed) {
-                    (Notice::Event { id, .. }, Some(cursor)) => *id <= cursor.position,
+                    (Notice::Event { epoch, id, .. }, Some(cursor)) => {
+                        *epoch == cursor.epoch && *id <= cursor.position
+                    }
                     (Notice::Reloaded { cursor: loaded }, Some(cursor)) => {
                         loaded.epoch == cursor.epoch && loaded.position <= cursor.position
                     }
