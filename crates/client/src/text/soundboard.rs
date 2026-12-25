@@ -14,8 +14,7 @@ pub const NO_SERVER_SOUNDS: &str = "This server has no sounds.";
 pub const READING: &str = "Reading the sounds…";
 pub const STOP: &str = "Stop";
 pub const UNSUPPORTED: &str = "This server does not support the soundboard.";
-pub const NOT_ALLOWED: &str =
-    "You do not have the permission to use the soundboard on this server.";
+pub const NOT_ALLOWED: &str = "You do not have the permission to play sounds in this call.";
 pub const BLOCKED: &str = "Your microphone is blocked in this call, so no sound can be played.";
 pub const JOINING: &str =
     "You are still joining the call. A sound can be played once you have joined.";
@@ -61,7 +60,7 @@ pub fn button_label(unusable: Option<Unusable>) -> String {
     }
 }
 
-/// The accessible label of the Soundboard button of a person without "use soundboard".
+/// The accessible label of the Soundboard button of a person without "play sounds".
 pub fn button_label_without_permission() -> String {
     format!("{SOUNDBOARD}. {NOT_ALLOWED}")
 }
@@ -92,8 +91,7 @@ pub fn plays(emoji: Option<&str>) -> String {
 }
 
 /// The fixed line under the heading of the section of the settings.
-pub const SETTINGS_HELP: &str =
-    "Your sounds play in calls on servers where you may use the soundboard.";
+pub const SETTINGS_HELP: &str = "Your sounds play in the calls where you may play sounds.";
 pub const SETTINGS_EMPTY: &str = "You have no sounds yet.";
 pub const VOLUME: &str = "Soundboard volume";
 pub const VOLUME_HELP: &str = "How loud other people's sounds play for you.";

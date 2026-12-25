@@ -404,6 +404,7 @@ fn decide(
         listed: &standing.listed,
         memberships: &standing.memberships,
         calls: &standing.calls,
+        plays_sounds: standing.plays_sounds,
     };
     let in_workspace = |workspace_id| standing.workspaces.get(&workspace_id);
     if let Audience::SystemMessage {
@@ -978,6 +979,7 @@ struct Standing {
     /// a member of. Read only for an account that holds `create_invites`.
     memberships: HashSet<WorkspaceId>,
     calls: HashMap<CallId, CallStanding>,
+    plays_sounds: junto_authz::PlaysSounds,
     mentioned: HashSet<junto_protocol::ids::MessageId>,
     mention_notices: HashSet<Uuid>,
     notification_notices: HashMap<Uuid, (bool, bool)>,
@@ -1209,6 +1211,14 @@ impl Standing {
                 })
                 .collect()
         };
+        let plays_sounds = if candidates
+            .iter()
+            .any(|event| event.audience == Some(Audience::SoundPlayers))
+        {
+            access.plays_sounds(connection).await?
+        } else {
+            junto_authz::PlaysSounds::Nowhere
+        };
         let mut workspaces = HashMap::new();
         for (workspace_id, channel_ids) in named {
             let scope = match access.workspace(connection, workspace_id).await {
@@ -1363,6 +1373,7 @@ impl Standing {
             listed,
             memberships,
             calls,
+            plays_sounds,
             mentioned,
             mention_notices,
             notification_notices,

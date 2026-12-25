@@ -57,7 +57,7 @@ use junto_client_core::protocol::call::{
     EntryRequest, LeaveReason, Meeting, MicrophoneBlock, ScreenShare, ShareAudio,
 };
 use junto_client_core::protocol::error::ErrorCode;
-use junto_client_core::protocol::events::Cursor;
+use junto_client_core::protocol::events::{Cursor, EVENT_REVISION};
 use junto_client_core::protocol::ids::{AccountId, ChannelId, WorkspaceId};
 use junto_client_core::protocol::recording::{
     Recording, RecordingFailure, RecordingState, RecordingStop, RecordingStopReason,
@@ -512,7 +512,7 @@ fn acme() -> ServerSnapshot {
         model: Some(acme_model(|_| {})),
         server_version: ServerVersion::parse("0.3.1"),
         server_events: None,
-        event_revision: 0,
+        event_revision: EVENT_REVISION,
     }
 }
 
@@ -533,7 +533,7 @@ fn harbor() -> ServerSnapshot {
         ))))),
         server_version: ServerVersion::parse("0.3.0"),
         server_events: None,
-        event_revision: 0,
+        event_revision: EVENT_REVISION,
     }
 }
 
@@ -547,7 +547,7 @@ fn harbor_as(access: AccessState, reach: Reach, error: Option<FlowError>) -> Ser
         model: None,
         server_version: None,
         server_events: None,
-        event_revision: 0,
+        event_revision: EVENT_REVISION,
         ..harbor()
     }
 }
@@ -574,7 +574,7 @@ impl Transport for OneServer {
                     channel_topics: true,
                     workspace_threads: true,
                     message_format: junto_client_core::protocol::message::DocumentFormat {
-                        event_revision: junto_client_core::protocol::events::EVENT_REVISION,
+                        event_revision: EVENT_REVISION,
                     },
                     search: junto_client_core::protocol::discovery::SearchCapabilities::ALL,
                     status_text: true,

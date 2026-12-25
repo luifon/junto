@@ -191,6 +191,7 @@ pub(crate) async fn create(
 ) -> ApiResult<()> {
     let permissions: ServerPermissions = role.permissions.iter().copied().collect();
     require_creation(access, role)?;
+    crate::permission_names::require_given(permissions)?;
     let existing: i64 = sqlx::query_scalar(
         "select count(*) from (select position from server_roles order by position limit $1) roles",
     )
@@ -310,6 +311,7 @@ pub(crate) async fn update(
     access.require(Request::ManageServerRoles {
         granting: permissions.difference(old_permissions),
     })?;
+    crate::permission_names::require_given(permissions)?;
 
     let role = ServerRole {
         color: appearance.color.unwrap_or(old_color),

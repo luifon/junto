@@ -117,7 +117,7 @@ fn the_section_opens_without_a_server_and_a_call_with_its_line_and_no_sound(
     assert!(window.shows("soundboard-add-file"));
     assert_eq!(
         junto_client::text::soundboard::SETTINGS_HELP,
-        "Your sounds play in calls on servers where you may use the soundboard."
+        "Your sounds play in the calls where you may play sounds."
     );
     assert_eq!(
         junto_client::text::soundboard::SETTINGS_EMPTY,

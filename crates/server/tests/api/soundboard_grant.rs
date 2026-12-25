@@ -1,5 +1,5 @@
-//! What a person may publish in a call, with and without the server permission
-//! `use_soundboard`: the answer of `publishing_of`, the sources of the join token and the
+//! What a person may publish in a call, with and without the workspace permission
+//! `play_sounds`: the answer of `publishing_of`, the sources of the join token and the
 //! orders of the room check. The room check lets a holder that may send the microphone also
 //! publish a track of the source `unknown`, the second track of the soundboard (ADR 0524).
 //! Every other answer, and the join token of everyone, is the one of a server without the
@@ -7,9 +7,9 @@
 
 use std::collections::BTreeSet;
 
+use junto_protocol::WorkspacePermission;
 use junto_protocol::call::CallJoin;
 use junto_protocol::ids::{CallId, ChannelId};
-use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::calls::store::{self, By};
 use junto_server::media::fake::KEY;
 use junto_server::media::{TrackKind, TrackSource};
@@ -21,12 +21,17 @@ use crate::support::{Member, TestServer};
 
 use TrackSource::{Camera, Microphone, ScreenShare, ScreenShareAudio, Unknown};
 
-/// A scene in which Ann holds `use_soundboard` and Ben does not.
+/// A scene in which Ann holds `play_sounds` and Ben does not.
 async fn scene() -> Scene {
     let scene = Scene::start().await;
     scene
         .server
-        .grant_server(&scene.owner, &scene.ann, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            &scene.owner,
+            &scene.ann,
+            scene.workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     scene
 }
@@ -109,7 +114,7 @@ async fn share(server: &TestServer, member: &Member, seat: &Seat) {
     server.check().await;
 }
 
-/// A person without `use_soundboard` in an open call may publish the four sources, as on a
+/// A person without `play_sounds` in an open call may publish the four sources, as on a
 /// server without the soundboard.
 #[tokio::test]
 async fn a_person_without_the_soundboard_may_publish_the_four_sources() {
@@ -127,7 +132,7 @@ async fn a_person_without_the_soundboard_may_publish_the_four_sources() {
     assert_eq!(publishing(server, call_id, ben).await, open());
 }
 
-/// The join token of a person without `use_soundboard` has exactly the claims of a server
+/// The join token of a person without `play_sounds` has exactly the claims of a server
 /// without the soundboard.
 #[tokio::test]
 async fn the_join_token_of_a_person_without_the_soundboard_has_the_claims_of_before() {
@@ -269,7 +274,7 @@ async fn in_the_room_for_people_who_are_away_nobody_publishes() {
     }
 }
 
-/// A holder of `use_soundboard` that may send the microphone gets the source `unknown` from
+/// A holder of `play_sounds` that may send the microphone gets the source `unknown` from
 /// the room check, in a channel and in a direct call; the join token is the one of a server
 /// without the soundboard. Once the permission is taken away, the next check takes it.
 #[tokio::test]
@@ -277,7 +282,12 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
     let scene = Scene::start().await;
     let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
     let role = server
-        .grant_server(owner, ann, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            ann,
+            scene.workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     let join = server.join_call(ann, scene.voice.id).await;
     assert_eq!(
@@ -295,7 +305,10 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
     server
         .delete(
             owner,
-            &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+            &format!(
+                "/api/v1/workspaces/{}/members/{}/roles/{role}",
+                scene.workspace_id, ann.account_id
+            ),
         )
         .await
         .empty(StatusCode::NO_CONTENT);
@@ -304,7 +317,12 @@ async fn a_holder_who_may_speak_gets_the_source_unknown_until_the_permission_is_
 
     server.leave_call(ann).await;
     server
-        .grant_server(owner, ben, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            ben,
+            scene.workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     let direct = server.enter_direct(ben, ann).await;
     assert!(
@@ -339,14 +357,19 @@ fn granted_by_media(server: &TestServer, seat: &Seat) -> Option<BTreeSet<TrackSo
 }
 
 /// A holder in a running room who publishes the track of the soundboard loses
-/// `use_soundboard`: the room check orders the media server an update without `unknown`, and
+/// `play_sounds`: the room check orders the media server an update without `unknown`, and
 /// the holder is not removed, then or in the checks after it.
 #[tokio::test]
 async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
     let scene = Scene::start().await;
     let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
     let role = server
-        .grant_server(owner, ann, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            ann,
+            scene.workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     let seat = server.enter_call(ann, scene.voice.id).await;
     server.check().await;
@@ -361,7 +384,10 @@ async fn the_room_check_takes_unknown_from_a_holder_who_loses_the_permission() {
     server
         .delete(
             owner,
-            &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+            &format!(
+                "/api/v1/workspaces/{}/members/{}/roles/{role}",
+                scene.workspace_id, ann.account_id
+            ),
         )
         .await
         .empty(StatusCode::NO_CONTENT);
@@ -475,7 +501,7 @@ async fn a_holder_who_publishes_audio_of_the_source_unknown_stays() {
     );
 }
 
-/// A person without `use_soundboard` whose track of the source `unknown` the media server
+/// A person without `play_sounds` whose track of the source `unknown` the media server
 /// lists is removed, audio or video, as on a server without the soundboard.
 #[tokio::test]
 async fn a_person_without_the_soundboard_who_publishes_the_source_unknown_is_removed() {

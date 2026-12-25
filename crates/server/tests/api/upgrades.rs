@@ -115,8 +115,28 @@ pub(crate) const WORKSPACE_PERSON_RULES: &str = "create table workspace_person_o
 /// The newest migration of the last release (0.2.1).
 const RELEASED_SCHEMA: i64 = 58;
 
-/// Migrations 69 to 67 undone, the newest first.
-const SOUNDBOARD_UNDO: [&str; 3] = [
+/// Migration 70 undone on a database without `play_sounds`: the server permission
+/// `use_soundboard`, bit 6, is stored again.
+pub(crate) const PLAY_SOUNDS_UNDO: &str = "alter table server_roles \
+         drop constraint server_roles_no_use_soundboard; \
+     alter table server_person_overrides \
+         drop constraint server_person_overrides_no_use_soundboard; \
+     alter table workspace_roles \
+         drop constraint workspace_roles_permissions_check, \
+         add constraint workspace_roles_permissions_check \
+             check (permissions between 0 and 2147483647); \
+     do $$ declare rules text; begin \
+         foreach rules in array array['channel_overrides', 'category_overrides', \
+             'channel_person_overrides', 'category_person_overrides'] loop \
+             execute format('alter table %1$I drop constraint %1$s_allow_check, \
+                 drop constraint %1$s_deny_check, \
+                 add constraint %1$s_allow_check check (allow between 0 and 2147483647), \
+                 add constraint %1$s_deny_check check (deny between 0 and 2147483647)', rules); \
+         end loop; end $$";
+
+/// Migrations 70 to 67 undone, the newest first.
+const SOUNDBOARD_UNDO: [&str; 4] = [
+    PLAY_SOUNDS_UNDO,
     // 69: the sounds that members of calls play.
     "drop table call_sound_plays",
     // 68: the sounds of the soundboard of the server.
@@ -133,7 +153,7 @@ const SOUNDBOARD_UNDO: [&str; 3] = [
 ];
 
 /// The migration that widens the checks of the server permissions keeps every stored mask, and
-/// the two permissions of the soundboard work on the upgraded database (ADR 0312).
+/// the permission to manage the soundboard works on the upgraded database (ADR 0312).
 #[tokio::test]
 async fn the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks() {
     use junto_protocol::ServerPermission;
@@ -207,7 +227,7 @@ async fn the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks() {
             &format!("/api/v1/server-roles/{role}"),
             &json!({ "permissions": [
                 "create_invites", "approve_join_requests", "view_server_audit_log",
-                "use_soundboard",
+                "manage_soundboard",
             ] }),
         )
         .await
@@ -215,7 +235,7 @@ async fn the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks() {
     assert!(
         updated
             .permissions
-            .contains(&ServerPermission::UseSoundboard)
+            .contains(&ServerPermission::ManageSoundboard)
     );
     server
         .put(
@@ -228,7 +248,7 @@ async fn the_upgrade_to_the_soundboard_keeps_the_stored_permission_masks() {
         .ok::<serde_json::Value>(StatusCode::OK);
     assert_eq!(
         masks().await,
-        (role_bits | 1 << 6, allow_bits | 1 << 7, deny_bits)
+        (role_bits | 1 << 7, allow_bits | 1 << 7, deny_bits)
     );
 
     let sound: ServerSound = board
@@ -483,7 +503,7 @@ const LATER: i64 = 99_990_001;
 
 /// Applies `migrations` as a start of the server does, on a connection that is closed
 /// afterwards.
-async fn migrate_as_a_start(
+pub(crate) async fn migrate_as_a_start(
     server: &crate::support::TestServer,
     migrations: &sqlx::migrate::Migrator,
 ) -> Result<(), StartError> {

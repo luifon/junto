@@ -7,15 +7,17 @@ use std::time::{Duration, Instant};
 
 use gpui::TestAppContext;
 use junto_client::state::soundboard::{BoardCommand, OwnPlay, SoundKey, SoundboardTick};
-use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::call::CallPlace;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
-use junto_client_core::protocol::roles::CreateServerRole;
 use junto_client_core::protocol::soundboard::encode;
+use junto_client_core::protocol::structure::{RuleSubject, SetChannelOverride};
+use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use junto_media::calls::{ActiveCall, CallsView, Phase};
 use junto_media::engine::{Levels, MicrophoneState, PersonLevel};
 
 use crate::harness::{Admin, Window, World, member, selector};
+use crate::play_role::TestRole;
 
 /// The drawn control with this name: its accessible label and whether it is disabled.
 pub(crate) fn control(window: &mut Window, name: &str) -> Option<(String, bool)> {
@@ -62,21 +64,12 @@ fn tone(millis: u32) -> Vec<u8> {
     encode(&samples)
 }
 
-/// Gives the member of the window "use soundboard" by a server role.
-fn players(world: &World, admin: &Admin, window: &mut Window) {
+/// Gives the member of the window "play sounds" by a role of the workspace.
+fn players(world: &World, admin: &Admin, window: &mut Window) -> TestRole {
     let member_id = window.view().person.account_id.unwrap();
-    let role = world
-        .run(admin.handle.api().create_server_role(&CreateServerRole {
-            color: None,
-            hoist: false,
-            name: "Players".to_owned(),
-            permissions: vec![ServerPermission::UseSoundboard],
-        }))
-        .unwrap();
-    world
-        .run(admin.handle.api().assign_server_role(member_id, role.id))
-        .unwrap();
-    window.until("the member holds use soundboard", |window| {
+    let role = TestRole::new(world, admin, "Players", ServerPermission::UseSoundboard);
+    world.run(role.set(admin, member_id, true)).unwrap();
+    window.until("the member plays sounds", |window| {
         window.state.read_with(&window.cx, |state, _| {
             state
                 .server(admin.handle.id())
@@ -89,6 +82,7 @@ fn players(world: &World, admin: &Admin, window: &mut Window) {
                 })
         })
     });
+    role
 }
 
 /// The world, the server and the data directory of the window live as long as `keep`.
@@ -99,7 +93,7 @@ struct Scene {
     call: ActiveCall,
     sound: UserSound,
     sounds: Vec<UserSound>,
-    /// The proxy in front of the server, in a scene without "use soundboard" or one that asks
+    /// The proxy in front of the server, in a scene without "play sounds" or one that asks
     /// for it.
     proxy: Option<crate::support::FaultProxy>,
 }
@@ -113,12 +107,12 @@ fn scene_with(cx: &mut TestAppContext, count: usize) -> Scene {
     scene_of(cx, count, true)
 }
 
-/// A scene whose person has `count` sounds, and holds "use soundboard" when `playing`.
+/// A scene whose person has `count` sounds, and holds "play sounds" when `playing`.
 fn scene_of(cx: &mut TestAppContext, count: usize, playing: bool) -> Scene {
     scene_through(cx, count, playing, !playing)
 }
 
-/// A scene whose person holds "use soundboard" and reaches the server through a proxy.
+/// A scene whose person holds "play sounds" and reaches the server through a proxy.
 fn proxied_scene(cx: &mut TestAppContext) -> Scene {
     scene_through(cx, 1, true, true)
 }
@@ -610,11 +604,11 @@ fn tab_shows_each_sound_of_a_long_list_and_stays_inside_the_panel(cx: &mut TestA
     assert!(last.size.height > gpui::px(0.0));
 }
 
-/// Without "use soundboard" the Soundboard button is greyed, in the main window and in the
+/// Without "play sounds" the Soundboard button is greyed, in the main window and in the
 /// call window, with the reason in the words of the design, and it opens no panel (an
 /// exception to ADR 0790).
 #[gpui::test]
-fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
+fn without_play_sounds_the_button_is_greyed_with_its_reason_in_both_windows(
     cx: &mut TestAppContext,
 ) {
     let Scene {
@@ -625,7 +619,7 @@ fn without_use_soundboard_the_button_is_greyed_with_its_reason_in_both_windows(
         ..
     } = scene_of(cx, 1, false);
     let proxy = proxy.expect("the scene has a proxy");
-    let reason = "You do not have the permission to use the soundboard on this server.";
+    let reason = "You do not have the permission to play sounds in this call.";
     assert_eq!(junto_client::text::soundboard::NOT_ALLOWED, reason);
     show(&mut window, &call);
     window.until("the button is greyed with its reason", |window| {
@@ -1713,4 +1707,47 @@ fn the_row_with_the_soundboard_fits_the_least_size_of_each_window(cx: &mut TestA
     let mut detached = window.call_window();
     detached.simulate(|cx| cx.simulate_resize(gpui::size(gpui::px(480.0), gpui::px(320.0))));
     the_narrow_row_fits(&mut detached, "the call window at 480 × 320");
+}
+
+/// The rules of the channel decide for the call in it, and the window follows each change
+/// while the call runs: the workspace role gives "play sounds", a rule of the channel for the
+/// person denies it, and the rule taken back gives it again. The server still states that the
+/// person plays sounds, in another place.
+#[gpui::test]
+fn a_rule_of_the_channel_greys_the_button_of_its_call_until_it_is_taken_back(
+    cx: &mut TestAppContext,
+) {
+    let mut scene = scene(cx);
+    let usable = |window: &mut Window| {
+        control(window, "own-soundboard").is_some_and(|(_, disabled)| !disabled)
+    };
+    show(&mut scene.window, &scene.call);
+    scene.window.until("the button is enabled", usable);
+    let CallPlace::Channel { channel_id, .. } = scene.call.target.place else {
+        panic!("the call is in a channel");
+    };
+    let member_id = scene.window.view().person.account_id.unwrap();
+    let rule = |deny: Vec<WorkspacePermission>| {
+        let body = SetChannelOverride {
+            allow: Vec::new(),
+            deny,
+        };
+        let api = scene.admin.handle.api();
+        let subject = RuleSubject::Person {
+            account_id: member_id,
+        };
+        scene
+            .keep
+            .0
+            .run(async move { api.set_channel_rule(channel_id, subject, &body).await })
+            .unwrap();
+    };
+    rule(vec![WorkspacePermission::PlaySounds]);
+    refuses(
+        &mut scene.window,
+        &scene.sound,
+        junto_client::text::soundboard::NOT_ALLOWED,
+    );
+    rule(Vec::new());
+    scene.window.until("the button is enabled again", usable);
 }

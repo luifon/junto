@@ -1336,7 +1336,8 @@ async fn a_file_reorders_a_group_around_a_channel_that_it_does_not_hold() {
 }
 
 /// The tool states the event revision of its protocol, so that the server reads and writes the
-/// server permissions of that revision with it (ADR 0216).
+/// server permissions of that revision with it (ADR 0216). `use_soundboard` is given no more
+/// (ADR 0312): a file that names it, as one of release 0.5.0, is refused.
 #[tokio::test]
 async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
     use junto_protocol::ServerPermission;
@@ -1350,7 +1351,7 @@ async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
         .post(
             &owner,
             "/api/v1/server-roles",
-            &json!({ "name": "Players", "permissions": ["create_invites", "use_soundboard"] }),
+            &json!({ "name": "Players", "permissions": ["create_invites", "manage_soundboard"] }),
         )
         .await
         .ok(StatusCode::CREATED);
@@ -1377,7 +1378,7 @@ async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
         .unwrap();
     assert_eq!(
         players["permissions"],
-        json!(["create_invites", "use_soundboard"])
+        json!(["create_invites", "manage_soundboard"])
     );
 
     players["permissions"] = json!(["create_invites"]);
@@ -1390,7 +1391,7 @@ async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
         .iter_mut()
         .find(|role| role["name"] == "Players")
         .unwrap();
-    players["permissions"] = json!(["create_invites", "manage_soundboard", "use_soundboard"]);
+    players["permissions"] = json!(["create_invites", "manage_soundboard"]);
     let path = write(&scratch, "with.json", &file);
     tool(&server, &token, &["apply", &path]).await.succeeded();
     assert_eq!(
@@ -1398,7 +1399,28 @@ async fn the_tool_reads_and_writes_the_soundboard_permissions_of_a_role() {
         [
             ServerPermission::CreateInvites,
             ServerPermission::ManageSoundboard,
-            ServerPermission::UseSoundboard,
+        ]
+    );
+
+    let roles = file["server_roles"].as_array_mut().unwrap();
+    let players = roles
+        .iter_mut()
+        .find(|role| role["name"] == "Players")
+        .unwrap();
+    players["permissions"] = json!(["create_invites", "use_soundboard"]);
+    file["workspaces"][0]["name"] = json!("Not applied");
+    let path = write(&scratch, "earlier.json", &file);
+    let refused = tool(&server, &token, &["apply", &path]).await;
+    assert_ne!(refused.code, SUCCESS, "{}", refused.out);
+    assert!(refused.err.contains("use_soundboard"), "{}", refused.err);
+    assert!(refused.err.contains("play_sounds"), "{}", refused.err);
+    // Nothing of the file is applied.
+    assert_ne!(server.default_workspace(&owner).await.name, "Not applied");
+    assert_eq!(
+        stored().await,
+        [
+            ServerPermission::CreateInvites,
+            ServerPermission::ManageSoundboard,
         ]
     );
 }

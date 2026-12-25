@@ -2085,6 +2085,9 @@ pub fn refusal(code: ErrorCode) -> String {
         ErrorCode::MediaUnavailable => {
             "The media server of this server cannot be reached now. Try again in a moment."
         }
+        ErrorCode::PermissionReplaced => {
+            "Another permission took the place of this one on the server. Open the page again."
+        }
         ErrorCode::ChallengeInvalid | ErrorCode::ChallengeExpired | ErrorCode::InvalidSignature => {
             "The server did not accept the proof of the device key. Try again."
         }
@@ -2648,6 +2651,7 @@ pub const fn not_permitted(permission: WorkspacePermission) -> &'static str {
         WorkspacePermission::SetCallUserLimit => {
             "You cannot change the user limit of this channel."
         }
+        WorkspacePermission::PlaySounds => "You cannot play sounds in this channel.",
         _ => "You do not have the permission for this in this channel.",
     }
 }

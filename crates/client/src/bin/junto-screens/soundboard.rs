@@ -1,6 +1,6 @@
 //! The screens of the soundboard of a call (ADR 0524): its panel with sounds and empty, each
 //! state that refuses a play with its reason, a play with its progress and Stop, a refused
-//! play, the controls of a person without "use soundboard", and the mark of a person who
+//! play, the controls of a person without "play sounds", and the mark of a person who
 //! plays a sound on the tile and the row. The section "Soundboard" of the settings and the
 //! page "Soundboard" of the administration (ADR 0709): empty, with sounds, each refusal, and
 //! the forms of a row.
@@ -12,11 +12,11 @@ use junto_client::shell::Shell;
 use junto_client::state::sound_plays::SoundPlays;
 use junto_client::state::soundboard::{OwnPlay, ServerSounds, SoundKey, SoundboardKnown};
 use junto_client::state::view::ServerSnapshot;
-use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::call::{BlockReason, Call, MicrophoneBlock};
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::{PlayingSound, ServerSound, SoundKind};
+use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 use junto_client_core::soundboard::UserSound;
 use junto_client_core::{EntryKey, Owner};
 use junto_media::calls::Phase;
@@ -61,6 +61,7 @@ fn filled() -> SoundboardKnown {
     let acme: ServerId = id(1);
     SoundboardKnown {
         supported: [acme].into_iter().collect(),
+        by_workspace: [acme].into_iter().collect(),
         user: Some(Ok(vec![
             user_sound(1, "Applause", Some("👏")),
             user_sound(2, "Drum roll", Some("🥁")),
@@ -90,6 +91,7 @@ fn empty() -> SoundboardKnown {
     let acme: ServerId = id(1);
     SoundboardKnown {
         supported: [acme].into_iter().collect(),
+        by_workspace: [acme].into_iter().collect(),
         user: Some(Ok(Vec::new())),
         server: [(
             acme,
@@ -107,14 +109,15 @@ fn empty() -> SoundboardKnown {
     }
 }
 
-/// "Acme Studio" where Luca holds "use soundboard", with this change of the call of Daily.
+/// "Acme Studio" where Luca holds "play sounds" in the workspace of Daily, with this change of the call of Daily.
 fn players(change: impl Fn(&mut Call) + 'static) -> Vec<ServerSnapshot> {
     let mut server = acme_with_luca(change);
     if let Some(model) = &mut server.model {
-        Arc::make_mut(model)
-            .account
-            .server_permissions
-            .push(ServerPermission::UseSoundboard);
+        for workspace in &mut Arc::make_mut(model).workspaces {
+            Arc::make_mut(workspace)
+                .permissions
+                .push(WorkspacePermission::PlaySounds);
+        }
     }
     vec![server, harbor()]
 }
@@ -171,7 +174,7 @@ pub(super) fn draw(studio: &mut Studio) -> Result<(), String> {
         Screen::call("soundboard-panel-empty", connected()).servers(players(|_| {})),
         board(empty(), true),
     )?;
-    // The controls of a person without "use soundboard": the Soundboard button is greyed (an
+    // The controls of a person without "play sounds": the Soundboard button is greyed (an
     // exception to ADR 0790), and its reason opens under the pointer.
     studio.draw(
         Screen::call("soundboard-without-permission", connected()),

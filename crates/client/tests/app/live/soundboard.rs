@@ -3,16 +3,14 @@
 //! play, the permission and the keyboard.
 
 use super::*;
+use crate::play_role::TestRole;
 use crate::support::TestServer;
 use junto_client::state::soundboard::{BoardCommand, FetchEnds, HandledNotices, SoundList};
 use junto_client::text::soundboard as words;
 use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::ids::{
-    AccountId, CallId, ServerId, ServerRoleId, SoundId, SoundPlayId,
-};
-use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::protocol::ids::{AccountId, CallId, ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::{
     PlaySound, PlayingSound, ServerSound, SoundKind, encode,
 };
@@ -113,7 +111,7 @@ fn own_account(window: &mut Window) -> AccountId {
 
 /// A server with a media server, its administrator in the call of the voice channel, and the
 /// window of a member who joins that call. With `players`, the member holds
-/// "use soundboard" by a server role.
+/// "play sounds" by a role of the workspace.
 struct Scene {
     world: World,
     _server: TestServer,
@@ -125,7 +123,7 @@ struct Scene {
     /// The proxy in front of the server that the window reaches, when the scene has one.
     proxy: Option<crate::support::FaultProxy>,
     /// The roles of the member, by the permission that each gives.
-    roles: Vec<(ServerPermission, ServerRoleId)>,
+    roles: Vec<(ServerPermission, TestRole)>,
     /// When the member pressed Join.
     joined_at: std::time::Instant,
 }
@@ -247,18 +245,9 @@ fn scene_before_join(
     let member_id = own_account(&mut window);
     let mut roles = Vec::new();
     for (index, permission) in permissions.iter().enumerate() {
-        let role = world
-            .run(admin.handle.api().create_server_role(&CreateServerRole {
-                color: None,
-                hoist: false,
-                name: format!("Players {index}"),
-                permissions: vec![*permission],
-            }))
-            .unwrap();
-        world
-            .run(admin.handle.api().assign_server_role(member_id, role.id))
-            .unwrap();
-        roles.push((*permission, role.id));
+        let role = TestRole::new(&world, &admin, &format!("Players {index}"), *permission);
+        world.run(role.set(&admin, member_id, true)).unwrap();
+        roles.push((*permission, role));
         let permission = *permission;
         window.until("the member holds the permission", |window| {
             holds(window, &admin, permission)
@@ -328,12 +317,7 @@ impl Scene {
             .map(|(_, role)| *role)
             .unwrap();
         self.world
-            .run(
-                self.admin
-                    .handle
-                    .api()
-                    .unassign_server_role(member_id, role),
-            )
+            .run(role.set(&self.admin, member_id, false))
             .unwrap();
         let admin = &self.admin;
         self.window
@@ -352,7 +336,7 @@ impl Scene {
             .map(|(_, role)| *role)
             .unwrap();
         self.world
-            .run(self.admin.handle.api().assign_server_role(member_id, role))
+            .run(role.set(&self.admin, member_id, true))
             .unwrap();
         let admin = &self.admin;
         self.window
@@ -1059,13 +1043,9 @@ impl Scene {
             .find(|(held, _)| *held == permission)
             .map(|(_, role)| *role)
             .unwrap();
-        let api = self.admin.handle.api();
-        let changed = if given {
-            self.world.run(api.assign_server_role(member_id, role))
-        } else {
-            self.world.run(api.unassign_server_role(member_id, role))
-        };
-        changed.unwrap();
+        self.world
+            .run(role.set(&self.admin, member_id, given))
+            .unwrap();
     }
 }
 
@@ -1279,21 +1259,12 @@ impl Scene {
             .find(|(held, _)| *held == permission)
             .map(|(_, role)| *role)
             .unwrap();
-        let api = self.admin.handle.api();
-        let changed = if given {
-            step.run(
-                &self.world,
-                "the change of the role",
-                api.assign_server_role(member_id, role),
-            )
-        } else {
-            step.run(
-                &self.world,
-                "the change of the role",
-                api.unassign_server_role(member_id, role),
-            )
-        };
-        changed.unwrap();
+        step.run(
+            &self.world,
+            "the change of the role",
+            role.set(&self.admin, member_id, given),
+        )
+        .unwrap();
     }
 
     /// As [`Scene::revoke`] or [`Scene::grant`], within the step.
@@ -1928,11 +1899,10 @@ fn denied_before_the_notice(scene: &mut Scene, step: Step) {
     scene.proxy().hold_request("GET", "/server/sounds");
     let member_id = own_account(&mut scene.window);
     let role = scene.roles[0].1;
-    let api = scene.admin.handle.api();
     step.run(
         &scene.world,
         "the revoke",
-        api.unassign_server_role(member_id, role),
+        role.set(&scene.admin, member_id, false),
     )
     .unwrap();
     let admin = &scene.admin;

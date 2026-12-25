@@ -1,7 +1,7 @@
 //! The page "Soundboard" of the administration (ADR 0524, ADR 0709): the sounds of the
 //! server are no collection of the client core. The page reads them when it opens, after
 //! each request of the person, and when an event of the server tells a change. The events of
-//! the sounds go only to holders of "use soundboard", so a person who holds only "manage
+//! the sounds go only to holders of "play sounds", so a person who holds only "manage
 //! soundboard" sees the changes of others when the page is read again.
 
 use std::path::PathBuf;
@@ -252,7 +252,7 @@ impl AppState {
 
     /// Sends one request of the page. The page shows it as sending, states a refusal of the
     /// server with its reason, and reads the list again after every answer: a person without
-    /// "use soundboard" receives no event of the change. A request that read the list itself
+    /// "play sounds" receives no event of the change. A request that read the list itself
     /// gives the page that list, or, when that read failed, no list and no second read.
     fn sound_ask<F>(
         &mut self,
@@ -352,7 +352,7 @@ impl AppState {
     }
 
     /// Whether a sound of the list that the page shows, other than `except`, has this name.
-    /// A person without "use soundboard" gets no event, so the list can be older than the
+    /// A person without "play sounds" gets no event, so the list can be older than the
     /// server's: the page then reads it again, and the next try is checked against that.
     fn listed_name(&mut self, name: &str, except: Option<SoundId>, cx: &mut Context<Self>) -> bool {
         let taken = match &self.admin.sounds.sounds {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use junto_authz::{Acquaintance, Contact, Request};
+use junto_authz::{Acquaintance, Contact, PlaysSounds, Request, ServerPermission};
 use junto_protocol::account::{
     AccountProfile, AccountStatus, AccountSummary, Avatar, Departure, Device, DeviceOrigin,
     ImageType, OwnAccount, RecoveryNotice,
@@ -109,13 +109,19 @@ pub async fn own_account(connection: &mut PgConnection, access: &Access) -> ApiR
     .fetch_all(&mut *connection)
     .await?;
     let avatar = avatar_of(connection, access.account_id).await?;
+    let mut server_permissions = access.actor().server_permissions();
+    if !access.actor().is_administrator()
+        && access.plays_sounds(connection).await? == PlaysSounds::Somewhere
+    {
+        server_permissions = server_permissions.with(ServerPermission::UseSoundboard);
+    }
     Ok(OwnAccount {
         appearance: crate::appearance::of(connection, access.account_id).await?,
         id: access.account_id,
         name,
         avatar,
         is_owner: access.is_owner(),
-        server_permissions: db::server_list(access.actor().server_permissions()),
+        server_permissions: db::server_list(server_permissions),
         server_role_ids: access.server_role_ids.clone(),
         workspace_ids,
     })

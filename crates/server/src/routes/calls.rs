@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use junto_authz::{ChannelScope, Participation, Request, ServerPermission, WorkspacePermission};
+use junto_authz::{ChannelScope, Participation, Request, WorkspacePermission};
 use junto_protocol::audit::AuditEvent;
 use junto_protocol::call::{
     AnswerEntryRequest, CallInvitation, CallJoin, CallJoinQuery, CallMove, CallPlace, ChannelCall,
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::access::{Access, ChannelRecord};
 use crate::audit::{self, About};
-use crate::calls::admission::may_be_at;
+use crate::calls::admission::{may_be_at, standing_at};
 use crate::calls::entry::{self, Fresh, Pass, not_in_call};
 use crate::calls::plays;
 use crate::calls::store::{
@@ -631,9 +631,10 @@ async fn requested_sound(
 }
 
 /// Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of
-/// a session counts toward a bound of the requests. The server then checks, in this order: the
-/// permission `use_soundboard`; that the calling device is inside the call that the request
-/// names; that the microphone of the account may be sent there (no block of a moderator or of
+/// a session counts toward a bound of the requests. The server then checks, in this order: that
+/// the calling device is inside the call that the request names; the permission `play_sounds`
+/// in the channel of the call, or, in a direct or group call, in any workspace or voice
+/// channel of the account (ADR 0312); that the microphone of the account may be sent there (no block of a moderator or of
 /// meeting mode, and the permission to speak in the channel); the sound; and at most 5 play
 /// requests of the account in 10 seconds. A person who reported the microphone muted, or whose
 /// device has no microphone, may play. The play is stored apart from the participant: no read
@@ -668,7 +669,6 @@ pub async fn play_sound(
     let started = async {
         transact!(app, |connection| {
             let access = Access::open(connection, &bearer, now).await?;
-            access.require(Request::Server(ServerPermission::UseSoundboard))?;
             let (call, _) = own(connection, &access).await?;
             if call.id != body.call_id {
                 return Err(ApiError::new(
@@ -679,6 +679,10 @@ pub async fn play_sound(
             if !store::is_inside(connection, call.id, access.account_id).await? {
                 return Err(not_in_call());
             }
+            let standing = standing_at(connection, &access, &call.place)
+                .await?
+                .ok_or_else(not_in_call)?;
+            access.require(plays::play_request(connection, &access, &standing).await?)?;
             let publishing = store::publishing_of(connection, &call, access.account_id).await?;
             if !publishing.sources.contains(&TrackSource::Microphone) {
                 return Err(ApiError::new(

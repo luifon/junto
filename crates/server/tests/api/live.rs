@@ -697,7 +697,7 @@ impl Drop for UpdateCounter {
     }
 }
 
-/// A holder of `use_soundboard` may publish the source `unknown` (ADR 0524): the join token is
+/// A holder of `play_sounds` may publish the source `unknown` (ADR 0524): the join token is
 /// the one of a server without the soundboard, the first room check after the real join
 /// orders one update that adds `unknown`, LiveKit lists the permission with it, and the
 /// checks after it order none. Every update request that the server sends to LiveKit from
@@ -722,10 +722,11 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_comes_with_one_update(
         let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
         let voice = scene.voice.id;
         let role = server
-            .grant_server(
+            .grant_workspace(
                 owner,
                 ann,
-                &[junto_protocol::ServerPermission::UseSoundboard],
+                scene.workspace_id,
+                &[junto_protocol::WorkspacePermission::PlaySounds],
             )
             .await;
         until("the first check has reached LiveKit", async || {
@@ -781,7 +782,10 @@ async fn the_source_unknown_of_a_holder_of_the_soundboard_comes_with_one_update(
         server
             .delete(
                 owner,
-                &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+                &format!(
+                    "/api/v1/workspaces/{}/members/{}/roles/{role}",
+                    scene.workspace_id, ann.account_id
+                ),
             )
             .await
             .empty(StatusCode::NO_CONTENT);
@@ -853,7 +857,7 @@ impl FedClient {
     }
 }
 
-/// A holder of `use_soundboard` publishes the track of the soundboard on
+/// A holder of `play_sounds` publishes the track of the soundboard on
 /// LiveKit and loses the permission. The room check orders the update without `unknown`,
 /// LiveKit ends the track by itself, and the holder stays in the call, with the microphone,
 /// across the room checks after it.
@@ -865,10 +869,11 @@ async fn a_holder_who_loses_the_soundboard_loses_its_track_and_stays_in_the_call
         let (server, owner, ann) = (&scene.server, &scene.owner, &scene.ann);
         let voice = scene.voice.id;
         let role = server
-            .grant_server(
+            .grant_workspace(
                 owner,
                 ann,
-                &[junto_protocol::ServerPermission::UseSoundboard],
+                scene.workspace_id,
+                &[junto_protocol::WorkspacePermission::PlaySounds],
             )
             .await;
         until("the first check has reached LiveKit", async || {
@@ -912,7 +917,10 @@ async fn a_holder_who_loses_the_soundboard_loses_its_track_and_stays_in_the_call
         server
             .delete(
                 owner,
-                &format!("/api/v1/accounts/{}/server-roles/{role}", ann.account_id),
+                &format!(
+                    "/api/v1/workspaces/{}/members/{}/roles/{role}",
+                    scene.workspace_id, ann.account_id
+                ),
             )
             .await
             .empty(StatusCode::NO_CONTENT);

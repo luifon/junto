@@ -25,7 +25,9 @@ use junto_client_core::protocol::structure::{
 use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 use time::OffsetDateTime;
 
-use super::{AdminOpen, AdminPage, AdminState, Ask, ChannelPage, Made, PersonPage, RoleLevel};
+use super::{
+    AdminOpen, AdminPage, AdminState, Ask, ChannelPage, Made, PersonPage, RoleLevel, RolePermission,
+};
 use crate::state::view::{Known, Selection, ServerSnapshot, shown_model, shown_workspace, status};
 
 /// A collection of the client core as a page shows it.
@@ -37,6 +39,13 @@ pub enum Listed<T> {
 }
 
 impl<T> Listed<T> {
+    const fn loaded_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Loaded(value) => Some(value),
+            Self::Loading | Self::Failed(_) => None,
+        }
+    }
+
     /// A collection that no reader has open yet is on its way: the window opens it with
     /// the page.
     pub fn of<S>(collection: &Collection<S>, loaded: impl FnOnce(&S) -> T) -> Self {
@@ -1154,6 +1163,42 @@ fn takes_places(server: &ServerSnapshot) -> bool {
     server.event_revision >= 20
 }
 
+/// Leaves out the permissions that a role or a rule of this server cannot hold: "play sounds"
+/// before event revision 30, and "use soundboard" from it (ADR 0312).
+fn keep_given(scope: &mut Scope, revision: u32) {
+    let rules = match scope {
+        Scope::Server {
+            page: ServerPage::Roles(page),
+            ..
+        } => {
+            for row in page.roles.loaded_mut().into_iter().flatten() {
+                row.permissions.retain(|line| match line.permission {
+                    RolePermission::Server(permission) => permission.is_given_at(revision),
+                    RolePermission::Workspace(permission) => permission.revision() <= revision,
+                });
+            }
+            None
+        }
+        Scope::Person(settings) => {
+            if let person::PersonPageView::Server(page) = &mut settings.page
+                && let Some(lines) = page.lines.loaded_mut()
+            {
+                lines.retain(|line| line.permission.is_given_at(revision));
+            }
+            None
+        }
+        Scope::Channel(settings) => match &mut settings.page {
+            ChannelPageView::Permissions(page) => page.rules.loaded_mut(),
+            _ => None,
+        },
+        Scope::Category(settings) => settings.page.rules.loaded_mut(),
+        Scope::Server { .. } => None,
+    };
+    if let Some(rules) = rules {
+        rules.keep_known(revision);
+    }
+}
+
 fn channels_page(
     workspace: &WorkspaceModel,
     waiting: &[ChannelMove],
@@ -1537,7 +1582,7 @@ pub fn derive(
         AdminOpen::Server { page, .. } => (None, page),
         AdminOpen::Channel { .. } | AdminOpen::Category { .. } => (None, AdminPage::Workspaces),
     };
-    let scope = match open {
+    let mut scope = match open {
         AdminOpen::Channel {
             workspace_id,
             channel_id,
@@ -1672,6 +1717,7 @@ pub fn derive(
             Scope::Server { selected, page }
         }
     };
+    keep_given(&mut scope, server.event_revision);
     let nav_selected = match &scope {
         Scope::Server { selected, .. } => *selected,
         Scope::Channel(settings) => settings.listed_on(),

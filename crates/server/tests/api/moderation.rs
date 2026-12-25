@@ -9,7 +9,7 @@ use junto_protocol::{ServerPermission, WorkspacePermission};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::support::{DeviceKey, Member, TestServer};
+use crate::support::{DeviceKey, Member, TestServer, given_server_permissions};
 
 async fn accounts(server: &TestServer, caller: &Member) -> Vec<AccountSummary> {
     server
@@ -530,7 +530,7 @@ async fn an_administrator_cannot_do_owner_only_actions() {
     let default_workspace = server.default_workspace(&owner).await;
     let administrator = server.join(&owner, "Administrator").await;
     server
-        .grant_server(&owner, &administrator, ServerPermission::ALL)
+        .grant_server(&owner, &administrator, &given_server_permissions())
         .await;
     server
         .grant_workspace(

@@ -11,17 +11,19 @@ use junto_client_core::api::ApiError;
 use junto_client_core::flow::FlowError;
 use junto_client_core::live::{Notice, StreamStatus};
 use junto_client_core::model::ServerModel;
-use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::call::CallPlace;
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::Event;
 use junto_client_core::protocol::ids::{AccountId, CallId, ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::{PlaySound, ServerSound, SoundKind};
+use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 use junto_client_core::sound_cache::{CacheError, SoundCache};
 use junto_client_core::soundboard::{UserSound, UserSoundboard};
 use junto_media::audio::sound_samples::SoundToPlay;
 use junto_media::calls::{ActiveCall, Phase};
 
 use super::admin::view::holds_server;
+use super::view::{Known, event_revision};
 use crate::text;
 
 /// How long after the end of its sound a play is shown when the state of the call does not
@@ -181,11 +183,45 @@ pub struct OwnPlay {
     pub seen: bool,
 }
 
+/// Whether the person may play sounds in a call at `place` (ADR 0312): "play sounds" in the
+/// channel of the call. A direct or group call has no channel, and a server before event
+/// revision 30 knows no "play sounds": there the server states `use_soundboard`.
+fn may_play(
+    known: &SoundboardKnown,
+    server_id: ServerId,
+    place: &CallPlace,
+    model: &ServerModel,
+) -> bool {
+    match place {
+        CallPlace::Channel { channel_id, .. } if known.by_workspace.contains(&server_id) => {
+            model.is_administrator()
+                || model
+                    .permissions_in(*channel_id)
+                    .is_some_and(|held| held.contains(&WorkspacePermission::PlaySounds))
+        }
+        _ => holds_server(model, ServerPermission::UseSoundboard),
+    }
+}
+
+/// Whether the person may play sounds in the call of this device, which is on the server.
+fn may_play_in_call(known: &Known, server_id: ServerId, model: &ServerModel) -> bool {
+    known
+        .media
+        .calls
+        .call
+        .as_ref()
+        .filter(|call| call.target.server_id == server_id)
+        .is_some_and(|call| may_play(&known.soundboard, server_id, &call.target.place, model))
+}
+
 /// What the window knows of the soundboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SoundboardKnown {
     /// The servers that state a soundboard (`capabilities.soundboard`).
     pub supported: HashSet<ServerId>,
+    /// The servers whose workspaces give the permission to play sounds: event revision 30
+    /// and later (ADR 0312). An older server gives `use_soundboard` for all its calls.
+    pub by_workspace: HashSet<ServerId>,
     /// The sounds of the person, read when the panel opens. Absent before the first read.
     pub user: Option<Result<Vec<UserSound>, String>>,
     pub server: HashMap<ServerId, ServerSounds>,
@@ -384,7 +420,7 @@ impl ListNotice {
         match notice {
             None | Some(Notice::Reloaded { .. }) => Self::Replaced,
             Some(Notice::Event { event, .. }) => match event.as_ref() {
-                Event::PermissionsChanged { workspace_id: None } => Self::Permissions,
+                Event::PermissionsChanged { .. } => Self::Permissions,
                 Event::ServerSoundAdded { .. }
                 | Event::ServerSoundChanged { .. }
                 | Event::ServerSoundRemoved { .. } => Self::Sounds,
@@ -501,7 +537,7 @@ fn list_view(
         .is_some_and(|view| view.status == StreamStatus::Live);
     let allowed = view
         .and_then(|view| view.model)
-        .map(|model| holds_server(&model, ServerPermission::UseSoundboard));
+        .map(|model| may_play_in_call(known, server_id, &model));
     ListView {
         live,
         allowed,
@@ -531,7 +567,7 @@ impl gpui::EventEmitter<SoundboardTick> for super::AppState {}
 pub enum Unusable {
     /// The server has no soundboard. This is a state of the place, the same for every person.
     Unsupported,
-    /// The person does not hold "use soundboard" on the server (ADR 0790).
+    /// The person may not play sounds in the call (ADR 0312, ADR 0790).
     NotAllowed,
     /// The media server has not connected the call yet, or the server has not admitted this
     /// device yet.
@@ -621,7 +657,8 @@ fn unusable(
     model: Option<&ServerModel>,
 ) -> Option<Unusable> {
     let supported = known.supported.contains(&active.target.server_id);
-    let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
+    let allowed =
+        model.map(|model| may_play(known, active.target.server_id, &active.target.place, model));
     let listed_block = model
         .and_then(|model| {
             model
@@ -646,7 +683,7 @@ fn unusable(
     }
 }
 
-/// The soundboard of the call of this device. A person who does not hold "use soundboard"
+/// The soundboard of the call of this device. A person who may not play sounds in the call
 /// on a server with a soundboard sees it disabled with that reason (ADR 0790).
 pub(super) fn derive(
     known: &SoundboardKnown,
@@ -655,7 +692,8 @@ pub(super) fn derive(
 ) -> Option<SoundboardView> {
     let server_id = active.target.server_id;
     let supported = known.supported.contains(&server_id);
-    let allowed = model.map(|model| holds_server(model, ServerPermission::UseSoundboard));
+    let allowed =
+        model.map(|model| may_play(known, active.target.server_id, &active.target.place, model));
     let unusable = unusable(known, active, model);
     let user = match &known.user {
         None => SoundList::Reading,
@@ -729,7 +767,22 @@ impl super::AppState {
             .into_iter()
             .filter(|id| !self.soundboard.unsupported.contains(id))
             .collect();
+        let by_workspace: HashSet<ServerId> = self
+            .client
+            .servers()
+            .iter()
+            .filter(|server| {
+                event_revision(
+                    server.live().view().server_events,
+                    server.entry().capabilities.message_format.event_revision,
+                ) >= WorkspacePermission::PlaySounds.revision()
+            })
+            .map(|server| server.id())
+            .collect();
         let known = &mut self.known.soundboard;
+        if known.by_workspace != by_workspace {
+            known.by_workspace = by_workspace;
+        }
         known.server.retain(|id, _| supported.contains(id));
         if known.supported != supported {
             known.supported = supported;
@@ -762,7 +815,7 @@ impl super::AppState {
         }
         let current = self.soundboard.refresh.as_ref().is_some_and(|refresh| {
             identity.as_deref() == Some(refresh.identity.as_str())
-                && self.holds_use_soundboard(refresh.server_id)
+                && self.may_play_on(refresh.server_id)
         });
         if !current {
             self.stop_server_refresh();
@@ -782,13 +835,13 @@ impl super::AppState {
         }
     }
 
-    /// Whether the state of the server, as this device holds it now, lets the person use its
-    /// soundboard.
-    fn holds_use_soundboard(&self, server_id: ServerId) -> bool {
+    /// Whether the state of the server, as this device holds it now, lets the person play
+    /// sounds in the call of this device.
+    fn may_play_on(&self, server_id: ServerId) -> bool {
         self.client
             .server(server_id)
             .and_then(|server| server.live().view().model)
-            .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
+            .is_some_and(|model| may_play_in_call(&self.known, server_id, &model))
     }
 
     /// Ends the fetch of the server sounds: it asks for no further file.
@@ -890,7 +943,7 @@ impl super::AppState {
     /// The panel opens: the sounds of the person are read again, and the cache fetches the
     /// files of the sounds of the server of the call that it does not hold, so that a click
     /// plays without a download. Nothing is asked of a server on which the person does not
-    /// hold "use soundboard".
+    /// hold "play sounds".
     pub fn open_soundboard(&mut self, cx: &mut Context<Self>) {
         self.known.soundboard.refused = None;
         self.soundboard.opened = self
@@ -995,14 +1048,13 @@ impl super::AppState {
     }
 
     fn fetch_server_sounds_in(&mut self, this: WeakEntity<Self>, app: &AsyncApp) {
-        let Some((server_id, identity)) = self
-            .known
-            .media
-            .calls
-            .call
-            .as_ref()
-            .map(|call| (call.target.server_id, call.identity.clone()))
-        else {
+        let Some((server_id, identity, place)) = self.known.media.calls.call.as_ref().map(|call| {
+            (
+                call.target.server_id,
+                call.identity.clone(),
+                call.target.place,
+            )
+        }) else {
             return;
         };
         if !self.known.soundboard.supported.contains(&server_id)
@@ -1013,23 +1065,22 @@ impl super::AppState {
         let Some(server) = self.client.server(server_id) else {
             return;
         };
-        let holds = server
-            .live()
-            .view()
-            .model
-            .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard));
-        if !holds {
+        if !self.may_play_on(server_id) {
             return;
         }
         let cache = SoundCache::new(self.client.data_dir().clone());
         let api = server.api();
         // Each request of the fetch is made only while the state of the server that this
-        // device holds lets the person use the soundboard.
+        // device holds lets the person play sounds in the call.
         let live = server.live();
+        let rules = SoundboardKnown {
+            by_workspace: self.known.soundboard.by_workspace.clone(),
+            ..SoundboardKnown::default()
+        };
         let allowed = move || {
             live.view()
                 .model
-                .is_some_and(|model| holds_server(&model, ServerPermission::UseSoundboard))
+                .is_some_and(|model| may_play(&rules, server_id, &place, &model))
         };
         self.soundboard.refreshes += 1;
         let number = self.soundboard.refreshes;
@@ -1130,7 +1181,7 @@ impl super::AppState {
     /// use the soundboard and the panel shows the list of the server, the list is read once
     /// more; a read that ends `stopped` again reads nothing further (ADR 0524).
     fn read_again_after_stop(&mut self, server_id: ServerId, cx: &mut Context<Self>) {
-        if !self.holds_use_soundboard(server_id)
+        if !self.may_play_on(server_id)
             || !panel_open(&self.known, self.soundboard.opened, server_id)
             || self.soundboard.reads.waits(server_id)
         {
@@ -1768,8 +1819,11 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use junto_client_core::protocol::call::CallPlace;
     use junto_client_core::protocol::ids::{ChannelId, WorkspaceId};
+    use junto_client_core::protocol::snapshot::WorkspaceState;
+    use junto_client_core::protocol::structure::{
+        Channel, ChannelKind, ChannelPermissions, Workspace,
+    };
     use junto_media::calls::CallTarget;
     use junto_media::engine::{MicrophoneState, OutputState};
     use junto_media::permission::MicrophoneAccess;
@@ -1809,6 +1863,45 @@ mod tests {
         let mut model = crate::state::fixtures::model_at(1);
         model.account.server_permissions = permissions.to_vec();
         model
+    }
+
+    /// A workspace with one voice channel in which the person holds `held`.
+    fn place(
+        workspace_id: WorkspaceId,
+        channel_id: ChannelId,
+        held: &[WorkspacePermission],
+    ) -> WorkspaceState {
+        WorkspaceState {
+            workspace: Workspace {
+                id: workspace_id,
+                name: "Studio".to_owned(),
+                is_default: false,
+                logo: None,
+            },
+            own_role_ids: Vec::new(),
+            roles: Vec::new(),
+            categories: Vec::new(),
+            channels: vec![Channel {
+                voice_status: String::new(),
+                topic: String::new(),
+                id: channel_id,
+                workspace_id,
+                category_id: None,
+                kind: ChannelKind::Voice,
+                name: "Daily".to_owned(),
+                position: 0,
+                permanent_messages: false,
+                user_limit: None,
+                hides_occupants: false,
+            }],
+            calls: Vec::new(),
+            permissions: Vec::new(),
+            channel_permissions: vec![ChannelPermissions {
+                channel_id,
+                permissions: held.to_vec(),
+            }],
+            notification_default: None,
+        }
     }
 
     fn server_read(active: &ActiveCall) -> SoundboardKnown {
@@ -1889,6 +1982,65 @@ mod tests {
             unusable(&server_read(&blocked), &blocked, Some(&allowed)),
             Some(Some(Unusable::Reconnecting))
         );
+    }
+
+    /// A server of event revision 30 states "play sounds" for each channel, and there the
+    /// server permission counts only in a call without a channel. An older server states the
+    /// server permission for every call.
+    #[test]
+    fn the_channel_decides_on_a_server_whose_workspaces_give_the_permission() {
+        let in_channel = active(Phase::Connected);
+        let mut direct = active(Phase::Connected);
+        direct.target.server_id = in_channel.target.server_id;
+        direct.target.place = CallPlace::direct(AccountId::generate(), AccountId::generate());
+        let CallPlace::Channel {
+            workspace_id,
+            channel_id,
+        } = in_channel.target.place
+        else {
+            panic!("the call is in a channel");
+        };
+        let of = |server: &[ServerPermission], channel: &[WorkspacePermission]| {
+            let mut model = crate::state::fixtures::model_with(
+                1,
+                vec![place(workspace_id, channel_id, channel)],
+            );
+            model.account.server_permissions = server.to_vec();
+            model
+        };
+        let old = server_read(&in_channel);
+        let mut new = server_read(&in_channel);
+        new.by_workspace = HashSet::from([in_channel.target.server_id]);
+        let usable = |known: &SoundboardKnown, call: &ActiveCall, model: &ServerModel| {
+            unusable(known, call, Some(model)).is_none()
+        };
+
+        let here = of(&[], &[WorkspacePermission::PlaySounds]);
+        let elsewhere = of(&[ServerPermission::UseSoundboard], &[]);
+        let administrator = of(&[ServerPermission::Administrator], &[]);
+        assert!(usable(&new, &in_channel, &here));
+        assert!(!usable(&new, &in_channel, &elsewhere));
+        assert!(usable(&new, &in_channel, &administrator));
+        assert!(usable(&new, &direct, &elsewhere));
+        assert!(!usable(&new, &direct, &of(&[], &[])));
+
+        assert!(!usable(&old, &in_channel, &here));
+        assert!(usable(&old, &in_channel, &elsewhere));
+        assert!(usable(&old, &direct, &elsewhere));
+    }
+
+    /// The permission of a workspace can be the one to play sounds, so its notice waits for
+    /// the state as the one of the server does.
+    #[test]
+    fn a_notice_of_any_permissions_waits_for_the_state() {
+        for workspace_id in [None, Some(WorkspaceId::generate())] {
+            let notice = Notice::Event {
+                id: 1,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                event: Arc::new(Event::PermissionsChanged { workspace_id }),
+            };
+            assert_eq!(ListNotice::of(Some(&notice)), ListNotice::Permissions);
+        }
     }
 
     /// The grant of the soundboard track by the media server comes after every other reason:

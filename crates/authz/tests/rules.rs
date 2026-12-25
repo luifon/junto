@@ -3,8 +3,8 @@
 use junto_authz::{
     Acquaintance, Actor, Admission, AuditScope, Authorship, ChannelContent, ChannelGrant,
     ChannelScope, Contact, Decision, Denial, Departing, HeldRole, Membership, MessagePlace,
-    Override, OwnerAction, Participation, Permanence, Position, Reach, Request, RoleKey,
-    RoleOverride, ServerPermission, ServerPermissions, Target, WorkspacePermission,
+    Override, OwnerAction, Participation, Permanence, PlaysSounds, Position, Reach, Request,
+    RoleKey, RoleOverride, ServerPermission, ServerPermissions, Target, WorkspacePermission,
     WorkspacePermissions, WorkspaceScope, authorize,
 };
 
@@ -177,27 +177,45 @@ fn server_permissions() {
 }
 
 #[test]
-fn the_soundboard_is_read_with_either_permission_and_changed_with_manage() {
-    let user = with_server(&[ServerPermission::UseSoundboard]);
+fn the_soundboard_is_read_by_who_plays_somewhere_and_by_who_manages_it() {
+    use PlaysSounds::{Nowhere, Somewhere};
     let manager = with_server(&[ServerPermission::ManageSoundboard]);
-    for actor in [&user, &manager, &administrator(), &owner()] {
-        assert_eq!(authorize(actor, &Request::ReadSoundboard), Allow);
+    for actor in [&manager, &administrator(), &owner()] {
+        assert_eq!(authorize(actor, &Request::ReadSoundboard(Nowhere)), Allow);
     }
     assert_eq!(
-        authorize(&plain(), &Request::ReadSoundboard),
-        missing_server(ServerPermission::UseSoundboard)
+        authorize(&plain(), &Request::ReadSoundboard(Somewhere)),
+        Allow
+    );
+    assert_eq!(
+        authorize(&plain(), &Request::ReadSoundboard(Nowhere)),
+        missing(W::PlaySounds)
     );
     let manage = Request::Server(ServerPermission::ManageSoundboard);
     assert_eq!(
-        authorize(&user, &manage),
+        authorize(&plain(), &manage),
         missing_server(ServerPermission::ManageSoundboard)
     );
     assert_eq!(authorize(&manager, &manage), Allow);
-    let play = Request::Server(ServerPermission::UseSoundboard);
-    assert_eq!(
-        authorize(&manager, &play),
-        missing_server(ServerPermission::UseSoundboard)
-    );
+}
+
+/// A direct or group call has no channel: who plays somewhere plays there. The server
+/// permissions of the soundboard do not play.
+#[test]
+fn a_call_outside_a_channel_is_played_in_by_who_plays_somewhere() {
+    use PlaysSounds::{Nowhere, Somewhere};
+    let play = Request::PlaySoundsOutsideChannel;
+    assert_eq!(authorize(&plain(), &play(Somewhere)), Allow);
+    let others = with_server(&[
+        ServerPermission::UseSoundboard,
+        ServerPermission::ManageSoundboard,
+    ]);
+    for actor in [&plain(), &others] {
+        assert_eq!(authorize(actor, &play(Nowhere)), missing(W::PlaySounds));
+    }
+    for actor in [&administrator(), &owner()] {
+        assert_eq!(authorize(actor, &play(Nowhere)), Allow);
+    }
 }
 
 #[test]
@@ -1186,7 +1204,13 @@ fn channel_person_overrides_follow_everyone_and_role_overrides() {
 
 #[test]
 fn publishing_requires_connect_even_when_a_person_is_allowed_the_source() {
-    for permission in [W::Speak, W::Video, W::ShareScreen, W::UseVoiceActivity] {
+    for permission in [
+        W::Speak,
+        W::Video,
+        W::ShareScreen,
+        W::UseVoiceActivity,
+        W::PlaySounds,
+    ] {
         let mut scope = channel(workspace(&[W::ViewChannel], vec![]), Override::NONE, vec![]);
         scope.person_override = rule(&[permission], &[]);
         let request = Request::Channel {

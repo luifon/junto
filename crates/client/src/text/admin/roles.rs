@@ -263,6 +263,7 @@ pub(crate) const fn workspace_help_of(
             "Change the user limit of a voice channel, without “manage channel”."
         }
         P::SetVoiceChannelStatus => "Change the status text of a voice channel.",
+        P::PlaySounds => "Play sounds from the soundboard in the calls. This also needs “speak”.",
         P::ManageRoles => {
             "Create, change, delete, give and take the roles below the own highest role."
         }

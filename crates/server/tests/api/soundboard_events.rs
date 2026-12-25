@@ -4,12 +4,12 @@
 
 use std::time::{Duration as Wait, Instant};
 
+use junto_protocol::WorkspacePermission;
 use junto_protocol::call::CallPlace;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::{Event, Level, ReadEvent, Received};
 use junto_protocol::ids::{AccountId, CallId, SoundPlayId};
 use junto_protocol::soundboard::{self, PlayingSound, ServerSound, SoundKind, SoundPlayed};
-use junto_protocol::{ServerPermission, WorkspacePermission};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use time::Duration;
@@ -38,7 +38,12 @@ impl Board {
         for member in [&scene.ann, &scene.ben] {
             scene
                 .server
-                .grant_server(&scene.owner, member, &[ServerPermission::UseSoundboard])
+                .grant_workspace(
+                    &scene.owner,
+                    member,
+                    scene.workspace_id,
+                    &[WorkspacePermission::PlaySounds],
+                )
                 .await;
         }
         Self {

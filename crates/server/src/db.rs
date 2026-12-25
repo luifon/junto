@@ -173,7 +173,12 @@ mod tests {
     fn permission_bits_round_trip_and_unknown_bits_are_refused() {
         let all = WorkspacePermissions::ALL;
         assert_eq!(workspace_permissions(workspace_bits(all)).unwrap(), all);
-        assert!(workspace_permissions(1 << 31).is_err());
+        // Bit 31 is the sign of a 32-bit integer and a plain bit of a stored `bigint`.
+        let play = WorkspacePermissions::from(junto_authz::WorkspacePermission::PlaySounds);
+        assert_eq!(workspace_bits(play), 2_147_483_648);
+        assert_eq!(workspace_permissions(2_147_483_648).unwrap(), play);
+        assert_eq!(workspace_bits(all), 4_294_967_295);
+        assert!(workspace_permissions(1 << 32).is_err());
         assert!(workspace_permissions(-1).is_err());
         assert_eq!(
             server_permissions(server_bits(ServerPermissions::ALL)).unwrap(),

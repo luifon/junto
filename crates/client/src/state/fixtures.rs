@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use junto_client_core::model::ServerModel;
 use junto_client_core::protocol::roles::WorkspaceRole;
-use junto_client_core::protocol::snapshot::Snapshot;
+use junto_client_core::protocol::snapshot::{Snapshot, WorkspaceState};
 use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 
 /// The list that a server states for a workspace without channel overrides: every
@@ -71,6 +71,11 @@ pub fn restate(model: &mut ServerModel) {
 /// The state of a server without a workspace, whose stream stands at `position`. Tests of
 /// the changes that wait for their events compare receipts with it (ADR 0214).
 pub fn model_at(position: u64) -> ServerModel {
+    model_with(position, Vec::new())
+}
+
+/// The state of [`model_at`] with these workspaces.
+pub fn model_with(position: u64, workspaces: Vec<WorkspaceState>) -> ServerModel {
     use junto_client_core::protocol::account::OwnAccount;
     use junto_client_core::protocol::events::Cursor;
     use junto_client_core::protocol::ids::{AccountId, StreamEpoch};
@@ -92,7 +97,7 @@ pub fn model_at(position: u64) -> ServerModel {
             server_permissions: Vec::new(),
             workspace_ids: Vec::new(),
         },
-        workspaces: Vec::new(),
+        workspaces,
         own_call: None,
         direct_calls: Vec::new(),
         group_conversations: Vec::new(),

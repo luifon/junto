@@ -4909,7 +4909,7 @@
         "tags": [
           "calls"
         ],
-        "summary": "Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of\na session counts toward a bound of the requests. The server then checks, in this order: the\npermission `use_soundboard`; that the calling device is inside the call that the request\nnames; that the microphone of the account may be sent there (no block of a moderator or of\nmeeting mode, and the permission to speak in the channel); the sound; and at most 5 play\nrequests of the account in 10 seconds. A person who reported the microphone muted, or whose\ndevice has no microphone, may play. The play is stored apart from the participant: no read\nor snapshot of the call shows it, and no participant of the call states it. The event\n`call_sound_started` announces it to the people who are told of the participants of the\ncall, and `call_sound_ended` its end when it is stopped or its time ends; a play that\nreplaces another, and the end of a play when the account leaves the call or the server\nstarts, are not announced as an end. The play request also ends, with their events, the\nplays of the call whose time has passed. The answer has no `cursor`. The play lasts until\nit is stopped, its time ends, the account leaves the call or plays another sound. The\nclient sends the sound on its own track only after this answer. A play is not audited, as\nthe other changes of the caller's own state in a call are not.",
+        "summary": "Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of\na session counts toward a bound of the requests. The server then checks, in this order: that\nthe calling device is inside the call that the request names; the permission `play_sounds`\nin the channel of the call, or, in a direct or group call, in any workspace or voice\nchannel of the account (ADR 0312); that the microphone of the account may be sent there (no block of a moderator or of\nmeeting mode, and the permission to speak in the channel); the sound; and at most 5 play\nrequests of the account in 10 seconds. A person who reported the microphone muted, or whose\ndevice has no microphone, may play. The play is stored apart from the participant: no read\nor snapshot of the call shows it, and no participant of the call states it. The event\n`call_sound_started` announces it to the people who are told of the participants of the\ncall, and `call_sound_ended` its end when it is stopped or its time ends; a play that\nreplaces another, and the end of a play when the account leaves the call or the server\nstarts, are not announced as an end. The play request also ends, with their events, the\nplays of the call whose time has passed. The answer has no `cursor`. The play lasts until\nit is stopped, its time ends, the account leaves the call or plays another sound. The\nclient sends the sound on its own track only after this answer. A play is not audited, as\nthe other changes of the caller's own state in a call are not.",
         "operationId": "play_sound",
         "parameters": [
           {
@@ -15970,7 +15970,7 @@
         "tags": [
           "soundboard"
         ],
-        "summary": "The sounds of the soundboard of the server, oldest first. The caller holds\n`use_soundboard` or `manage_soundboard`.",
+        "summary": "The sounds of the soundboard of the server, oldest first. The caller holds the workspace\npermission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.",
         "operationId": "list_sounds",
         "parameters": [
           {
@@ -16253,7 +16253,7 @@
         "tags": [
           "soundboard"
         ],
-        "summary": "The file of one sound, in the canonical form. The caller holds `use_soundboard` or\n`manage_soundboard`.",
+        "summary": "The file of one sound, in the canonical form. The caller holds the workspace\npermission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.",
         "operationId": "download_sound",
         "parameters": [
           {
@@ -24086,7 +24086,7 @@
           },
           "soundboard": {
             "type": "boolean",
-            "description": "The server has a soundboard: the server permissions `use_soundboard` and\n`manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524)."
+            "description": "The server has a soundboard: the permission to play its sounds, the server permission\n`manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524). Up to event\nrevision 29 the server permission `use_soundboard` plays; from revision 30 the\nworkspace permission `play_sounds` does (ADR 0312)."
           },
           "status_text": {
             "type": "boolean",
@@ -25370,6 +25370,7 @@
           "method_not_allowed",
           "retired",
           "forward_from_other_server",
+          "permission_replaced",
           "timeout",
           "busy",
           "unavailable",
@@ -26946,7 +26947,7 @@
             "items": {
               "$ref": "#/components/schemas/ServerPermission"
             },
-            "description": "The union of the permissions of the account's server roles."
+            "description": "The permissions of the account's server roles after the rule of the account. A server\nof event revision 30 or later adds `use_soundboard`, which no role or rule holds there,\nfor an account that is no administrator and holds the workspace permission\n`play_sounds` in a workspace or in one of its voice channels: such an account reads the\nsounds of the server and plays sounds in direct and group calls (ADR 0312)."
           },
           "server_role_ids": {
             "type": "array",
@@ -28608,7 +28609,7 @@
       },
       "ServerPermission": {
         "type": "string",
-        "description": "A permission that acts on the whole server. The number is the bit of the stored set.",
+        "description": "A permission that acts on the whole server. The number is the bit of the stored set.\n`use_soundboard` is stored nowhere since event revision 30, when the workspace\npermission `play_sounds` replaced it: a server of that revision states it only in the\npermissions of an account of its own that plays sounds somewhere (ADR 0312).",
         "enum": [
           "administrator",
           "create_workspace",
@@ -31063,7 +31064,8 @@
           "share_screen",
           "use_voice_activity",
           "set_call_user_limit",
-          "set_voice_channel_status"
+          "set_voice_channel_status",
+          "play_sounds"
         ]
       },
       "WorkspaceProfileRoles": {

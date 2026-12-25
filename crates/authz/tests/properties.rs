@@ -3,8 +3,9 @@
 use junto_authz::{
     Actor, Admission, AuditScope, Authorship, ChannelContent, ChannelGrant, ChannelScope, Decision,
     Denial, HeldRole, Membership, MessagePlace, Override, OwnerAction, Participation, Permanence,
-    Position, Reach, Request, RoleKey, RoleOverride, ServerPermission, ServerPermissions, Target,
-    WorkspacePermission, WorkspacePermissions, WorkspaceScope, authorize,
+    PlaysSounds, Position, Reach, Request, RoleKey, RoleOverride, ServerPermission,
+    ServerPermissions, Target, WorkspacePermission, WorkspacePermissions, WorkspaceScope,
+    authorize,
 };
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
@@ -236,7 +237,8 @@ fn requests_for_roles<'a>(
 ) -> Vec<Request<'a>> {
     vec![
         Request::Server(server),
-        Request::ReadSoundboard,
+        Request::ReadSoundboard(PlaysSounds::Nowhere),
+        Request::PlaySoundsOutsideChannel(PlaysSounds::Nowhere),
         Request::ManageServerRoles {
             granting: server.into(),
         },

@@ -27,7 +27,7 @@ mode, view audit entries and admit to full call (bits 0–16).
 
 Bits 17–30 are, in order: send messages, send messages in threads, create threads, read message
 history, attach files, add reactions, mention roles, connect, speak, video, share screen, use
-voice activity, set call user limit and set voice channel status. No route checks set voice
+voice activity, set call user limit and set voice channel status. Bit 31 is play sounds (ADR 0312). No route checks set voice
 channel status yet; the permission is stored, shown and evaluated. Camera and screen publication
 have separate permissions; screen sound requires both speak and share screen, because the server cannot tell screen sound from a voice (ADR 0510).
 

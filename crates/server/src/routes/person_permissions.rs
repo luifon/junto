@@ -317,6 +317,7 @@ pub(crate) async fn set_server_permissions_in(
     }
     let granting = previous.granted_by_change_to(next);
     access.require(Request::ManageServerRoles { granting })?;
+    crate::permission_names::require_given(next.allow().union(next.deny()))?;
     if !granting.is_empty() {
         require_active_account(connection, account_id).await?;
     }

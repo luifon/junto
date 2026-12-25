@@ -64,6 +64,7 @@ mod permission_rules;
 mod permissions_migration;
 mod person_rules_removal;
 mod person_standing;
+mod play_sounds;
 mod presence;
 mod processing;
 mod profile_cards;

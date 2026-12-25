@@ -14,7 +14,7 @@ use time::Duration;
 use time::format_description::well_known::Rfc3339;
 
 use crate::discovery_support::events;
-use crate::support::{DeviceKey, Member, Reply, TestServer, join_all};
+use crate::support::{DeviceKey, Member, Reply, TestServer, given_server_permissions, join_all};
 
 const ROUTE: &str = "/api/v1/access-tokens";
 
@@ -130,9 +130,8 @@ async fn rule_02_creation_needs_the_administrator_permission() {
     let owner = server.owner().await;
     let plain = server.join(&owner, "Plain").await;
     let moderator = server.join(&owner, "Moderator").await;
-    let every_other: Vec<ServerPermission> = ServerPermission::ALL
-        .iter()
-        .copied()
+    let every_other: Vec<ServerPermission> = given_server_permissions()
+        .into_iter()
         .filter(|permission| *permission != ServerPermission::Administrator)
         .collect();
     server.grant_server(&owner, &moderator, &every_other).await;

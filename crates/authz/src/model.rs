@@ -111,7 +111,8 @@ impl ChannelScope {
                     .with(WorkspacePermission::Speak)
                     .with(WorkspacePermission::Video)
                     .with(WorkspacePermission::ShareScreen)
-                    .with(WorkspacePermission::UseVoiceActivity),
+                    .with(WorkspacePermission::UseVoiceActivity)
+                    .with(WorkspacePermission::PlaySounds),
             )
         }
     }
@@ -270,6 +271,14 @@ pub enum AuditScope<'a> {
     DeletedWorkspace,
 }
 
+/// Whether the actor holds `play_sounds` in a workspace or in a voice channel that it is in
+/// (ADR 0312).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaysSounds {
+    Somewhere,
+    Nowhere,
+}
+
 /// What the actor asks to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -278,9 +287,12 @@ pub enum Request<'a> {
     /// Reading the profile of an account: its name and its avatar.
     ViewAccount(Acquaintance),
     Server(ServerPermission),
-    /// Listing and downloading the sounds of the server: `use_soundboard` or
+    /// Listing and downloading the sounds of the server: `play_sounds` somewhere, or
     /// `manage_soundboard` (ADR 0312).
-    ReadSoundboard,
+    ReadSoundboard(PlaysSounds),
+    /// Playing a sound in a direct or group call, which has no channel: `play_sounds`
+    /// somewhere (ADR 0312). A call in a channel asks for `play_sounds` in the channel.
+    PlaySoundsOutsideChannel(PlaysSounds),
     /// A change of server roles that can add `granting` to an account.
     ManageServerRoles {
         granting: ServerPermissions,
