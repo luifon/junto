@@ -1779,7 +1779,6 @@ impl RoomSession {
             recovery.restoring = false;
             recovery.republishing += 1;
         }
-        let _ = tx.send(());
 
         // Ensure the SFU knows about existing data track publications.
         _ = self.local_dt_input.send(dt::local::InputEvent::RepublishTracks);
@@ -1796,12 +1795,19 @@ impl RoomSession {
             let session = self.clone();
             async move {
                 #[cfg(feature = "test-support")]
-                local_participant.held(participant::HeldPublication::Again).await;
+                local_participant.held(participant::HeldPublication::Installed).await;
 
                 // Modified: the session that connected anew holds no track permissions, and
-                // every participant could receive each track that is published again until
-                // the permissions are sent after the last one. They are also sent before.
+                // every participant could receive each track that is published in it until
+                // the permissions are sent after the last one. They are also sent before the
+                // answer lets the engine end the reconnection: a request of an earlier
+                // reconnect or of the application can wait for that. The send does not wait
+                // for the reconnection, and this task leaves the events of the room free.
                 local_participant.update_track_subscription_permissions().await;
+                let _ = tx.send(());
+
+                #[cfg(feature = "test-support")]
+                local_participant.held(participant::HeldPublication::Again).await;
 
                 let mut set = tokio::task::JoinSet::new();
 
@@ -1826,15 +1832,6 @@ impl RoomSession {
                         };
                         let options = publication.publish_options();
                         loop {
-                            // Modified: the media server does not answer a request for a
-                            // source that the participant may not send.
-                            if !lp.may_publish(options.source) {
-                                log::info!(
-                                    "track {} is not permitted and not published again",
-                                    track.name()
-                                );
-                                return;
-                            }
                             let engine = &republish_session.rtc_engine;
                             let rtc_session = engine.session();
                             match lp.publish_track(track.clone(), options.clone()).await {
@@ -1846,6 +1843,14 @@ impl RoomSession {
                                             track: track.clone(),
                                             participant: lp.clone(),
                                         },
+                                    );
+                                    return;
+                                }
+                                // Modified: the application publishes it when it may.
+                                Err(RoomError::Engine(EngineError::NotPermitted)) => {
+                                    log::info!(
+                                        "track {} is not permitted and not published again",
+                                        track.name()
                                     );
                                     return;
                                 }

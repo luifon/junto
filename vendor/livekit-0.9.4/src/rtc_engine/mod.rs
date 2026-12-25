@@ -120,6 +120,10 @@ pub enum EngineError {
     Connection(Cow<'static, str>), // Connectivity issues (Failed to connect/reconnect)
     #[error("internal error: {0}")]
     Internal(Cow<'static, str>), // Unexpected error, generally we can't recover
+    /// Modified: added. The permission of the participant does not allow the track, and no
+    /// request was made.
+    #[error("the participant is not permitted to publish the track")]
+    NotPermitted,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -420,10 +424,13 @@ impl RtcEngine {
 
     /// Modified: returns the session with the answer. A full reconnect that is asked for while
     /// the request waits ends the wait: the media server drops the request with the session,
-    /// and the request is made again in the new one.
-    pub async fn add_track(
+    /// and the request is made again in the new one. `permitted` is asked before each request,
+    /// when its session is held: the permission can change while this waits, and the media
+    /// server does not answer a request that it does not allow.
+    pub async fn add_track<P: std::future::Future<Output = bool>>(
         &self,
         req: proto::AddTrackRequest,
+        permitted: impl Fn() -> P,
     ) -> EngineResult<(PublishingSession<'_>, proto::TrackInfo)> {
         let mut restart_due = self.inner.restart_due.subscribe();
         loop {
@@ -434,6 +441,9 @@ impl RtcEngine {
             };
             if *restart_due.borrow() {
                 continue;
+            }
+            if !permitted().await {
+                return Err(EngineError::NotPermitted);
             }
             let restart = async {
                 let _ = restart_due.wait_for(|due| *due).await;
