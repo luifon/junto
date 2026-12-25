@@ -30,3 +30,20 @@ A spike is not product code and is not reused as product code.
 - When you finish, delete build output you no longer need (`target/`,
   downloaded archives, containers and images you created) and say in
   `RESULT.md` what you left in place and why.
+
+## Lock files
+
+`test-participant` is used by the tests of the server, the client and the
+deployment. The other directories stay as the evidence that `docs/step-0`
+names; CI does not build them. Every `Cargo.lock` here gets the updates of the
+workspace for a security advisory or a yanked version. Check one from the
+repository root:
+
+```sh
+cargo deny --manifest-path spikes/<name>/Cargo.toml --config deny.toml check advisories
+```
+
+The two gpui spikes fail this check on `rustls-pemfile` only
+(RUSTSEC-2025-0134: unmaintained, no vulnerability). The fixed set of gpui
+0.3.8 and `gpui-kit-assets` 0.7.1 requires it through `gpui-pre-reqwest`. The
+notices that `deny.toml` ignores apply to these two as well.
