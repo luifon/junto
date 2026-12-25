@@ -4718,6 +4718,28 @@ fn stop_restores(window: &mut Window) -> Vec<SoundPlayId> {
     })
 }
 
+/// The names of what every drawing of the panel since [`junto_client::ui::record_controls`]
+/// had of a play that is stopped: Stop and the reason of a refusal, in their order, also one
+/// that a later drawing did not have. The last drawing is made here and must have the button
+/// of `sound`, so that a record without drawings of the panel fails.
+#[track_caller]
+fn stops_drawn(window: &mut Window, sound: &ServerSound) -> Vec<String> {
+    window.cx.update(|window, _| window.refresh());
+    window.settle();
+    let drawn = junto_client::ui::take_controls();
+    assert!(
+        drawn
+            .iter()
+            .any(|control| control.name == server_key(sound)),
+        "no drawing of the panel was recorded: {drawn:?}"
+    );
+    drawn
+        .into_iter()
+        .map(|control| control.name.to_string())
+        .filter(|name| ["soundboard-stop", "soundboard-refused"].contains(&name.as_str()))
+        .collect()
+}
+
 /// The refused end of `play_id`, a play of 10 seconds that started at `started`, reached the
 /// window before the end of its time, and the window shows Stop for that play with the
 /// reason.
@@ -4924,6 +4946,7 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     window.until("the start event of C reached the window", |window| {
         own_listed(window).is_some_and(|play| play != second)
     });
+    junto_client::ui::record_controls();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4932,6 +4955,11 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
         stop_failures(window).contains(&second)
     });
     window.pass(Duration::from_millis(500));
+    let drawn = stops_drawn(window, &sounds[0]);
+    assert!(
+        drawn.is_empty(),
+        "a drawing had Stop or the reason for B after the refusal of its end: {drawn:?}"
+    );
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
@@ -4977,6 +5005,7 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     });
     // The server ends C by its time; its end event before the answer would play nothing.
     proxy.hold_events();
+    junto_client::ui::record_controls();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4993,6 +5022,11 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     assert!(
         elapsed < Duration::from_secs(10),
         "B is {elapsed:?} into its 10 s on the held clock"
+    );
+    let drawn = stops_drawn(window, &sounds[0]);
+    assert!(
+        drawn.is_empty(),
+        "a drawing had Stop or the reason for B after the refusal of its end: {drawn:?}"
     );
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");

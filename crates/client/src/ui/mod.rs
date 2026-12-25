@@ -91,6 +91,8 @@ pub use pattern::{Band, BandKind, Meter, selection_mark};
 pub use picture::DrawnPicture;
 #[cfg(feature = "test-support")]
 pub use picture::{PaintRecord, PaintedPicture, record_painted_pictures, take_painted_pictures};
+#[cfg(feature = "test-support")]
+pub(crate) use placed::placed;
 pub(crate) use placed::strip;
 pub use placed::{Placed, outside};
 #[cfg(feature = "test-support")]

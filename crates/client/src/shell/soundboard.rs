@@ -215,9 +215,16 @@ impl Shell {
         // upward from its bottom, so they move no control (ADR 0730).
         let refused = board.refused.clone().map(|reason| {
             let reason: SharedString = reason.into();
-            line("soundboard-refused", reason.clone(), colors.cinnabar_ink)
+            let name = "soundboard-refused";
+            let line = line(name, reason.clone(), colors.cinnabar_ink)
                 .role(Role::Status)
-                .aria_label(reason)
+                .aria_label(reason.clone());
+            // Each drawing of the reason is recorded as one of a control is.
+            #[cfg(feature = "test-support")]
+            let line =
+                line.relative()
+                    .child(crate::ui::placed(name.into(), Some(reason), None, false));
+            line
         });
         let reason = board.unusable.map(|unusable| {
             line(
