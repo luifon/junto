@@ -1577,3 +1577,102 @@ async fn background_notices_refresh_the_thread_without_channel_events() {
     })
     .await;
 }
+
+/// A reply makes its thread followed: the unread threads are read, and the events of the
+/// same change arrive while that read is on its way, the notice of the reply among them.
+/// Every notice is marked read before the answer arrives. The kept notice event changes no
+/// thread, and the answer does not put the unread notice back (ADR 0719).
+#[tokio::test(start_paused = true)]
+async fn an_unread_threads_answer_preserves_a_notice_marked_read() {
+    let room = room().await;
+    let rig = &room.rig;
+    let root = root_of(&room);
+    let answer = reply(&room, &root, 4, "a reply");
+    // A thread that no event names: its arrival shows that the answer was taken.
+    let other = room.chat(|chat| chat.messages[0].clone());
+    room.chat(|chat| {
+        chat.threads = vec![unread(&root, 0, 4, 1), unread(&other, 0, 5, 1)];
+    });
+    let threads = rig.http.hold_answers(UNREAD);
+    let _notices = rig.http.hold("/notifications");
+    let asked = room.sent_to(UNREAD);
+    let notice = Notification {
+        kind: NotificationKind::Thread,
+        ..notice_of(&answer)
+    };
+    let stated = |id: u64, event: Event| junto_protocol::events::StreamEvent {
+        id,
+        at: time(),
+        event,
+    };
+    room.peer
+        .send(&ServerMessage::Change {
+            position: 43,
+            events: vec![
+                stated(
+                    41,
+                    Event::ThreadFollowChanged {
+                        root_id: root.id,
+                        following: true,
+                        follow_setting: None,
+                    },
+                ),
+                stated(
+                    42,
+                    Event::MessageChanged {
+                        place: answer.place,
+                        message_id: answer.id,
+                        position: answer.position,
+                        deleted: false,
+                        thread_root: Some(root.id),
+                        thread: Some(unread(&root, 0, 4, 1)),
+                    },
+                ),
+                stated(
+                    43,
+                    Event::NotificationChanged {
+                        message_id: answer.id,
+                        notice: Some(notice.clone()),
+                    },
+                ),
+            ],
+        })
+        .await;
+    rig.model_when("the unread notice", |model| {
+        model.cursor.position == 43 && model.notices == std::slice::from_ref(&notice)
+    })
+    .await;
+    room.until_sent_to(UNREAD, asked + 1).await;
+
+    // Every notice is read; the list that this asks for does not answer.
+    let read_at = time() + ::time::Duration::seconds(1);
+    room.peer
+        .event(
+            44,
+            Event::NotificationsRead {
+                until: notice.created_at,
+                read_at,
+            },
+        )
+        .await;
+    rig.model_when("the read notice", |model| {
+        model.cursor.position == 44
+            && model.notices.len() == 1
+            && model.notices[0].read_at == Some(read_at)
+    })
+    .await;
+
+    threads.add_permits(1);
+    let model = rig
+        .model_when("the answer of the unread threads", |model| {
+            model.thread_state(other.id).is_some()
+        })
+        .await;
+    // A second read keeps no event from before the notices were read, and its answer would
+    // pass without the rule.
+    assert_eq!(room.sent_to(UNREAD), asked + 1);
+    assert_eq!(model.cursor.position, 44);
+    assert_eq!(model.notices.len(), 1);
+    assert_eq!(model.notices[0].id, notice.id);
+    assert_eq!(model.notices[0].read_at, Some(read_at));
+}

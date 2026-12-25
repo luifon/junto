@@ -545,6 +545,30 @@ fn a_change_of_the_follow_choice_changes_the_thread_and_reads_the_lists_again() 
     assert_eq!(follow.load, [Part::UnreadThreads]);
 }
 
+/// A notice event is kept by a read of the unread threads only when it asks for that read
+/// itself: applied again after the answer, a stated notice would put back a notice that a
+/// later event marked read (ADR 0719).
+#[test]
+fn the_unread_threads_keep_a_notice_event_only_when_it_asks_for_them() {
+    let mut model = scene().model();
+    let notice = notice_at(0, false);
+    let stated = Event::NotificationChanged {
+        message_id: notice.message_id,
+        notice: Some(notice.clone()),
+    };
+    let unstated = Event::NotificationChanged {
+        message_id: notice.message_id,
+        notice: None,
+    };
+    model.lists_follow_events = true;
+    assert!(!Part::UnreadThreads.concerns(&stated, &model));
+    assert!(Part::UnreadThreads.concerns(&unstated, &model));
+    assert!(Part::Notices.concerns(&stated, &model));
+    model.lists_follow_events = false;
+    assert!(Part::UnreadThreads.concerns(&stated, &model));
+    assert!(Part::UnreadThreads.concerns(&unstated, &model));
+}
+
 #[test]
 fn a_change_of_the_default_of_a_workspace_sets_the_level_and_reloads_the_state() {
     let mut scene = scene();
