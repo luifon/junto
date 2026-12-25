@@ -252,8 +252,10 @@ fn the_mute_states_are_sent_after_each_resume_and_read_in_their_turn() {
     );
 }
 
-/// After a new connection of its session the room sends the track permissions before it
-/// publishes the tracks again (ADR 0737). The media server holds no permissions for the new
+/// After a new connection of its session the room sends the track permissions before it lets
+/// the engine end the reconnection, and so before any track is published in the session: the
+/// tracks that it publishes again, and one of an earlier reconnect or of the application whose
+/// request waits for that end (ADR 0733, ADR 0737). The media server holds no permissions for the new
 /// session, so a track published again before them reaches every participant, also a client
 /// from before several shares that may receive only the share of the lowest slot.
 #[test]
@@ -277,6 +279,16 @@ fn the_track_permissions_are_sent_before_the_tracks_are_published_again() {
     assert!(
         permissions < publish,
         "handle_restarted publishes the tracks again before it sends the track permissions"
+    );
+    let answers: Vec<usize> = code.match_indices("tx.send(").map(|(at, _)| at).collect();
+    assert_eq!(answers.len(), 1, "handle_restarted answers the engine once");
+    let sent = code[permissions..]
+        .find(".await;")
+        .expect("handle_restarted does not wait until the track permissions are sent")
+        + permissions;
+    assert!(
+        sent < answers[0],
+        "handle_restarted lets the engine end the reconnection before it sent the track permissions"
     );
 }
 

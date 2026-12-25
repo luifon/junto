@@ -66,9 +66,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldPublication {
+    /// A track of this source is to be published, and its request does not wait for a session
+    /// yet.
+    Begun(TrackSource),
+    /// The permission allows the request for a track of this source, and it is not sent yet.
+    Permitted(TrackSource),
     /// The media server answered the request for a track of this source, and the track has
     /// no sender yet.
     Answered(TrackSource),
+    /// The session connected anew, and holds neither the track permissions nor a request.
+    Installed,
     /// The session connected anew, and no track of the session before was taken yet.
     Again,
 }
@@ -510,7 +517,17 @@ impl LocalParticipant {
         }
         // Modified: the request, the sender and the entry of the publication belong to one
         // session: `session` holds a reconnection back until this function ends.
-        let (session, track_info) = self.inner.rtc_engine.add_track(req).await?;
+        #[cfg(feature = "test-support")]
+        self.held(HeldPublication::Begun(options.source)).await;
+        let permitted = || async {
+            let permitted = self.may_publish(options.source);
+            #[cfg(feature = "test-support")]
+            if permitted {
+                self.held(HeldPublication::Permitted(options.source)).await;
+            }
+            permitted
+        };
+        let (session, track_info) = self.inner.rtc_engine.add_track(req, permitted).await?;
         #[cfg(feature = "test-support")]
         self.held(HeldPublication::Answered(options.source)).await;
         let publication = LocalTrackPublication::new(track_info.clone(), track.clone());
@@ -782,7 +799,7 @@ impl LocalParticipant {
     // Modified: added.
     /// Whether the permission of the participant lets it send a track of this source. The
     /// media server does not answer a request for another one.
-    pub(crate) fn may_publish(&self, source: TrackSource) -> bool {
+    fn may_publish(&self, source: TrackSource) -> bool {
         let source = proto::TrackSource::from(source) as i32;
         self.permission().map_or(true, |permission| {
             let sources = &permission.can_publish_sources;

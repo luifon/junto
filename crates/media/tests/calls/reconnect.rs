@@ -666,9 +666,41 @@ async fn two_reconnects_that_read_the_same_tracks_publish_each_once() {
     .await;
 }
 
-/// A request that the session before never answers: the media server does not answer the
-/// request for a source that the person may not send. The reconnect does not wait for its
-/// end, and the call library makes the request again in the new session.
+/// A track of the first reconnect waits for the session of the second one, and a block arrives
+/// before the second one ends. No request goes out for the microphone, so nothing waits for its
+/// answer, and the end of the block publishes it anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_block_while_a_track_waits_for_the_next_session_is_not_asked_against() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two_with_every_track().await;
+        let library = ann.library().await;
+        let begun =
+            library.hold_publication_for_test(HeldPublication::Begun(TrackSource::Microphone));
+        ann.engine.simulate_full_reconnect();
+        let begun = entered("the microphone is to be published again", begun).await;
+        let installed = library.hold_publication_for_test(HeldPublication::Installed);
+        ann.engine.simulate_full_reconnect();
+        let installed = entered("the second session, before its reconnect ends", installed).await;
+        let _ = begun.send(());
+        ann.block().await;
+        let _ = installed.send(());
+        let released = tokio::time::Instant::now();
+        ann.until_connected().await;
+        let waited = released.elapsed();
+        ann.until_at_the_server(&BLOCKED).await;
+        ann.unblock().await;
+        every_track_arrives(&ann, &ben).await;
+        assert!(waited < WITHOUT_A_REFUSED_REQUEST, "waited {waited:?}");
+    })
+    .await;
+}
+
+/// A request that the session before never answers: the permission is taken after the call
+/// library read it, and the media server does not answer the request for a source that the
+/// person may not send. The reconnect does not wait for its end, and the call library makes the
+/// request again in the new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_request_without_an_answer_is_made_again_in_the_new_session() {
@@ -676,9 +708,8 @@ async fn a_request_without_an_answer_is_made_again_in_the_new_session() {
         let _media = media_server_shared().await;
         let (ann, _ben) = two().await;
         let library = ann.library().await;
-        ann.permit(&["MICROPHONE"]).await;
-        ann.until("the permission arrives", |state| !state.soundboard_allowed)
-            .await;
+        let asked =
+            library.hold_publication_for_test(HeldPublication::Permitted(TrackSource::Camera));
         let source = NativeVideoSource::new(
             VideoResolution {
                 width: 320,
@@ -697,6 +728,11 @@ async fn a_request_without_an_answer_is_made_again_in_the_new_session() {
                 .publish_track(LocalTrack::Video(track), options)
                 .await
         });
+        let asked = entered("the request of the camera", asked).await;
+        ann.permit(&["MICROPHONE"]).await;
+        ann.until("the permission arrives", |state| !state.soundboard_allowed)
+            .await;
+        let _ = asked.send(());
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             !request.is_finished(),
