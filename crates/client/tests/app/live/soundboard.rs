@@ -5359,6 +5359,36 @@ fn prepared_once(window: &mut Window) {
     assert!(prepares == 1 && plays(window).is_empty(), "{sent:?}");
 }
 
+/// When the other person received the soundboard track of `member` unmuted for the play whose
+/// unmute the engine of the member gave at `given.0`; nothing while the track is not received
+/// unmuted, or only for an earlier unmute, as the one of a priming. When the track was unmuted
+/// already (`given.1`), no further mute event comes: then it is unmuted for the play from the
+/// start of the play.
+fn unmuted_for(
+    received: &junto_media::engine::soundboard::SoundboardCheck,
+    member: AccountId,
+    given: (tokio::time::Instant, bool),
+) -> Option<std::time::Instant> {
+    let (given_at, already) = given;
+    received
+        .received_tracks
+        .iter()
+        .filter(|(person, sid)| {
+            *person == member && received.remote_muted.contains(&(sid.clone(), false))
+        })
+        .find_map(|(_, sid)| {
+            let last = received.remote_mutes.iter().rfind(|(of, ..)| of == sid);
+            match last {
+                Some((_, false, at)) if *at >= given_at => Some(*at),
+                Some((_, false, _)) if already => Some(given_at),
+                Some(_) => None,
+                // The track was published to this person unmuted: no event of it came.
+                None => (received.at >= given_at).then_some(received.at),
+            }
+        })
+        .map(tokio::time::Instant::into_std)
+}
+
 /// The member presses `sound` in the open panel, and the administrator hears it. The server
 /// ends the play by its length after it took the request, and the other person hears the sound
 /// only while its announce holds the gate open, while a press, a drawing or the media of a
@@ -5367,20 +5397,26 @@ fn prepared_once(window: &mut Window) {
 /// person receives the soundboard track of the member unmuted, and the events of the server
 /// and the clock of the own play are held until the other person hears it: neither the end
 /// event nor the time of the play puts the play away before Stop is drawn. The other person
-/// receives the track unmuted within `GRANT_OF_A_LISTENER` of when the window gave the play
-/// to the engine: a listener whose announce came with that play would have closed its gate
-/// by then.
+/// receives the track unmuted for this play ([`unmuted_for`]) within `GRANT_OF_A_LISTENER` of
+/// when the window gave the play to the engine: a listener whose announce came with that play
+/// would have closed its gate by then. Both times are those of the engines and the window, so
+/// a late step of the test does not move them; a step so late that the sound of 3 s is over
+/// before its announce still fails, at the hearing.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
     let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
     ready(window, sound);
     let call = call_id(window, &scene.target);
     let member = own_account(window);
-    let identity = window
+    let sender = window
         .state
-        .read_with(&window.cx, |state, _| state.calls().view().call)
-        .unwrap()
-        .identity;
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let started = scene
+        .world
+        .run(sender.soundboard_check())
+        .expect("the engine of the member answers")
+        .play_unmutes
+        .len();
     let given = plays(window).len();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
@@ -5404,22 +5440,41 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         .unwrap();
     let play_id = own_play(window).unwrap().play_id;
     loop {
-        let check = scene.world.run(scene.caller.calls.sound_check());
-        let seen_at = std::time::Instant::now();
-        let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
+        let sent = scene
+            .world
+            .run(sender.soundboard_check())
+            .expect("the engine of the member answers");
+        let received = scene
+            .world
+            .run(scene.caller.calls.soundboard_check())
+            .expect("the engine of the other person answers");
+        let unmuted = sent
+            .play_unmutes
+            .get(started)
+            .and_then(|given| unmuted_for(&received, member, *given));
+        let after = |at: std::time::Instant| at.saturating_duration_since(given_at);
+        let seen = after(unmuted.unwrap_or(received.at.into_std()));
         assert!(
-            seen_at - given_at < GRANT_OF_A_LISTENER,
-            "{:?} after the play the other person does not receive the soundboard track of the \
-             member unmuted by an answer within the bound: {tracks:?}",
-            seen_at - given_at
+            seen < GRANT_OF_A_LISTENER,
+            "{seen:?} after the play the other person {} the soundboard track of the member \
+             unmuted for that play: the own unmutes of the member {:?}, the received tracks \
+             {:?}, muted {:?}, their mute events {:?}, read at {:?}, the play given at \
+             {given_at:?}",
+            if unmuted.is_some() {
+                "received"
+            } else {
+                "does not receive"
+            },
+            &sent.play_unmutes[started..],
+            received.received_tracks,
+            received.remote_muted,
+            received.remote_mutes,
+            received.at
         );
-        if tracks.iter().any(|(of, source, subscribed, muted)| {
-            *of == identity && source == "Unknown" && *subscribed && !*muted
-        }) {
+        if unmuted.is_some() {
             eprintln!(
-                "the other person receives the soundboard track of the member unmuted {:?} \
-                 after the play",
-                seen_at - given_at
+                "the other person receives the soundboard track of the member unmuted {seen:?} \
+                 after the play"
             );
             break;
         }
