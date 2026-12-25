@@ -5,7 +5,11 @@
 //! the play. A run clicks for a listener when one of its first 10 frames after the play that are
 //! not quiet, wherever quiet frames fall among them, has a peak of at least 30,000. Each of those
 //! frames that does not click and is not low holds the tone alone at most at its level; of the
-//! frame in which the decoder's sound starts only the level is checked.
+//! frame in which the decoder's sound starts only the level is checked. On a busy machine a
+//! packet can come too late for the receiver, which then makes up sound that fades (loss
+//! concealment) and lets the tone rise again. The statistics of the call library tell it: in such
+//! a run the tone is not judged at that listener and the run is made again, while the clicks and
+//! the levels still count.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,8 +17,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use junto_media::engine::Controls;
 use junto_media::engine::soundboard::Soundboard;
-use livekit::prelude::RemoteTrack;
+use livekit::prelude::{RemoteAudioTrack, RemoteTrack};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::stats::RtcStats;
 use tokio::time::Instant;
 
 use crate::limit::{limited, restart_limit, step};
@@ -48,6 +53,9 @@ const RUNS: usize = 5;
 /// The runs in which Cal, who receives no packet of the track before the play, may click: the
 /// stated limit of ADR 0709.
 const CAL_CLICKS: usize = 1;
+/// One run of this many, and at least one, may be made again because the receiver of a listener
+/// made up sound for late packets.
+const CONCEALED_ONE_OF: usize = 5;
 
 /// The test sound of the measuring rounds: 1 s of a tone of 1,000 Hz at 8,000.
 fn sound() -> Arc<[i16]> {
@@ -66,6 +74,7 @@ type Frames = Arc<Mutex<Vec<(Instant, Vec<i16>)>>>;
 struct Tap {
     identity: String,
     name: String,
+    track: RemoteAudioTrack,
     frames: Frames,
 }
 
@@ -112,6 +121,7 @@ impl Probe {
                         taps.lock().unwrap().push(Tap {
                             identity: participant.identity().as_str().to_owned(),
                             name: publication.name(),
+                            track,
                             frames,
                         });
                     }
@@ -144,6 +154,65 @@ impl Probe {
             assert!(started.elapsed() < STEP, "no subscription to {name}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The samples of a tap that its receiver has made up for missing packets, without those of
+    /// silence.
+    async fn concealed(&self, index: usize) -> u64 {
+        let track = self.taps.lock().unwrap()[index].track.clone();
+        let stats = tokio::time::timeout(STEP, track.get_stats())
+            .await
+            .expect("the statistics come in time")
+            .expect("the statistics of the track");
+        stats
+            .into_iter()
+            .find_map(|stat| match stat {
+                RtcStats::InboundRtp(inbound) => Some(
+                    inbound
+                        .inbound
+                        .concealed_samples
+                        .saturating_sub(inbound.inbound.silent_concealed_samples),
+                ),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// `concealed` from the last reading before the sound of a play is received to the first one after
+    /// its last row.
+    async fn concealed_in_rows(&self, index: usize, command: Instant) -> u64 {
+        let mut before = self.concealed(index).await;
+        loop {
+            let now = self.concealed(index).await;
+            let peaks = Heard::of(&self.frames(index, command, None)).peaks;
+            if peaks.iter().all(|peak| *peak < RISE_PEAK) {
+                before = now;
+            }
+            if peaks.len() == ROWS || command.elapsed() >= PLAY_SPAN {
+                return self.concealed(index).await.saturating_sub(before);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Each frame of a tap received from `from` on, for the message of a failure: when, its
+    /// peak, and the fit of the tone of a frame that is not quiet.
+    fn trace(&self, index: usize, from: Instant) -> String {
+        let taps = self.taps.lock().unwrap();
+        let frames = taps[index].frames.lock().unwrap();
+        frames
+            .iter()
+            .filter(|(at, _)| *at >= from)
+            .map(|(at, frame)| {
+                let (at, peak) = ((*at - from).as_secs_f32() * 1_000.0, peak(frame));
+                if peak > QUIET {
+                    format!("{at:.0}:{peak}/{:.3}", tone_fit(frame))
+                } else {
+                    format!("{at:.0}:{peak}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The frames of a tap received from `from` on, before `to`.
@@ -223,9 +292,27 @@ struct Heard {
     fits: Vec<f64>,
     changes: Vec<usize>,
     first8: Vec<Vec<i16>>,
+    /// The samples, not of silence, that the receiver made up for missing packets from the last
+    /// reading before the sound until the rows were received.
+    concealed: u64,
 }
 
 impl Heard {
+    fn concealed(self, concealed: u64) -> Self {
+        Self { concealed, ..self }
+    }
+
+    /// The receiver made up sound, so the tone of the rows is not judged: there are 10 rows,
+    /// and none that does not click is above the level of the tone.
+    fn concealed_only(&self) -> bool {
+        self.concealed > 0
+            && self.peaks.len() == ROWS
+            && self
+                .peaks
+                .iter()
+                .all(|peak| *peak >= FULL || *peak <= *TONE_PEAK.end())
+    }
+
     fn of(frames: &[Vec<i16>]) -> Self {
         let loud: Vec<&Vec<i16>> = frames
             .iter()
@@ -241,6 +328,7 @@ impl Heard {
                 .iter()
                 .map(|frame| frame.iter().step_by(2).take(8).copied().collect())
                 .collect(),
+            concealed: 0,
         }
     }
 
@@ -288,6 +376,8 @@ struct Run {
     one_before: (usize, i32),
     /// The highest peak that Ben's sink played from his receipt of the track to the play.
     ben_before: i32,
+    /// What One and Cal received from the play on, by `Probe::trace`.
+    traces: [String; 2],
 }
 
 /// Ann's soundboard track is published muted and no play or priming runs.
@@ -326,8 +416,15 @@ async fn priming_run() -> Run {
     ben.host.clear_played();
     let command = Instant::now();
     ann.engine.soundboard(Soundboard::Play(sound(), command));
-    tokio::time::sleep_until(command + ANNOUNCE_AFTER).await;
-    let (play, _) = ben.announce(&ann);
+    let announce = async {
+        tokio::time::sleep_until(command + ANNOUNCE_AFTER).await;
+        ben.announce(&ann).0
+    };
+    let (play, one_concealed, cal_concealed) = tokio::join!(
+        announce,
+        probe.concealed_in_rows(one, command),
+        cal.concealed_in_rows(cal_tap, command)
+    );
     tokio::time::sleep_until(command + PLAY_SPAN).await;
     ben.engine.soundboard(Soundboard::Ended {
         person: ann.account,
@@ -336,13 +433,14 @@ async fn priming_run() -> Run {
     settled(&ann).await;
     let before = probe.frames(one, prepared, Some(command));
     let run = Run {
-        one: Heard::of(&probe.frames(one, command, None)),
-        cal: Heard::of(&cal.frames(cal_tap, command, None)),
+        one: Heard::of(&probe.frames(one, command, None)).concealed(one_concealed),
+        cal: Heard::of(&cal.frames(cal_tap, command, None)).concealed(cal_concealed),
         one_before: (
             before.len(),
             before.iter().map(|frame| peak(frame)).max().unwrap_or(0),
         ),
         ben_before,
+        traces: [probe.trace(one, command), cal.trace(cal_tap, command)],
     };
     ann.engine.close().await;
     ben.engine.close().await;
@@ -364,13 +462,17 @@ async fn a_first_play_after_a_prepare_does_not_click() {
     limited(async {
         let _media = media_server_shared().await;
         let mut clicks = (Vec::new(), Vec::new());
-        for number in 1..=runs {
+        let mut again = Vec::new();
+        let may_repeat = (runs / CONCEALED_ONE_OF).max(1);
+        let mut number = 0;
+        while number < runs + again.len() {
+            number += 1;
             restart_limit();
             let run = priming_run().await;
             println!(
                 "run {number}: One {} frames, peaks {:?}, tone fits {:.3?}; Cal {} frames, \
                  peaks {:?}, tone fits {:.3?}; One from the prepare to the play {} frames of \
-                 peak {}; Ben before the play {}",
+                 peak {}; Ben before the play {}; made up {} and {} samples",
                 run.one.frames,
                 run.one.peaks,
                 run.one.fits,
@@ -379,7 +481,9 @@ async fn a_first_play_after_a_prepare_does_not_click() {
                 run.cal.fits,
                 run.one_before.0,
                 run.one_before.1,
-                run.ben_before
+                run.ben_before,
+                run.one.concealed,
+                run.cal.concealed
             );
             if run.one.clicks() > 0 {
                 println!("run {number}: One clicks, {:?}", run.one.first8);
@@ -389,16 +493,34 @@ async fn a_first_play_after_a_prepare_does_not_click() {
                 println!("run {number}: Cal clicks, {:?}", run.cal.first8);
                 clicks.1.push(number);
             }
+            let click = run.one.clicks() + run.cal.clicks() > 0;
+            if click || !run.one.holds_the_tone() || !run.cal.holds_the_tone() {
+                let [one, cal] = &run.traces;
+                println!(
+                    "run {number}: the frames from the play on, ms:peak/fit: One {one}; Cal {cal}"
+                );
+            }
+            let judged = [&run.one, &run.cal].map(Heard::holds_the_tone);
             assert!(
-                run.one.holds_the_tone() && run.cal.holds_the_tone(),
+                (judged[0] || run.one.concealed_only()) && (judged[1] || run.cal.concealed_only()),
                 "run {number}: One {:?}, Cal {:?}",
                 run.one,
                 run.cal
             );
+            if judged != [true, true] {
+                again.push(number);
+                assert!(
+                    again.len() <= may_repeat,
+                    "the receivers made up sound for late packets in the runs {again:?}: One {:?}, \
+                     Cal {:?}",
+                    run.one,
+                    run.cal
+                );
+            }
             assert!(run.ben_before <= QUIET, "Ben played the priming");
         }
         println!(
-            "clicks in {runs} runs: One {:?}, Cal {:?}",
+            "clicks in {number} runs: One {:?}, Cal {:?}; the tone not judged in {again:?}",
             clicks.0, clicks.1
         );
         assert!(
@@ -489,4 +611,33 @@ fn a_low_start_and_a_frame_in_which_the_tone_starts_hold_it() {
     assert_eq!(heard.peaks[0], 30, "{heard:?}");
     assert!(heard.fits[1] >= 0.99, "{heard:?}");
     assert!(heard.holds_the_tone(), "{heard:?}");
+}
+
+#[test]
+fn a_gap_in_the_tone_is_accepted_only_when_the_receiver_made_up_sound() {
+    let mut frames = vec![vec![0i16; 960]; 12];
+    frames.extend(tone_frames(2));
+    let other = |hz: f32, level: f32| -> Vec<i16> {
+        (0..480)
+            .map(|index| {
+                let time = index as f32 / 48_000.0;
+                (level * (std::f32::consts::TAU * hz * time).sin()) as i16
+            })
+            .flat_map(|sample| [sample, sample])
+            .collect()
+    };
+    frames.push(other(300.0, 1_280.0));
+    frames.extend(tone_frames(20));
+    let heard = Heard::of(&frames);
+    assert!(
+        !heard.holds_the_tone() && !heard.concealed_only(),
+        "{heard:?}"
+    );
+    assert!(heard.concealed(480).concealed_only());
+    // Sound above the level of the tone is a failure also then, and a click stays a click.
+    frames[14] = other(300.0, 12_000.0);
+    assert!(!Heard::of(&frames).concealed(480).concealed_only());
+    frames[14] = vec![32_000; 960];
+    let heard = Heard::of(&frames).concealed(480);
+    assert_eq!(heard.clicks(), 1, "{heard:?}");
 }
