@@ -1253,6 +1253,21 @@ impl Actor {
     }
 
     async fn internal(&mut self, message: Internal, events: &mut Option<Events>) {
+        // While the call library still restores the connection, a withdrawn track can return:
+        // the time for it begins again.
+        if self.connection() == Connection::Reconnecting
+            && matches!(
+                message,
+                Internal::MicrophoneDue(_) | Internal::CameraDue(..) | Internal::ShareTrackDue(..)
+            )
+        {
+            let internal = self.internal.clone();
+            self.runtime.spawn(async move {
+                tokio::time::sleep(PUBLISH_LIMIT).await;
+                let _ = internal.send(message);
+            });
+            return;
+        }
         match message {
             Internal::CameraStarted(generation) => self.camera_started(generation),
             Internal::CameraEnded(generation, error) => self.camera_ended(generation, error),

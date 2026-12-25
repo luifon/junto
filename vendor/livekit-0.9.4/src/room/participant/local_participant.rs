@@ -13,7 +13,9 @@
 // limitations under the License.
 //
 // Modified: this file differs from the published livekit 0.9.4 by
-// `LocalParticipant::send_mute_states`.
+// `LocalParticipant::send_mute_states`, by the publication of a track in one session
+// (`publish_track_with_video_send_encodings`), and by `take_publication` and `may_publish`,
+// which the room uses to publish the tracks again.
 
 use std::{
     collections::HashMap,
@@ -53,9 +55,26 @@ use livekit_protocol as proto;
 use livekit_signaling::SignalError;
 use parking_lot::{Mutex, RwLock};
 use proto::request_response::Reason;
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Modified: added.
+/// A step of the publication of the local tracks at which a test holds the call library.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPublication {
+    /// The media server answered the request for a track of this source, and the track has
+    /// no sender yet.
+    Answered(TrackSource),
+    /// The session connected anew, and no track of the session before was taken yet.
+    Again,
+}
+
+#[cfg(feature = "test-support")]
+type PublicationHold = (HeldPublication, oneshot::Sender<()>, oneshot::Receiver<()>);
 
 type LocalTrackPublishedHandler = Box<dyn Fn(LocalParticipant, LocalTrackPublication) + Send>;
 type LocalTrackUnpublishedHandler = Box<dyn Fn(LocalParticipant, LocalTrackPublication) + Send>;
@@ -79,6 +98,9 @@ struct LocalInfo {
     all_participants_allowed: Mutex<bool>,
     track_permissions: Mutex<Vec<ParticipantTrackPermission>>,
     session: RwLock<Option<Weak<RoomSession>>>,
+    // Modified: added.
+    #[cfg(feature = "test-support")]
+    holds: Mutex<Vec<PublicationHold>>,
 }
 
 #[derive(Clone)]
@@ -137,7 +159,37 @@ impl LocalParticipant {
                 all_participants_allowed: Mutex::new(true),
                 track_permissions: Mutex::new(vec![]),
                 session: Default::default(),
+                #[cfg(feature = "test-support")]
+                holds: Default::default(),
             }),
+        }
+    }
+
+    // Modified: added.
+    /// Holds the next publication that comes to this step. The first value ends when it
+    /// waits there; it goes on when the second one is used or dropped.
+    #[cfg(feature = "test-support")]
+    pub fn hold_publication_for_test(
+        &self,
+        step: HeldPublication,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        self.local.holds.lock().push((step, entered, released));
+        (waiting, release)
+    }
+
+    // Modified: added.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn held(&self, step: HeldPublication) {
+        let hold = {
+            let mut holds = self.local.holds.lock();
+            let at = holds.iter().position(|(held, _, _)| *held == step);
+            at.map(|at| holds.remove(at))
+        };
+        if let Some((_, entered, released)) = hold {
+            let _ = entered.send(());
+            let _ = released.await;
         }
     }
 
@@ -411,6 +463,8 @@ impl LocalParticipant {
         req.packet_trailer_features =
             options.frame_metadata_features.to_proto().into_iter().map(|f| f as i32).collect();
 
+        let requested_muted = req.muted; // Modified: added.
+
         let mut encodings = Vec::default();
         match &track {
             LocalTrack::Video(video_track) => {
@@ -454,7 +508,11 @@ impl LocalParticipant {
                 });
             }
         }
-        let track_info = self.inner.rtc_engine.add_track(req).await?;
+        // Modified: the request, the sender and the entry of the publication belong to one
+        // session: `session` holds a reconnection back until this function ends.
+        let (session, track_info) = self.inner.rtc_engine.add_track(req).await?;
+        #[cfg(feature = "test-support")]
+        self.held(HeldPublication::Answered(options.source)).await;
         let publication = LocalTrackPublication::new(track_info.clone(), track.clone());
         track.update_info(track_info); // Update sid + source
 
@@ -462,7 +520,7 @@ impl LocalParticipant {
         publication.set_track(Some(track.clone().into()));
 
         let transceiver =
-            self.inner.rtc_engine.create_sender(track.clone(), options.clone(), encodings).await?;
+            session.create_sender(track.clone(), options.clone(), encodings).await?;
 
         track.set_transceiver(Some(transceiver));
 
@@ -515,6 +573,11 @@ impl LocalParticipant {
 
         publication.update_publish_options(options);
         self.add_publication(TrackPublication::Local(publication.clone()));
+        // Modified: a change of the mute state since the request sent nothing, because the
+        // track had no publication.
+        if track.is_muted() != requested_muted {
+            self.send_mute_states();
+        }
 
         if let Some(local_track_published) = self.local.events.local_track_published.lock().as_ref()
         {
@@ -672,36 +735,59 @@ impl LocalParticipant {
         sid: &TrackSid,
         // _stop_on_unpublish: bool,
     ) -> RoomResult<LocalTrackPublication> {
-        let publication = self.remove_publication(sid);
-        if let Some(TrackPublication::Local(publication)) = publication {
-            let track = publication.track().unwrap();
-            let remove_result = {
-                let sender = track.transceiver().unwrap().sender();
-                self.inner.rtc_engine.remove_track(sender)
-            };
+        // Modified: through `take_publication`.
+        let Some((publication, _, removed)) = self.take_publication(sid) else {
+            return Err(RoomError::Internal("track not found".to_string()));
+        };
+        removed?;
+        Ok(publication)
+    }
 
-            // The peer connection may already be closed after a server-initiated
-            // disconnect. Always release the local publication/track graph even
-            // when removing its sender is no longer possible.
-            track.set_transceiver(None);
+    // Modified: the work of `unpublish_track`, for the room too.
+    /// Takes a publication out of the participant, with its track and the result of the
+    /// removal of its sender. Nothing when the participant does not hold it: of two calls for
+    /// one publication, one gets it.
+    pub(crate) fn take_publication(
+        &self,
+        sid: &TrackSid,
+    ) -> Option<(LocalTrackPublication, LocalTrack, EngineResult<()>)> {
+        let Some(TrackPublication::Local(publication)) = self.remove_publication(sid) else {
+            return None;
+        };
+        let track = publication.track()?;
+        let removed = match track.transceiver() {
+            Some(transceiver) => self.inner.rtc_engine.remove_track(transceiver.sender()),
+            None => Ok(()),
+        };
 
-            if let Some(local_track_unpublished) =
-                self.local.events.local_track_unpublished.lock().as_ref()
-            {
-                local_track_unpublished(self.clone(), publication.clone());
-            }
+        // The peer connection may already be closed after a server-initiated
+        // disconnect. Always release the local publication/track graph even
+        // when removing its sender is no longer possible.
+        track.set_transceiver(None);
 
-            publication.set_track(None);
-            if remove_result.is_ok() {
-                self.inner.rtc_engine.publisher_negotiation_needed();
-            }
-
-            remove_result?;
-
-            Ok(publication)
-        } else {
-            Err(RoomError::Internal("track not found".to_string()))
+        if let Some(local_track_unpublished) =
+            self.local.events.local_track_unpublished.lock().as_ref()
+        {
+            local_track_unpublished(self.clone(), publication.clone());
         }
+
+        publication.set_track(None);
+        if removed.is_ok() {
+            self.inner.rtc_engine.publisher_negotiation_needed();
+        }
+
+        Some((publication, track, removed))
+    }
+
+    // Modified: added.
+    /// Whether the permission of the participant lets it send a track of this source. The
+    /// media server does not answer a request for another one.
+    pub(crate) fn may_publish(&self, source: TrackSource) -> bool {
+        let source = proto::TrackSource::from(source) as i32;
+        self.permission().map_or(true, |permission| {
+            let sources = &permission.can_publish_sources;
+            permission.can_publish && (sources.is_empty() || sources.contains(&source))
+        })
     }
 
     /** internal */

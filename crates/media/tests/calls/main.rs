@@ -22,6 +22,7 @@ mod limit;
 mod devices;
 mod executor;
 mod hidden;
+mod reconnect;
 mod rules;
 mod scene;
 mod servers;
