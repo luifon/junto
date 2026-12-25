@@ -607,8 +607,8 @@ pub const SOUND_OF_JUNTO_NOT_SHARED: &str = "Junto does not share its own sound,
 /// itself (ADR 0738).
 pub const SHARE_SHOWS_JUNTO: &str =
     "Your share shows Junto, so it is not drawn here. Others see it.";
-/// The line under an application in the dialog of a share: its windows and the screen whose
-/// area is shared.
+/// The line under an application in the dialog of a share: its windows, their screen, and
+/// the size of the picture.
 pub fn application_picture_detail(windows: usize, screen: usize, size: (u32, u32)) -> String {
     let windows = match windows {
         1 => "1 window".to_owned(),
