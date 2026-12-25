@@ -281,6 +281,9 @@ pub struct SoundboardCheck {
     /// identifier, whether it was a mute (true) or an unmute (false), and when the actor
     /// handled it.
     pub remote_mutes: Vec<(TrackSid, bool, Instant)>,
+    /// The tokens that the media server sent in the place of the one of the join, in their
+    /// order: the last one is the token of the next full new connection.
+    pub refreshed_tokens: Vec<String>,
     /// When the actor read this check.
     pub at: Instant,
 }
@@ -1789,6 +1792,8 @@ pub(super) struct State {
     mute_rankings: u64,
     #[cfg(feature = "test-support")]
     mute_changes: Vec<(TrackSid, bool)>,
+    #[cfg(feature = "test-support")]
+    pub(super) refreshed_tokens: Vec<String>,
     /// The room event that the actor handles now is a mute event: true for a mute, false for
     /// an unmute.
     #[cfg(feature = "test-support")]
@@ -1853,6 +1858,8 @@ impl State {
             mute_rankings: 0,
             #[cfg(feature = "test-support")]
             mute_changes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            refreshed_tokens: Vec::new(),
             #[cfg(feature = "test-support")]
             mute_event: None,
             #[cfg(feature = "test-support")]
@@ -3533,6 +3540,7 @@ impl Actor {
             announced: self.soundboard.announced.clone(),
             play_unmutes: self.soundboard.play_unmutes.clone(),
             remote_mutes: self.soundboard.remote_mutes.clone(),
+            refreshed_tokens: self.soundboard.refreshed_tokens.clone(),
             at: Instant::now(),
         }
     }

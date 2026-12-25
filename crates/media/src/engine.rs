@@ -1613,6 +1613,8 @@ impl Actor {
                 participant: Participant::Remote(participant),
                 publication,
             } => self.soundboard_mute_changed(&participant, &publication),
+            #[cfg(feature = "test-support")]
+            RoomEvent::TokenRefreshed { token } => self.soundboard.refreshed_tokens.push(token),
             _ => {}
         }
     }
