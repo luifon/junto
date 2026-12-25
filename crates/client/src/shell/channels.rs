@@ -670,6 +670,9 @@ impl Shell {
                 let enters = channel.voice.as_ref().is_some_and(|voice| {
                     !matches!(voice.relation, Relation::Inside | Relation::Joining)
                 });
+                // The rows of the channel: its name, its threads and the people of its call.
+                let mut area: Vec<AnyElement> = Vec::new();
+                let after_people = after_occupants;
                 let has_draft = server_id.is_some_and(|server| {
                     !self
                         .draft_mark(
@@ -727,8 +730,6 @@ impl Shell {
                         .map(|server_id| {
                             self.render_channel_menu(server_id, workspace_id, channel, cx)
                         });
-                let held = self.state.clone();
-                let hover = self.state.clone();
                 let drag_name: SharedString = channel.name.clone().into();
                 let status = server_id
                     .and_then(|server| self.voice_status_row(server, channel, theme, window, cx));
@@ -736,30 +737,6 @@ impl Shell {
                     .id(SharedString::from(format!("channel-drop:{channel_id}")))
                     .relative()
                     .flex_none()
-                    .can_drop(move |value, _, cx| {
-                        value.downcast_ref::<PersonDrag>().is_some_and(|person| {
-                            held.read(cx)
-                                .view()
-                                .person_drop(*person, channel_id)
-                                .is_some()
-                        })
-                    })
-                    .drag_over::<PersonDrag>(move |style, person, _, cx| {
-                        if hover
-                            .read(cx)
-                            .view()
-                            .person_drop(*person, channel_id)
-                            .is_some()
-                        {
-                            style.bg(Hsla::from(colors.limestone_hover))
-                        } else {
-                            style
-                        }
-                    })
-                    .on_drop(cx.listener(move |this, person: &PersonDrag, _, cx| {
-                        this.drop_person(*person, channel_id, cx)
-                    }))
-                    .when(after_occupants, |wrapper| wrapper.mt(u(4.0)))
                     // The identifier and not the name: a name comes from the server
                     // and need not be the only one.
                     .debug_selector(move || format!("channel-row:{channel_id}"))
@@ -789,34 +766,17 @@ impl Shell {
                         )
                     });
                 let frame = match section.personal.zip(account_owner) {
-                    Some((location, owner)) => {
-                        // Keep both accepted drag types: moving a person into a call and arranging a channel.
-                        let arranged = self.personal_drop(
-                            frame,
-                            owner,
-                            workspace_id,
-                            location,
-                            Some(channel_id),
-                            cx,
-                        );
-                        let state = self.state.clone();
-                        arranged.can_drop(move |value, _, cx| {
-                            if let Some(drag) = value.downcast_ref::<super::personal::ChannelDrag>()
-                            {
-                                return drag.owner == owner && drag.workspace == workspace_id;
-                            }
-                            value.downcast_ref::<PersonDrag>().is_some_and(|person| {
-                                state
-                                    .read(cx)
-                                    .view()
-                                    .person_drop(*person, channel_id)
-                                    .is_some()
-                            })
-                        })
-                    }
+                    Some((location, owner)) => self.personal_drop(
+                        frame,
+                        owner,
+                        workspace_id,
+                        location,
+                        Some(channel_id),
+                        cx,
+                    ),
                     None => frame,
                 };
-                rows.push(frame.into_any_element());
+                area.push(frame.into_any_element());
                 // The threads of the channel that hold something unread, and the thread
                 // of the side panel.
                 for (place, entry) in channel.threads.iter().enumerate() {
@@ -881,7 +841,7 @@ impl Shell {
                         }
                         _ => None,
                     };
-                    rows.push(
+                    area.push(
                         div()
                             .relative()
                             .flex_none()
@@ -915,7 +875,7 @@ impl Shell {
                         channel_id,
                         root_id,
                     };
-                    rows.push(
+                    area.push(
                         div()
                             .flex_none()
                             .debug_selector(move || format!("draft-thread:{root_id}"))
@@ -966,7 +926,7 @@ impl Shell {
                                 }
                         })
                         .collect();
-                    rows.push(
+                    area.push(
                         crate::ui::in_view::in_view(
                             ("occupants", index),
                             heights,
@@ -999,6 +959,19 @@ impl Shell {
                         .into_any_element(),
                     );
                 }
+                rows.push(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .when(after_people, |area| area.mt(u(4.0)))
+                        .children(area)
+                        .when(channel.voice.is_some(), |area| {
+                            area.child(self.person_drop_target(channel_id, theme, cx))
+                        })
+                        .into_any_element(),
+                );
             }
         }
         if channel_index == 0 {

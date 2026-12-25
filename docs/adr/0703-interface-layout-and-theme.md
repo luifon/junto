@@ -84,6 +84,7 @@ Reason: one action under several names ("Direct call" and "Call"; "Leave", "Leav
 Drag and drop:
 
 - A person can be dragged between voice channels, a channel can be dragged to a new position or category, and a file can be dragged from the desktop into a chat.
+- The whole area of a call in the channel list takes a dragged person: the name row, the rows under it and the rows of the people in the call. It is one drop target with one highlight, a ring and a wash of colour over the whole area, drawn only where the drop does something (`Shell::person_drop_target`). A person dropped on their present call stays there and nothing is asked. Reason: a target of the name row alone refused a drop on the people of the call, which is where a person puts someone who is to join them. Tests: the window tests `calls::a_person_is_dropped_on_any_part_of_a_call` and `live::rules::dragging_a_person_invites_or_moves_and_the_keyboard_reaches_the_same_actions`; `junto-screens` draws `person-drag-over-call` and checks that one highlight is drawn.
 - Each drag action also exists in a menu that the keyboard can reach (ADR 0702).
 - Attaching a file does not depend on a file drop: a file chooser attaches a file on every system. On X11 a file drop from another application did not reach the drop handler of gpui in three of three attempts, and the cause was not found. A drop from a file manager was not tested on any system (`docs/step-0/README.md`, test 2).
 

@@ -1768,6 +1768,23 @@ pub(crate) fn show_call_with_people(
     call: junto_media::calls::ActiveCall,
     people: &[junto_client_core::protocol::ids::AccountId],
 ) {
+    let CallPlace::Channel { channel_id, .. } = call.target.place else {
+        unreachable!("a call of a voice channel")
+    };
+    show_calls_with_people(window, world, call, &[(channel_id, people)]);
+}
+
+/// The window draws these people in the calls of these channels of one workspace, and this
+/// call of this device.
+fn show_calls_with_people(
+    window: &mut Window,
+    world: &World,
+    call: junto_media::calls::ActiveCall,
+    calls: &[(
+        junto_client_core::protocol::ids::ChannelId,
+        &[junto_client_core::protocol::ids::AccountId],
+    )],
+) {
     use std::sync::Arc;
 
     use junto_client::state::view::ServerSnapshot;
@@ -1775,11 +1792,7 @@ pub(crate) fn show_call_with_people(
     use junto_client_core::protocol::call::{Call, CallParticipant, ChannelCall};
     use junto_client_core::protocol::ids::CallId;
 
-    let CallPlace::Channel {
-        workspace_id,
-        channel_id,
-    } = call.target.place
-    else {
+    let CallPlace::Channel { workspace_id, .. } = call.target.place else {
         unreachable!("a call of a voice channel")
     };
     let handle = window
@@ -1790,41 +1803,43 @@ pub(crate) fn show_call_with_people(
     let workspace = (snapshot.workspaces.iter_mut())
         .find(|state| state.workspace.id == workspace_id)
         .unwrap();
-    workspace.calls.retain(|call| call.channel_id != channel_id);
-    workspace.calls.push(ChannelCall {
-        workspace_id,
-        channel_id,
-        in_use: true,
-        call: Some(Call {
-            id: CallId::generate(),
-            place: CallPlace::Channel {
-                workspace_id,
-                channel_id,
-            },
-            started_at: Some(time::OffsetDateTime::now_utc()),
-            lock: None,
-            meeting: None,
-            hides_occupants: false,
-            participants: people
-                .iter()
-                .map(|account_id| CallParticipant {
-                    avatar: None,
-                    account_id: *account_id,
-                    identity: format!("seat-{account_id}"),
-                    joined_at: time::OffsetDateTime::now_utc(),
-                    muted: false,
-                    deafened: false,
-                    microphone_block: None,
-                    sound_block: None,
-                    hand_raised: false,
-                    watching: None,
-                    screen_share: None,
-                    screen_shares: Vec::new(),
-                })
-                .collect(),
-            recording: None,
-        }),
-    });
+    for &(channel_id, people) in calls {
+        workspace.calls.retain(|call| call.channel_id != channel_id);
+        workspace.calls.push(ChannelCall {
+            workspace_id,
+            channel_id,
+            in_use: true,
+            call: Some(Call {
+                id: CallId::generate(),
+                place: CallPlace::Channel {
+                    workspace_id,
+                    channel_id,
+                },
+                started_at: Some(time::OffsetDateTime::now_utc()),
+                lock: None,
+                meeting: None,
+                hides_occupants: false,
+                participants: people
+                    .iter()
+                    .map(|account_id| CallParticipant {
+                        avatar: None,
+                        account_id: *account_id,
+                        identity: format!("seat-{account_id}"),
+                        joined_at: time::OffsetDateTime::now_utc(),
+                        muted: false,
+                        deafened: false,
+                        microphone_block: None,
+                        sound_block: None,
+                        hand_raised: false,
+                        watching: None,
+                        screen_share: None,
+                        screen_shares: Vec::new(),
+                    })
+                    .collect(),
+                recording: None,
+            }),
+        });
+    }
     let fixture = ServerSnapshot {
         model: Some(Arc::new(ServerModel::from_snapshot(snapshot))),
         ..ServerSnapshot::of(&handle)
@@ -1834,6 +1849,136 @@ pub(crate) fn show_call_with_people(
         state.update(cx, |state, cx| state.show_fixture(vec![fixture], cx));
     });
     window.settle();
+}
+
+/// The whole area of a call in the channel list takes a dragged person: its name and the
+/// rows of the people in it. A drop on the own call of the person asks for nothing.
+#[gpui::test]
+fn a_person_is_dropped_on_any_part_of_a_call(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseUpEvent, Pixels, PlatformInput, Point, point, px};
+    use junto_client_core::protocol::WorkspacePermission;
+    use junto_client_core::protocol::ids::AccountId;
+    use junto_client_core::protocol::roles::UpdateWorkspaceRole;
+
+    use crate::harness::selector;
+
+    let world = World::new();
+    let server = world.server("Acme Studio");
+    let admin = world.owner(&server);
+    let (_directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
+    for name in ["Daily", "Focus"] {
+        voice_channel(&world, &admin, &mut window, name);
+    }
+    // The person may move members.
+    let workspace_id = window.view().workspace().unwrap().id;
+    let api = admin.handle.api();
+    let roles = world.run(api.workspace_roles(workspace_id)).unwrap();
+    let everyone = roles.iter().find(|role| role.is_everyone).unwrap();
+    let mut permissions = everyone.permissions.clone();
+    permissions.push(WorkspacePermission::MoveMembers);
+    let change = UpdateWorkspaceRole {
+        color: None,
+        hoist: None,
+        name: None,
+        permissions: Some(permissions),
+    };
+    world
+        .run(api.update_workspace_role(workspace_id, everyone.id, &change))
+        .unwrap();
+    window.until("the move permission arrived", |window| {
+        window.view().workspace().unwrap().allowed.move_members
+    });
+    window.click_channel("Daily");
+    let own = window.view().person.account_id.unwrap();
+    let (ben, carla, diego) = (
+        AccountId::generate(),
+        AccountId::generate(),
+        AccountId::generate(),
+    );
+    let call = connected_call(&mut window, "Daily");
+    let channel = |window: &mut Window, name: &str| {
+        let mut channels = window.channels().into_iter();
+        channels.find(|row| row.name == name).unwrap().id
+    };
+    let (daily, focus) = (channel(&mut window, "Daily"), channel(&mut window, "Focus"));
+    show_calls_with_people(
+        &mut window,
+        &world,
+        call,
+        &[(daily, &[own, ben]), (focus, &[carla, diego])],
+    );
+    let bounds = |window: &mut Window, name: String| {
+        window.settle();
+        let shown = window.cx.debug_bounds(selector(name.clone()));
+        shown.unwrap_or_else(|| panic!("{name} is not drawn"))
+    };
+    let area = bounds(&mut window, format!("person-drop:{daily}"));
+    let name = bounds(&mut window, format!("channel-row:{daily}"));
+    let last = bounds(&mut window, format!("occupant:{ben}"));
+    assert_eq!(
+        (area.top(), area.bottom()),
+        (name.top(), last.bottom()),
+        "the area of a call reaches from its name to its last person"
+    );
+    let start = bounds(&mut window, format!("occupant:{carla}")).center();
+    // Drops Carla there, and tells whether the drop made a request: a request clears the
+    // refusal of the one before it in the same event.
+    let asks = |window: &mut Window, end: Point<Pixels>| {
+        window.simulate(|cx| cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none()));
+        for to in [start + point(px(12.0), px(0.0)), end] {
+            window.simulate(|cx| {
+                cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+            });
+            assert!(window.cx.update(|_, cx| cx.has_active_drag()));
+        }
+        let state = window.state.clone();
+        let release = MouseUpEvent {
+            button: MouseButton::Left,
+            position: end,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        };
+        window.cx.update(|window, cx| {
+            window.dispatch_event(PlatformInput::MouseUp(release), cx);
+            assert!(!cx.has_active_drag());
+            state.read(cx).pending().call_refused.is_none()
+        })
+    };
+    // The server knows no Carla, so it refuses each request.
+    let is_refused = |window: &mut Window| {
+        window.until("the server refused the request", |window| {
+            window.state.read_with(&window.cx, |state, _| {
+                state.pending().call_refused.is_some()
+            })
+        });
+    };
+    asks(&mut window, name.center());
+    is_refused(&mut window);
+    let own_row = bounds(&mut window, format!("occupant:{own}"));
+    for (part, end) in [
+        ("the name", name.center()),
+        ("the first person", own_row.center()),
+        ("between two people", point(area.center().x, last.top())),
+        ("the last person", last.center()),
+        (
+            "the lower left corner",
+            point(area.left() + px(1.0), area.bottom() - px(1.0)),
+        ),
+    ] {
+        assert!(asks(&mut window, end), "a drop on {part} asks for nothing");
+        is_refused(&mut window);
+    }
+    for own_part in [
+        format!("channel-row:{focus}"),
+        format!("occupant:{carla}"),
+        format!("occupant:{diego}"),
+    ] {
+        let end = bounds(&mut window, own_part.clone()).center() + point(px(20.0), px(0.0));
+        assert!(
+            !asks(&mut window, end),
+            "a drop on {own_part}, in the present call of the person, asks the server"
+        );
+    }
 }
 
 /// A portrait camera picture in a tile that is wider than high is drawn inside the

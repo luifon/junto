@@ -2166,6 +2166,33 @@ fn acme_with_rules(
     server
 }
 
+/// The highlight of the call that takes a dragged person: one ring round its name and its
+/// people, so two long lines of its colour in the channel list and no more.
+fn shows_one_drop_highlight(image: &image::RgbaImage) -> Option<String> {
+    let channel = |value: f32| (value * 255.0).round() as u8;
+    let rings = [theme::Theme::stone(), theme::Theme::broadcast()].map(|theme| {
+        let ring = theme.colors.terracotta_deep;
+        [channel(ring.r), channel(ring.g), channel(ring.b)]
+    });
+    let mut lines: Vec<u32> = Vec::new();
+    for y in 0..image.height() {
+        let mut run = 0u32;
+        let mut longest = 0u32;
+        for x in 0..image.width() / 2 {
+            let pixel = image.get_pixel(x, y);
+            let near =
+                (rings.iter()).any(|ring| (0..3).all(|part| pixel[part].abs_diff(ring[part]) < 8));
+            run = if near { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        if longest > image.width() / 12 {
+            lines.push(y);
+        }
+    }
+    let edges = lines.iter().filter(|y| !lines.contains(&(*y + 1))).count();
+    (edges != 2).then(|| format!("{edges} edges of a drop highlight are drawn, not 2: {lines:?}"))
+}
+
 /// The rules of the room of a call (ADR 0739): meeting mode as presenter and as
 /// participant (view D), a room that is locked or full and the request to enter (view F),
 /// the invitation of a member (view B), the menu of a person (view K), the settings of the
@@ -2617,6 +2644,59 @@ fn draw_rules(studio: &mut Studio) -> Result<(), String> {
             .servers(vec![acme_with_rules(MODERATOR, |_| {}), harbor()]),
         Box::new(menu_of_diego(true)),
         ready,
+    )?;
+    // Diego is dragged from the Focus room over a person in the call of Daily, whose whole
+    // area shows the one highlight, also over the row of the selected channel.
+    studio.draw_answered(
+        Screen::call("person-drag-over-call", in_call(Phase::Connected))
+            .servers(vec![acme_with_rules(MODERATOR, |_| {}), harbor()])
+            .check(shows_one_drop_highlight),
+        |shell, _, cx| {
+            junto_client::ui::record_controls();
+            select_channel(shell, "Daily", cx);
+        },
+        |_, window, cx| {
+            let controls = junto_client::ui::take_controls();
+            let row = |name: &str| {
+                let mut drawn = controls.iter().rev();
+                drawn
+                    .find(|control| control.name.as_ref() == name)
+                    .map(|control| {
+                        let bounds = control.bounds;
+                        gpui::point(bounds.left() - px(100.0), bounds.center().y)
+                    })
+            };
+            // The first people of the fifth and of the sixth channel.
+            let (Some(from), Some(to)) = (
+                row("menu-button:occupant-5000"),
+                row("menu-button:occupant-4001"),
+            ) else {
+                return;
+            };
+            // The listeners of the shell run after this change of the shell.
+            window.defer(cx, move |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: gpui::MouseButton::Left,
+                        position: from,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                for position in [from + gpui::point(px(12.0), px(0.0)), to] {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                            position,
+                            pressed_button: Some(gpui::MouseButton::Left),
+                            modifiers: gpui::Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                }
+            });
+        },
     )?;
     studio.draw_after(
         Screen::call("person-menu-member", in_call(Phase::Connected))
