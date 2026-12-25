@@ -27,9 +27,14 @@ COPY crates ./crates
 COPY vendor ./vendor
 COPY packaging/licences.py ./packaging/
 COPY packaging/licence-texts ./packaging/licence-texts
+# The cache of target/ stays between builds, and cargo takes a crate as unchanged when no
+# file of it is newer than its last build and the version is the same. COPY keeps the time
+# of a file, and a checkout can be older than a build of another one, so every source gets
+# the time of this build.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --locked --release -p junto-server --bin junto-server \
+    find crates vendor -type f -exec touch {} + \
+ && cargo build --locked --release -p junto-server --bin junto-server \
  && install -D -m 0755 target/release/junto-server /out/junto-server \
  && python3 packaging/licences.py server linux "$(uname -m)" target/release /out/licences
 
