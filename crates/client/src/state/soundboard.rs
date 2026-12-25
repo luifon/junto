@@ -2051,6 +2051,7 @@ mod tests {
     fn a_notice_of_any_permissions_waits_for_the_state() {
         for workspace_id in [None, Some(WorkspaceId::generate())] {
             let notice = Notice::Event {
+                epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
                 id: 1,
                 at: time::OffsetDateTime::UNIX_EPOCH,
                 event: Arc::new(Event::PermissionsChanged { workspace_id }),
