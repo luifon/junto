@@ -1,12 +1,17 @@
 //! One call per client over all its servers (ADR 0107, ADR 0734).
 
+use std::sync::Arc;
+
 use junto_client_core::flow::FlowError;
+use junto_client_core::live::{Notice, StreamStatus};
 use junto_client_core::protocol::call::LeaveReason;
+use junto_client_core::protocol::call::Meeting;
 use junto_client_core::protocol::error::ErrorCode;
+use junto_client_core::protocol::events::Event;
 use junto_media::calls::{EndReason, JoinError, Outcome, Phase};
 
 use crate::limit::limited;
-use crate::scene::{Person, Room, account, media_server_shared, model_when, until};
+use crate::scene::{Person, Room, account, media_server_shared, model_when, until, when};
 use crate::support::FaultProxy;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -381,6 +386,93 @@ async fn a_renewal_that_waits_does_not_bring_a_removed_person_back() {
             assert!(ben_at.api().own_call().await.unwrap().call.is_none());
             assert!(ann.hears(ben.hz) < crate::scene::ABSENT_DBFS);
         }
+    })
+    .await;
+}
+
+/// The server gets a new event history during a call, as after a restore. An event of the
+/// old history that reaches the readers after the new state closes no microphone and ends
+/// no call, and an event of the new history still ends it (ADR 0785).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn the_events_of_a_replaced_history_do_not_mute_or_end_a_running_call() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = (Person::new(440.0), Person::new(880.0));
+        let (room, ann_at) = Room::new("Acme", &ann, "Ann").await;
+        let ben_at = room.member(&ann_at, &ben, "Ben").await;
+        let (ann_id, ben_id) = (account(&ann_at), account(&ben_at));
+        ann.enter(room.target).await;
+        ben.enter(room.target).await;
+        ann.until_heard(&ben).await;
+        let old = ben_at.live().view().model.unwrap().cursor;
+
+        room.server.host_command(&["new-event-epoch"]);
+        let view = when(&ben_at, "the state of the new history", |view| {
+            view.status == StreamStatus::Live
+                && view.model.as_ref().is_some_and(|model| {
+                    model.cursor.epoch != old.epoch
+                        && model
+                            .call_at(&room.target.place)
+                            .is_some_and(|call| call.participant(ben_id).is_some())
+                })
+        })
+        .await;
+        ann.until_heard_afresh(&ben).await;
+
+        // A grant of meeting mode, which closes the own microphone, and a removal, at
+        // positions after every one of the new history.
+        let model = view.model.unwrap();
+        let place = room.target.place;
+        let call = model.call_at(&place).unwrap();
+        let (call_id, participant) = (call.id, call.participant(ben_id).unwrap().clone());
+        let events = [
+            Event::CallMeetingStarted {
+                call_id,
+                place,
+                meeting: Meeting {
+                    presenter: ann_id,
+                    started_at: time::OffsetDateTime::now_utc(),
+                },
+            },
+            Event::CallParticipantUpdated {
+                call_id,
+                place,
+                participant,
+            },
+            Event::OwnCallChanged {
+                call: None,
+                left: Some(LeaveReason::AccessEnded),
+            },
+        ];
+        for (id, event) in (model.cursor.position + 1_000..).zip(events) {
+            ben_at.live().tell_for_test(Notice::Event {
+                epoch: old.epoch,
+                id,
+                at: time::OffsetDateTime::now_utc(),
+                event: Arc::new(event),
+            });
+        }
+        ann.until_heard_afresh(&ben).await;
+        let view = ben.calls.view();
+        assert!(view.call.is_some() && !view.muted, "{view:?}");
+
+        ann_at
+            .api()
+            .disconnect_participant(room.voice, ben_id)
+            .await
+            .unwrap();
+        let view = ben
+            .until("the call has ended", |view| view.call.is_none())
+            .await;
+        assert_eq!(
+            view.outcome,
+            Some(Outcome::Ended {
+                target: room.target,
+                reason: EndReason::Server(Some(LeaveReason::Disconnected)),
+            })
+        );
+        assert!(!view.muted);
     })
     .await;
 }

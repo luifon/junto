@@ -1950,6 +1950,7 @@ fn start(
     let blocks_untold = blocks_untold(&answer.call, &answer.identity);
     let admitted = false;
     let refresh = None;
+    let other_history = false;
     let accepted = read_at;
     // The permissions of the channel hold from the first moment too (ADR 0790).
     let mut withheld = server
@@ -2024,8 +2025,9 @@ fn start(
     let timing = inner.options.timing;
     let mut place =
         Place::new(answer.identity, Instant::now(), timing.settle).on_device(device_of(&server));
+    place.enter(read_at.epoch);
     if let Some(cursor) = answer.cursor {
-        place.told(cursor.position);
+        place.told(cursor);
     }
     let session = Session {
         inner: inner.clone(),
@@ -2046,6 +2048,7 @@ fn start(
         withheld,
         blocks_untold,
         refresh,
+        other_history,
         removal_read: None,
         accepted,
         seat_told: answer.cursor,
@@ -2282,10 +2285,9 @@ pub(crate) struct Place {
     /// When the server gave the place.
     since: Instant,
     settle: Duration,
-    /// The history of the last state that was read.
+    /// The history to which the numbers below belong. Nothing of another history is taken
+    /// until the place enters it.
     history: Option<StreamEpoch>,
-    /// The history of the events that are read now.
-    events: Option<StreamEpoch>,
     /// The number of the last event, or of the last state, that showed the place.
     shown: Option<u64>,
     /// The last event that told that the account is in no call: its number and its reason.
@@ -2352,7 +2354,6 @@ impl Place {
             since: now,
             settle,
             history: None,
-            events: None,
             shown: None,
             left: None,
             device: None,
@@ -2416,17 +2417,32 @@ impl Place {
             .is_some_and(|(own, other)| own != other)
     }
 
-    /// The state was loaded again. The events that follow belong to its history.
-    pub(crate) fn reloaded(&mut self, history: StreamEpoch) {
-        self.events = Some(history);
+    /// The state and the events that follow belong to `history`. What another history told
+    /// of the place is void.
+    pub(crate) fn enter(&mut self, history: StreamEpoch) {
+        if self
+            .history
+            .replace(history)
+            .is_some_and(|before| before != history)
+        {
+            self.shown = None;
+            self.left = None;
+            self.taken = None;
+            self.read = None;
+        }
     }
 
-    /// Takes an event of the server with its number.
-    pub(crate) fn note(&mut self, id: u64, event: &Event) {
-        if self.events.is_some() && self.history.is_some() && self.events != self.history {
-            // An event of the history before the one of the state.
+    /// True when a cursor belongs to the history of the place. The first cursor names it.
+    fn follows(&mut self, cursor: Cursor) -> bool {
+        *self.history.get_or_insert(cursor.epoch) == cursor.epoch
+    }
+
+    /// Takes an event of the server at its cursor.
+    pub(crate) fn note(&mut self, cursor: Cursor, event: &Event) {
+        if !self.follows(cursor) {
             return;
         }
+        let id = cursor.position;
         self.read = self.read.max(Some(id));
         // An event from before the answer that gave this seat tells what happened to the
         // earlier one.
@@ -2479,9 +2495,11 @@ impl Place {
         self.shown.is_none().then_some(self.since + self.settle)
     }
 
-    /// An answer of the server stated that the place exists at `position` (ADR 0519).
-    pub(crate) fn told(&mut self, position: u64) {
-        self.shown = self.shown.max(Some(position));
+    /// An answer of the server stated that the place exists at `cursor` (ADR 0519).
+    pub(crate) fn told(&mut self, cursor: Cursor) {
+        if self.follows(cursor) {
+            self.shown = self.shown.max(Some(cursor.position));
+        }
     }
 
     /// Decides as [`Place::fate`] from an answer of the server that stated at `cursor`
@@ -2521,18 +2539,8 @@ impl Place {
         if let Some(reason) = &self.void {
             return Fate::End(reason.clone());
         }
-        if let Some((cursor, _)) = state
-            && self.history != Some(cursor.epoch)
-        {
-            if self.history.is_some() {
-                // Another history: what the earlier one told is void.
-                self.shown = None;
-                self.left = None;
-                self.taken = None;
-                self.read = None;
-            }
-            self.history = Some(cursor.epoch);
-            self.events.get_or_insert(cursor.epoch);
+        if let Some((cursor, _)) = state {
+            self.enter(cursor.epoch);
         }
         let own = state.and_then(|(_, own)| own);
         let here = own.is_some_and(|(identity, _)| identity == self.identity);
@@ -2927,6 +2935,11 @@ struct Session {
     /// from the first moment of the media connection (ADR 0503).
     blocks_untold: bool,
     refresh: Option<FreshState>,
+    /// A state or an answer of another history than the accepted one arrived, and
+    /// `refresh` decides which history the call follows. No notice is read until then: the
+    /// ones that wait can belong to either, and the reader of the notices drops those of
+    /// the replaced history once the state is loaded (ADR 0785).
+    other_history: bool,
     /// The number of the media connection after whose removal by the media server a state
     /// was asked for.
     removal_read: Option<u64>,
@@ -3090,7 +3103,7 @@ impl Session {
                         self.review = true;
                     }
                 }
-                notice = notices.next() => match notice {
+                notice = notices.next(), if !self.other_history => match notice {
                     Some(Ok(notice)) => self.note(&notice),
                     Some(Err(Missed(_))) => self.missed(),
                     None => {}
@@ -3131,8 +3144,12 @@ impl Session {
         let reason = match reason {
             Some(EndReason::Server(None)) => {
                 let cause = first_within(CAUSE_WAIT, &mut notices, |notice| {
-                    if let Ok(Notice::Event { id, event, .. }) = notice {
-                        place.note(id, &event);
+                    if let Ok(Notice::Event {
+                        epoch, id, event, ..
+                    }) = notice
+                    {
+                        let position = id;
+                        place.note(Cursor { epoch, position }, &event);
                     }
                     place.cause()
                 })
@@ -3174,12 +3191,20 @@ impl Session {
     fn note(&mut self, notice: &Notice) {
         match notice {
             Notice::Typing(_) => return,
-            Notice::Event { id, event, .. } => {
+            // An event of another history tells nothing of this call (ADR 0785).
+            Notice::Event { epoch, .. } if *epoch != self.grants.cursor.epoch => return,
+            Notice::Event {
+                epoch, id, event, ..
+            } => {
+                let cursor = Cursor {
+                    epoch: *epoch,
+                    position: *id,
+                };
                 if let Some(hand_raised) = self.grants.note(*id, event, self.place.identity()) {
                     self.close_for_grant(*id, hand_raised);
                 }
                 self.end_kept_block();
-                self.place.note(*id, event);
+                self.place.note(cursor, event);
                 self.note_move(event);
                 if let Event::WorkspaceAfkChanged { workspace_id } = &**event
                     && matches!(self.target.place, CallPlace::Channel { workspace_id: current, .. } if current == *workspace_id)
@@ -3213,7 +3238,7 @@ impl Session {
                     self.end_kept_block();
                 }
                 self.place.untold();
-                self.place.reloaded(cursor.epoch);
+                self.place.enter(cursor.epoch);
                 self.watch_report.untold();
                 if let Some(moving) = &mut self.moving {
                     moving.reloaded = true;
@@ -3224,22 +3249,23 @@ impl Session {
         self.review = true;
     }
 
+    /// Another history than the accepted one was named: a state that is asked for now tells
+    /// which history the server has.
+    fn read_history_again(&mut self) {
+        self.refresh = Some(fresh_state(self.server.clone()));
+        self.other_history = true;
+    }
+
     /// A state that the session asked for is loaded: its cursor.
     fn reloaded_at(&mut self, cursor: Cursor) {
         self.refresh = None;
+        self.other_history = false;
         if self.accepted.epoch != cursor.epoch {
             self.microphone_block = None;
             self.sound_block = None;
             self.blocks_untold = true;
-            // Another history: what the events of the earlier one told of the place is
-            // void. In the same history it stays: the end of the place and its reason.
-            self.place.left = None;
-            self.place.taken = None;
-            self.place.shown = None;
-            self.place.read = None;
-            self.place.history = None;
-            self.place.events = None;
         }
+        self.place.enter(cursor.epoch);
         if self.grants.cursor.epoch != cursor.epoch {
             self.grants.restarted(cursor);
         }
@@ -3637,7 +3663,7 @@ impl Session {
             self.admitted = false;
             self.apply_controls();
             self.show();
-            self.refresh = Some(fresh_state(self.server.clone()));
+            self.read_history_again();
             return Fate::Undecided;
         }
         // Without a current state the place can still exist.
@@ -4070,7 +4096,7 @@ impl Session {
                             {
                                 self.seat_told = Some(cursor);
                             }
-                            self.place.told(cursor.position);
+                            self.place.told(cursor);
                             if new_seat {
                                 self.place.given(cursor.position);
                             }
@@ -4129,7 +4155,7 @@ impl Session {
                                 }
                             }
                         } else if !same_history {
-                            self.refresh = Some(fresh_state(self.server.clone()));
+                            self.read_history_again();
                         }
                         self.apply_controls();
                         self.engine.reconnect(media_join(&answer));
@@ -5009,10 +5035,15 @@ mod tests {
         static HISTORY: StreamEpoch = StreamEpoch::generate();
     }
 
+    /// An event of the history of the test.
+    fn event_at(position: u64) -> Cursor {
+        let epoch = HISTORY.with(|history| *history);
+        Cursor { epoch, position }
+    }
+
     /// A current state of the server at an event of the history of the test.
     fn at(position: u64, own: Option<&OwnCall>) -> Option<(Cursor, Option<&OwnCall>)> {
-        let epoch = HISTORY.with(|history| *history);
-        Some((Cursor { epoch, position }, own))
+        Some((event_at(position), own))
     }
 
     fn ended(reason: Option<LeaveReason>) -> Fate {
@@ -5056,8 +5087,8 @@ mod tests {
         let start = Instant::now();
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         assert_eq!(place.fate(at(7, None), false, start), Fate::Undecided);
-        place.note(6, &changed(Some(own("ours")), None));
-        place.note(7, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(event_at(6), &changed(Some(own("ours")), None));
+        place.note(event_at(7), &changed(None, Some(LeaveReason::Disconnected)));
         let removed = ended(Some(LeaveReason::Disconnected));
         assert_eq!(place.fate(at(7, None), false, start), removed);
         // The events decide without a current state too.
@@ -5067,15 +5098,18 @@ mod tests {
         // The leave of the call before this one is no end of this one: its event comes
         // before the event of the join.
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
-        place.note(4, &changed(None, Some(LeaveReason::Switched)));
+        place.note(event_at(4), &changed(None, Some(LeaveReason::Switched)));
         assert_eq!(place.fate(at(4, None), false, start), Fate::Undecided);
-        place.note(5, &changed(Some(own("ours")), None));
+        place.note(event_at(5), &changed(Some(own("ours")), None));
         let ours = own("ours");
         assert_eq!(place.fate(at(5, Some(&ours)), false, start), Fate::Held);
         // The end of this place, before its event is read: the cause is not known yet.
         assert_eq!(place.fate(at(6, None), false, start), ended(None));
         assert_eq!(place.cause(), None);
-        place.note(6, &changed(None, Some(LeaveReason::ConnectionLost)));
+        place.note(
+            event_at(6),
+            &changed(None, Some(LeaveReason::ConnectionLost)),
+        );
         assert_eq!(place.cause(), Some(LeaveReason::ConnectionLost));
     }
 
@@ -5087,12 +5121,15 @@ mod tests {
         let mut place = Place::new("ours".to_owned(), start, SETTLE);
         let ours = own("ours");
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
-        place.note(4, &changed(None, Some(LeaveReason::Switched)));
-        place.note(5, &changed(Some(own("ours")), None));
+        place.note(event_at(4), &changed(None, Some(LeaveReason::Switched)));
+        place.note(event_at(5), &changed(Some(own("ours")), None));
         assert_eq!(place.fate(at(9, Some(&ours)), false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // An event after that state ends the place.
-        place.note(10, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(
+            event_at(10),
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         assert_eq!(
             place.fate(at(9, Some(&ours)), false, start),
             ended(Some(LeaveReason::Disconnected))
@@ -5115,12 +5152,19 @@ mod tests {
         assert_eq!(place.fate(state, false, start), Fate::Held);
         // An event of the earlier history is read after that: a removal that the
         // restored server does not hold.
-        place.note(101, &changed(None, Some(LeaveReason::Disconnected)));
+        place.note(
+            event_at(101),
+            &changed(None, Some(LeaveReason::Disconnected)),
+        );
         assert_eq!(place.fate(state, false, start), Fate::Held);
         assert_eq!(place.fate(None, false, start), Fate::Undecided);
         // The events of the new history follow the notice of the reload, and count.
-        place.reloaded(restored.epoch);
-        place.note(51, &changed(None, Some(LeaveReason::Disconnected)));
+        place.enter(restored.epoch);
+        let next = Cursor {
+            position: 51,
+            ..restored
+        };
+        place.note(next, &changed(None, Some(LeaveReason::Disconnected)));
         assert_eq!(
             place.fate(state, false, start),
             ended(Some(LeaveReason::Disconnected))

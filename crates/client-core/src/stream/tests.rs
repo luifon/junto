@@ -985,6 +985,51 @@ async fn another_epoch_in_hello_or_in_a_checkpoint_loads_a_snapshot() {
     assert_eq!(rig.http.count("/snapshot"), 3);
 }
 
+/// The events of a history that the server has replaced are given to no reader once the view
+/// holds a state of the new history, also when they waited for that reader (ADR 0718).
+#[tokio::test(start_paused = true)]
+async fn no_reader_gets_an_event_of_a_replaced_history_after_the_new_state() {
+    let mut rig = rig();
+    rig.want(ConnectionLevel::Selected, "jst_one");
+    let (mut peer, _, _) = rig.served().await;
+    let old = rig.model().cursor.epoch;
+    let (mut early, mut late) = (rig.live.notices(), rig.live.notices());
+    for position in 41..=43 {
+        peer.event(position, created(&rig.scene, "old")).await;
+    }
+    rig.model_when("the old events", |model| model.cursor.position == 43)
+        .await;
+    // Before the reset an event of that history is given, with the history.
+    assert!(matches!(
+        soon("an old event", early.next()).await,
+        Some(Ok(Notice::Event { epoch, id: 41, .. })) if epoch == old
+    ));
+
+    // The new history has lower positions than the events that wait.
+    let restored = StreamEpoch::generate();
+    rig.set_snapshot(3, |snapshot| snapshot.cursor.epoch = restored);
+    peer.send(&ServerMessage::Resync {
+        reason: ResyncReason::UnknownCursor,
+    })
+    .await;
+    peer.serve().await;
+    rig.when("live", |view| view.status == StreamStatus::Live)
+        .await;
+    peer.event(4, created(&rig.scene, "new")).await;
+    rig.model_when("the new event", |model| model.cursor.position == 4)
+        .await;
+    for notices in [&mut early, &mut late] {
+        assert!(matches!(
+            soon("the reload", notices.next()).await,
+            Some(Ok(Notice::Reloaded { cursor })) if cursor.epoch == restored
+        ));
+        assert!(matches!(
+            soon("the new event", notices.next()).await,
+            Some(Ok(Notice::Event { epoch, id: 4, .. })) if epoch == restored
+        ));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_permission_change_reloads_the_state_and_drops_what_arrives_meanwhile() {
     let mut rig = rig();

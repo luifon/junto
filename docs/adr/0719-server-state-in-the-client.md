@@ -50,7 +50,7 @@ Copies for readers:
 - Each workspace is shared between a copy and the next one as long as no event changed it. A reader that keeps an old copy costs the memory of the changed workspaces.
 - `view` returns the status of the stream, the level and the newest copy at once.
 - `watch` wakes a reader after a change and gives the newest view. Several changes can arrive as one.
-- `notices` gives every applied event with its position and time, each reload, and an ended session, in their order. A notice is given after the copy that holds its change, so a reader that gets a notice finds the change in the state. The queue holds 1024 notices, which is more than one replay (ADR 0207). A reader that falls behind is told how many it missed and reads the state.
+- `notices` gives every applied event with its history, its position and its time, each reload, and an ended session, in their order. A notice is given after the copy that holds its change, so a reader that gets a notice finds the change in the state. The queue holds 1024 notices, which is more than one replay (ADR 0207). A reader that falls behind is told how many it missed and reads the state.
 - The three work on any executor and take no lock that a request holds, so the thread of an interface does not wait (ADR 0715).
 - The status is `off`, `connecting`, `live`, or `interrupted` with the cause. During `interrupted` the copy is the last known state.
 - Every request of the account is a future of the API object of the server (ADR 0715). Its result is the value, a refusal with the error code of the server (ADR 0205, ADR 0209), or the statement that no answer arrived (ADR 0714).

@@ -553,6 +553,7 @@ mod tests {
 
     fn told(event: Event) -> Notice {
         Notice::Event {
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             id: 7,
             at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
             event: Arc::new(event),

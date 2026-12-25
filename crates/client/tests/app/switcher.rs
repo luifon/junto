@@ -214,6 +214,7 @@ fn closed_queries_failures_logout_and_two_windows_keep_separate_searches(cx: &mu
         state.notice_fixture(
             server_id,
             &junto_client_core::live::Notice::Event {
+                epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
                 id: 0,
                 at: time::OffsetDateTime::now_utc(),
                 event: std::sync::Arc::new(

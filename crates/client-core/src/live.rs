@@ -11,7 +11,7 @@ use junto_protocol::account::RecoveryNotice;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::{Cursor, EndReason, Event, Level};
 use junto_protocol::ids::{
-    AccountId, AttachmentId, ChannelId, MessageId, RecordingId, WorkspaceId,
+    AccountId, AttachmentId, ChannelId, MessageId, RecordingId, StreamEpoch, WorkspaceId,
 };
 use junto_protocol::message::Document;
 use time::OffsetDateTime;
@@ -91,8 +91,10 @@ pub struct LiveView {
 pub enum Notice {
     /// Transient activity, or a reset after losing its connection. It changes no model cursor.
     Typing(Option<junto_protocol::typing::Typing>),
-    /// An event was applied to the state.
+    /// An event was applied to the state. Its number counts in the history `epoch` and is
+    /// not compared with a number of another history (ADR 0718).
     Event {
+        epoch: StreamEpoch,
         id: u64,
         at: OffsetDateTime,
         event: Arc<Event>,
@@ -231,6 +233,9 @@ pub(crate) struct Shared {
     pub(crate) presence: std::sync::atomic::AtomicBool,
     view: watch::Sender<LiveView>,
     notices: broadcast::Sender<Notice>,
+    /// The history of the last state that the readers were given. It stays while no state is
+    /// shown.
+    history: Arc<Mutex<Option<StreamEpoch>>>,
     commands: Mutex<Option<mpsc::UnboundedSender<Sent>>>,
     #[cfg(feature = "test-support")]
     requests: Mutex<Option<crate::api::Requests>>,
@@ -250,6 +255,7 @@ impl Shared {
             presence: std::sync::atomic::AtomicBool::new(false),
             view: watch::Sender::new(LiveView::default()),
             notices: broadcast::Sender::new(WAITING_NOTICES),
+            history: Arc::default(),
             commands: Mutex::new(None),
             #[cfg(feature = "test-support")]
             requests: Mutex::new(None),
@@ -286,6 +292,9 @@ impl Shared {
     pub(crate) fn show(&self, view: LiveView) {
         #[cfg(test)]
         lock(&self.shown_positions).push(view.model.as_ref().map(|model| model.cursor.position));
+        if let Some(model) = &view.model {
+            *lock(&self.history) = Some(model.cursor.epoch);
+        }
         self.view.send_replace(view);
     }
 
@@ -354,6 +363,7 @@ impl LiveServer {
     pub fn notices(&self) -> Notices {
         Notices {
             receiver: self.shared.notices.subscribe(),
+            history: self.shared.history.clone(),
         }
     }
 
@@ -695,16 +705,32 @@ impl LiveWatch {
 /// The notices of one server in their order.
 pub struct Notices {
     receiver: broadcast::Receiver<Notice>,
+    history: Arc<Mutex<Option<StreamEpoch>>>,
 }
 
 impl Notices {
     /// The next notice. `Err` when this reader was too slow: it continues with the oldest
     /// notice that is still held. `None` when the client does not exist any more.
+    ///
+    /// Once the view holds a state of another history, the events and the reloads of the
+    /// history before it are not given: what they told is replaced by that state.
     pub async fn next(&mut self) -> Option<Result<Notice, Missed>> {
-        match self.receiver.recv().await {
-            Ok(notice) => Some(Ok(notice)),
-            Err(broadcast::error::RecvError::Lagged(missed)) => Some(Err(Missed(missed))),
-            Err(broadcast::error::RecvError::Closed) => None,
+        loop {
+            return match self.receiver.recv().await {
+                Ok(notice) if self.replaced(&notice) => continue,
+                Ok(notice) => Some(Ok(notice)),
+                Err(broadcast::error::RecvError::Lagged(missed)) => Some(Err(Missed(missed))),
+                Err(broadcast::error::RecvError::Closed) => None,
+            };
         }
+    }
+
+    fn replaced(&self, notice: &Notice) -> bool {
+        let epoch = match notice {
+            Notice::Event { epoch, .. } => *epoch,
+            Notice::Reloaded { cursor } => cursor.epoch,
+            Notice::Typing(_) | Notice::PresenceChanged | Notice::Ended { .. } => return false,
+        };
+        lock(&self.history).is_some_and(|history| history != epoch)
     }
 }

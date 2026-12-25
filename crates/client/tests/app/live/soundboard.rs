@@ -2561,6 +2561,7 @@ fn a_play_of_the_own_call_reaches_the_engine_and_one_of_another_call_does_not(
     });
     let before = commands(&mut scene.window).len();
     let other = Notice::Event {
+        epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
         id: 0,
         at: time::OffsetDateTime::now_utc(),
         event: std::sync::Arc::new(Event::CallSoundStarted {
@@ -3431,6 +3432,7 @@ fn the_end_event_of_the_own_play_stops_the_own_track_and_an_older_one_does_not(
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let ended = Notice::Event {
+        epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
         id: 0,
         at: time::OffsetDateTime::now_utc(),
         event: std::sync::Arc::new(Event::CallSoundEnded {

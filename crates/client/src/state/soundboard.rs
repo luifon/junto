@@ -1740,6 +1740,7 @@ impl super::AppState {
         cx: &mut Context<Self>,
     ) {
         let notice = Notice::Event {
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             id: 0,
             at: time::OffsetDateTime::now_utc(),
             event: Arc::new(event),

@@ -486,6 +486,7 @@ mod tests {
     fn the_sound_events_and_a_missed_step_concern_the_sounds() {
         assert!(concerns_sounds(None));
         let event = |event: Event| Notice::Event {
+            epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
             id: 1,
             at: time::OffsetDateTime::UNIX_EPOCH,
             event: std::sync::Arc::new(event),

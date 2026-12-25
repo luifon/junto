@@ -198,6 +198,8 @@ fn fixture() -> Fixture {
         Watching::default(),
     );
     let timing = options.timing;
+    let mut place = Place::new("seat".into(), Instant::now(), timing.settle);
+    place.enter(model.cursor.epoch);
     let session = Session {
         afk_dirty: false,
         afk_reading: false,
@@ -210,7 +212,7 @@ fn fixture() -> Fixture {
             server_id,
             place: call.place,
         },
-        place: Place::new("seat".into(), Instant::now(), timing.settle),
+        place,
         fate: Fate::Held,
         review: false,
         engine,
@@ -220,6 +222,7 @@ fn fixture() -> Fixture {
         withheld: Withheld::default(),
         blocks_untold: false,
         refresh: None,
+        other_history: false,
         removal_read: None,
         accepted: model.cursor,
         seat_told: None,
@@ -526,7 +529,9 @@ async fn a_meeting_grant_notice_still_requires_unmute_after_a_newer_model_ended_
             },
         ),
     ] {
+        let epoch = f.session.grants.cursor.epoch;
         f.session.note(&Notice::Event {
+            epoch,
             id,
             at: OffsetDateTime::UNIX_EPOCH,
             event: Arc::new(event),
@@ -1489,7 +1494,11 @@ async fn a_removal_that_the_events_tell_ends_the_call_with_its_reason_while_a_st
     // The new state arrives after the event: the reason of the end is the one of the event.
     let mut f = fixture();
     lose(&mut f);
-    f.session.place.note(41, &ended(removed));
+    let cursor = Cursor {
+        position: 41,
+        ..f.model.cursor
+    };
+    f.session.place.note(cursor, &ended(removed));
     let cursor = Cursor {
         epoch: f.model.cursor.epoch,
         position: 45,
@@ -1992,6 +2001,7 @@ async fn the_loop_of_a_session_takes_missed_notices_as_events_that_were_not_told
     f.call().participants[0].microphone_block = None;
     f.model.cursor.position = 44;
     let after = f.model.clone();
+    let epoch = after.cursor.epoch;
     // The loop starts with the state of 42, which shows the block.
     f.call().participants[0].microphone_block = Some(MicrophoneBlock {
         by: presenter,
@@ -2023,6 +2033,7 @@ async fn the_loop_of_a_session_takes_missed_notices_as_events_that_were_not_told
     looping.live.show_for_test(StreamStatus::Live, Some(after));
     for id in 0..1_200 {
         looping.live.tell_for_test(Notice::Event {
+            epoch,
             id: 1_000 + id,
             at: OffsetDateTime::UNIX_EPOCH,
             event: Arc::new(Event::CallLockChanged {
@@ -2064,7 +2075,10 @@ async fn renewal_waits_for_its_answer_when_the_old_seat_ends() {
         Fate::Held
     );
     place.note(
-        41,
+        Cursor {
+            position: 41,
+            ..f.model.cursor
+        },
         &Event::OwnCallChanged {
             call: None,
             left: Some(LeaveReason::ConnectionLost),
@@ -2187,7 +2201,9 @@ fn a_grant(f: &mut Fixture, presenter: AccountId, first: u64) -> Vec<(u64, Event
 
 fn tell(f: &mut Fixture, events: Vec<(u64, Event)>) {
     for (id, event) in events {
+        let epoch = f.session.grants.cursor.epoch;
         f.session.note(&Notice::Event {
+            epoch,
             id,
             at: OffsetDateTime::UNIX_EPOCH,
             event: Arc::new(event),
@@ -3072,6 +3088,7 @@ async fn a_dropped_afk_disable_notice_refreshes_the_same_seat_without_accepting_
     let live = f.session.server.live();
     let mut notices = live.notices();
     live.tell_for_test(Notice::Event {
+        epoch: f.model.cursor.epoch,
         id: 41,
         event: Arc::new(Event::WorkspaceAfkChanged {
             workspace_id: f.model.workspaces[0].workspace.id,
@@ -3763,4 +3780,113 @@ async fn soundboard_announce_for_another_call_of_the_server_opens_no_gate() {
         );
     })
     .await;
+}
+
+// The server replaces its event history during a call (ADR 0785).
+
+/// A grant of meeting mode, which closes the setting, and then the end of the call, at
+/// positions far after the ones of `restored`.
+fn events_of_the_replaced_history(f: &mut Fixture) -> Vec<(u64, Event)> {
+    let mut events = a_grant(f, AccountId::generate(), 1_000);
+    events.push((1_010, ended(Some(LeaveReason::Disconnected))));
+    events
+}
+
+fn notice(epoch: StreamEpoch, id: u64, event: Event) -> Notice {
+    Notice::Event {
+        epoch,
+        id,
+        at: OffsetDateTime::UNIX_EPOCH,
+        event: Arc::new(event),
+    }
+}
+
+#[tokio::test]
+async fn the_events_of_a_replaced_history_do_not_close_the_microphone_or_end_the_call() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    Arc::make_mut(&mut f.model.workspaces[0])
+        .channel_permissions
+        .push(junto_client_core::protocol::structure::ChannelPermissions {
+            channel_id: f.session.target.place.channel_id().unwrap(),
+            permissions: vec![WorkspacePermission::Speak],
+        });
+    f.session.apply_controls();
+    f.session.place.told(f.model.cursor);
+    let old = f.model.cursor.epoch;
+    let restored = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 5,
+    };
+    // The state of the new history is loaded before the session reads its notices.
+    f.model.cursor = restored;
+    f.session.reloaded_at(restored);
+    let fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
+    assert_eq!(fate, Fate::Held);
+
+    for (id, event) in events_of_the_replaced_history(&mut f) {
+        f.session.note(&notice(old, id, event));
+        let fate = f.session.read_state(StreamStatus::Live, Some(&f.model));
+        assert_eq!(fate, Fate::Held, "event {id} of the old history");
+    }
+    assert!(
+        !f.session.inner.shared().microphone.muted,
+        "a grant of the old history closed the setting"
+    );
+    assert!(f.session.admitted && !f.session.controls.microphone_blocked);
+
+    // The events of the new history count, although their numbers are lower.
+    f.session.note(&Notice::Reloaded { cursor: restored });
+    let events = a_grant(&mut f, AccountId::generate(), 6);
+    for (id, event) in events {
+        f.session.note(&notice(restored.epoch, id, event));
+    }
+    assert!(f.session.inner.shared().microphone.muted);
+    let removed = Some(LeaveReason::Disconnected);
+    f.session.note(&notice(restored.epoch, 9, ended(removed)));
+    assert_eq!(
+        f.session.read_state(StreamStatus::Live, Some(&f.model)),
+        Fate::End(EndReason::Server(removed))
+    );
+    f.session.engine.close().await;
+}
+
+/// An answer of the server can name the new history before the stream does. The notices
+/// that wait then, a reload of the old history among them, are not read until a state that
+/// was asked for tells the history.
+#[tokio::test]
+async fn no_notice_is_read_while_the_history_of_the_call_is_not_known() {
+    let mut f = fixture();
+    f.session.rejoining = false;
+    let old = f.model.cursor;
+    let restored = Cursor {
+        epoch: StreamEpoch::generate(),
+        position: 5,
+    };
+    f.session.accepted = restored;
+    f.session.place.enter(restored.epoch);
+    f.session.grants.restarted(restored);
+    let events = events_of_the_replaced_history(&mut f);
+    let looping = looping(f);
+    looping
+        .until("the session asks for the state", |view| {
+            view.call
+                .as_ref()
+                .is_some_and(|call| call.phase != Phase::Connected)
+        })
+        .await;
+    looping.live.tell_for_test(Notice::Reloaded { cursor: old });
+    for (id, event) in events {
+        looping.live.tell_for_test(notice(old.epoch, id, event));
+    }
+    // The loop takes one ready item at a time in a random order: with this many commands
+    // it would read the notices too.
+    for _ in 0..200 {
+        looping.commands.send(SessionCommand::Controls).unwrap();
+    }
+    let calls = looping.calls.clone();
+    looping.end().await;
+    let view = calls.view();
+    assert!(!view.muted, "a grant of the old history closed the setting");
+    assert_eq!(view.outcome, None);
 }
