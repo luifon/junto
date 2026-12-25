@@ -97,8 +97,20 @@ fn storing_name(error: sqlx::Error) -> ApiError {
     if taken { name_taken() } else { error.into() }
 }
 
-/// The sounds of the soundboard of the server, oldest first. The caller holds
-/// `use_soundboard` or `manage_soundboard`.
+/// Requires `play_sounds` in a workspace or voice channel of the caller, or
+/// `manage_soundboard` (ADR 0312).
+async fn require_reader(
+    connection: &mut PgConnection,
+    bearer: &Bearer,
+    now: OffsetDateTime,
+) -> ApiResult<()> {
+    let access = Access::open(connection, bearer, now).await?;
+    let plays = access.plays_sounds(connection).await?;
+    access.require(Request::ReadSoundboard(plays))
+}
+
+/// The sounds of the soundboard of the server, oldest first. The caller holds the workspace
+/// permission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.
 #[utoipa::path(
     get,
     path = "/api/v1/server/sounds",
@@ -112,9 +124,7 @@ pub async fn list_sounds(
 ) -> ApiResult<Json<Vec<ServerSound>>> {
     let now = app.now();
     read!(app, |connection| {
-        Access::open(connection, &bearer, now)
-            .await?
-            .require(Request::ReadSoundboard)?;
+        require_reader(connection, &bearer, now).await?;
         let rows: Vec<Row> = sqlx::query_as(
             "select id, name, emoji, duration_ms, size, sha256 from server_sounds
              where removed_at is null order by added_at, id",
@@ -126,8 +136,8 @@ pub async fn list_sounds(
     .map(Json)
 }
 
-/// The file of one sound, in the canonical form. The caller holds `use_soundboard` or
-/// `manage_soundboard`.
+/// The file of one sound, in the canonical form. The caller holds the workspace
+/// permission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.
 #[utoipa::path(
     get,
     path = "/api/v1/server/sounds/{sound_id}/file",
@@ -143,9 +153,7 @@ pub async fn download_sound(
 ) -> ApiResult<Response> {
     let now = app.now();
     let held = read!(app, |connection| {
-        Access::open(connection, &bearer, now)
-            .await?
-            .require(Request::ReadSoundboard)?;
+        require_reader(connection, &bearer, now).await?;
         let row: Option<Row> = sqlx::query_as(
             "select id, name, emoji, duration_ms, size, sha256 from server_sounds
              where id = $1 and removed_at is null",

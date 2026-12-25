@@ -80,6 +80,9 @@ pub enum ErrorCode {
     /// The forward names a message of another server as its origin. A message is forwarded
     /// only to a place on its own server (ADR 0408).
     ForwardFromOtherServer,
+    /// The request gives a permission that another one replaced, and the message names it. A
+    /// client that predates the code shows that message (ADR 0209, ADR 0312).
+    PermissionReplaced,
     Timeout,
     Busy,
     Unavailable,
@@ -141,6 +144,7 @@ impl ErrorCode {
         Self::MethodNotAllowed,
         Self::Retired,
         Self::ForwardFromOtherServer,
+        Self::PermissionReplaced,
         Self::Timeout,
         Self::Busy,
         Self::Unavailable,
@@ -151,7 +155,7 @@ impl ErrorCode {
     /// status of such an error from the response.
     pub const fn http_status(self) -> u16 {
         match self {
-            Self::InvalidRequest | Self::ForwardFromOtherServer => 400,
+            Self::InvalidRequest | Self::ForwardFromOtherServer | Self::PermissionReplaced => 400,
             Self::Unauthenticated
             | Self::ChallengeInvalid
             | Self::ChallengeExpired

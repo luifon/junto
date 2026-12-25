@@ -1,7 +1,7 @@
 //! The page "Soundboard" of the administration (ADR 0524, ADR 0709): who sees it, a new
 //! sound from a file, a new name that names the value it replaces, an emoji chosen in the
-//! row, a removal, a change made from an outdated list, the most sounds, the two permissions
-//! in the role editor and in the permissions of one account, and the keyboard.
+//! row, a removal, a change made from an outdated list, the most sounds, the permissions of
+//! the soundboard in the editors of roles and accounts, and the keyboard.
 
 use std::path::PathBuf;
 
@@ -9,13 +9,14 @@ use gpui::TestAppContext;
 use junto_client::state::admin::sounds::Sounds;
 use junto_client::state::admin::view::{Scope, ServerPage};
 use junto_client::state::admin::{AdminPage, AskKind};
-use junto_client_core::protocol::ServerPermission;
 use junto_client_core::protocol::ids::AccountId;
-use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::protocol::roles::CreateWorkspaceRole;
 use junto_client_core::protocol::soundboard::{ChangeServerSound, ServerSound, encode};
+use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 
-use crate::admin_pages::{click_in_page, grant_server, open_page, sel};
+use crate::admin_pages::{click_in_page, open_page, sel};
 use crate::harness::{Admin, Window, World, member, selector};
+use crate::play_role::TestRole;
 
 fn tone(millis: u32) -> Vec<u8> {
     let samples: Vec<i16> = (0..48 * millis)
@@ -77,7 +78,8 @@ fn member_window(
     let (directory, mut window) = member(cx, &world, &server.address(), &admin, "Luca");
     if let Some(permission) = permission {
         let account = own_account(&mut window);
-        grant_server(&world, &admin.handle, account, permission);
+        let role = TestRole::new(&world, &admin, "Members", permission);
+        world.run(role.set(&admin, account, true)).unwrap();
         window.until("the member holds the permission", |window| {
             holds(window, &admin, permission)
         });
@@ -95,7 +97,7 @@ fn holds(window: &mut Window, admin: &Admin, permission: ServerPermission) -> bo
     })
 }
 
-/// A member window whose member holds all of `permissions` by one role, reaching the server
+/// A member window whose member holds each of `permissions` by a role, reaching the server
 /// through a proxy, with the page "Soundboard" open.
 struct Scene {
     world: World,
@@ -113,18 +115,9 @@ fn proxied_window(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> 
     let proxy = world.run(crate::support::FaultProxy::start(&server));
     let (directory, mut window) = member(cx, &world, &proxy.address(), &admin, "Luca");
     let account = own_account(&mut window);
-    let role = world
-        .run(admin.handle.api().create_server_role(&CreateServerRole {
-            color: None,
-            hoist: false,
-            name: "Sound keepers".to_owned(),
-            permissions: permissions.to_vec(),
-        }))
-        .unwrap();
-    world
-        .run(admin.handle.api().assign_server_role(account, role.id))
-        .unwrap();
     for permission in permissions {
+        let role = TestRole::new(&world, &admin, "Sound keepers", *permission);
+        world.run(role.set(&admin, account, true)).unwrap();
         window.until("the member holds the permission", |window| {
             holds(window, &admin, *permission)
         });
@@ -395,7 +388,7 @@ fn a_refused_file_a_taken_name_and_the_most_sounds_are_stated(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn the_role_editor_and_the_permissions_of_an_account_offer_both_permissions(
+fn the_editors_offer_manage_soundboard_on_the_server_and_play_sounds_in_the_workspace(
     cx: &mut TestAppContext,
 ) {
     let world = World::new();
@@ -420,9 +413,10 @@ fn the_role_editor_and_the_permissions_of_an_account_offer_both_permissions(
     });
     click_in_page(&mut window, sel("role-select", role.id));
     window.until("the permissions of the role", |window| {
-        window.shows("role-permission-use_soundboard")
+        window.shows("role-permission-create_invites")
     });
     let _ = crate::admin_pages::reveal_in_page(&mut window, "role-permission-manage_soundboard");
+    assert!(!window.shows("role-permission-use_soundboard"));
     assert!(window.shows("role-permission-manage_soundboard"));
     open_page(&mut window, "admin-nav-people", |window| {
         window.shows(sel("admin-row-account", bruno))
@@ -431,10 +425,38 @@ fn the_role_editor_and_the_permissions_of_an_account_offer_both_permissions(
     window.until("the server permissions of the account", |window| {
         window.shows("person-nav-server")
     });
-    let _ = crate::admin_pages::reveal_in_page(&mut window, "override-use_soundboard-allow");
-    assert!(window.shows("override-use_soundboard-allow"));
     let _ = crate::admin_pages::reveal_in_page(&mut window, "override-manage_soundboard-deny");
     assert!(window.shows("override-manage_soundboard-deny"));
+    assert!(!window.shows("override-use_soundboard-allow"));
+
+    let workspace_id = world.run(owner.api().workspaces()).unwrap()[0].id;
+    let role = world
+        .run(owner.api().create_workspace_role(
+            workspace_id,
+            &CreateWorkspaceRole {
+                color: None,
+                hoist: false,
+                name: "Players".to_owned(),
+                permissions: Vec::new(),
+            },
+        ))
+        .unwrap();
+    open_page(&mut window, "admin-nav-roles", |window| {
+        window.shows(sel("role-select", role.id))
+    });
+    click_in_page(&mut window, sel("role-select", role.id));
+    window.until("the permissions of the role", |window| {
+        window.shows("role-permission-view_channel")
+    });
+    let _ = crate::admin_pages::reveal_in_page(&mut window, "role-permission-play_sounds");
+    window.click("role-permission-play_sounds");
+    window.until("the role gives play sounds", |_| {
+        world
+            .run(owner.api().workspace_roles(workspace_id))
+            .unwrap()
+            .iter()
+            .any(|held| held.id == role.id && held.permissions == [WorkspacePermission::PlaySounds])
+    });
 }
 
 #[gpui::test]
@@ -589,7 +611,7 @@ fn a_conflicting_change_states_whether_the_name_is_taken_or_the_sound_changed(
     assert_eq!(bounds_of(&mut window, "admin-form-send"), send);
 }
 
-/// A holder of "use soundboard" receives the change of another person while the
+/// A person who plays sounds receives the change of another person while the
 /// form of a new name or the emoji choices are open. The request names the name and emoji
 /// that the person saw when they opened, so the change is refused as made meanwhile and does
 /// not overwrite the other person's; sent again, it names what the page now shows.

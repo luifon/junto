@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use junto_authz::{Participation, Request, WorkspacePermission};
+use junto_authz::{ChannelScope, Participation, Request, WorkspacePermission};
 use junto_protocol::audit::AuditEvent;
 use junto_protocol::call::{CallPlace, EntryOutcome, InvitationOutcome, LeaveReason, MeetingEnd};
 use junto_protocol::call::{MoveOutcome, OwnCall};
@@ -95,14 +95,22 @@ async fn unallowed_recorder_jobs(
     }
 }
 
-/// The access of a member who may still be in the call: its session counts, and the
-/// permission function allows it to be at the place of the call now. `None` otherwise.
+/// How an account that may be at the place of a call stands there: in the channel of the
+/// call, or in a direct or group conversation, which has no permissions of its own.
+pub enum Standing {
+    InChannel(Box<ChannelScope>),
+    OutsideChannel,
+}
+
+/// The access of a member who may still be in the call, with its standing there: its session
+/// counts, and the permission function allows it to be at the place of the call now. `None`
+/// otherwise.
 async fn still_allowed(
     connection: &mut PgConnection,
     now: OffsetDateTime,
     place: &CallPlace,
     member: &MemberRow,
-) -> ApiResult<Option<Access>> {
+) -> ApiResult<Option<(Access, Standing)>> {
     let access = Access::of_session(
         &mut *connection,
         member.account_id,
@@ -114,9 +122,9 @@ async fn still_allowed(
     let Some(access) = access else {
         return Ok(None);
     };
-    Ok(may_be_at(connection, &access, place)
+    Ok(standing_at(connection, &access, place)
         .await?
-        .then_some(access))
+        .map(|standing| (access, standing)))
 }
 
 /// The decision of the permission function for an account and the place of a call.
@@ -125,23 +133,37 @@ pub async fn may_be_at(
     access: &Access,
     place: &CallPlace,
 ) -> ApiResult<bool> {
+    Ok(standing_at(connection, access, place).await?.is_some())
+}
+
+/// The standing of an account at the place of a call, or `None` when the permission function
+/// does not let it be there.
+pub async fn standing_at(
+    connection: &mut PgConnection,
+    access: &Access,
+    place: &CallPlace,
+) -> ApiResult<Option<Standing>> {
+    let outside = |allowed: bool| allowed.then_some(Standing::OutsideChannel);
     match *place {
         CallPlace::Group { conversation_id } => {
             match crate::messages::groups::readable(connection, access, conversation_id).await {
-                Ok(_) => Ok(true),
-                Err(error) if error.code() == ErrorCode::NotFound => Ok(false),
+                Ok(_) => Ok(outside(true)),
+                Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
         }
         CallPlace::Channel { channel_id, .. } => {
             match access.channel(connection, channel_id).await {
-                Ok((record, scope)) => Ok(record.channel.kind == ChannelKind::Voice
-                    && record.archived_at.is_none()
-                    && access.allows(Request::Channel {
-                        scope: &scope,
-                        permission: WorkspacePermission::Connect,
-                    })),
-                Err(error) if error.code() == ErrorCode::NotFound => Ok(false),
+                Ok((record, scope)) => {
+                    let allowed = record.channel.kind == ChannelKind::Voice
+                        && record.archived_at.is_none()
+                        && access.allows(Request::Channel {
+                            scope: &scope,
+                            permission: WorkspacePermission::Connect,
+                        });
+                    Ok(allowed.then(|| Standing::InChannel(Box::new(scope))))
+                }
+                Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
         }
@@ -152,12 +174,15 @@ pub async fn may_be_at(
             let other = match access.account_id {
                 own if own == low_account_id => high_account_id,
                 own if own == high_account_id => low_account_id,
-                _ => return Ok(access.allows(Request::DirectMessage(Participation::Outsider))),
+                _ => {
+                    let outsider = Request::DirectMessage(Participation::Outsider);
+                    return Ok(outside(access.allows(outsider)));
+                }
             };
-            Ok(
+            Ok(outside(
                 access.allows(Request::DirectMessage(Participation::Participant))
                     && crate::store::may_reach(connection, access, other).await?,
-            )
+            ))
         }
     }
 }
@@ -530,7 +555,9 @@ async fn apply(
     let mut sight = Sight::default();
     let mut lost: Vec<AccountId> = Vec::new();
     for member in store::members(&mut *connection, call_id).await? {
-        let Some(access) = still_allowed(&mut *connection, now, &call.place, &member).await? else {
+        let Some((access, standing)) =
+            still_allowed(&mut *connection, now, &call.place, &member).await?
+        else {
             let ended = LeaveReason::AccessEnded;
             store::remove_member(&mut *connection, now, &call, &member, ended).await?;
             continue;
@@ -662,7 +689,7 @@ async fn apply(
         }
 
         let mut wanted = store::publishing_of(&mut *connection, &call, member.account_id).await?;
-        plays::add_soundboard(&mut wanted, &access);
+        plays::add_soundboard(&mut *connection, &mut wanted, &access, &standing).await?;
         if participant.publishing.as_ref() != Some(&wanted) {
             orders
                 .updates

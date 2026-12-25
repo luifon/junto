@@ -227,6 +227,7 @@ pub const fn name(permission: WorkspacePermission) -> &'static str {
         WorkspacePermission::UseVoiceActivity => "Use voice activity",
         WorkspacePermission::SetCallUserLimit => "Set call user limit",
         WorkspacePermission::SetVoiceChannelStatus => "Set voice channel status",
+        WorkspacePermission::PlaySounds => "Play sounds",
     }
 }
 
@@ -262,6 +263,9 @@ pub const fn help(permission: WorkspacePermission) -> &'static str {
         }
         WorkspacePermission::SetVoiceChannelStatus => {
             "Change the status text of the voice channel."
+        }
+        WorkspacePermission::PlaySounds => {
+            "Play sounds from the soundboard in the call; this also needs “speak”."
         }
         WorkspacePermission::ViewChannel => {
             "See this channel and read it; every other permission in the channel needs it."

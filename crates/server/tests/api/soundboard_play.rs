@@ -3,12 +3,12 @@
 
 use std::time::{Duration as Wait, Instant};
 
+use junto_protocol::WorkspacePermission;
 use junto_protocol::call::CallJoin;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::events::Event;
 use junto_protocol::ids::{AccountId, CallId, ChannelId, SoundId, SoundPlayId};
 use junto_protocol::soundboard::{self, ServerSound, SoundPlayed};
-use junto_protocol::{ServerPermission, WorkspacePermission};
 use junto_server::media::{TrackKind, TrackSource};
 use reqwest::StatusCode;
 use serde_json::{Map, Value, json};
@@ -37,7 +37,12 @@ impl Board {
         let scene = Scene::on(server).await;
         scene
             .server
-            .grant_server(&scene.owner, &scene.ann, &[ServerPermission::UseSoundboard])
+            .grant_workspace(
+                &scene.owner,
+                &scene.ann,
+                scene.workspace_id,
+                &[WorkspacePermission::PlaySounds],
+            )
             .await;
         Self {
             scene,
@@ -271,12 +276,11 @@ async fn a_play_request_is_refused_for_the_first_reason_that_holds() {
     let bell = board.sound("Bell").await;
     let gone = board.sound("Gone").await;
 
-    play(server, ben, user(500))
-        .await
-        .error(ErrorCode::Forbidden);
-    play(server, ann, user(500))
-        .await
-        .error(ErrorCode::NotInCall);
+    for person in [ann, ben] {
+        play(server, person, user(500))
+            .await
+            .error(ErrorCode::NotInCall);
+    }
     server.enter_call(ben, voice).await;
     play(server, ben, user(500))
         .await
@@ -708,7 +712,12 @@ async fn a_muted_person_and_a_person_without_a_microphone_may_play() {
     let (server, owner, ann, ben) = (&scene.server, &scene.owner, &scene.ann, &scene.ben);
     let voice = scene.voice.id;
     server
-        .grant_server(owner, ben, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            ben,
+            scene.workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     server.enter_call(ann, voice).await;
     let ben_seat = server.enter_call(ben, voice).await;

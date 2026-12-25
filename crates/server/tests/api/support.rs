@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::{Signer, SigningKey};
 use junto_protocol::auth::{Challenge, ChallengeOperation, CreateChallenge, Proof, SessionCreated};
 use junto_protocol::error::{ErrorBody, ErrorCode};
+use junto_protocol::events::EVENT_REVISION;
 use junto_protocol::ids::{AccountId, DeviceId, ServerRoleId, WorkspaceId, WorkspaceRoleId};
 use junto_protocol::invite::InviteCreated;
 use junto_protocol::keys::{PublicKey, Signature};
@@ -713,6 +714,19 @@ pub fn test_config() -> Config {
         recorder: None,
         limits: Limits::default(),
     }
+}
+
+/// Every server permission that a role can hold. `use_soundboard` is stated and never given
+/// (ADR 0312).
+pub fn given_server_permissions() -> Vec<ServerPermission> {
+    let given: Vec<_> = ServerPermission::ALL
+        .iter()
+        .copied()
+        .filter(|permission| permission.is_given_at(EVENT_REVISION))
+        .collect();
+    assert_eq!(given.len() + 1, ServerPermission::ALL.len());
+    assert!(!given.contains(&ServerPermission::UseSoundboard));
+    given
 }
 
 impl TestServer {

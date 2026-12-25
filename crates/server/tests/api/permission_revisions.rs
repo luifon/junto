@@ -8,7 +8,7 @@ use junto_protocol::events::EVENT_REVISION;
 use junto_protocol::events::Level;
 use junto_protocol::ids::{AccountId, ServerRoleId};
 use junto_protocol::roles::{ServerPersonPermissions, ServerRole};
-use junto_protocol::{ServerPermission, ServerPermissions};
+use junto_protocol::{ServerPermission, ServerPermissions, WorkspacePermission};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -111,7 +111,7 @@ enum FrozenEvent {
 
 /// A request as a reader of `revision`; `None` sends no revision, as a released client does
 /// on the event stream and a client before revision 9 does on every request.
-async fn as_reader(
+pub(crate) async fn as_reader(
     server: &TestServer,
     member: &Member,
     method: Method,
@@ -140,15 +140,6 @@ async fn read<T: serde::de::DeserializeOwned>(
     as_reader(server, member, Method::GET, path, None, revision)
         .await
         .ok(StatusCode::OK)
-}
-
-fn soundboard() -> ServerPermissions {
-    [
-        ServerPermission::UseSoundboard,
-        ServerPermission::ManageSoundboard,
-    ]
-    .into_iter()
-    .collect()
 }
 
 fn names(permissions: &[ServerPermission]) -> BTreeSet<&'static str> {
@@ -185,11 +176,16 @@ const COVERED: [&str; 20] = [
     "structure-file ServerRoleEntry.permissions",
 ];
 
-fn permission_fields(document: &str, value: &Value, at: &[String], found: &mut BTreeSet<String>) {
+fn permission_fields(
+    (document, kind): (&str, &str),
+    value: &Value,
+    at: &[String],
+    found: &mut BTreeSet<String>,
+) {
     let Some(fields) = value.as_object() else {
         if let Some(values) = value.as_array() {
             for child in values {
-                permission_fields(document, child, at, found);
+                permission_fields((document, kind), child, at, found);
             }
         }
         return;
@@ -204,7 +200,7 @@ fn permission_fields(document: &str, value: &Value, at: &[String], found: &mut B
                 .as_str()
         });
         for (name, property) in properties {
-            if holds_server_permissions(property) {
+            if holds_permissions(kind, property) {
                 let mut path = at.to_vec();
                 if let Some(tag) = tag {
                     path.push(tag.to_owned());
@@ -215,16 +211,16 @@ fn permission_fields(document: &str, value: &Value, at: &[String], found: &mut B
         }
     }
     for child in fields.values() {
-        permission_fields(document, child, at, found);
+        permission_fields((document, kind), child, at, found);
     }
 }
 
-fn holds_server_permissions(property: &Value) -> bool {
+fn holds_permissions(kind: &str, property: &Value) -> bool {
     let reference = |items: &Value| {
         items
             .get("$ref")
             .and_then(Value::as_str)
-            .is_some_and(|reference| reference.ends_with("/ServerPermission"))
+            .is_some_and(|reference| reference.rsplit('/').next() == Some(kind))
     };
     match property {
         Value::Object(fields) => {
@@ -233,17 +229,17 @@ fn holds_server_permissions(property: &Value) -> bool {
                     fields
                         .get(*key)
                         .and_then(Value::as_array)
-                        .is_some_and(|choices| choices.iter().any(holds_server_permissions))
+                        .is_some_and(|choices| {
+                            choices.iter().any(|choice| holds_permissions(kind, choice))
+                        })
                 })
         }
         _ => false,
     }
 }
 
-/// Every field of the API documents that holds a list of server permissions is one that the
-/// tests of this file read or write. A new field fails here until a test covers it.
-#[test]
-fn every_list_of_server_permissions_in_the_api_documents_is_covered() {
+/// The fields of the API documents that hold a list of permissions of this kind.
+fn documented(kind: &str) -> BTreeSet<String> {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api");
     let mut found = BTreeSet::new();
     for (document, file) in [
@@ -259,9 +255,39 @@ fn every_list_of_server_permissions_in_the_api_documents_is_covered() {
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("{file} has no schemas"));
         for (name, schema) in schemas {
-            permission_fields(document, schema, std::slice::from_ref(name), &mut found);
+            permission_fields(
+                (document, kind),
+                schema,
+                std::slice::from_ref(name),
+                &mut found,
+            );
         }
     }
+    found
+}
+
+/// Every list of workspace permissions is a field that the projection reads.
+#[test]
+fn every_list_of_workspace_permissions_in_the_api_documents_is_projected() {
+    let found = documented("WorkspacePermission");
+    assert!(
+        found.contains("openapi WorkspaceRole.permissions"),
+        "{found:?}"
+    );
+    for field in found {
+        let name = field.rsplit('.').next().unwrap();
+        assert!(
+            junto_server::permission_names::FIELDS.contains(&name),
+            "{field}"
+        );
+    }
+}
+
+/// Every field of the API documents that holds a list of server permissions is one that the
+/// tests of this file read or write. A new field fails here until a test covers it.
+#[test]
+fn every_list_of_server_permissions_in_the_api_documents_is_covered() {
+    let found = documented("ServerPermission");
     let covered: BTreeSet<String> = COVERED.iter().map(|field| (*field).to_owned()).collect();
     assert_eq!(found, covered);
     for field in junto_server::permission_names::FIELDS {
@@ -288,8 +314,9 @@ struct Scene {
     role: ServerRoleId,
 }
 
-/// A role and the account of `member` hold both new permissions: the role holds them, and
-/// the person rule of the account allows `use_soundboard` and denies `manage_soundboard`.
+/// The role of `member` holds `manage_soundboard`, the person rule of its account denies it,
+/// and a workspace role gives it `play_sounds`, which its account states as
+/// `use_soundboard`.
 async fn scene() -> Scene {
     let server = TestServer::start().await;
     let owner = server.owner().await;
@@ -300,16 +327,24 @@ async fn scene() -> Scene {
             &member,
             &[
                 ServerPermission::CreateInvites,
-                ServerPermission::UseSoundboard,
                 ServerPermission::ManageSoundboard,
             ],
+        )
+        .await;
+    let workspace_id = server.default_workspace(&owner).await.id;
+    server
+        .grant_workspace(
+            &owner,
+            &member,
+            workspace_id,
+            &[WorkspacePermission::PlaySounds],
         )
         .await;
     server
         .put(
             &owner,
             &format!("/api/v1/accounts/{}/server-permissions", member.account_id),
-            &json!({ "allow": ["ban_members", "use_soundboard"], "deny": ["manage_soundboard"] }),
+            &json!({ "allow": ["ban_members"], "deny": ["manage_soundboard"] }),
         )
         .await
         .ok::<ServerPersonPermissions>(StatusCode::OK);
@@ -332,13 +367,23 @@ async fn an_earlier_reader_receives_only_the_permissions_of_its_revision() {
     // A role that holds the new permissions is changed and deleted, so that the audit log
     // has every entry with a list of server permissions.
     let deleted = server
-        .grant_server(&owner, &member, &[ServerPermission::UseSoundboard])
+        .grant_server(&owner, &member, &[ServerPermission::ManageSoundboard])
         .await;
+    let allowed = server.join(&owner, "Allowed").await;
+    let allowed = format!("/api/v1/accounts/{}/server-permissions", allowed.account_id);
+    server
+        .put(
+            &owner,
+            &allowed,
+            &json!({ "allow": ["create_workspace", "manage_soundboard"], "deny": [] }),
+        )
+        .await
+        .ok::<ServerPersonPermissions>(StatusCode::OK);
     server
         .patch(
             &owner,
             &format!("/api/v1/server-roles/{deleted}"),
-            &json!({ "permissions": ["use_soundboard", "manage_soundboard"] }),
+            &json!({ "permissions": ["ban_members", "manage_soundboard"] }),
         )
         .await
         .ok::<ServerRole>(StatusCode::OK);
@@ -368,6 +413,8 @@ async fn an_earlier_reader_receives_only_the_permissions_of_its_revision() {
             (rules.allow, rules.deny),
             (vec![Frozen::BanMembers], vec![])
         );
+        let rules: FrozenPerson = read(&server, &owner, &allowed, revision).await;
+        assert_eq!(rules.allow, [Frozen::CreateWorkspace]);
         let structure: FrozenStructure = read(&server, &owner, "/api/v1/structure", revision).await;
         assert!(
             structure
@@ -417,18 +464,11 @@ async fn an_earlier_reader_receives_only_the_permissions_of_its_revision() {
         names(&held.permissions),
         names(&[
             ServerPermission::CreateInvites,
-            ServerPermission::UseSoundboard,
             ServerPermission::ManageSoundboard,
         ])
     );
     let rules: ServerPersonPermissions = read(&server, &owner, &person, Some(EVENT_REVISION)).await;
-    assert_eq!(
-        names(&rules.allow),
-        names(&[
-            ServerPermission::BanMembers,
-            ServerPermission::UseSoundboard
-        ])
-    );
+    assert_eq!(names(&rules.allow), names(&[ServerPermission::BanMembers]));
     assert_eq!(
         names(&rules.deny),
         names(&[ServerPermission::ManageSoundboard])
@@ -483,7 +523,7 @@ async fn a_stream_of_an_earlier_reader_receives_only_the_permissions_of_its_revi
         .patch(
             &owner,
             &format!("/api/v1/server-roles/{role}"),
-            &json!({ "permissions": ["approve_join_requests", "use_soundboard"] }),
+            &json!({ "permissions": ["approve_join_requests", "manage_soundboard"] }),
         )
         .await
         .ok::<ServerRole>(StatusCode::OK);
@@ -491,7 +531,7 @@ async fn a_stream_of_an_earlier_reader_receives_only_the_permissions_of_its_revi
         .post(
             &owner,
             "/api/v1/server-roles",
-            &json!({ "name": "Players", "permissions": ["use_soundboard"] }),
+            &json!({ "name": "Players", "permissions": ["manage_soundboard"] }),
         )
         .await
         .ok::<ServerRole>(StatusCode::CREATED);
@@ -499,7 +539,7 @@ async fn a_stream_of_an_earlier_reader_receives_only_the_permissions_of_its_revi
         .put(
             &owner,
             &format!("/api/v1/accounts/{}/server-permissions", member.account_id),
-            &json!({ "allow": ["manage_soundboard"], "deny": ["use_soundboard", "ban_members"] }),
+            &json!({ "allow": ["manage_soundboard"], "deny": ["ban_members"] }),
         )
         .await
         .ok::<ServerPersonPermissions>(StatusCode::OK);
@@ -592,7 +632,27 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
     let allow_bits = "select allow from server_person_overrides where account_id = $1";
     let deny_bits = "select deny from server_person_overrides where account_id = $1";
 
-    for revision in [None, Some(26)] {
+    // The person rule holds the newer permission in its deny, then in its allow.
+    for (revision, denied) in [
+        (None, true),
+        (Some(26), true),
+        (None, false),
+        (Some(26), false),
+    ] {
+        let newer = json!(["manage_soundboard"]);
+        let (allow, deny) = if denied {
+            (json!(["ban_members"]), newer)
+        } else {
+            (newer, json!(["ban_members"]))
+        };
+        server
+            .put(
+                &owner,
+                &format!("/api/v1/accounts/{}/server-permissions", member.account_id),
+                &json!({ "allow": allow, "deny": deny }),
+            )
+            .await
+            .ok::<ServerPersonPermissions>(StatusCode::OK);
         as_reader(
             &server,
             &owner,
@@ -607,7 +667,6 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
             stored_bits(&server, role_bits, role.as_uuid()).await,
             bits(&[
                 ServerPermission::ApproveJoinRequests,
-                ServerPermission::UseSoundboard,
                 ServerPermission::ManageSoundboard,
             ])
         );
@@ -622,16 +681,20 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
         .await
         .ok::<Value>(StatusCode::OK);
         let account = member.account_id.as_uuid();
+        let mut allowed = vec![ServerPermission::CreateInvites];
+        let mut refused = Vec::new();
+        if denied {
+            refused.push(ServerPermission::ManageSoundboard);
+        } else {
+            allowed.push(ServerPermission::ManageSoundboard);
+        }
         assert_eq!(
             stored_bits(&server, allow_bits, account).await,
-            bits(&[
-                ServerPermission::CreateInvites,
-                ServerPermission::UseSoundboard
-            ])
+            bits(&allowed)
         );
         assert_eq!(
             stored_bits(&server, deny_bits, account).await,
-            bits(&[ServerPermission::ManageSoundboard])
+            bits(&refused)
         );
         // A new role and a change of the structure take no newer permission from it.
         let created: Value = as_reader(
@@ -639,7 +702,7 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
             &owner,
             Method::POST,
             "/api/v1/server-roles",
-            Some(json!({ "name": "Old", "permissions": ["use_soundboard", "ban_members"] })),
+            Some(json!({ "name": "Old", "permissions": ["manage_soundboard", "ban_members"] })),
             revision,
         )
         .await
@@ -673,7 +736,6 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
             stored_bits(&server, role_bits, role.as_uuid()).await,
             bits(&[
                 ServerPermission::CreateInvites,
-                ServerPermission::UseSoundboard,
                 ServerPermission::ManageSoundboard,
             ])
         );
@@ -688,23 +750,15 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
             .execute(&server.db)
             .await
             .unwrap();
-        // The role and the rules hold the new permissions again for the next writer.
+        // The role holds the newer permission again for the next writer.
         server
             .patch(
                 &owner,
                 &format!("/api/v1/server-roles/{role}"),
-                &json!({ "permissions": ["create_invites", "use_soundboard", "manage_soundboard"] }),
+                &json!({ "permissions": ["create_invites", "manage_soundboard"] }),
             )
             .await
             .ok::<ServerRole>(StatusCode::OK);
-        server
-            .put(
-                &owner,
-                &format!("/api/v1/accounts/{}/server-permissions", member.account_id),
-                &json!({ "allow": ["ban_members", "use_soundboard"], "deny": ["manage_soundboard"] }),
-            )
-            .await
-            .ok::<ServerPersonPermissions>(StatusCode::OK);
     }
 
     // A writer of this revision replaces every permission.
@@ -720,5 +774,4 @@ async fn a_whole_list_of_an_earlier_writer_keeps_the_newer_permissions() {
         stored_bits(&server, role_bits, role.as_uuid()).await,
         bits(&[ServerPermission::CreateInvites])
     );
-    assert_eq!(soundboard().bits(), 192);
 }

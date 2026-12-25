@@ -953,7 +953,7 @@ mod tests {
                         name: "Players".to_owned(),
                         permissions: vec![
                             ServerPermission::CreateInvites,
-                            ServerPermission::UseSoundboard,
+                            ServerPermission::ManageSoundboard,
                         ],
                     },
                 },
@@ -975,11 +975,11 @@ mod tests {
         .await
         .unwrap_or_default();
         assert!(earlier.contains("create_invites"), "{earlier}");
-        assert!(!earlier.contains("use_soundboard"), "{earlier}");
+        assert!(!earlier.contains("manage_soundboard"), "{earlier}");
         let current = crate::permission_names::with_revision(0, frame(27))
             .await
             .unwrap_or_default();
-        assert!(current.contains("use_soundboard"), "{current}");
+        assert!(current.contains("manage_soundboard"), "{current}");
     }
 
     #[test]

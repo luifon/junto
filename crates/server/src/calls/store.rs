@@ -2008,14 +2008,16 @@ pub async fn ring_declined(
 }
 
 /// Marks the rooms whose people a change of permissions can concern, so that the check
-/// looks at them at once: the calls of the workspace, or every call for a change that is
-/// not of one workspace.
+/// looks at them at once: the calls of the workspace and every direct and group call, in
+/// which a permission of any workspace lets a person play sounds (ADR 0312), or every call
+/// for a change that is not of one workspace.
 pub async fn mark_after_permission_change(
     connection: &mut PgConnection,
     workspace_id: Option<WorkspaceId>,
 ) -> ApiResult<()> {
     let rooms: Vec<String> = sqlx::query_scalar(
-        "select room_name from calls where $1::uuid is null or workspace_id = $1",
+        "select room_name from calls
+         where $1::uuid is null or workspace_id = $1 or workspace_id is null",
     )
     .bind(workspace_id)
     .fetch_all(connection)

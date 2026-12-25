@@ -17,7 +17,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use crate::discovery_support::events;
-use crate::support::{Member, Reply, TestServer, drive_until};
+use crate::support::{Member, Reply, TestServer, drive_until, given_server_permissions};
 
 const EXPORT: &str = "/api/v1/structure";
 const CHANGES: &str = "/api/v1/structure/changes";
@@ -198,9 +198,8 @@ async fn rule_20_the_export_holds_the_whole_structure_for_an_administrator() {
 
     // Every permission except the administrator permission is not enough.
     let manager = server.join(&owner, "Manager").await;
-    let others: Vec<ServerPermission> = ServerPermission::ALL
-        .iter()
-        .copied()
+    let others: Vec<ServerPermission> = given_server_permissions()
+        .into_iter()
         .filter(|permission| *permission != ServerPermission::Administrator)
         .collect();
     server.grant_server(&owner, &manager, &others).await;

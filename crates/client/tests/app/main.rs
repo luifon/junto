@@ -72,6 +72,7 @@ mod keybinds;
 mod message_actions;
 mod message_copy_actions;
 mod message_links;
+mod play_role;
 mod review_headers;
 mod review_identity;
 mod rule_changes;

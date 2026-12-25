@@ -1,4 +1,3 @@
-use junto_protocol::ServerPermission;
 use junto_protocol::account::{
     Device, DeviceLinkCreated, DeviceOrigin, PendingDeviceLink, RecoveryNotice,
 };
@@ -9,7 +8,7 @@ use reqwest::StatusCode;
 use serde_json::json;
 use time::Duration;
 
-use crate::support::{DeviceKey, Member, TestServer, member};
+use crate::support::{DeviceKey, Member, TestServer, given_server_permissions, member};
 
 pub async fn request_link(server: &TestServer, key: &DeviceKey, name: &str) -> DeviceLinkCreated {
     let proof = server.proof(key, ChallengeOperation::LinkDevice).await;
@@ -467,7 +466,7 @@ async fn only_the_owner_recovers_an_account() {
     let owner = server.owner().await;
     let administrator = server.join(&owner, "Administrator").await;
     server
-        .grant_server(&owner, &administrator, ServerPermission::ALL)
+        .grant_server(&owner, &administrator, &given_server_permissions())
         .await;
     let guest = server.join(&owner, "Guest").await;
 

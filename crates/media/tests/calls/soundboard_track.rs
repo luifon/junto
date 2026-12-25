@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::WorkspacePermission;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
-use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::protocol::roles::CreateWorkspaceRole;
 use junto_client_core::protocol::secret::CallToken;
 use junto_media::audio::synthetic::{SyntheticHost, tone_level};
 use junto_media::calls::{Phase, Withheld};
@@ -2951,24 +2951,24 @@ async fn the_shown_call_withholds_the_soundboard_until_the_media_server_allows_i
         let ben_id = account(&ben_at);
         let players = ann_at
             .api()
-            .create_server_role(&CreateServerRole {
-                color: None,
-                hoist: false,
-                name: "Players".to_owned(),
-                permissions: vec![ServerPermission::UseSoundboard],
-            })
+            .create_workspace_role(
+                room.workspace_id,
+                &CreateWorkspaceRole {
+                    color: None,
+                    hoist: false,
+                    name: "Players".to_owned(),
+                    permissions: vec![WorkspacePermission::PlaySounds],
+                },
+            )
             .await
             .unwrap();
         ann_at
             .api()
-            .assign_server_role(ben_id, players.id)
+            .assign_workspace_role(room.workspace_id, ben_id, players.id)
             .await
             .unwrap();
-        model_when(&ben_at, "Ben holds use soundboard", |model| {
-            model
-                .account
-                .server_permissions
-                .contains(&ServerPermission::UseSoundboard)
+        model_when(&ben_at, "Ben plays sounds", |model| {
+            model.workspaces[0].holds(WorkspacePermission::PlaySounds)
         })
         .await;
 

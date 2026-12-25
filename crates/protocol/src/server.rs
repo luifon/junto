@@ -37,8 +37,10 @@ pub struct Capabilities {
     /// (`GET /api/v1/workspaces/{workspace_id}/threads`, ADR 0413).
     #[serde(default)]
     pub workspace_threads: bool,
-    /// The server has a soundboard: the server permissions `use_soundboard` and
-    /// `manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524).
+    /// The server has a soundboard: the permission to play its sounds, the server permission
+    /// `manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524). Up to event
+    /// revision 29 the server permission `use_soundboard` plays; from revision 30 the
+    /// workspace permission `play_sounds` does (ADR 0312).
     #[serde(default)]
     pub soundboard: bool,
 }

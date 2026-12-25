@@ -98,6 +98,7 @@ pub const fn category(code: ErrorCode, status: u16) -> ErrorCategory {
         ErrorCode::InvalidRequest
         | ErrorCode::Retired
         | ErrorCode::ForwardFromOtherServer
+        | ErrorCode::PermissionReplaced
         | ErrorCode::MethodNotAllowed
         | ErrorCode::ImageTooLarge
         | ErrorCode::ImageUnsupported
@@ -404,6 +405,7 @@ mod tests {
             (ErrorCode::MethodNotAllowed, C::ClientFault),
             (ErrorCode::Retired, C::ClientFault),
             (ErrorCode::ForwardFromOtherServer, C::ClientFault),
+            (ErrorCode::PermissionReplaced, C::ClientFault),
             (ErrorCode::ImageTooLarge, C::ClientFault),
             (ErrorCode::ImageUnsupported, C::ClientFault),
             (ErrorCode::RangeNotSatisfiable, C::ClientFault),

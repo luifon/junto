@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use junto_authz::Participation;
 use junto_authz::{
-    Acquaintance, Actor, ChannelScope, Contact, Membership, Override, Request, RoleOverride,
-    ServerPermission, WorkspacePermission, WorkspaceScope, authorize,
+    Acquaintance, Actor, ChannelScope, Contact, Membership, Override, PlaysSounds, Request,
+    RoleOverride, ServerPermission, WorkspacePermission, WorkspaceScope, authorize,
 };
 use junto_protocol::account::AccountStatus;
 use junto_protocol::call::CallPlace;
@@ -256,6 +256,8 @@ pub enum Audience {
     ServerPermission {
         permission: ServerPermission,
     },
+    /// The accounts that hold `play_sounds` in a workspace or a voice channel (ADR 0312).
+    SoundPlayers,
     ServerRoleHolders {
         role_id: ServerRoleId,
     },
@@ -622,6 +624,7 @@ impl Audience {
             | Self::AccountSeeing { .. }
             | Self::AccountViewers { .. }
             | Self::ServerPermission { .. }
+            | Self::SoundPlayers
             | Self::ServerRoleHolders { .. }
             | Self::Direct { .. }
             | Self::Group { .. } => None,
@@ -878,7 +881,7 @@ impl Audience {
             Event::ServerPersonPermissionsSet { .. } => permission(ServerPermission::Administrator),
             Event::ServerSoundAdded { .. }
             | Event::ServerSoundChanged { .. }
-            | Event::ServerSoundRemoved { .. } => permission(ServerPermission::UseSoundboard),
+            | Event::ServerSoundRemoved { .. } => Some(Self::SoundPlayers),
         }
     }
 
@@ -1122,6 +1125,9 @@ pub struct Recipient<'a> {
     /// The calls whose inside the audiences of a batch name, as the recipient stands to
     /// each now. A call without an entry is unknown, and its events reach nobody.
     pub calls: &'a HashMap<CallId, CallStanding>,
+    /// Whether the recipient plays sounds somewhere, read only when an audience of a batch
+    /// is [`Audience::SoundPlayers`].
+    pub plays_sounds: PlaysSounds,
 }
 
 /// One call as the recipient stands to it now (ADR 0517).
@@ -1307,6 +1313,7 @@ pub fn receives<'a>(
             allows(Request::ViewWorkspace(&scope))
         }
         Audience::ServerPermission { permission } => allows(Request::Server(*permission)),
+        Audience::SoundPlayers => allows(Request::PlaySoundsOutsideChannel(recipient.plays_sounds)),
         Audience::ServerRoleHolders { role_id } => {
             recipient.server_role_ids.contains(role_id) && allows(Request::OwnAccount)
         }
@@ -1490,6 +1497,7 @@ mod tests {
             listed: &NO_LISTS,
             memberships: &NO_MEMBERSHIPS,
             calls: &NO_CALLS,
+            plays_sounds: PlaysSounds::Nowhere,
         }
     }
 

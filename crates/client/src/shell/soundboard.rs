@@ -80,7 +80,7 @@ fn heights(button: Bounds<Pixels>, rem: Pixels) -> (Pixels, Pixels) {
 }
 
 /// How the Soundboard button is offered: disabled with its reason while the state refuses a
-/// play, also without "use soundboard" on a server that has a soundboard (ADR 0790). A call
+/// play, also without "play sounds" on a server that has a soundboard (ADR 0790). A call
 /// state without a soundboard draws the same greyed button with that reason.
 pub(crate) fn soundboard_offer(board: Option<&SoundboardView>) -> Offer {
     match board {
@@ -428,7 +428,7 @@ mod tests {
         assert!(refused.shown() && refused.disabled());
         assert_eq!(
             refused.reason().as_deref(),
-            Some("You do not have the permission to use the soundboard on this server.")
+            Some("You do not have the permission to play sounds in this call.")
         );
         let free = offered(Some(board(None)));
         assert!(free.shown() && !free.disabled());

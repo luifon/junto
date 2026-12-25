@@ -175,20 +175,27 @@ fn only_the_fields_that_differ_are_sent() {
     );
 }
 
-/// The list of a server role takes the permissions of the soundboard (ADR 0312).
+/// The list of a role takes the permissions of the soundboard: the server role the one to
+/// manage it, the workspace role the one to play (ADR 0312).
 #[test]
-fn a_server_role_takes_the_soundboard_permissions() {
+fn the_roles_take_the_soundboard_permissions() {
     let current = server();
     let desired = file(json!({
         "format": 1,
         "server_roles": [{ "id": id(90), "name": "Inviters",
-                           "permissions": ["create_invites", "use_soundboard",
-                                           "manage_soundboard"] }],
+                           "permissions": ["create_invites", "manage_soundboard"] }],
+        "workspaces": [{ "id": id(1), "name": "Main",
+                         "roles": [{ "id": id(11), "name": "Helpers",
+                                     "permissions": ["play_sounds"] }] }],
     }));
     assert_eq!(
         changes(&desired, &current),
-        [json!({ "change": "update_server_role", "id": id(90),
-                 "permissions": ["create_invites", "use_soundboard", "manage_soundboard"] })]
+        [
+            json!({ "change": "update_server_role", "id": id(90),
+                    "permissions": ["create_invites", "manage_soundboard"] }),
+            json!({ "change": "update_workspace_role", "id": id(11),
+                    "permissions": ["play_sounds"] }),
+        ]
     );
 }
 
