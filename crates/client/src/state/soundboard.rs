@@ -839,7 +839,7 @@ impl super::AppState {
                     held.seen = true;
                 }
                 let ended = (play.seen && !listed_now)
-                    || self.own_play_elapsed(&play) > play.duration + END_GRACE;
+                    || self.own_play_elapsed(&play) >= play.duration + END_GRACE;
                 (ended, ended)
             }
             _ => (true, false),
@@ -1473,15 +1473,24 @@ impl super::AppState {
     }
 
     /// Draws the progress of the own play again while it runs, and puts it away after its
-    /// time and a margin when the state of the call does not tell its end.
+    /// time and a margin when the state of the call does not tell its end. The timer of the
+    /// executor and the clock of the play are not the same clock: a timer that runs out before
+    /// the clock has passed that time waits again for the rest of it.
     fn follow_own_play(&mut self, duration: Duration, cx: &mut Context<Self>) {
-        let end = cx.background_executor().timer(duration + END_GRACE);
+        let mut end = cx.background_executor().timer(duration + END_GRACE);
         self.soundboard.end = Some(cx.spawn(async move |this, cx| {
-            end.await;
-            let _ = this.update(cx, |this, cx| {
-                this.end_own_play();
-                cx.notify();
-            });
+            loop {
+                end.await;
+                let left = this.update(cx, |this, cx| {
+                    this.end_own_play();
+                    cx.notify();
+                    this.own_play_left()
+                });
+                match left {
+                    Ok(Some(left)) => end = cx.background_executor().timer(left),
+                    Ok(None) | Err(_) => break,
+                }
+            }
         }));
         self.soundboard.tick = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1612,6 +1621,12 @@ impl super::AppState {
 
     fn own_play_elapsed(&self, play: &OwnPlay) -> Duration {
         self.own_play_now().saturating_duration_since(play.started)
+    }
+
+    /// The time that the own play has left until its length and the margin have passed.
+    fn own_play_left(&self) -> Option<Duration> {
+        let play = self.known.soundboard.play.as_ref()?;
+        Some((play.duration + END_GRACE).saturating_sub(self.own_play_elapsed(play)))
     }
 
     /// Ends on the server of the press a play that plays nothing on this device.
@@ -2243,6 +2258,53 @@ mod tests {
              in the order of their list turns: {taken:?})"
         );
         assert_eq!(taken, [1, 2]);
+    }
+
+    /// The timer of the own play runs out while the clock of the play is 1 ms short of the
+    /// length and the margin, as a timer of the system that fires early does: the play stays,
+    /// and the timer waits again for the 1 ms, after which the play is put away and its sound
+    /// is stopped once. No event and no other change of the state comes in between.
+    #[gpui::test]
+    fn a_timer_that_fires_early_still_puts_the_own_play_away(cx: &mut gpui::TestAppContext) {
+        let (_directory, state, _) = super::super::soundboard_listening::tests::open(cx);
+        let length = Duration::from_secs(1);
+        let (started, short) = (Instant::now(), Duration::from_millis(1));
+        let call = active(Phase::Connected);
+        let stop = BoardCommand::StopPlay(call.identity.clone());
+        state.update(cx, |state, cx| {
+            state.known.soundboard.play = Some(OwnPlay {
+                key: SoundKey::User(SoundId::generate()),
+                play_id: SoundPlayId::generate(),
+                identity: call.identity.clone(),
+                started,
+                duration: length,
+                seen: false,
+            });
+            state.known.media.calls.call = Some(call);
+            state.hold_own_play_clock_for_test(Some(started + length + END_GRACE - short));
+            state.follow_own_play(length, cx);
+        });
+        let stops = |cx: &mut gpui::TestAppContext| {
+            state.read_with(cx, |state, _| {
+                let sent = state.soundboard.sent.iter();
+                (
+                    state.known.soundboard.play.is_some(),
+                    sent.filter(|command| **command == stop).count(),
+                )
+            })
+        };
+        cx.executor().advance_clock(length + END_GRACE);
+        cx.run_until_parked();
+        assert_eq!(stops(cx), (true, 0), "the time of the play has not passed");
+        state.update(cx, |state, _| {
+            state.hold_own_play_clock_for_test(Some(started + length + END_GRACE));
+        });
+        cx.executor().advance_clock(short);
+        cx.run_until_parked();
+        assert_eq!(stops(cx), (false, 1), "the play stays after its time");
+        cx.executor().advance_clock(length + END_GRACE);
+        cx.run_until_parked();
+        assert_eq!(stops(cx), (false, 1), "a second stop of the play");
     }
 
     #[test]

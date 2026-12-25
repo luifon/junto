@@ -157,6 +157,9 @@ fn proxied_scene(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> S
     scene_of(cx, permissions, true, |_| {})
 }
 
+/// The time limit of a request of the window in [`proxied_scene_with_long_requests`].
+const LONG_REQUEST: Duration = Duration::from_secs(600);
+
 /// As [`proxied_scene`], with a limit of 10 minutes for each request of the window, for a test
 /// that holds an answer at the proxy over steps that took more than the 40 s of the client on a
 /// busy machine (ADR 0714).
@@ -164,8 +167,7 @@ fn proxied_scene_with_long_requests(
     cx: &mut TestAppContext,
     permissions: &[ServerPermission],
 ) -> Scene {
-    let _limit =
-        junto_client_core::api::ReqwestTransport::request_limit_for_test(Duration::from_secs(600));
+    let _limit = junto_client_core::api::ReqwestTransport::request_limit_for_test(LONG_REQUEST);
     proxied_scene(cx, permissions)
 }
 
@@ -1335,9 +1337,9 @@ fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
     })
 }
 
-/// The time limit of a request of the client (`REQUEST_TIMEOUT` of `api::transport`), 40 s
-/// from before the proxy sees the request, less a margin for the time before it arrives.
-const OUTSTANDING: Duration = Duration::from_secs(35);
+/// The time limit of a request of [`proxied_scene_with_long_requests`], which runs from before
+/// the proxy sees the request, less a margin for the time before it arrives.
+const OUTSTANDING: Duration = LONG_REQUEST.saturating_sub(Duration::from_secs(60));
 
 /// The one list request of the window waits at the proxy unanswered, the window has handled
 /// no end of its fetch, and the request is younger than the time limit of the client: the
@@ -1380,12 +1382,12 @@ fn first_list_pending_at_the_revoke(window: &mut Window, admin: &Admin, request:
 
 /// The permission "use soundboard" is taken while the first read of the list waits at
 /// the proxy, and given again with the panel still open. The revoke is handled while that
-/// request is still out, in the client and at the proxy. The grant reads the list exactly
-/// once.
+/// request is still out, in the client and at the proxy: the steps before it can take longer
+/// than the 40 s limit of a request of the client. The grant reads the list exactly once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     quiet_after_adds(&mut scene.window, &scene.admin, 1);
     let step = Step::begin();
