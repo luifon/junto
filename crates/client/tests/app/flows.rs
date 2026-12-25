@@ -4,6 +4,7 @@ use gpui::TestAppContext;
 use junto_client::state::view::{Members, ServerStatus};
 use junto_client::text;
 use junto_client_core::book::Membership;
+use junto_client_core::flow::access::AccessState;
 use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::invite::ApproveJoinRequest;
 use junto_client_core::protocol::structure::{ChannelKind, CreateChannel, UpdateChannel};
@@ -439,6 +440,73 @@ fn a_request_that_the_server_cannot_be_told_to_withdraw_is_cancelled_on_this_dev
     );
 }
 
+/// Another action of the server waits for its turn while "Cancel request" runs, and runs
+/// before the removal that follows. The removal waits for it: the person sees no failure
+/// (ADR 0712).
+#[gpui::test]
+fn a_cancelled_request_is_removed_after_an_action_that_waited_for_its_turn(
+    cx: &mut TestAppContext,
+) {
+    let world = World::new();
+    let server = world.server("Harbor");
+    let _admin = world.owner(&server);
+    let proxy = world.run(FaultProxy::start(&server));
+    let (_directory, mut window) = named(cx, "Luca");
+
+    window.find_server(&proxy.address());
+    window.click("request-access");
+    window.until("the request waits", |window| window.shows("cancel-request"));
+    let server_id = window.view().servers[0].id;
+    let handle = window.state.read_with(&window.cx, |state, _| {
+        state.client().server(server_id).unwrap()
+    });
+    proxy.hold_request("POST", "/join-requests/withdrawal");
+    window.click("cancel-request");
+    window.until("the withdrawal waits", |_| {
+        proxy
+            .seen("/api/v1/join-requests/withdrawal")
+            .iter()
+            .any(|seen| seen.answer.is_none())
+    });
+
+    // The cancellation holds the turn. The next one is asked for now.
+    let (began, begins) = tokio::sync::oneshot::channel();
+    let (end, ends) = tokio::sync::oneshot::channel();
+    let mut turn = Box::pin(handle.hold_turn_for_test(began, ends));
+    assert!(futures_util::FutureExt::now_or_never(&mut turn).is_none());
+    let turn = world.spawn(turn);
+    proxy.release_requests();
+    world.run(begins).unwrap();
+    window.until("the request is forgotten", |window| {
+        window.state.read_with(&window.cx, |state, _| {
+            !matches!(
+                state.client().server(server_id).unwrap().access().state,
+                AccessState::WaitingForApproval { .. }
+            )
+        })
+    });
+    for _ in 0..20 {
+        window.settle();
+        window.state.read_with(&window.cx, |state, _| {
+            assert!(
+                state.pending().remove_failed.is_empty(),
+                "the removal failed: {:?}",
+                state.pending().remove_failed
+            );
+            assert!(state.pending().removing.contains(&server_id));
+        });
+        window.pass(std::time::Duration::from_millis(20));
+    }
+    end.send(()).unwrap();
+    world.run(turn).unwrap();
+    window.until("the server is removed", |window| {
+        window.view().servers.is_empty()
+    });
+    assert!(window.state.read_with(&window.cx, |state, _| {
+        state.pending().remove_failed.is_empty()
+    }));
+}
+
 /// The add-server dialog for a key that this device holds for another address offers to
 /// discard the key on this device only after the withdrawal failed, with the sentence that
 /// the server was not told; that discards the key and shows the preview (ADR 0712).
@@ -449,12 +517,18 @@ fn a_key_of_another_address_is_discarded_on_this_device_when_the_server_cannot_b
     let world = World::new();
     let server = world.server("Harbor");
     let admin = world.owner(&server);
-    let proxy = world.run(FaultProxy::start(&server));
     let (_directory, mut window) = named(cx, "Luca");
 
-    // A request at the address of the server, and a removal that does not wait for the
-    // server: the key of the request stays on this device.
-    window.find_server(&server.address());
+    // A request at one address of the server, and a removal whose withdrawal that address
+    // does not confirm: the key of the request stays on this device.
+    let first = world.run(FaultProxy::start(&server));
+    first.answer_with(
+        "POST",
+        "/join-requests/withdrawal",
+        404,
+        br#"{"error":{"code":"not_found","message":"no such route"}}"#.to_vec(),
+    );
+    window.find_server(&first.address());
     window.click("request-access");
     window.until("the request waits", |window| window.shows("cancel-request"));
     window.click("close-join");
@@ -462,10 +536,12 @@ fn a_key_of_another_address_is_discarded_on_this_device_when_the_server_cannot_b
     let client = window
         .state
         .read_with(&window.cx, |state, _| state.client().clone());
-    std::thread::spawn(move || client.remove_server(server_id))
-        .join()
-        .unwrap()
+    // The view shows the request before the action that made it has ended, and the window
+    // asks for the decision again and again: the removal waits for its turn.
+    world
+        .run(client.remove_server_when_free(server_id))
         .unwrap();
+    assert_eq!(first.seen("/api/v1/join-requests/withdrawal").len(), 1);
     window.until("the server is removed", |window| {
         window.view().servers.is_empty()
     });
@@ -475,6 +551,7 @@ fn a_key_of_another_address_is_discarded_on_this_device_when_the_server_cannot_b
     assert!(key_file.exists());
 
     // The same server at another address, whose release has no withdrawal route.
+    let proxy = world.run(FaultProxy::start_unlisted(&server));
     proxy.answer_with(
         "POST",
         "/join-requests/withdrawal",

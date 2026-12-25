@@ -756,11 +756,14 @@ async fn run(arguments: Arguments) -> Result<(), Failure> {
             }
             let server = logged_in(&client, &arguments).await?;
             server.api().delete_account().await.map_err(failed)?;
-            client.remove_server(server.id()).map_err(|error| {
-                failed(format!(
-                    "the account was deleted; the server stays in the list: {error}"
-                ))
-            })?;
+            client
+                .remove_server_when_free(server.id())
+                .await
+                .map_err(|error| {
+                    failed(format!(
+                        "the account was deleted; the server stays in the list: {error}"
+                    ))
+                })?;
             println!("deleted the account; removed the server and its key from this device");
             Ok(())
         }
