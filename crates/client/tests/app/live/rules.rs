@@ -1184,8 +1184,9 @@ fn dragging_a_person_invites_or_moves_and_the_keyboard_reaches_the_same_actions(
     else {
         unreachable!("the other room is a voice channel")
     };
-    let person = scene.ada;
-    let drag = |window: &mut Window, destination: ChannelId| {
+    let (person, own) = (scene.ada, scene.luca);
+    // The first drop is on the name of the call and the second on a person in it.
+    let drag = |window: &mut Window, onto: String| {
         let from = window
             .cx
             .debug_bounds(crate::harness::selector(format!("occupant:{person}")))
@@ -1193,9 +1194,7 @@ fn dragging_a_person_invites_or_moves_and_the_keyboard_reaches_the_same_actions(
             .center();
         let to = window
             .cx
-            .debug_bounds(crate::harness::selector(format!(
-                "channel-row:{destination}"
-            )))
+            .debug_bounds(crate::harness::selector(onto))
             .unwrap()
             .center();
         window.simulate(|cx| {
@@ -1241,7 +1240,7 @@ fn dragging_a_person_invites_or_moves_and_the_keyboard_reaches_the_same_actions(
         ),
         Some(junto_client::state::person_drop::PersonDrop::Invite)
     );
-    drag(&mut scene.window, destination);
+    drag(&mut scene.window, format!("channel-row:{destination}"));
     let invitation = scene.invitation_for_ada();
     assert_eq!(invitation.place, scene.target.place);
     scene.proxy.as_ref().unwrap().block_streams(true);
@@ -1310,7 +1309,7 @@ fn dragging_a_person_invites_or_moves_and_the_keyboard_reaches_the_same_actions(
     scene.window.until("the move permission arrived", |window| {
         window.view().workspace().unwrap().allowed.move_members
     });
-    drag(&mut scene.window, destination);
+    drag(&mut scene.window, format!("occupant:{own}"));
     scene.window.until("the drop moved the person", |_| {
         scene
             .caller

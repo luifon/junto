@@ -26,7 +26,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType, CGRect};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID, CGPreflightScreenCaptureAccess,
     CGRectMakeWithDictionaryRepresentation, CGRequestScreenCaptureAccess, kCGColorSpaceSRGB,
@@ -44,6 +44,7 @@ use objc2_screen_capture_kit::{
 };
 use tokio::sync::oneshot;
 
+use super::area::{Area, Followed, Placed, SMALLEST_WINDOW, application_area};
 use super::listing::{Bounds, Own, application_pictures, clients, shareable_applications};
 use super::picture::PictureFrame;
 use super::{
@@ -63,12 +64,11 @@ const FLAG_NOT_INTERLEAVED: u32 = 1 << 5;
 const USER_STOPPED: isize = -3817;
 /// The code of a capture that the system does not allow.
 const USER_DECLINED: isize = -3801;
-/// A window is listed when each side has at least this many points. Smaller ones are
-/// parts of an interface that a system or an application draws as windows.
-const SMALLEST_WINDOW: f64 = 64.0;
 /// How long the system has to answer a request for its lists and for the start of a
 /// stream. Without an answer startup fails and supervised cleanup is requested.
 const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The time from one reading of the windows of a shared application to the next request.
+const AREA_INTERVAL: Duration = Duration::from_millis(500);
 /// The part of the settings of the system that holds the permission.
 const SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -102,6 +102,17 @@ pub(crate) struct ListedWindow {
     pub application: Option<(ApplicationId, String)>,
 }
 
+impl ListedWindow {
+    fn frame(&self) -> Bounds {
+        Bounds {
+            x: self.origin.0,
+            y: self.origin.1,
+            width: self.size.0,
+            height: self.size.1,
+        }
+    }
+}
+
 /// The windows that a person can share: ordinary windows on a screen that belong to an
 /// application, the client itself included, each with its frame in points.
 pub(crate) fn shareable_windows(listed: Vec<ListedWindow>) -> Vec<(WindowSource, Bounds)> {
@@ -110,13 +121,8 @@ pub(crate) fn shareable_windows(listed: Vec<ListedWindow>) -> Vec<(WindowSource,
         .filter(|window| window.layer == 0 && window.on_screen)
         .filter(|window| window.size.0 >= SMALLEST_WINDOW && window.size.1 >= SMALLEST_WINDOW)
         .filter_map(|window| {
+            let frame = window.frame();
             let (application, application_name) = window.application?;
-            let frame = Bounds {
-                x: window.origin.0,
-                y: window.origin.1,
-                width: window.size.0,
-                height: window.size.1,
-            };
             Some((
                 WindowSource {
                     id: window.id,
@@ -485,8 +491,23 @@ unsafe fn read_sound(sample: &CMSampleBuffer, out: &mut Vec<f32>) -> Option<Form
     format
 }
 
-/// The configuration of the picture stream of a share at this size in pixels.
-fn picture_configuration(size: (u32, u32), frame_rate: u32) -> Retained<SCStreamConfiguration> {
+/// The source rectangle of the system for an area: points from the top left corner of the
+/// screen of the filter.
+fn source_rect(area: &Area) -> CGRect {
+    CGRect::new(
+        CGPoint::new(area.rect.x, area.rect.y),
+        CGSize::new(area.rect.width, area.rect.height),
+    )
+}
+
+/// The configuration of the picture stream of a share at this size in pixels. `area` is the
+/// part of the screen that a share of an application shows; without it the stream shows
+/// everything that its filter selects.
+fn picture_configuration(
+    size: (u32, u32),
+    area: Option<&Area>,
+    frame_rate: u32,
+) -> Retained<SCStreamConfiguration> {
     // SAFETY: the configuration is new and used on this thread; the setters take plain
     // values, and the colour setters retain their values.
     unsafe {
@@ -497,6 +518,9 @@ fn picture_configuration(size: (u32, u32), frame_rate: u32) -> Retained<SCStream
         configuration.setPixelFormat(PIXEL_FORMAT);
         configure_color(&configuration);
         configuration.setShowsCursor(true);
+        if let Some(area) = area {
+            configuration.setSourceRect(source_rect(area));
+        }
         configuration.setMinimumFrameInterval(CMTime::new(1, frame_rate.clamp(1, 120) as i32));
         configuration
     }
@@ -568,21 +592,12 @@ unsafe fn window_size(sample: &CMSampleBuffer) -> Option<(u32, u32)> {
 struct Follow {
     resolution: super::Resolution,
     frame_rate: u32,
-    state: Mutex<FollowState>,
-}
-
-struct FollowState {
-    /// The size of the window that the configuration in force was made for.
-    configured: (u32, u32),
-    updating: bool,
-    /// A size of the window whose configuration the stream refused: it is not asked for
-    /// again until the window has another size.
-    refused: Option<(u32, u32)>,
+    state: Arc<Mutex<Followed<(u32, u32)>>>,
 }
 
 /// Two sizes of a window that differ by at most one pixel in each direction are one size:
 /// the frame information is in points, and the conversion rounds.
-fn same_size(one: (u32, u32), other: (u32, u32)) -> bool {
+fn same_size(one: &(u32, u32), other: &(u32, u32)) -> bool {
     one.0.abs_diff(other.0) <= 1 && one.1.abs_diff(other.1) <= 1
 }
 
@@ -591,63 +606,114 @@ impl Follow {
         Self {
             resolution,
             frame_rate,
-            state: Mutex::new(FollowState {
-                configured: source,
-                updating: false,
-                refused: None,
-            }),
+            state: Arc::new(Mutex::new(Followed::new(source, same_size))),
         }
     }
 
     /// A picture of `stream` shows the window at this size.
-    fn window_size(self: &Arc<Self>, stream: &SCStream, size: (u32, u32)) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if state.updating
-            || same_size(size, state.configured)
-            || state
-                .refused
-                .is_some_and(|refused| same_size(size, refused))
-        {
+    fn window_size(&self, stream: &SCStream, size: (u32, u32)) {
+        if !(self.state.lock()).is_ok_and(|mut state| state.seen(&size)) {
             return;
         }
-        state.updating = true;
-        drop(state);
-        let configuration =
-            picture_configuration(self.resolution.fit(size.0, size.1), self.frame_rate);
-        let follow = self.clone();
-        let handler = RcBlock::new(move |error: *mut NSError| {
-            // A panic cannot unwind into the system that calls the block (ADR 0757).
-            crate::callback::stop_panic(
-                "share size update",
-                || (),
-                || {
-                    let Ok(mut state) = follow.state.lock() else {
-                        return;
-                    };
-                    state.updating = false;
-                    // SAFETY: the system passes a valid error or null.
-                    match unsafe { error.as_ref() } {
-                        None => {
-                            state.configured = size;
-                            state.refused = None;
-                        }
-                        Some(error) => {
-                            state.refused = Some(size);
-                            tracing::warn!(
-                                error = %error.localizedDescription(),
-                                "the stream of a shared window did not take the new size"
-                            );
-                        }
-                    }
-                },
-            )
-        });
-        // SAFETY: the stream and the configuration are valid objects for the time of this
-        // call; the system copies the block and calls it once on a queue of its own, and the
-        // block owns what it uses.
-        unsafe { stream.updateConfiguration_completionHandler(&configuration, Some(&handler)) };
+        let size = self.resolution.fit(size.0, size.1);
+        let configuration = picture_configuration(size, None, self.frame_rate);
+        update_stream(stream, &configuration, self.state.clone());
+    }
+}
+
+/// Gives a running stream another configuration. The answer of the system ends the update
+/// that `state` holds.
+fn update_stream<T: Clone + 'static>(
+    stream: &SCStream,
+    configuration: &SCStreamConfiguration,
+    state: Arc<Mutex<Followed<T>>>,
+) {
+    let handler = RcBlock::new(move |error: *mut NSError| {
+        // A panic cannot unwind into the system that calls the block (ADR 0757).
+        crate::callback::stop_panic(
+            "share size update",
+            || (),
+            || {
+                // SAFETY: the system passes a valid error or null.
+                let error = unsafe { error.as_ref() };
+                if let Some(error) = error {
+                    tracing::warn!(
+                        error = %error.localizedDescription(),
+                        "the stream of a share did not take the new size"
+                    );
+                }
+                if let Ok(mut state) = state.lock() {
+                    state.updated(error.is_none());
+                }
+            },
+        )
+    });
+    // SAFETY: the stream and the configuration are valid objects for the time of this
+    // call; the system copies the block and calls it once on a queue of its own, and the
+    // block owns what it uses.
+    unsafe { stream.updateConfiguration_completionHandler(configuration, Some(&handler)) };
+}
+
+/// The stream of a share of an application follows the area of the windows of the
+/// application on its screen (ADR 0738). The system tells no change of the windows of
+/// another application, so the capture worker reads its lists again.
+struct AreaFollow {
+    application: ApplicationId,
+    display: u32,
+    resolution: super::Resolution,
+    frame_rate: u32,
+    state: Arc<Mutex<Followed<Area>>>,
+    reading: Option<oneshot::Receiver<Result<Content, CaptureError>>>,
+    next: Instant,
+}
+
+impl AreaFollow {
+    fn new(
+        picture: &Picture,
+        application: ApplicationId,
+        request: &CaptureRequest,
+    ) -> Option<Self> {
+        let (display, area) = picture.area?;
+        Some(Self {
+            application,
+            display,
+            resolution: request.quality.resolution,
+            frame_rate: request.quality.frame_rate,
+            state: Arc::new(Mutex::new(Followed::new(area, |one, other| one == other))),
+            reading: None,
+            next: Instant::now() + AREA_INTERVAL,
+        })
+    }
+
+    /// Asks for the lists when it is time, and updates the stream when the answer shows the
+    /// windows at another place. Never waits.
+    fn turn(&mut self, stream: &SCStream) {
+        let Some(reading) = &mut self.reading else {
+            if Instant::now() >= self.next {
+                self.reading = Some(content());
+            }
+            return;
+        };
+        let answer = match reading.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => None,
+            Ok(answer) => answer.ok(),
+        };
+        self.reading = None;
+        self.next = Instant::now() + AREA_INTERVAL;
+        // Without a window on the screen the stream keeps its area.
+        let Some(area) = answer.and_then(|content| {
+            let listed = content.listed();
+            listed.area(&self.application, self.display)
+        }) else {
+            return;
+        };
+        if !(self.state.lock()).is_ok_and(|mut state| state.seen(&area)) {
+            return;
+        }
+        let size = self.resolution.fit(area.pixels.0, area.pixels.1);
+        let configuration = picture_configuration(size, Some(&area), self.frame_rate);
+        update_stream(stream, &configuration, self.state.clone());
     }
 }
 
@@ -832,6 +898,49 @@ unsafe impl Send for Shared {}
 struct Streams {
     picture: Stream,
     sound: Option<Stream>,
+    area: Option<AreaFollow>,
+}
+
+/// The content of the picture of a share.
+struct Picture {
+    filter: Retained<SCContentFilter>,
+    /// The size of the source in pixels.
+    size: (u32, u32),
+    /// The screen of a share of an application and the part of it that the share shows.
+    area: Option<(u32, Area)>,
+}
+
+/// A screen of the lists of the system.
+struct ListedDisplay {
+    source: DisplaySource,
+    frame: Bounds,
+    /// The pixels of one point.
+    scale: f64,
+}
+
+/// The lists of the system, read into plain values.
+struct Listed {
+    displays: Vec<ListedDisplay>,
+    windows: Vec<ListedWindow>,
+    applications: Vec<(ApplicationId, String)>,
+}
+
+impl Listed {
+    /// The part of the screen `display` that holds the windows of an application.
+    fn area(&self, application: &ApplicationId, display: u32) -> Option<Area> {
+        let display = (self.displays.iter()).find(|listed| listed.source.id == display)?;
+        let windows: Vec<Placed> = self
+            .windows
+            .iter()
+            .filter(|window| (window.application.as_ref()).is_some_and(|(id, _)| id == application))
+            .map(|window| Placed {
+                level: window.layer,
+                on_screen: window.on_screen,
+                frame: window.frame(),
+            })
+            .collect();
+        application_area(&windows, &display.frame, display.scale)
+    }
 }
 
 /// What the system lists, read on the queue on which the system gave it.
@@ -931,7 +1040,7 @@ fn application_of(application: &SCRunningApplication) -> (ApplicationId, String)
 }
 
 impl Content {
-    fn sources(&self, own: &Own) -> ShareSources {
+    fn listed(&self) -> Listed {
         // SAFETY: the content and the objects of its lists are valid, and the calls read
         // values that do not change.
         let (displays, listed, applications) = unsafe {
@@ -984,10 +1093,10 @@ impl Content {
                 .iter()
                 .map(|application| application_of(&application))
                 .collect();
-            let displays: Vec<(DisplaySource, Bounds)> = displays
+            let displays: Vec<ListedDisplay> = displays
                 .iter()
                 .zip(&scales)
-                .map(|(display, (frame, _))| {
+                .map(|(display, (frame, scale))| {
                     let ((width, height), _) = display_pixels(&display);
                     let source = DisplaySource {
                         id: display.displayID(),
@@ -1000,12 +1109,36 @@ impl Content {
                         width: frame.size.width,
                         height: frame.size.height,
                     };
-                    (source, frame)
+                    ListedDisplay {
+                        source,
+                        frame,
+                        scale: *scale,
+                    }
                 })
                 .collect();
             (displays, listed, applications)
         };
-        let windows = shareable_windows(listed);
+        Listed {
+            displays,
+            windows: listed,
+            applications,
+        }
+    }
+
+    fn sources(&self, own: &Own) -> ShareSources {
+        let lists = self.listed();
+        let windows = shareable_windows(lists.windows.clone());
+        let displays: Vec<(DisplaySource, Bounds)> = lists
+            .displays
+            .iter()
+            .map(|display| (display.source.clone(), display.frame))
+            .collect();
+        let mut application_pictures = application_pictures(&windows, &displays);
+        for picture in &mut application_pictures {
+            if let Some(area) = lists.area(&picture.application, picture.display) {
+                (picture.width, picture.height) = area.pixels;
+            }
+        }
         let listed: Vec<WindowSource> = windows.iter().map(|(window, _)| window.clone()).collect();
         ShareSources {
             clients: clients(&listed, own),
@@ -1014,23 +1147,27 @@ impl Content {
             started_the_client: Vec::new(),
             creators_unknown: false,
             application_capture: true,
-            application_pictures: application_pictures(&windows, &displays),
+            application_pictures,
             displays: displays.into_iter().map(|(display, _)| display).collect(),
             windows: windows.into_iter().map(|(window, _)| window).collect(),
-            applications: shareable_applications(applications, own),
+            applications: shareable_applications(lists.applications, own),
         }
     }
 
-    /// The filter of the picture of a share, and its size in pixels.
-    fn picture_filter(
-        &self,
-        picture: PictureSource,
-        own: &Own,
-    ) -> Result<(Retained<SCContentFilter>, (u32, u32)), CaptureError> {
+    /// The filter of the picture of a share, its size, and the part of the screen that a
+    /// share of an application shows.
+    fn picture_filter(&self, picture: PictureSource, own: &Own) -> Result<Picture, CaptureError> {
+        let whole = |(filter, size)| Picture {
+            filter,
+            size,
+            area: None,
+        };
         match picture {
             PictureSource::Portal(_) | PictureSource::Tab => Err(CaptureError::Unsupported),
-            PictureSource::Display(id) => self.filter(Selection::Screen(Screen::Id(id)), own),
-            PictureSource::Window(id) => self.filter(Selection::Window(id), own),
+            PictureSource::Display(id) => self
+                .filter(Selection::Screen(Screen::Id(id)), own)
+                .map(whole),
+            PictureSource::Window(id) => self.filter(Selection::Window(id), own).map(whole),
             PictureSource::Application(process_id) => {
                 let sources = self.sources(own);
                 let listed = sources
@@ -1038,14 +1175,22 @@ impl Content {
                     .iter()
                     .find(|listed| listed.application.process_id == process_id)
                     .ok_or(CaptureError::SourceGone)?;
-                self.filter(
+                let area = (self.listed())
+                    .area(&listed.application, listed.display)
+                    .ok_or(CaptureError::SourceGone)?;
+                let (filter, _) = self.filter(
                     Selection::Application {
                         screen: Screen::Id(listed.display),
                         application: &listed.application,
                         sound: false,
                     },
                     own,
-                )
+                )?;
+                Ok(Picture {
+                    filter,
+                    size: area.pixels,
+                    area: Some((listed.display, area)),
+                })
             }
         }
     }
@@ -1145,8 +1290,8 @@ impl Content {
         bound: (u32, u32),
         own: &Own,
     ) -> Result<oneshot::Receiver<Result<PictureFrame, CaptureError>>, CaptureError> {
-        let (filter, source) = self.picture_filter(picture, own)?;
-        let (width, height) = super::picture::fit(source, bound);
+        let Picture { filter, size, area } = self.picture_filter(picture, own)?;
+        let (width, height) = super::picture::fit(size, bound);
         let (taken, result) = oneshot::channel();
         let taken = Mutex::new(Some(taken));
         let handler = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -1181,6 +1326,9 @@ impl Content {
             configuration.setPixelFormat(PIXEL_FORMAT);
             configure_color(&configuration);
             configuration.setShowsCursor(false);
+            if let Some((_, area)) = &area {
+                configuration.setSourceRect(source_rect(area));
+            }
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &filter,
                 &configuration,
@@ -1202,7 +1350,17 @@ impl Content {
             let ended = ended.clone();
             move || ended.store(true, Ordering::Release)
         });
-        let (filter, source) = self.picture_filter(request.picture, own)?;
+        let content = self.picture_filter(request.picture, own)?;
+        let source = content.size;
+        let area = match request.picture {
+            PictureSource::Application(_) => self
+                .sources(own)
+                .application_of(request.picture)
+                .and_then(|(application, _)| {
+                    AreaFollow::new(&content, application.clone(), request)
+                }),
+            _ => None,
+        };
         let sound_filter = match &request.sound {
             SoundChoice::None | SoundChoice::Tab => None,
             SoundChoice::System => Some(self.filter(Selection::Screen(Screen::First), own)?.0),
@@ -1222,7 +1380,11 @@ impl Content {
         // configuration is made and used on this thread.
         unsafe {
             let (width, height) = request.quality.resolution.fit(source.0, source.1);
-            let configuration = picture_configuration((width, height), request.quality.frame_rate);
+            let configuration = picture_configuration(
+                (width, height),
+                content.area.as_ref().map(|(_, area)| area),
+                request.quality.frame_rate,
+            );
             // The stream of one window follows the size of the window (ADR 0737).
             let follow = matches!(request.picture, PictureSource::Window(_)).then(|| {
                 Arc::new(Follow::new(
@@ -1232,7 +1394,7 @@ impl Content {
                 ))
             });
             let picture = Stream::new(
-                &filter,
+                &content.filter,
                 &configuration,
                 SCStreamOutputType::Screen,
                 sink.clone(),
@@ -1264,7 +1426,14 @@ impl Content {
                     )?)
                 }
             };
-            Ok((Streams { picture, sound }, (width, height)))
+            Ok((
+                Streams {
+                    picture,
+                    sound,
+                    area,
+                },
+                (width, height),
+            ))
         }
     }
 }
@@ -1389,9 +1558,13 @@ impl ScreenCapture for SystemCapture {
                         Err(error) => {
                             let _ = ready.send(Err(error));
                         }
-                        Ok((streams, size)) => {
+                        Ok((mut streams, size)) => {
                             if ready.send(Ok(size)).is_ok() {
                                 while !life.stopped() {
+                                    if let Some(area) = &mut streams.area {
+                                        // The lists that a turn reads are released with it.
+                                        autoreleasepool(|_| area.turn(&streams.picture.stream));
+                                    }
                                     std::thread::park_timeout(Duration::from_millis(100));
                                 }
                             }
