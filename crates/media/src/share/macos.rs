@@ -44,7 +44,7 @@ use objc2_screen_capture_kit::{
 };
 use tokio::sync::oneshot;
 
-use super::area::{Area, Followed, Placed, SMALLEST_WINDOW, application_area};
+use super::area::{Area, Followed, Placed, Reads, SMALLEST_WINDOW, Update, application_area};
 use super::listing::{Bounds, Own, application_pictures, clients, shareable_applications};
 use super::picture::PictureFrame;
 use super::{
@@ -67,8 +67,6 @@ const USER_DECLINED: isize = -3801;
 /// How long the system has to answer a request for its lists and for the start of a
 /// stream. Without an answer startup fails and supervised cleanup is requested.
 const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-/// The time from one reading of the windows of a shared application to the next request.
-const AREA_INTERVAL: Duration = Duration::from_millis(500);
 /// The part of the settings of the system that holds the permission.
 const SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -612,22 +610,31 @@ impl Follow {
 
     /// A picture of `stream` shows the window at this size.
     fn window_size(&self, stream: &SCStream, size: (u32, u32)) {
-        if !(self.state.lock()).is_ok_and(|mut state| state.seen(&size)) {
+        let Some(update) = seen(&self.state, &size) else {
             return;
-        }
+        };
         let size = self.resolution.fit(size.0, size.1);
         let configuration = picture_configuration(size, None, self.frame_rate);
-        update_stream(stream, &configuration, self.state.clone());
+        update_stream(stream, &configuration, update, self.state.clone());
     }
 }
 
-/// Gives a running stream another configuration. The answer of the system ends the update
-/// that `state` holds.
+/// The update that a stream needs when its source has this value now.
+fn seen<T: Clone>(state: &Mutex<Followed<T>>, value: &T) -> Option<Update> {
+    state.lock().ok()?.seen(value, Instant::now())
+}
+
+/// Gives a running stream another configuration. The answer of the system ends this update,
+/// unless `state` has given it up.
 fn update_stream<T: Clone + 'static>(
     stream: &SCStream,
     configuration: &SCStreamConfiguration,
+    update: Update,
     state: Arc<Mutex<Followed<T>>>,
 ) {
+    if update.tell_unanswered {
+        tracing::warn!("the stream of a share did not answer a change of its size or area");
+    }
     let handler = RcBlock::new(move |error: *mut NSError| {
         // A panic cannot unwind into the system that calls the block (ADR 0757).
         crate::callback::stop_panic(
@@ -636,14 +643,16 @@ fn update_stream<T: Clone + 'static>(
             || {
                 // SAFETY: the system passes a valid error or null.
                 let error = unsafe { error.as_ref() };
-                if let Some(error) = error {
+                let tell = state.lock().is_ok_and(|mut state| {
+                    state.updated(update.generation, error.is_none(), Instant::now())
+                });
+                if let Some(error) = error
+                    && tell
+                {
                     tracing::warn!(
                         error = %error.localizedDescription(),
-                        "the stream of a share did not take the new size"
+                        "the stream of a share did not take a change of its size or area"
                     );
-                }
-                if let Ok(mut state) = state.lock() {
-                    state.updated(error.is_none());
                 }
             },
         )
@@ -663,8 +672,7 @@ struct AreaFollow {
     resolution: super::Resolution,
     frame_rate: u32,
     state: Arc<Mutex<Followed<Area>>>,
-    reading: Option<oneshot::Receiver<Result<Content, CaptureError>>>,
-    next: Instant,
+    reads: Reads<Result<Content, CaptureError>>,
 }
 
 impl AreaFollow {
@@ -680,40 +688,27 @@ impl AreaFollow {
             resolution: request.quality.resolution,
             frame_rate: request.quality.frame_rate,
             state: Arc::new(Mutex::new(Followed::new(area, |one, other| one == other))),
-            reading: None,
-            next: Instant::now() + AREA_INTERVAL,
+            reads: Reads::new(Instant::now()),
         })
     }
 
     /// Asks for the lists when it is time, and updates the stream when the answer shows the
     /// windows at another place. Never waits.
     fn turn(&mut self, stream: &SCStream) {
-        let Some(reading) = &mut self.reading else {
-            if Instant::now() >= self.next {
-                self.reading = Some(content());
-            }
-            return;
-        };
-        let answer = match reading.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) => return,
-            Err(oneshot::error::TryRecvError::Closed) => None,
-            Ok(answer) => answer.ok(),
-        };
-        self.reading = None;
-        self.next = Instant::now() + AREA_INTERVAL;
+        let answer = self.reads.turn(Instant::now(), content);
         // Without a window on the screen the stream keeps its area.
-        let Some(area) = answer.and_then(|content| {
+        let Some(area) = answer.and_then(Result::ok).and_then(|content| {
             let listed = content.listed();
             listed.area(&self.application, self.display)
         }) else {
             return;
         };
-        if !(self.state.lock()).is_ok_and(|mut state| state.seen(&area)) {
+        let Some(update) = seen(&self.state, &area) else {
             return;
-        }
+        };
         let size = self.resolution.fit(area.pixels.0, area.pixels.1);
         let configuration = picture_configuration(size, Some(&area), self.frame_rate);
-        update_stream(stream, &configuration, self.state.clone());
+        update_stream(stream, &configuration, update, self.state.clone());
     }
 }
 
