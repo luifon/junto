@@ -274,7 +274,7 @@ async fn the_notice_of_changed_permissions_comes_before_the_appearance_signal_of
         .post(
             &owner,
             "/api/v1/server-roles",
-            &json!({"name":"Guides","permissions":["use_soundboard"]}),
+            &json!({"name":"Guides","permissions":["manage_soundboard"]}),
         )
         .await
         .ok(StatusCode::CREATED);

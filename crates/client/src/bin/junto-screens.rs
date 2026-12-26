@@ -627,6 +627,8 @@ struct Screen {
     capture: Arc<dyn ScreenCapture>,
     /// A check of the drawn pixels of the screen: the problem that it finds.
     check: Option<fn(&image::RgbaImage) -> Option<String>>,
+    /// The check holds only at the size of the screen and not at `JUNTO_SCREENS_SIZE`.
+    check_at_own_size: bool,
 }
 
 impl Screen {
@@ -640,6 +642,7 @@ impl Screen {
             preset: "Luca",
             capture: Arc::new(capture()),
             check: None,
+            check_at_own_size: false,
         }
     }
 
@@ -647,6 +650,12 @@ impl Screen {
     fn check(mut self, check: fn(&image::RgbaImage) -> Option<String>) -> Self {
         self.check = Some(check);
         self
+    }
+
+    /// As [`Self::check`], for a part that a smaller window does not show without scrolling.
+    fn check_at_own_size(mut self, check: fn(&image::RgbaImage) -> Option<String>) -> Self {
+        self.check_at_own_size = true;
+        self.check(check)
     }
 
     fn capture(mut self, capture: Arc<dyn ScreenCapture>) -> Self {
@@ -782,7 +791,8 @@ impl Studio {
         };
         let name = screen.name;
         let (width, scale) = (screen.size.0, screen.scale);
-        let check = screen.check;
+        let own_size = self.size.is_none();
+        let check = (screen.check).filter(|_| own_size || !screen.check_at_own_size);
         // The watch names this screen until the guard ends, on every way out of this
         // function, also after an error.
         let _drawing = Noted::new(&self.drawing, name);
@@ -2646,11 +2656,12 @@ fn draw_rules(studio: &mut Studio) -> Result<(), String> {
         ready,
     )?;
     // Diego is dragged from the Focus room over a person in the call of Daily, whose whole
-    // area shows the one highlight, also over the row of the selected channel.
+    // area shows the one highlight, also over the row of the selected channel. The channel
+    // list of the least window shows neither of the two people.
     studio.draw_answered(
         Screen::call("person-drag-over-call", in_call(Phase::Connected))
             .servers(vec![acme_with_rules(MODERATOR, |_| {}), harbor()])
-            .check(shows_one_drop_highlight),
+            .check_at_own_size(shows_one_drop_highlight),
         |shell, _, cx| {
             junto_client::ui::record_controls();
             select_channel(shell, "Daily", cx);
