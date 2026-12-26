@@ -20,7 +20,7 @@ The SDK (`livekit` 0.9.4) offers two ways to carry sound:
 Crate:
 
 - The crate `junto-media` holds the media engine and the calls of a client (ADR 0734). It depends on `junto-client-core` and on the SDK, and has no dependency on gpui. The desktop client depends on it; the client core and `junto-cli` do not, so they do not link the WebRTC library.
-- The SDK is pinned at `livekit` 0.9.4, as the step 0 participant used it. The workspace and the standalone test participant use its build inputs from `vendor/`, with the corrections that this ADR names (publisher negotiation, the order of mute requests, the mute state after a resume, the negotiation after a close, the track permissions after a new connection, the copy of the session descriptions, the processing rate, the scale of held planes and the software fallback of a hardware encoder, below). Its WebRTC library is downloaded once, when the crate is built first.
+- The SDK is pinned at `livekit` 0.9.4, as the step 0 participant used it. The workspace and the standalone test participant use its build inputs from `vendor/`, with the corrections that this ADR names (publisher negotiation, the order of mute requests, the mute state after a resume, the negotiation after a close, the track permissions after a new connection, the copy of the session descriptions, the check before a transceiver is added, the processing rate, the scale of held planes and the software fallback of a hardware encoder, below). Its WebRTC library is downloaded once, when the crate is built first.
 - A binary that links the crate passes `-ObjC` to the linker on macOS, in its build script. Without it the binary stops at its start.
 
 Sound devices:
@@ -121,6 +121,13 @@ Session descriptions of a native connection:
 - The call library reads the remote description from a task of its runtime at each candidate of the signal connection (`PeerTransport::add_ice_candidate`). A run of the media live tier ended with SIGSEGV in that copy: the core of the test process gave `webrtc::Codec::Codec` in `SessionDescriptionInterface::Clone`, called from `livekit_ffi::PeerConnection::current_remote_description` on a Tokio worker thread, under `SessionInner::on_signal_event`.
 - Test: `engine::tests::the_descriptions_can_be_read_while_negotiations_replace_them` reads both descriptions of both connections from four threads while 300 negotiations with ICE restarts replace them on the signaling thread. The negotiations bind sockets on the network interfaces, so the test does not run on Windows, where a new program that does so opens a prompt of the firewall on the desktop (ADR 0915).
 - This correction is removed when a pinned upstream version copies the descriptions on the signaling thread.
+
+A track that is added to a closed native connection:
+
+- `Close` of the native connection frees its call. `AddTrack` of the pinned WebRTC version checks first that the connection is open; `AddTransceiver` does not, and gives the freed call to the new channel. The call library adds each published track with `AddTransceiver`, after the media server answered the request for the track. A person who leaves the call in that time closes the connection on another thread. A run of the media live tier ended with SIGSEGV there: the core gave the constructor of `webrtc::WebRtcVoiceSendChannel`, called from the publication of a track.
+- `add_transceiver` and `add_transceiver_for_media` of the vendored `webrtc-sys` check the signaling state and add the transceiver in one call on the signaling thread. `Close` runs on the same thread, so it comes before the check, which then returns an error to the publication, or after the transceiver was added.
+- Test: `engine::tests::a_track_is_refused_by_a_native_peer_that_closed` adds an audio track, and audio and video media, to closed connections, and adds tracks to 200 connections while another thread closes them. With the published functions its process ended with SIGSEGV at the first closed connection.
+- This correction is removed when the pinned WebRTC version refuses a transceiver on a closed connection.
 
 Pictures of the own tracks:
 

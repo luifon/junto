@@ -2330,6 +2330,48 @@ mod tests {
         assert_eq!(error.message, "failed to initialize pc");
     }
 
+    /// A person leaves a call while a track is being published: the native connection is closed
+    /// on one thread, and the track is added on another one. The published wrapper used the
+    /// closed call of the connection, which WebRTC had freed, and the process ended with SIGSEGV
+    /// (vendor/README.md).
+    #[test]
+    fn a_track_is_refused_by_a_native_peer_that_closed() {
+        use livekit::webrtc::MediaType;
+        use livekit::webrtc::media_stream_track::MediaStreamTrack;
+        use livekit::webrtc::peer_connection_factory::PeerConnectionFactory;
+        use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+        use livekit::webrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
+
+        let init = || RtpTransceiverInit {
+            direction: RtpTransceiverDirection::SendOnly,
+            stream_ids: Vec::new(),
+            send_encodings: Vec::new(),
+        };
+        let factory = PeerConnectionFactory::default();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = MediaStreamTrack::from(factory.create_audio_track("sound", source));
+        let peer = || {
+            factory
+                .create_peer_connection(Default::default())
+                .unwrap_or_else(|error| panic!("{error:?}"))
+        };
+        for _ in 0..20 {
+            let connection = peer();
+            connection.close();
+            assert!(connection.add_transceiver(track.clone(), init()).is_err());
+            for media in [MediaType::Audio, MediaType::Video] {
+                assert!(connection.add_transceiver_for_media(media, init()).is_err());
+            }
+        }
+        for _ in 0..200 {
+            let connection = peer();
+            let closed = connection.clone();
+            let closing = std::thread::spawn(move || closed.close());
+            while connection.add_transceiver(track.clone(), init()).is_ok() {}
+            assert!(closing.join().is_ok());
+        }
+    }
+
     #[test]
     fn the_error_of_a_native_call_keeps_its_message_after_the_call_has_ended() {
         use livekit::webrtc::session_description::{SdpType, SessionDescription};

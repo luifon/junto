@@ -17,6 +17,7 @@
  * PeerConnection closes the native peer connection before it releases its members.
  * Its errors are thrown as livekit_ffi::Exception (livekit/exception.h), which owns
  * its message. The session descriptions are read and copied on the signaling thread.
+ * A closed connection refuses a further transceiver.
  */
 
 #include "livekit/peer_connection.h"
@@ -235,11 +236,35 @@ void PeerConnection::get_stats(
   peer_connection_->GetStats(observer.get());
 }
 
+// Modified: added.
+// Close frees the call of the connection, and AddTransceiver uses the call without a check
+// that the connection is open, unlike AddTrack. Close runs on the signaling thread, so the
+// check and the call run together there.
+template <typename Add>
+webrtc::RTCErrorOr<webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>>
+add_while_open(webrtc::Thread* signaling,
+               webrtc::PeerConnectionInterface* connection,
+               Add add) {
+  return signaling->BlockingCall(
+      [&]() -> webrtc::RTCErrorOr<
+                webrtc::scoped_refptr<webrtc::RtpTransceiverInterface>> {
+        if (connection->signaling_state() ==
+            webrtc::PeerConnectionInterface::kClosed)
+          return webrtc::RTCError(webrtc::RTCErrorType::INVALID_STATE,
+                                  "the peer connection is closed");
+        return add();
+      });
+}
+
 std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver(
     std::shared_ptr<MediaStreamTrack> track,
     RtpTransceiverInit init) const {
-  auto result = peer_connection_->AddTransceiver(
-      track->rtc_track(), to_native_rtp_transceiver_init(init));
+  // Modified: refused by a closed connection.
+  auto result = add_while_open(
+      rtc_runtime_->signaling_thread(), peer_connection_.get(), [&] {
+        return peer_connection_->AddTransceiver(
+            track->rtc_track(), to_native_rtp_transceiver_init(init));
+      });
   if (!result.ok())
     // Modified: an exception that owns its message (livekit/exception.h).
     throw Exception(serialize_error(to_error(result.error())));
@@ -251,9 +276,13 @@ std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver(
 std::shared_ptr<RtpTransceiver> PeerConnection::add_transceiver_for_media(
     MediaType media_type,
     RtpTransceiverInit init) const {
-  auto result = peer_connection_->AddTransceiver(
-      static_cast<webrtc::MediaType>(media_type),
-      to_native_rtp_transceiver_init(init));
+  // Modified: refused by a closed connection.
+  auto result = add_while_open(
+      rtc_runtime_->signaling_thread(), peer_connection_.get(), [&] {
+        return peer_connection_->AddTransceiver(
+            static_cast<webrtc::MediaType>(media_type),
+            to_native_rtp_transceiver_init(init));
+      });
 
   if (!result.ok())
     // Modified: an exception that owns its message (livekit/exception.h).
