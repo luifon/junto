@@ -18,7 +18,6 @@ use junto_client::state::view::{
 use junto_client_core::protocol::WorkspacePermission;
 use junto_client_core::protocol::call::{BlockReason, CallPlace, ShareAudio};
 use junto_client_core::protocol::ids::ChannelId;
-use junto_client_core::protocol::roles::UpdateWorkspaceRole;
 use junto_client_core::protocol::structure::ChannelKind;
 use junto_media::calls::{CallTarget, Phase};
 use junto_media::engine::ShareId;
@@ -781,9 +780,7 @@ fn stage(window: &mut Window) -> Option<ShareStage> {
 
 #[gpui::test]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
-fn a_person_shares_a_screen_in_the_window_watches_a_share_and_asks_for_a_recording(
-    cx: &mut TestAppContext,
-) {
+fn a_person_shares_a_screen_in_the_window_and_watches_a_share(cx: &mut TestAppContext) {
     let world = World::new();
     let server = world.server_with_media("Acme Studio");
     let admin = world.owner(&server);
@@ -1069,37 +1066,8 @@ fn a_person_shares_a_screen_in_the_window_watches_a_share_and_asks_for_a_recordi
     window.click("dismiss-share-notice");
     assert!(!window.shows("share-notice"));
 
-    // The recording: the roles of the person do not allow it, until an administrator
-    // gives "record calls" to every member. This server has no recorder, and the refusal
-    // of the request is told.
-    assert!(window.shows("start-recording") && !window.may_record());
-    let roles = world
-        .run(admin.handle.api().workspace_roles(workspace_id))
-        .unwrap();
-    let everyone = roles.iter().find(|role| role.is_everyone).unwrap();
-    let mut permissions = everyone.permissions.clone();
-    permissions.push(WorkspacePermission::RecordCalls);
-    world
-        .run(admin.handle.api().update_workspace_role(
-            workspace_id,
-            everyone.id,
-            &UpdateWorkspaceRole {
-                color: None,
-                hoist: None,
-                name: None,
-                permissions: Some(permissions),
-            },
-        ))
-        .unwrap();
-    window.until("the person may record", |window| window.may_record());
-    // "Record" opens the languages of the speech; a choice sends the request (ADR 0616).
-    window.click("start-recording");
-    window.until("the refusal is told", |window| {
-        window.shows("recording-error")
-    });
-    assert!(!window.shows("recording-indicator"));
-    window.click("dismiss-recording-error");
-    assert!(!window.shows("recording-error") && window.shows("start-recording"));
+    // This server has no recorder: the call offers no recording (ADR 0617).
+    assert!(!window.shows("start-recording") && !window.shows("recording-indicator"));
 }
 
 /// Several shares of one person (ADR 0502, ADR 0738): the person of the window starts a

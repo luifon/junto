@@ -163,6 +163,8 @@ pub struct RecordingServer {
     clock: Arc<TestClock>,
     media: Arc<FakeMedia>,
     recorder: Arc<FakeRecorder>,
+    /// The disk of the recordings.
+    disk: Arc<FakeDisk>,
     /// The directory of the recordings.
     directory: tempfile::TempDir,
     /// The script of the worker, and the transcripts that the tests gave.
@@ -304,9 +306,10 @@ impl RecordingServer {
                 &recorder_settings.recorder_directory,
                 &recorder_settings.directory,
             );
+            let disk = Arc::new(FakeDisk::new(1 << 40));
             let backend = Backend::new(
                 recorder.clone(),
-                Arc::new(FakeDisk::new(1 << 40)),
+                disk.clone(),
                 recorder_settings,
                 &limits.recordings,
             );
@@ -340,9 +343,9 @@ impl RecordingServer {
                 stop,
                 tasks,
             ));
-            (address, owner_code, state, media, recorder, database)
+            (address, owner_code, state, media, recorder, disk, database)
         });
-        let (address, owner_code, state, media, recorder, database) = started.await;
+        let (address, owner_code, state, media, recorder, disk, database) = started.await;
         Self {
             address,
             proxy: Mutex::new(Some(proxy)),
@@ -351,6 +354,7 @@ impl RecordingServer {
             clock,
             media,
             recorder,
+            disk,
             directory,
             worker,
             _attachments: attachments,
@@ -471,6 +475,12 @@ impl RecordingServer {
     /// job is taken, and a new recording fails (ADR 0604).
     pub fn set_recorder_running(&self, running: bool) {
         self.recorder.set_running(running);
+    }
+
+    /// Fills the disk of the recordings, or empties it: the server refuses to start a
+    /// recording on a full one (ADR 0605).
+    pub fn set_disk_full(&self, full: bool) {
+        self.disk.set_free(if full { 0 } else { 1 << 40 });
     }
 
     /// Tells the clients whether the server reaches its recordings, as the server does when

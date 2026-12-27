@@ -91,6 +91,16 @@ fn an_absent_host_leaves_the_transcript_and_offers_no_file_and_no_recording(
     window.until("the recordings are offered again", |window| {
         window.shows("record-language")
     });
+    // The server refuses the start: the reason is told, and "Record" is offered again.
+    server.set_disk_full(true);
+    window.click("start-recording");
+    window.until("the refusal is told", |window| {
+        window.shows("recording-error")
+    });
+    assert!(!window.shows("recording-indicator"));
+    window.click("dismiss-recording-error");
+    assert!(!window.shows("recording-error") && window.may_record());
+    server.set_disk_full(false);
     window.click("start-recording");
     window.until("the recording starts", |window| {
         window.shows("cancel-recording")

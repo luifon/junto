@@ -1682,6 +1682,13 @@ async fn world() -> World {
             &forbidden,
         ),
         operation(
+            Method::GET,
+            "/api/v1/workspaces/{workspace_id}/recording-retention/effect/{days}",
+            &[&ws, &"30"],
+            none.clone(),
+            &forbidden,
+        ),
+        operation(
             Method::PUT,
             "/api/v1/workspaces/{workspace_id}/recording-retention",
             &[&ws],

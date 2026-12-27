@@ -527,7 +527,6 @@ fn the_call_window_has_the_chat_the_members_and_the_settings_of_its_call(cx: &mu
         },
     );
     let ada = admin.handle.account().unwrap();
-    let workspace_id = window.view().workspace().unwrap().id;
     window.click_channel(ROOM);
     window.click("join-call");
     window.until("connected", |window| {
@@ -549,40 +548,8 @@ fn the_call_window_has_the_chat_the_members_and_the_settings_of_its_call(cx: &mu
         call.shows("call-panel") && call.shows("call-chat")
     });
 
-    // The recording control changes when the person may record: the header keeps its
-    // height, and the panel under it does not move (ADR 0730).
-    assert!(call.shows("start-recording") && !call.may_record());
-    let before = (
-        call.cx.debug_bounds("call-panel").unwrap(),
-        call.cx.debug_bounds("close-call-panel").unwrap(),
-    );
-    let api = admin.handle.api();
-    let roles = world.run(api.workspace_roles(workspace_id)).unwrap();
-    let everyone = roles.iter().find(|role| role.is_everyone).unwrap();
-    let mut permissions = everyone.permissions.clone();
-    permissions.push(WorkspacePermission::RecordCalls);
-    world
-        .run(api.update_workspace_role(
-            workspace_id,
-            everyone.id,
-            &UpdateWorkspaceRole {
-                color: None,
-                hoist: None,
-                name: None,
-                permissions: Some(permissions),
-            },
-        ))
-        .unwrap();
-    call.until("the person may record", |call| {
-        call.may_record() && call.shows("start-recording")
-    });
-    assert_eq!(
-        before,
-        (
-            call.cx.debug_bounds("call-panel").unwrap(),
-            call.cx.debug_bounds("close-call-panel").unwrap(),
-        )
-    );
+    // This server has no recorder: the call offers no recording (ADR 0617).
+    assert!(!call.shows("start-recording"));
 
     // The main window shows another channel: the chat of the call window still reads the
     // messages of the call.
