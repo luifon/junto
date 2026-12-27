@@ -2313,8 +2313,36 @@ async fn an_export_with_a_recording_waits_for_the_host_of_the_recordings() {
         .await
         .ok(StatusCode::CREATED);
     let other = requested(server, owner, rules.id).await;
+    // A place without a recording, whose file is damaged: this is no matter of the host.
+    let damaged: Channel = server
+        .post(
+            owner,
+            &format!("/api/v1/workspaces/{}/channels", scene.workspace_id),
+            &json!({ "name": "damaged", "kind": "text" }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let upload = crate::messages_support::upload(
+        server,
+        owner,
+        json!({ "channel_id": damaged.id }),
+        b"kept",
+    )
+    .await;
+    let _: Value = server
+        .post(
+            owner,
+            &format!("/api/v1/channels/{}/messages", damaged.id),
+            &json!({ "document": { "blocks": [] }, "attachments": [upload.id] }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    std::fs::remove_dir_all(attachments.0.join(upload.id.to_string())).unwrap();
+    let failing = requested(server, owner, damaged.id).await;
     // The first build finds the files away and gives its attempt back.
     build(server).await;
+    let state = export_of(server, owner, failing.id).await.state;
+    assert_eq!(state, ExportState::Failed);
     let state = export_of(server, owner, waiting.id).await.state;
     assert_eq!(state, ExportState::Waiting);
     assert_eq!(
@@ -2323,7 +2351,7 @@ async fn an_export_with_a_recording_waits_for_the_host_of_the_recordings() {
     );
     assert_eq!(
         rows(server, "select sum(attempts)::bigint from exports").await,
-        1
+        2
     );
 
     std::fs::remove_dir(&root).unwrap();

@@ -36,8 +36,8 @@ pub async fn get_health(State(app): State<AppState>) -> ApiResult<Json<Health>> 
             storage_low: crate::maintenance::storage_low(&app).await,
             recordings_reachable: app
                 .recordings
-                .backend()
-                .map(|_| app.recordings.reached().is_some()),
+                .is_remote()
+                .then(|| app.recordings.reached().is_some()),
         })),
         Ok(Err(_)) | Err(_) => Err(ApiError::new(
             ErrorCode::Unavailable,

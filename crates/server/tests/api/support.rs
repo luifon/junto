@@ -713,6 +713,7 @@ pub fn test_config() -> Config {
         otel_endpoint: None,
         media: None,
         recorder: None,
+        recordings_elsewhere: false,
         limits: Limits::default(),
     }
 }

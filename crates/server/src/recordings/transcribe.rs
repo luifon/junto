@@ -390,9 +390,11 @@ async fn transcribe(
     let instance = app.recordings.instance();
     let root = backend.settings.directory.clone();
     let job_place = Place::job_run(id, attempt);
+    let losses = app.recordings.losses();
     let ended = |ended: Ended| async move {
-        // A failure while the files are away is no failure of the job (ADR 0617).
-        let ended = if app.recordings.look().await {
+        // A failure of a run during which the files went away is no failure of the job
+        // (ADR 0617).
+        let ended = if app.recordings.held_since(losses).await {
             ended
         } else {
             Ended::Postponed

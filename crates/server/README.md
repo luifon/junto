@@ -265,7 +265,7 @@ Run `new-event-epoch` after the restore of a backup, before the server accepts c
 | `JUNTO_LIVEKIT_API_KEY` | none | API key of LiveKit |
 | `JUNTO_LIVEKIT_API_SECRET` | none | Secret of that key; never printed or logged |
 | `JUNTO_RECORDINGS_DIR` | none | Directory of the recordings as the server sees it, an absolute path (ADR 0604) |
-| `JUNTO_RECORDINGS_REMOTE` | `false` | `true` when that directory is a file system of another host that can be absent. The server then uses the files only while it finds the marker `.junto-recordings` there (ADR 0617) |
+| `JUNTO_RECORDINGS_REMOTE` | `false` | `true` when that directory is a file system of another host that can be absent. The server then uses the files only while it finds the marker `.junto-recordings` there (ADR 0617). Without that directory, `true` states that earlier recordings are not on this host |
 | `JUNTO_RECORDER_DIR` | the value of `JUNTO_RECORDINGS_DIR` | The same directory as the recorder sees it |
 | `JUNTO_RECORDER_LAYOUT_URL` | none | Address at which the recorder loads the layout page, with `http://` or `https://` |
 | `JUNTO_RECORDER_LAYOUT_DIR` | none | Absolute directory of the built layout page, with its `index.html`. Without it the server serves no layout page (ADR 0615) |

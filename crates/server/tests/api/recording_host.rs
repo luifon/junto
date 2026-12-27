@@ -11,10 +11,19 @@ use reqwest::StatusCode;
 use time::Duration;
 
 use crate::recordings_support::{FakeWorker, Said, Studio, parts, transcript_of};
+#[cfg(unix)]
+use crate::support::Scratch;
 use crate::support::{Member, TestServer};
 
 /// A server with its recordings on another host that is reached.
 async fn remote(worker: Option<&FakeWorker>) -> TestServer {
+    remote_with(worker, |_| {}).await
+}
+
+async fn remote_with(
+    worker: Option<&FakeWorker>,
+    configure: impl FnOnce(&mut junto_server::config::Config),
+) -> TestServer {
     let transcriber = worker.map(FakeWorker::settings);
     let server = TestServer::start_for_calls_with(|config| {
         let recorder = config.recorder.as_mut().unwrap();
@@ -22,6 +31,7 @@ async fn remote(worker: Option<&FakeWorker>) -> TestServer {
         recorder.transcriber = transcriber;
         config.limits.recordings.reach_time_limit = Duration::milliseconds(300);
         config.limits.recordings.away_stop_after = Duration::milliseconds(200);
+        configure(config);
     })
     .await;
     std::fs::write(server.recordings_dir().join(MARKER), b"").unwrap();
@@ -190,6 +200,89 @@ async fn the_processing_waits_for_the_host_without_a_counted_attempt() {
     );
 }
 
+/// The link is cut while a file is examined and is back before the end of the attempt. What
+/// the program then says about the file is no statement about it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_that_ends_before_the_attempt_leaves_no_problem_at_a_file() {
+    let scratch = Scratch::new();
+    let program = scratch.0.join("ffprobe");
+    let cut = scratch.0.join("cut");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nif [ -e '{cut}' ]; then\n  d=$(cat '{cut}'); rm '{cut}'\n  \
+             mv \"$d\" \"$d.cut\"; mkdir \"$d\"; sleep 1; rmdir \"$d\"; mv \"$d.cut\" \"$d\"\n  \
+             echo 'Input/output error' >&2; exit 1\nfi\nexec ffprobe \"$@\"\n",
+            cut = cut.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let server = remote_with(None, |config| {
+        config.recorder.as_mut().unwrap().ffprobe = program;
+    })
+    .await;
+    let studio = Studio::on(server).await;
+    let scene = &studio.scene;
+    let (server, ann) = (&scene.server, &scene.ann);
+    let started = studio.record().await;
+    server.clock.advance(Duration::seconds(2));
+    studio.stop(started.id).await;
+    std::fs::write(&cut, server.recordings_dir().display().to_string()).unwrap();
+
+    let app = server.state.clone();
+    let looks = tokio::spawn(async move {
+        loop {
+            app.recordings.look().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    server.process().await;
+    assert!(!cut.exists());
+    assert_eq!(
+        server.recording(ann, started.id).await.recording.state,
+        RecordingState::Processing
+    );
+    let attempts: i32 = sqlx::query_scalar("select processing_attempts from recordings")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    looks.abort();
+    assert!(server.state.recordings.look().await);
+    server.process().await;
+    let done = server.recording(ann, started.id).await;
+    assert_eq!(done.recording.state, RecordingState::Ready);
+}
+
+/// The audio of a lost job can arrive after the server reached the files again: a track
+/// without a file is looked for in every attempt before it counts as missing.
+#[tokio::test]
+async fn a_track_without_a_file_is_looked_for_again() {
+    let studio = Studio::on(remote(None).await).await;
+    let scene = &studio.scene;
+    let (server, ann) = (&scene.server, &scene.ann);
+    server.recorder().lose_files(true);
+    let started = studio.record().await;
+    server.clock.advance(Duration::seconds(2));
+    studio.stop(started.id).await;
+    for expected in [
+        RecordingState::Processing,
+        RecordingState::Processing,
+        RecordingState::Failed,
+    ] {
+        server.process().await;
+        let state = server.recording(ann, started.id).await.recording.state;
+        assert_eq!(state, expected);
+        server.clock.advance(Duration::minutes(5));
+    }
+}
+
 /// The host goes away while the worker runs, and the worker fails for that reason.
 #[cfg(unix)]
 #[tokio::test]
@@ -323,6 +416,55 @@ async fn a_start_without_the_host_serves_and_tells_the_clients_when_it_arrives()
     .await;
     assert!(told.is_ok());
     server.stop().await;
+}
+
+/// A client can take its state while another task has seen a loss that the next look of the
+/// task that tells the clients does not see any more.
+#[tokio::test]
+async fn a_loss_that_only_another_task_saw_is_followed_by_an_event() {
+    let mut server = TestServer::start_with_tasks(|config| {
+        config.recorder.as_mut().unwrap().remote = true;
+        config.limits.recordings.reach_interval = Duration::seconds(1);
+    })
+    .await;
+    std::fs::write(server.recordings_dir().join(MARKER), b"").unwrap();
+    let owner = server.owner().await;
+    while service(&server, &owner).await != Some(RecordingService::Available) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The first event is written right after the look that found the files. The stream of
+    // this test begins after it.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut stream = server.full_stream(&owner).await;
+    let mut available = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Event::RecordingServiceChanged { service } = stream.event().await.1
+                    && service == RecordingService::Available
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok()
+    };
+    unmount(&server);
+    assert!(!server.state.recordings.look().await);
+    assert_eq!(
+        service(&server, &owner).await,
+        Some(RecordingService::Unavailable)
+    );
+    mount(&server);
+    assert!(available().await);
+    server.stop().await;
+}
+
+/// The files are on the host of the server: there is no other host to reach.
+#[tokio::test]
+async fn a_server_with_its_own_files_states_no_other_host() {
+    let server = TestServer::start_for_calls_with(|_| {}).await;
+    assert_eq!(health(&server).await.recordings_reachable, None);
 }
 
 #[tokio::test]

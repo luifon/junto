@@ -529,6 +529,7 @@ pub async fn get_segment_file(
         (Place::video(recording_id, segment_id), "video/mp4", "mp4")
     };
     let root = backend.settings.directory.clone();
+    let losses = app.recordings.losses();
     let opened = tokio::task::spawn_blocking(move || files::open(&root, &file_place))
         .await
         .map_err(|error| ApiError::internal(&error))?;
@@ -536,7 +537,7 @@ pub async fn get_segment_file(
     // same answer: no file of the recording is at that place.
     let file = match opened {
         Ok(file) => file,
-        Err(_) if !app.recordings.look().await => return Err(host_unreachable()),
+        Err(_) if !app.recordings.held_since(losses).await => return Err(host_unreachable()),
         Err(error) => {
             if !files::is_absent(&error) {
                 tracing::warn!(%error, segment = %segment_id, "a file of a recording cannot be opened");

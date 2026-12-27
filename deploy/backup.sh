@@ -27,17 +27,27 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 deploy=$(cd "$(dirname "$0")" && pwd)
-form=$(basename "$1")
 settings=${JUNTO_ENV_FILE:-$deploy/.env}
 destination=$2
 cd "$deploy"
 
-if [ ! -f "$form" ] || [ ! -f "$settings" ]; then
-    echo "backup: $deploy/$form or $settings does not exist" >&2
+# The form file, and after a colon the file that changes it: one-host.yaml:without-recorder.yaml.
+form=""
+for file in $(printf '%s' "$1" | tr ':' ' '); do
+    file=$(basename "$file")
+    if [ ! -f "$file" ]; then
+        echo "backup: $deploy/$file does not exist" >&2
+        exit 2
+    fi
+    form="${form:+$form -f }$file"
+done
+if [ -z "$form" ] || [ ! -f "$settings" ]; then
+    echo "backup: no form file is named, or $settings does not exist" >&2
     exit 2
 fi
 compose() {
-    docker compose --env-file "$settings" -f "$form" "$@"
+    # shellcheck disable=SC2086 # each word is an argument
+    docker compose --env-file "$settings" -f $form "$@"
 }
 runs() {
     [ "$(compose ps --status running --format '{{.Service}}' "$1" 2>/dev/null)" = "$1" ]
@@ -237,7 +247,7 @@ if [ "$skipped" -gt 0 ]; then
     echo "backup: $skipped directories are not in the backup, because an upload or a recording had not ended. The file left-out names them."
 fi
 if [ "$elsewhere" -gt 0 ]; then
-    echo "backup: the files of $elsewhere recordings are on the recordings host and are not in the backup. Back them up there (docs/install.md, \"Recordings on a second host\"). The file left-out names them."
+    echo "backup: the files of $elsewhere recordings are not in the backup, because this server does not have them. Back up the recordings host itself (docs/install.md, \"Recordings on a second host\"). The file left-out names them."
 fi
 echo "backup: the file env holds the secrets of the deployment. Store the directory accordingly."
 if [ "$lost" -gt 0 ]; then

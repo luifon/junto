@@ -11,7 +11,7 @@ The files that install a Junto server with Docker Compose. The steps are in [`do
 | `one-host.yaml` | Form 1: every component on one host with a public address. |
 | `two-hosts-data.yaml`, `two-hosts-public.yaml` | Form 2: the data host and the public host. |
 | `main-host.yaml`, `recordings-host.yaml` | Form 3: the main host, and the host of the recordings, which can be off. |
-| `without-recorder.yaml` | Addition to `one-host.yaml`: a server without recordings and transcripts. |
+| `without-recorder.yaml` | Addition to `one-host.yaml`: a server without recordings and transcripts. The scripts take both files as `one-host.yaml:without-recorder.yaml`. |
 | `local.yaml` | Every component on one machine without DNS names and TLS, for a trial and for the tests. |
 | `livekit-common.yaml` | The settings of the media server that do not depend on the host. Every form repeats them in `LIVEKIT_CONFIG`, and `tests/check_rendered.py` compares them; the test servers of `tools/` add this file (ADR 0904). |
 | `worker-gpu.yaml` | Addition to a form: the transcription worker on an NVIDIA GPU. |

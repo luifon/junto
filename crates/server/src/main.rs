@@ -384,10 +384,7 @@ fn roots(config: &Config) -> junto_server::backup::Roots {
             .recorder
             .as_ref()
             .map(|recorder| recorder.directory.clone()),
-        recordings_elsewhere: config
-            .recorder
-            .as_ref()
-            .is_some_and(|recorder| recorder.remote),
+        recordings_elsewhere: config.recordings_elsewhere,
         exports: config.exports_directory.clone(),
     }
 }

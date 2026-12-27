@@ -221,6 +221,23 @@ impl Recordings {
         }
     }
 
+    /// How often the files went away, for [`Self::held_since`].
+    pub fn losses(&self) -> u64 {
+        self.reach.losses()
+    }
+
+    /// Whether the files are reached now and did not go away since the call of
+    /// [`Self::losses`] that gave `losses`. Only then an error, an absent file or a short
+    /// file that a step met is a statement about the file (ADR 0617).
+    pub async fn held_since(&self, losses: u64) -> bool {
+        self.look().await && self.losses() == losses
+    }
+
+    /// The files are on another host.
+    pub fn is_remote(&self) -> bool {
+        self.backend.is_some() && self.reach.is_remote()
+    }
+
     /// The files are away for so long that the recordings that run are stopped.
     pub fn stops_for_the_host(&self) -> bool {
         self.reach.stops_recordings()

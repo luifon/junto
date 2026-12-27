@@ -285,6 +285,7 @@ impl RecordingServer {
                 otel_endpoint: None,
                 media: None,
                 recorder: Some(recorder_settings.clone()),
+                recordings_elsewhere: recorder_settings.remote,
                 limits: Limits::default(),
             };
             let limits = &config.limits;

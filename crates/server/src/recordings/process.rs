@@ -353,6 +353,7 @@ async fn examine(
     recording: &RecordingRow,
     segments: &[SegmentRow],
     drift_every: Duration,
+    remote: bool,
 ) -> Examined {
     let root = &backend.settings.directory;
     let tools = &backend.tools;
@@ -382,7 +383,13 @@ async fn examine(
                 }
                 measured.push(Some(file));
             }
-            Ok(None) => measured.push(None),
+            Ok(None) => {
+                // After a power loss of the host of the recordings, the server can reach the
+                // files before the start script of the recorder has saved the audio of the
+                // lost jobs. The next attempts look again (ADR 0617).
+                incomplete |= remote && segment.is_track() && segment.started_at.is_some();
+                measured.push(None);
+            }
             Err(Unfinished) => {
                 incomplete = true;
                 measured.push(None);
@@ -591,6 +598,7 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
     let Some(backend) = app.recordings.backend() else {
         return Ok(());
     };
+    let losses = app.recordings.losses();
     // Nothing is joined into a directory without its file system (ADR 0617).
     if !app.recordings.look().await {
         return Ok(());
@@ -649,6 +657,7 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             &recording,
             &segments,
             app.config.limits.recordings.drift_every,
+            app.recordings.is_remote(),
         );
         tokio::pin!(examining);
         let mut heartbeat = tokio::time::interval(limits.processing_heartbeat.unsigned_abs());
@@ -668,9 +677,13 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             }
         }
     };
-    // What was not found or not read counts only when the files are still reached: a
-    // directory without its file system is empty (ADR 0617).
-    if !app.recordings.look().await {
+    if incomplete && last_attempt {
+        unchecked(backend, id, &segments, &mut files).await;
+    }
+    // What was not found or not read counts only when the files were reached for the whole
+    // attempt: a directory without its file system is empty, and a file whose host went away
+    // ends early (ADR 0617).
+    if !app.recordings.held_since(losses).await {
         return transact!(app.background(), |connection| {
             store::postpone_processing(connection, id, worker.instance).await
         });
@@ -681,10 +694,6 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             store::retry_processing(connection, id, worker.instance, again).await
         });
     }
-    if incomplete {
-        unchecked(backend, id, &segments, &mut files).await;
-    }
-
     // The pieces of a composite are deleted when its video passed the check (ADR 0602).
     for (segment, file) in segments.iter().zip(&files) {
         let passed = file.as_ref().is_some_and(|file| file.problems.is_empty());
@@ -754,9 +763,10 @@ pub async fn sweep(app: &AppState) -> ApiResult<usize> {
             ));
         };
         let root = backend.settings.directory.clone();
+        let losses = app.recordings.losses();
         let removed = blocking(move || files::remove(&root, &place)).await;
         // A directory is absent also when its file system is (ADR 0617).
-        if !app.recordings.look().await {
+        if !app.recordings.held_since(losses).await {
             break;
         }
         match removed {

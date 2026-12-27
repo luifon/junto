@@ -7,8 +7,12 @@
 //!
 //! A directory without its file system is empty. The marker file tells the two apart: without
 //! it the files are away, and the server never concludes that a file is lost.
+//!
+//! The files can also be away for a part of a longer step and be back at its end. Each loss
+//! is counted, and a step that read files counts only when no loss came since its start.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -47,6 +51,8 @@ pub struct Reach {
     /// The files are on another host. Files on this host are always reached.
     remote: bool,
     seen: Mutex<Seen>,
+    /// How often the files went away since the start of the server.
+    losses: AtomicU64,
     looks: Arc<Semaphore>,
     time_limit: Duration,
     stop_after: Duration,
@@ -73,6 +79,7 @@ impl Reach {
         Self {
             remote,
             seen: Mutex::new(seen),
+            losses: AtomicU64::new(0),
             looks: Arc::new(Semaphore::new(MOST_LOOKS)),
             time_limit: limits.reach_time_limit.unsigned_abs(),
             stop_after: limits.away_stop_after.unsigned_abs(),
@@ -90,6 +97,12 @@ impl Reach {
     /// The outcome of the last look.
     pub fn is_reached(&self) -> bool {
         !matches!(*self.seen(), Seen::Away { .. })
+    }
+
+    /// How often the files went away. A step keeps the number of its start, and what it read
+    /// counts only when the number is the same at its end.
+    pub fn losses(&self) -> u64 {
+        self.losses.load(Ordering::SeqCst)
     }
 
     /// The free disk space at the last look, for files on another host.
@@ -139,6 +152,7 @@ impl Reach {
                 *seen = Seen::Away {
                     since: Instant::now(),
                 };
+                self.losses.fetch_add(1, Ordering::SeqCst);
                 false
             }
             (Err(_), Seen::Away { .. }) => false,
@@ -152,11 +166,14 @@ impl Reach {
 /// waited for them goes on.
 pub async fn run(app: AppState) {
     let interval = app.config.limits.recordings.reach_interval.unsigned_abs();
-    let mut told: Option<RecordingService> = None;
+    // Another task can see a loss that is over at the next look here. A client that took its
+    // state in between holds the files for away, so a new loss is told too.
+    let mut told: Option<(RecordingService, u64)> = None;
     loop {
         app.recordings.look().await;
+        let losses = app.recordings.losses();
         let service = app.recordings.service();
-        if told != Some(service) {
+        if told != Some((service, losses)) {
             match tell(&app, service).await {
                 Ok(()) => {
                     if service == RecordingService::Available {
@@ -164,7 +181,7 @@ pub async fn run(app: AppState) {
                         app.recordings.transcribe_now();
                         app.exports.wake();
                     }
-                    told = Some(service);
+                    told = Some((service, losses));
                 }
                 Err(error) => {
                     tracing::warn!(code = ?error.code(), "the clients were not told whether \

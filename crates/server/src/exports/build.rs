@@ -432,6 +432,8 @@ pub struct Job {
     place: MessagePlace,
     requested_at: OffsetDateTime,
     attempt: i32,
+    /// The losses of the files of the recordings before this build (ADR 0617).
+    losses: u64,
     phase: Phase,
     /// The bytes of the finished file.
     bytes: u64,
@@ -457,6 +459,7 @@ impl Job {
         let instance = app.exports.instance();
         let stale = now - limits.lease;
         let most = i32::try_from(limits.attempts).unwrap_or(i32::MAX);
+        let losses = app.recordings.losses();
         let taken = transact!(app.background(), |connection| {
             let busy: bool = sqlx::query_scalar(BUSY_QUERY)
                 .bind(stale)
@@ -509,6 +512,7 @@ impl Job {
                 place: stored.export.place,
                 requested_at: stored.export.requested_at,
                 attempt,
+                losses,
                 phase: Phase::Count(Run::new(Sink::Count(zip::END_BYTES + MARGIN))),
                 bytes: 0,
                 counts: Counts::default(),
@@ -559,21 +563,25 @@ impl Job {
         }
     }
 
-    /// Puts the export back when the files of the recordings are away: the attempt does not
-    /// count, and the export waits (ADR 0617).
+    /// Puts an export that has a recording back when the files of the recordings went away
+    /// during its build: the attempt does not count, and the export waits (ADR 0617).
     async fn waits_for_the_host(&self, app: &AppState) -> ApiResult<bool> {
-        if app.recordings.backend().is_none() || app.recordings.look().await {
+        if app.recordings.backend().is_none() || app.recordings.held_since(self.losses).await {
             return Ok(false);
         }
         let now = app.now();
         let (id, instance) = (self.id, app.exports.instance());
         transact!(app.background(), |connection| {
             let put_back = sqlx::query(
-                "update exports
+                "update exports e
                  set state = 'waiting', attempts = attempts - 1, claimed_by = null,
                      heartbeat_at = null
                  where id = $1 and claimed_by = $2 and state = 'running'
-                   and removed_at is null",
+                   and removed_at is null
+                   and exists (
+                       select 1 from recordings r
+                       where r.channel_id = e.place_id and r.id <= e.id
+                         and r.state in ('ready', 'partly_failed'))",
             )
             .bind(id)
             .bind(instance)

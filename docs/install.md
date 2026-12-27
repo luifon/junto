@@ -25,7 +25,7 @@ There are three forms (ADR 0003), each with its own Compose files in `deploy/`:
 2. **Two hosts**: `two-hosts-data.yaml` on the data host (server, PostgreSQL, files, recorder, worker) and `two-hosts-public.yaml` on the public host (media server, Redis, entry). The data host needs no inbound connection; its link container opens a WireGuard link to the public host. The whole server is unavailable while the data host is off.
 3. **A main host with a recordings host**: `main-host.yaml` on a host with a public address (server, PostgreSQL, attachments, media server, Redis, entry) and `recordings-host.yaml` on another host, which needs no inbound connection (recorder, worker, files of the recordings). While the recordings host is off, everything except the recordings works (ADR 0617).
 
-A host that has no room for the recorder and the worker can also run the first form without recordings: name `without-recorder.yaml` after `one-host.yaml` in every command, and set `JUNTO_MODELS_DIR=/var/empty`.
+A host that has no room for the recorder and the worker can also run the first form without recordings: name `without-recorder.yaml` after `one-host.yaml` in every `docker compose` command (`-f one-host.yaml -f without-recorder.yaml`), give both to the scripts of `deploy/` as `one-host.yaml:without-recorder.yaml`, and set `JUNTO_MODELS_DIR=/var/empty`.
 
 The file `local.yaml` runs everything on one machine without DNS names and TLS, for a trial (see "Trial on one machine").
 
@@ -237,13 +237,15 @@ The kernel of the main host needs the NFS client, which the kernels of the usual
    curl -s https://chat.example.test/api/v1/health
    ```
 
-To change a server of the one-host form into this form, keep its `.env`, add the lines of the link, stop it with `docker compose -f one-host.yaml down` (without `-v`) and go on with step 2: both files use the same project and the same volumes for the database and the attachments. The files of earlier recordings stay in the volume `junto_recordings` of the main host. Copy its content to the recordings host with the numbers of the owners, and check the copy before you delete the volume:
+To change a server of the one-host form into this form, keep its `.env`, add the lines of the link, stop it with `docker compose -f one-host.yaml down` (without `-v`) and go on with steps 1 to 3: both files use the same project and the same volumes for the database and the attachments. The files of earlier recordings stay in the volume `junto_recordings` of the main host. Copy its content to the recordings host with the numbers of the owners **before** step 4 starts the recordings host for the first time. The server takes a recording whose files it does not find there for lost. Check the copy before you delete the volume:
 
 ```sh
 # On the main host.
 docker run --rm --network none --memory 256m --cpus 1 --pids-limit 64 --user 0 -v junto_recordings:/from:ro \
     --entrypoint tar junto-server --numeric-owner -C /from -cf - . > recordings.tar
-# On the recordings host, after step 4.
+# On the recordings host, before "up" of step 4. "init" creates the volume.
+docker compose -f recordings-host.yaml build
+docker compose -f recordings-host.yaml run --rm init
 docker run --rm -i --network none --memory 256m --cpus 1 --pids-limit 64 --user 0 -v junto-recordings_files:/files \
     --entrypoint tar junto-recordings-share --numeric-owner -C /files/recordings -xpf - < recordings.tar
 ```
@@ -263,7 +265,7 @@ docker run --rm --network none --memory 256m --cpus 1 --pids-limit 64 -v junto-r
     --entrypoint tar junto-recordings-share --numeric-owner -C /files -cf - recordings > recordings.tar
 ```
 
-A directory that the server deleted during that copy can be in it. After a restore of either part, "Directories that the database does not name" lists what does not belong together.
+A directory that the server deleted during that copy can be in it. After a restore of either part, "Directories that the database does not name" lists what does not belong together. The server never removes such a recording on the recordings host, because it can be the only copy of a recording that is newer than the backup. Delete it there yourself when you do not want it.
 
 ## TLS
 
@@ -442,6 +444,7 @@ docker compose -f one-host.yaml exec server junto-server unnamed-files --remove
 
 - `unnamed <directory>`: no row names the directory, and its last change is more than 24 hours ago. With `--remove` the line is `removed <directory>`.
 - `skip <directory> changed_recently`: no row names the directory, and it was changed in the last 24 hours. The command does not delete it. The server writes the row of an upload before it creates the directory, and the 24 hours are a second condition that does not depend on that order: the command never deletes a directory that the server is writing. A restore gives each directory the time of its last change before the backup, so the directories of a backup that is older than one day are `unnamed` at once.
+- `skip <directory> on_another_host` and `skip recordings host_not_reached`: the recordings are on a recordings host. `--remove` does not delete them there, and while that host is off the command does not read them.
 - The command deletes nothing while a backup holds deletions back.
 
 `deploy/backup.sh` runs the removal at the start of each backup and prints what was removed. A host with regular backups needs no further step.

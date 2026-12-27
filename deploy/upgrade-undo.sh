@@ -33,16 +33,26 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
     exit 2
 fi
 deploy=$(cd "$(dirname "$0")" && pwd)
-form=$(basename "$1")
 settings=${JUNTO_ENV_FILE:-$deploy/.env}
 cd "$deploy"
 
-if [ ! -f "$form" ] || [ ! -f "$settings" ]; then
-    echo "upgrade-undo: $deploy/$form or $settings does not exist" >&2
+# The form file, and after a colon the file that changes it: one-host.yaml:without-recorder.yaml.
+form=""
+for file in $(printf '%s' "$1" | tr ':' ' '); do
+    file=$(basename "$file")
+    if [ ! -f "$file" ]; then
+        echo "upgrade-undo: $deploy/$file does not exist" >&2
+        exit 2
+    fi
+    form="${form:+$form -f }$file"
+done
+if [ -z "$form" ] || [ ! -f "$settings" ]; then
+    echo "upgrade-undo: no form file is named, or $settings does not exist" >&2
     exit 2
 fi
 compose() {
-    docker compose --env-file "$settings" -f "$form" "$@"
+    # shellcheck disable=SC2086 # each word is an argument
+    docker compose --env-file "$settings" -f $form "$@"
 }
 sql() {
     compose exec -T postgres psql -U junto -d postgres -v ON_ERROR_STOP=1 -q -A -t
@@ -50,7 +60,13 @@ sql() {
 # The comment that the server gives a copy of this database before a migration (ADR 0018).
 copy_comment='junto: copy of the database junto before a migration'
 
-compose stop server worker
+# The worker is on the recordings host with main-host.yaml (ADR 0617).
+stopped=server
+if compose config --services | grep -q -x worker; then
+    stopped="server worker"
+fi
+# shellcheck disable=SC2086 # each word is a service
+compose stop $stopped
 compose up -d --wait postgres
 
 named=$(echo "select datname from pg_database where datname ~ '^junto_before_[0-9]+\$' order by datname;" | sql)

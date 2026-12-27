@@ -329,6 +329,10 @@ pub struct Config {
     pub media: Option<MediaSettings>,
     /// Absent: the server has no recorder and no recording starts.
     pub recorder: Option<RecorderSettings>,
+    /// The files of the recordings are not on this host. Without a recorder, the server and
+    /// its commands then know that the recordings of the database have no directory here
+    /// (ADR 0617).
+    pub recordings_elsewhere: bool,
     pub attachments_directory: Option<PathBuf>,
     /// The directory of the files of exports. Without it the server makes no export
     /// (ADR 0411).
@@ -950,13 +954,22 @@ impl Config {
             }
             None => None,
         };
+        let recordings_elsewhere = match trimmed(Self::RECORDINGS_REMOTE).as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => {
+                return Err(invalid(
+                    Self::RECORDINGS_REMOTE,
+                    "expected \"true\" or \"false\"".to_owned(),
+                ));
+            }
+        };
         let recorder = match (
             trimmed(Self::RECORDINGS_DIR),
             trimmed(Self::RECORDER_LAYOUT_URL),
         ) {
             (None, None) => {
                 for name in [
-                    Self::RECORDINGS_REMOTE,
                     Self::RECORDER_DIR,
                     Self::FFMPEG,
                     Self::FFPROBE,
@@ -1004,19 +1017,9 @@ impl Config {
                 let program = |name, default: &str| {
                     PathBuf::from(trimmed(name).unwrap_or_else(|| default.to_owned()))
                 };
-                let remote = match trimmed(Self::RECORDINGS_REMOTE).as_deref() {
-                    None | Some("false") => false,
-                    Some("true") => true,
-                    Some(_) => {
-                        return Err(invalid(
-                            Self::RECORDINGS_REMOTE,
-                            "expected \"true\" or \"false\"".to_owned(),
-                        ));
-                    }
-                };
                 Some(RecorderSettings {
                     directory: PathBuf::from(directory),
-                    remote,
+                    remote: recordings_elsewhere,
                     recorder_directory: recorder_directory.trim_end_matches('/').to_owned(),
                     layout_url,
                     ffmpeg: program(Self::FFMPEG, "ffmpeg"),
@@ -1150,6 +1153,7 @@ impl Config {
             otel_endpoint,
             media,
             recorder,
+            recordings_elsewhere,
             limits,
         })
     }
@@ -1574,6 +1578,10 @@ mod tests {
         .unwrap();
         assert!(config.recorder.unwrap().remote);
 
+        // The recordings of the database are elsewhere, and the server has no recorder.
+        let config = with(&[("JUNTO_RECORDINGS_REMOTE", "true")]).unwrap();
+        assert!(config.recordings_elsewhere && config.recorder.is_none());
+
         for size in ["0", "65", "+2", "2.0", "two"] {
             let refused = Config::from_lookup(move |name| match name {
                 "JUNTO_TRANSCRIBE_BATCH_SIZE" => Some(size.to_owned()),
@@ -1593,7 +1601,7 @@ mod tests {
 
         let refused: [&'static [(&str, &str)]; 10] = [
             &[("JUNTO_RECORDINGS_DIR", "/srv/junto/recordings")],
-            &[("JUNTO_RECORDINGS_REMOTE", "true")],
+            &[("JUNTO_RECORDINGS_REMOTE", "yes")],
             &[("JUNTO_RECORDER_LAYOUT_URL", "http://server:8080/layout/")],
             &[("JUNTO_RECORDER_DIR", "/out")],
             &[("JUNTO_FFMPEG", "/opt/ffmpeg/bin/ffmpeg")],

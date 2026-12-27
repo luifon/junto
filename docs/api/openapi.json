@@ -25761,7 +25761,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether the server reads the files of its recordings (ADR 0617). False while they are\non another host that the server does not reach: everything except the recordings\nworks. Absent on a server without a recorder."
+            "description": "Whether the server reaches the files of its recordings on another host (ADR 0617).\nWhile it is false, everything except the recordings works. Absent when the files are\non the host of the server, and on a server without a recorder."
           },
           "storage_low": {
             "type": [
