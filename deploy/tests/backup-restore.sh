@@ -376,7 +376,7 @@ check "and its export is still there" "$(compose exec -T server ls /var/lib/junt
 
 # The second run ends that container, and is ended by force when the files were replaced and
 # the database has not got its name yet.
-in_front "find /var/lib/junto/exports" "        '$real' \"\$@\"
+in_front "find exports spool" "        '$real' \"\$@\"
         kill -KILL \"\$PPID\"
         exit 1"
 status=$(in_background "$work/restore.log" ./restore.sh local.yaml "$work/backup")
@@ -605,7 +605,9 @@ without up -d --wait --wait-timeout 180 server > /dev/null 2>&1 || true
 kept=$(recordings_on_disk)
 status=0
 ./backup.sh local.yaml:without-recorder.yaml "$work/without" > "$work/backup.log" 2>&1 || status=$?
-check "a server without a recorder has a backup" "$status" "0"
+# The code 4 is for the attachment that the test deleted above. No recording counts as lost.
+check "a server without a recorder has a backup, which names the lost attachment only" \
+    "$status $(grep '^absent ' "$work/without/left-out")" "4 absent attachments/$lost"
 check "that backup names each recording that has files as not on this server" \
     "$(grep -c '^skip recordings/.* on_another_host$' "$work/without/left-out")" \
     "$(compose exec -T postgres psql -U junto -d junto -At -c "select count(*) from recordings where state in ('ready', 'partly_failed')" < /dev/null)"
