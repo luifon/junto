@@ -7,6 +7,7 @@ pub mod contract;
 pub mod control;
 pub mod files;
 pub mod process;
+pub mod reach;
 pub mod store;
 pub mod tools;
 pub mod transcribe;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use junto_protocol::error::ErrorCode;
 use junto_protocol::ids::{AccountId, RecordingId};
+use junto_protocol::recording::RecordingService;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -25,6 +27,7 @@ use crate::config::{RecorderSettings, RecordingLimits};
 use crate::error::{ApiError, ApiResult};
 use crate::messages::transfers::{Permit, Transfers};
 use crate::recorder::Recorder;
+use crate::recordings::reach::Reach;
 use crate::recordings::tools::Tools;
 use crate::storage::{self, Disk};
 
@@ -45,10 +48,16 @@ impl Backend {
         settings: RecorderSettings,
         limits: &RecordingLimits,
     ) -> Self {
+        // The files of another host pass over the line between the two (ADR 0617).
+        let time_limit = if settings.remote {
+            limits.remote_tool_time_limit
+        } else {
+            limits.tool_time_limit
+        };
         let tools = Tools::new(
             settings.ffmpeg.clone(),
             settings.ffprobe.clone(),
-            limits.tool_time_limit,
+            time_limit,
         );
         Self {
             recorder,
@@ -70,6 +79,7 @@ pub(crate) struct ToldLayout {
 
 pub struct Recordings {
     backend: Option<Backend>,
+    reach: Reach,
     wake: Notify,
     /// The recordings that a pass runs over, each with whether a further pass was asked for
     /// in the meantime.
@@ -86,6 +96,15 @@ pub struct Recordings {
     /// The name below `rescued/` that the sweep of saved audio examined last, when more
     /// names follow it (ADR 0606).
     rescued_after: Mutex<Option<String>>,
+}
+
+/// The answer to a request that needs the host of the recordings while it is not reached.
+pub(crate) fn host_unreachable() -> ApiError {
+    ApiError::new(
+        ErrorCode::RecordingsUnavailable,
+        "the host of the recordings is not reached now; everything else works",
+    )
+    .retry_after(time::Duration::seconds(30))
 }
 
 /// One pass of the controller over one recording. A recording has at most one at a time.
@@ -110,8 +129,12 @@ impl Recordings {
             places(limits.most_downloads),
             places(limits.downloads_per_account),
         );
+        let remote = backend
+            .as_ref()
+            .is_some_and(|backend| backend.settings.remote);
         Self {
             backend,
+            reach: Reach::new(remote, limits),
             wake: Notify::new(),
             tending: Mutex::new(HashMap::new()),
             layouts: Mutex::new(HashMap::new()),
@@ -183,20 +206,55 @@ impl Recordings {
         self.backend.as_ref()
     }
 
-    /// The recorder, for a request that starts a recording.
+    /// The recorder and its files, for work that reads or changes the files. `None` also
+    /// while the files are on a host that is not reached: the work waits (ADR 0617).
+    pub fn reached(&self) -> Option<&Backend> {
+        self.backend.as_ref().filter(|_| self.reach.is_reached())
+    }
+
+    /// Looks whether the files are reached now. Work whose step with a file failed asks
+    /// this before it states anything about the file.
+    pub async fn look(&self) -> bool {
+        match &self.backend {
+            Some(backend) => self.reach.look(backend).await,
+            None => false,
+        }
+    }
+
+    /// The files are away for so long that the recordings that run are stopped.
+    pub fn stops_for_the_host(&self) -> bool {
+        self.reach.stops_recordings()
+    }
+
+    pub fn service(&self) -> RecordingService {
+        if self.backend.is_none() {
+            RecordingService::NoRecorder
+        } else if self.reach.is_reached() {
+            RecordingService::Available
+        } else {
+            RecordingService::Unavailable
+        }
+    }
+
+    /// The recorder, for a request that starts a recording or reads a file.
     pub fn recording(&self) -> ApiResult<&Backend> {
-        self.backend.as_ref().ok_or_else(|| {
-            ApiError::new(
+        if self.backend.is_none() {
+            return Err(ApiError::new(
                 ErrorCode::RecorderUnavailable,
                 "this server has no recorder; no recording can be started",
-            )
-        })
+            ));
+        }
+        self.reached().ok_or_else(host_unreachable)
     }
 
     /// The free disk space of the recordings. Absent on a server without a recorder and when
-    /// the space cannot be read, which is logged.
+    /// the space cannot be read, which is logged. The space of another host is the one of
+    /// the last look.
     pub fn free_bytes(&self) -> Option<u64> {
         let backend = self.backend.as_ref()?;
+        if self.reach.is_remote() {
+            return self.reach.free_bytes();
+        }
         match backend.disk.free_bytes() {
             Ok(free) => Some(free),
             Err(error) => {

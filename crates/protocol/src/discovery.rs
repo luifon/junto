@@ -131,6 +131,14 @@ pub struct NotificationsRead {
 pub struct Retention {
     pub days: Option<u32>,
 }
+
+/// What a time limit of recordings would delete at once (ADR 0617).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RetentionEffect {
+    /// The recordings of the workspace that are older than the limit now.
+    pub recordings: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SearchPage {

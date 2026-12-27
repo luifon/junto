@@ -113,6 +113,7 @@ fn fixture() -> Fixture {
         shares: None,
     };
     let model = ServerModel::from_snapshot(Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: answer.cursor.unwrap().epoch,
             position: 40,

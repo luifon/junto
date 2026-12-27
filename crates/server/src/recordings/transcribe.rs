@@ -221,6 +221,8 @@ enum Run {
     TimeLimit,
     /// The job is no longer the job of this server process.
     Abandoned,
+    /// The files of the recording are not reached any more.
+    Away,
     NotStarted(io::Error),
 }
 
@@ -306,6 +308,10 @@ async fn run_worker(
                     group.end(&mut child, grace).await;
                     break Run::Abandoned;
                 }
+                if app.recordings.stops_for_the_host() {
+                    group.end(&mut child, grace).await;
+                    break Run::Away;
+                }
             }
             // A removal of a recording: the run looks at once whether its job is gone, so
             // that the worker ends before the files of the recording are deleted.
@@ -377,7 +383,7 @@ async fn transcribe(
     id: RecordingId,
     attempt: u32,
 ) -> ApiResult<()> {
-    let Some(backend) = app.recordings.backend() else {
+    let Some(backend) = app.recordings.reached() else {
         return Ok(());
     };
     let limits = &app.config.limits.recordings.transcription;
@@ -385,6 +391,12 @@ async fn transcribe(
     let root = backend.settings.directory.clone();
     let job_place = Place::job_run(id, attempt);
     let ended = |ended: Ended| async move {
+        // A failure while the files are away is no failure of the job (ADR 0617).
+        let ended = if app.recordings.look().await {
+            ended
+        } else {
+            Ended::Postponed
+        };
         let now = app.now();
         transact!(app.background(), |connection| {
             let (attempts, wait) = (limits.attempts, limits.retry_wait);
@@ -435,6 +447,7 @@ async fn transcribe(
     }
     let outcome = match run {
         Run::Abandoned => Ok(None),
+        Run::Away => Err(Ended::Postponed),
         Run::NotStarted(error) => {
             tracing::warn!(%error, "the transcription worker did not start");
             Err(Ended::TryAgain(TranscriptFailure::WorkerFailed))
@@ -486,6 +499,9 @@ async fn transcribe(
                     tracing::warn!(%error, "the transcript file could not be kept");
                     return Ok(false);
                 }
+                if !app.recordings.look().await {
+                    return Ok(false);
+                }
                 transcripts::store(connection, now, id, instance, &segments, &transcript).await?;
                 announce(connection, now, id).await?;
                 Ok(true)
@@ -518,11 +534,15 @@ async fn transcribe(
 pub async fn run_once(app: &AppState) -> ApiResult<bool> {
     let settings = app
         .recordings
-        .backend()
+        .reached()
         .and_then(|backend| backend.settings.transcriber.as_ref());
     let Some(settings) = settings else {
         return Ok(false);
     };
+    // Nothing is written into a directory without its file system (ADR 0617).
+    if !app.recordings.look().await {
+        return Ok(false);
+    }
     let limits = &app.config.limits.recordings.transcription;
     let now = app.now();
     let claimed = transact!(app.background(), |connection| {

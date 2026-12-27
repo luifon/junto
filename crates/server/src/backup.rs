@@ -91,6 +91,9 @@ pub async fn begin(database: &Database, now: OffsetDateTime) -> Result<Begun, Ho
 pub struct Roots {
     pub attachments: Option<PathBuf>,
     pub recordings: Option<PathBuf>,
+    /// The recordings are on another host, which keeps its own copy of them: the list
+    /// leaves them out, and the backup does not wait for that host (ADR 0617).
+    pub recordings_elsewhere: bool,
     pub exports: Option<PathBuf>,
 }
 
@@ -148,7 +151,7 @@ pub async fn list(
     if attachments && !seen(&roots.attachments) {
         return Ok(Listed::NoDirectory("JUNTO_ATTACHMENTS_DIR"));
     }
-    if recordings && !seen(&roots.recordings) {
+    if recordings && !roots.recordings_elsewhere && !seen(&roots.recordings) {
         return Ok(Listed::NoDirectory("JUNTO_RECORDINGS_DIR"));
     }
     let mut after = Uuid::nil();
@@ -231,9 +234,13 @@ pub async fn list(
                 "processing" => Line::LeftOut(path, "files_are_processed"),
                 // A failed recording has no file (ADR 0606).
                 "failed" => continue,
+                _ if roots.recordings_elsewhere => Line::LeftOut(path, "on_another_host"),
                 _ => Line::Needed(path),
             });
         }
+    }
+    if roots.recordings_elsewhere {
+        return Ok(Listed::Done);
     }
     // What was removed while the backup runs waits in the queue of removals.
     let mut after = Uuid::nil();

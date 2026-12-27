@@ -11,7 +11,12 @@ use crate::{
 };
 use axum::{Json, extract::State};
 use junto_authz::{Request, ServerPermission};
-use junto_protocol::{audit::AuditEvent, discovery::Retention, events::Event, ids::WorkspaceId};
+use junto_protocol::{
+    audit::AuditEvent,
+    discovery::{Retention, RetentionEffect},
+    events::Event,
+    ids::WorkspaceId,
+};
 
 async fn get(
     app: &AppState,
@@ -49,6 +54,15 @@ async fn get(
     })
 }
 
+fn checked(days: Option<u32>) -> ApiResult<()> {
+    if days.is_some_and(|days| !(1..=36500).contains(&days)) {
+        return Err(ApiError::invalid(
+            "retention days must be 1 to 36500 or null",
+        ));
+    }
+    Ok(())
+}
+
 async fn set(
     app: &AppState,
     bearer: &Bearer,
@@ -56,11 +70,7 @@ async fn set(
     body: &Retention,
     recordings: bool,
 ) -> ApiResult<Retention> {
-    if body.days.is_some_and(|days| !(1..=36500).contains(&days)) {
-        return Err(ApiError::invalid(
-            "retention days must be 1 to 36500 or null",
-        ));
-    }
+    checked(body.days)?;
     let mut counted = false;
     transact!(app, |connection| {
         let access = Access::open(connection, bearer, app.now()).await?;
@@ -166,4 +176,34 @@ pub async fn set_recording(
     ApiJson(body): ApiJson<Retention>,
 ) -> ApiResult<Json<Retention>> {
     set(&app, &bearer, Some(id), &body, true).await.map(Json)
+}
+
+/// How many recordings of a workspace a time limit of `days` deletes at once. A client asks
+/// this before it sets the limit, and asks the person to confirm the deletion (ADR 0617).
+#[utoipa::path(get,path="/api/v1/workspaces/{workspace_id}/recording-retention/effect/{days}",tag="messages",params(("workspace_id"=WorkspaceId,Path),("days"=u32,Path)),security(("session"=[])),responses((status=200,body=RetentionEffect),ApiError))]
+pub async fn get_recording_effect(
+    State(app): State<AppState>,
+    bearer: Bearer,
+    ApiPath((id, days)): ApiPath<(WorkspaceId, u32)>,
+) -> ApiResult<Json<RetentionEffect>> {
+    checked(Some(days))?;
+    let mut counted = false;
+    read!(app, |connection| {
+        let access = Access::open(connection, &bearer, app.now()).await?;
+        let scope = access.workspace(connection, id).await?;
+        access.require(Request::ViewWorkspace(&scope))?;
+        access.require(Request::Server(ServerPermission::Administrator))?;
+        super::search::read_rate(&app, &access, &mut counted)?;
+        let recordings: i64 =
+            sqlx::query_scalar(crate::messages::retention::RECORDINGS_OLDER_QUERY)
+                .bind(app.now())
+                .bind(id)
+                .bind(days as i32)
+                .fetch_one(connection)
+                .await?;
+        Ok(RetentionEffect {
+            recordings: recordings as u64,
+        })
+    })
+    .map(Json)
 }

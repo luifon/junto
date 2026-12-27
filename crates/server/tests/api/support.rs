@@ -644,6 +644,7 @@ pub const FREE_DISK: u64 = 1 << 40;
 pub fn recorder_settings() -> RecorderSettings {
     RecorderSettings {
         directory: scratch_path(),
+        remote: false,
         recorder_directory: "/out".to_owned(),
         layout_url: "http://server.example.test/layout/".to_owned(),
         ffmpeg: "ffmpeg".into(),

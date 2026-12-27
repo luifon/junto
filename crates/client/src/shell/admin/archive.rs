@@ -232,7 +232,14 @@ impl Shell {
         match typed_days(&self.admin_value(cx), what) {
             Ok(days) => {
                 let workspace_id = Self::archive_workspace(view);
-                self.send_days(view.server_id, workspace_id, what, Some(days), cx);
+                if let (AskKind::RecordingRetention, Some(workspace_id)) = (what, workspace_id) {
+                    self.admin_sent(what);
+                    self.state.update(cx, |state, cx| {
+                        state.ask_recording_retention(view.server_id, workspace_id, days, cx);
+                    });
+                } else {
+                    self.send_days(view.server_id, workspace_id, what, Some(days), cx);
+                }
             }
             Err(range) => self.admin.invalid = Some(range),
         }
@@ -254,8 +261,30 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let server_id = view.server_id;
-        let content: AnyElement = match self.admin.mode {
-            Some(Mode::Days(open)) if open == what => {
+        let to_delete = view.made.iter().find_map(|made| match made {
+            Made::RecordingsToDelete { days, count } if what == AskKind::RecordingRetention => {
+                Some((*days, *count))
+            }
+            _ => None,
+        });
+        let content: AnyElement = match (self.admin.mode, to_delete) {
+            (Some(Mode::Days(open)), Some((days, count))) if open == what => self
+                .render_row_question(
+                    Question {
+                        sentence: text::admin::recordings_to_delete(days, count).into(),
+                        confirm: text::admin::DELETE_AND_SAVE,
+                        confirm_selector: "retention-delete-confirm",
+                        cancel_selector: "retention-delete-cancel",
+                        sending: view.sending(what),
+                    },
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        this.send_days(server_id, workspace_id, what, Some(days), cx);
+                    },
+                )
+                .into_any_element(),
+            (Some(Mode::Days(open)), _) if open == what => {
                 let never = Button::new("days-never")
                     .label(text::admin::NEVER)
                     .selector("days-never")

@@ -1,6 +1,6 @@
 # Installing a Junto server
 
-This document describes how a person with a Linux host and Docker installs a complete Junto server from this repository, and how to back it up, upgrade it and remove it. The decisions behind it are in ADR 0003 (the two forms), ADR 0004 (names and network paths), ADR 0005 (backups and upgrades), ADR 0014 (images), ADR 0015 (the Compose files), ADR 0016 (the hand-over to the transcription worker), ADR 0018 (what the server does for a backup and before a migration), ADR 0020 (the recorder container), ADR 0021 (backup, restore and upgrade in the deployment) and ADR 0022 (the database role of the server).
+This document describes how a person with a Linux host and Docker installs a complete Junto server from this repository, and how to back it up, upgrade it and remove it. The decisions behind it are in ADR 0003 (the forms), ADR 0004 (names and network paths), ADR 0005 (backups and upgrades), ADR 0014 (images), ADR 0015 (the Compose files), ADR 0016 (the hand-over to the transcription worker), ADR 0018 (what the server does for a backup and before a migration), ADR 0020 (the recorder container), ADR 0021 (backup, restore and upgrade in the deployment), ADR 0022 (the database role of the server) and ADR 0617 (recordings on a second host).
 
 The project publishes no built image. Every image is built on the host from this repository, or pulled from its publisher by a digest that the repository states.
 
@@ -15,15 +15,19 @@ The project publishes no built image. Every image is built on the host from this
 | `recorder` | The recorder, LiveKit Egress 1.15.0 | pulled |
 | `worker` | The transcription worker, and the loop that takes its jobs | built from `workers/transcription/` |
 | `entry` | The entry on port 443: TLS for three server names | pulled |
-| `link` | One end of the private link, in the two-host form only | built from `deploy/images/link/` |
+| `link` | One end of the private link, in the forms with two hosts only | built from `deploy/images/link/` |
+| `share` | The files of the recordings between two hosts, in the form with a recordings host only: it serves them on that host and mounts them on the main host | built from `deploy/images/share/` |
 | `init` | Sets owner and mode of the volume directories at each start, then exits | the server image |
 
-There are two forms (ADR 0003), each with its own Compose file in `deploy/`:
+There are three forms (ADR 0003), each with its own Compose files in `deploy/`:
 
 1. **One host** with a public address: `one-host.yaml`. All containers run on that host.
-2. **Two hosts**: `two-hosts-data.yaml` on the data host (server, PostgreSQL, files, recorder, worker) and `two-hosts-public.yaml` on the public host (media server, Redis, entry). The data host needs no inbound connection; its link container opens a WireGuard link to the public host.
+2. **Two hosts**: `two-hosts-data.yaml` on the data host (server, PostgreSQL, files, recorder, worker) and `two-hosts-public.yaml` on the public host (media server, Redis, entry). The data host needs no inbound connection; its link container opens a WireGuard link to the public host. The whole server is unavailable while the data host is off.
+3. **A main host with a recordings host**: `main-host.yaml` on a host with a public address (server, PostgreSQL, attachments, media server, Redis, entry) and `recordings-host.yaml` on another host, which needs no inbound connection (recorder, worker, files of the recordings). While the recordings host is off, everything except the recordings works (ADR 0617).
 
-A third file, `local.yaml`, runs everything on one machine without DNS names and TLS, for a trial (see "Trial on one machine").
+A host that has no room for the recorder and the worker can also run the first form without recordings: name `without-recorder.yaml` after `one-host.yaml` in every command, and set `JUNTO_MODELS_DIR=/var/empty`.
+
+The file `local.yaml` runs everything on one machine without DNS names and TLS, for a trial (see "Trial on one machine").
 
 The `docker compose` commands of this document run in the directory `deploy/`, where Compose finds `.env`. The commands that start with `deploy/` run in the root of the repository.
 
@@ -211,6 +215,56 @@ The server is unavailable while the link is down, because the entry reaches the 
 
 Each connection of a client to the server is one process of each link container, and a link container forwards at most 1408 of them with its default limit of 2048 processes. A server for more devices sets a larger `JUNTO_LINK_PIDS` in the `.env` of both hosts; the added processes go to the connections of clients (ADR 0003, ADR 0015).
 
+## Recordings on a second host
+
+The main host is installed as the one-host form, with `main-host.yaml` in place of `one-host.yaml` and without the transcription models. The recordings host needs Docker, the processors, memory and disk of the recorder and the worker (see "Requirements"), and outbound connections to the main host: UDP to port 51820, and what a client of a call needs (step 5 of "Two hosts"). The main host opens 51820/udp in addition to the ports of the one-host form.
+
+The kernel of the main host needs the NFS client, which the kernels of the usual distributions have as a module. The container `share` of the main host has the capability `SYS_ADMIN` and no AppArmor profile, because a mount needs both. It listens on no port and runs one script.
+
+1. On both hosts: write `deploy/.env` as in steps 1 and 2 of "Two hosts". The main host has the place of the public host and also needs `JUNTO_POSTGRES_PASSWORD`; the recordings host has the place of the data host and does not need it. Compare the CPU limits with each host with `./check-limits.sh`.
+2. Create the key of each end of the link, and put each public key into the `.env` of the other host, with the setting names of "Two hosts":
+
+   ```sh
+   docker compose -f main-host.yaml run --rm --no-deps link genkey          # JUNTO_LINK_PUBLIC_PUBLIC_KEY on the recordings host
+   docker compose -f recordings-host.yaml run --rm --no-deps link genkey    # JUNTO_LINK_DATA_PUBLIC_KEY on the main host
+   ```
+
+3. On the main host: `docker compose -f main-host.yaml up -d --build`. The server is available from here on. It states that the recordings are not available.
+4. On the recordings host: install the transcription models as in step 5 of "Two hosts", with the file `recordings-host.yaml` and the image `junto-recordings-worker`, then `docker compose -f recordings-host.yaml up -d --build`.
+5. On the main host, the health route states `"recordings_reachable": true` within some seconds:
+
+   ```sh
+   curl -s https://chat.example.test/api/v1/health
+   ```
+
+To change a server of the one-host form into this form, keep its `.env`, add the lines of the link, stop it with `docker compose -f one-host.yaml down` (without `-v`) and go on with step 2: both files use the same project and the same volumes for the database and the attachments. The files of earlier recordings stay in the volume `junto_recordings` of the main host. Copy its content to the recordings host with the numbers of the owners, and check the copy before you delete the volume:
+
+```sh
+# On the main host.
+docker run --rm --network none --memory 256m --cpus 1 --pids-limit 64 --user 0 -v junto_recordings:/from:ro \
+    --entrypoint tar junto-server --numeric-owner -C /from -cf - . > recordings.tar
+# On the recordings host, after step 4.
+docker run --rm -i --network none --memory 256m --cpus 1 --pids-limit 64 --user 0 -v junto-recordings_files:/files \
+    --entrypoint tar junto-recordings-share --numeric-owner -C /files/recordings -xpf - < recordings.tar
+```
+
+What happens while the recordings host is off, or the link is down:
+
+- Messages, calls, files of messages and the transcripts that exist work as always. "Record" is disabled and states the reason, and the files of recordings answer `503 recordings_unavailable`.
+- A recording that runs goes on for 60 seconds and then ends with the reason `host_unreachable`. Its files are processed when the host is back. Stop the recordings before you turn the host off: the recorder finishes its files only while it runs.
+- Processing, transcripts and deletions of files wait, and are done when the host is back.
+
+The server processes the files of a recording over the link. A recording of one hour needed about six times its size in traffic (ADR 0617).
+
+Each host has its own backup. `deploy/backup.sh main-host.yaml <directory>` on the main host works while the recordings host is off, and does not have the files of the recordings: `left-out` names them with `on_another_host`, and `deploy/restore.sh main-host.yaml <directory>` does not touch them. On the recordings host, back up the directory of the recordings with a program of your choice; it reads the files while the containers run:
+
+```sh
+docker run --rm --network none --memory 256m --cpus 1 --pids-limit 64 -v junto-recordings_files:/files:ro \
+    --entrypoint tar junto-recordings-share --numeric-owner -C /files -cf - recordings > recordings.tar
+```
+
+A directory that the server deleted during that copy can be in it. After a restore of either part, "Directories that the database does not name" lists what does not belong together.
+
 ## TLS
 
 The entry (Caddy with its layer-4 module) obtains one certificate for each of the three names from a public certificate authority with ACME and renews them by itself. It keeps the certificates and its ACME account key in the volume `entry-data`. `JUNTO_ACME_EMAIL` is the contact address that the authority gets.
@@ -310,7 +364,7 @@ The PostgreSQL image creates the role when it creates the data directory, with `
 deploy/backup.sh one-host.yaml /srv/junto-backups/2026-10-11
 ```
 
-It runs on the host that has the data (`one-host.yaml` or `two-hosts-data.yaml`), and it needs the container `postgres` to run. Its steps (ADR 0018, ADR 0021):
+It runs on the host that has the data (`one-host.yaml`, `two-hosts-data.yaml` or `main-host.yaml`), and it needs the container `postgres` to run. Its steps (ADR 0018, ADR 0021):
 
 1. `junto-server schema-version` states the schema of the server binary, which the script writes into the file `schema`. `junto-server unnamed-files --remove` deletes the directories that no row of the database names and that were last changed more than 24 hours ago (see "Directories that the database does not name").
 2. `junto-server backup-begin`: from here on the server deletes no directory of an attachment or of a recording.
@@ -519,6 +573,8 @@ docker compose -f two-hosts-public.yaml down -v    # on the public host
 docker image rm junto-public-link
 ```
 
+In the form with a recordings host, `docker compose -f recordings-host.yaml down -v` on the recordings host deletes the recordings. On the main host, `docker compose -f main-host.yaml down -v` deletes the other data; unmount `/srv/junto/recordings-host/files` afterwards, because the mount outlives its container.
+
 Then remove the model directory (`chmod -R u+w` first: the fetch left its files and directories without write permission), `/etc/sysctl.d/90-junto.conf`, the firewall rules and the DNS records. `down -v` cannot be undone.
 
 The images that were pulled stay; `docker compose -f <form file> config --images` names the images of a form, before `down`. The layers of the builds stay in the build cache of Docker. `docker buildx du` shows it, and `docker builder prune` deletes the unused cache of every project of the host.
@@ -541,6 +597,7 @@ On 2026-10-16 the trial on one machine was installed with "Trial on one machine"
 Remaining limits:
 
 - The public one-host form has only been started on one machine with certificates signed by the entry (`deploy/tests/one-host.sh`); no public one-host call or recording has been verified. The earlier same-machine test of the two-host files remains in `deploy/tests/two-hosts.sh`.
+- The form with a recordings host has run on one machine only, as two projects joined by the link (`deploy/tests/recordings-host.sh`), without the entry.
 - `worker-gpu.yaml` was checked as a rendered configuration only.
 - The source-specific API firewall rule was added on the public host and health passed, but a pre-existing broader rule for port 7880 matched the observed connection first. Effectiveness with that broader rule absent remains unverified.
 - The address that the server sees for a request of the entry was not observed on a Linux host. `JUNTO_TRUSTED_PROXIES` names the address of the host in the container network. The setting also takes a network; the forms name one address, because the recorder and Redis are containers of the same network.

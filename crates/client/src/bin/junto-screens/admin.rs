@@ -1182,6 +1182,21 @@ fn draw_archive(studio: &mut Studio) -> Result<(), String> {
             shell.type_admin_value("120", window, cx);
         },
     )?;
+    // A limit that deletes recordings at once asks first (ADR 0617).
+    studio.draw(
+        Screen::new("admin-archive-recordings-question", for_administrator()),
+        |shell, window, cx| {
+            open_page(shell, AdminPage::Archive, window, cx);
+            let mode = Mode::Days(AskKind::RecordingRetention);
+            shell.set_admin_mode(Some(mode), "", window, cx);
+            shell.type_admin_value("30", window, cx);
+            let question = Made::RecordingsToDelete {
+                days: 30,
+                count: Some(12),
+            };
+            tell(shell, None, Some(question), cx);
+        },
+    )?;
     // No collection of the page is read yet.
     studio.draw(
         Screen::new("admin-archive-loading", servers(administrator)),

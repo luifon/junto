@@ -321,6 +321,23 @@ async fn a_backup_lists_recordings_and_holds_their_deletion_back() {
     assert!(late.success, "{}", late.stderr);
 }
 
+/// Recordings on another host are copied there (ADR 0617): the list leaves them out, also
+/// while that host is away.
+#[tokio::test]
+async fn a_backup_leaves_out_the_recordings_of_another_host() {
+    let studio = Studio::open().await;
+    let server = &studio.scene.server;
+    let finished = studio.finished().await.recording.id;
+    let mut settings = recorder_settings_of(server);
+    settings.push(("JUNTO_RECORDINGS_REMOTE", "true".to_owned()));
+    std::fs::remove_dir_all(server.recordings_dir()).unwrap();
+    let id = begun(&server.host_command(&["backup-begin"]).await);
+    assert_eq!(
+        listed(server, &id, &settings).await,
+        [format!("skip recordings/{finished} on_another_host")]
+    );
+}
+
 /// A recording of the state `failed` has no file (ADR 0606): the list names no directory
 /// for it. A recording whose state says that files exist is listed also when its directory
 /// is absent, so that the program that copies reports the loss.

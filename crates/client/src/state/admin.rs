@@ -355,6 +355,9 @@ pub enum Made {
     Entered(Vec<WorkspaceId>),
     /// An export was asked for. Its state is on the page of the exports.
     Export(ExportId),
+    /// A time limit of recordings that would delete some at once: the page asks first
+    /// (ADR 0617). The count is absent for a server that does not tell it.
+    RecordingsToDelete { days: u32, count: Option<u64> },
     /// The recovery of an account: the answer states when the server did it (ADR 0112).
     Recovered {
         account_id: AccountId,
@@ -370,6 +373,7 @@ impl Made {
             Self::Token { .. } => AskKind::CreateToken,
             Self::Entered(_) => AskKind::RedeemInvite,
             Self::Export(_) => AskKind::RequestExport,
+            Self::RecordingsToDelete { .. } => AskKind::RecordingRetention,
             Self::Recovered { account_id, .. } => AskKind::RecoverAccount(*account_id),
         }
     }

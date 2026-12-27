@@ -67,6 +67,9 @@ pub enum ErrorCode {
     MediaUnavailable,
     /// The server has no recorder, or no recorder took the request. No recording starts.
     RecorderUnavailable,
+    /// The files of the recordings are on another host, and the server does not reach it now.
+    /// The request can be repeated later (ADR 0617).
+    RecordingsUnavailable,
     /// The free disk space of the server is below what a new recording needs (ADR 0006).
     StorageLow,
     /// As many recordings run as the server allows at one time (ADR 0006).
@@ -138,6 +141,7 @@ impl ErrorCode {
         Self::SeatEnded,
         Self::MediaUnavailable,
         Self::RecorderUnavailable,
+        Self::RecordingsUnavailable,
         Self::StorageLow,
         Self::RecordingsFull,
         Self::RangeNotSatisfiable,
@@ -202,6 +206,7 @@ impl ErrorCode {
             | Self::Unavailable
             | Self::MediaUnavailable
             | Self::RecorderUnavailable
+            | Self::RecordingsUnavailable
             | Self::StorageLow => 503,
             Self::Internal | Self::Unknown => 500,
         }

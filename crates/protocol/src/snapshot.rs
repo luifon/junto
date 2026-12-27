@@ -62,6 +62,10 @@ pub struct Snapshot {
     pub notifications: Vec<crate::discovery::Notification>,
     #[serde(default)]
     pub notification_settings: Vec<crate::discovery::ScopedNotificationSettings>,
+    /// Whether the server records and reads its recordings now; `recording_service_changed`
+    /// replaces it (ADR 0617). Absent on a server that predates the field.
+    #[serde(default)]
+    pub recording_service: Option<crate::recording::RecordingService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

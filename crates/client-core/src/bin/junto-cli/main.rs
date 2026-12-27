@@ -377,7 +377,8 @@ actions of archive-period:
 actions of retention:
   show <workspace>             the retention of the files and of the recordings
   files <workspace> <days|never>
-  recordings <workspace> <days|never>
+  recordings <workspace> <days|never> [--yes]
+                               asks first when the limit deletes recordings now
   direct show
   direct set <days|never>      the retention of the files of direct messages
 

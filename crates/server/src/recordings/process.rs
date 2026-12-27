@@ -591,6 +591,10 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
     let Some(backend) = app.recordings.backend() else {
         return Ok(());
     };
+    // Nothing is joined into a directory without its file system (ADR 0617).
+    if !app.recordings.look().await {
+        return Ok(());
+    }
     let limits = &app.config.limits.recordings;
     let worker = worker(app);
     let now = app.now();
@@ -664,6 +668,13 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             }
         }
     };
+    // What was not found or not read counts only when the files are still reached: a
+    // directory without its file system is empty (ADR 0617).
+    if !app.recordings.look().await {
+        return transact!(app.background(), |connection| {
+            store::postpone_processing(connection, id, worker.instance).await
+        });
+    }
     if incomplete && !last_attempt {
         let again = app.now() + limits.processing_retry;
         return transact!(app.background(), |connection| {
@@ -724,7 +735,7 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
 /// cannot be deleted stays in the queue and is tried again after a wait. Returns the number
 /// of directories that it deleted.
 pub async fn sweep(app: &AppState) -> ApiResult<usize> {
-    let Some(backend) = app.recordings.backend() else {
+    let Some(backend) = app.recordings.reached() else {
         return Ok(0);
     };
     let now = app.now();
@@ -743,7 +754,12 @@ pub async fn sweep(app: &AppState) -> ApiResult<usize> {
             ));
         };
         let root = backend.settings.directory.clone();
-        match blocking(move || files::remove(&root, &place)).await {
+        let removed = blocking(move || files::remove(&root, &place)).await;
+        // A directory is absent also when its file system is (ADR 0617).
+        if !app.recordings.look().await {
+            break;
+        }
+        match removed {
             Ok(()) => {
                 transact!(app.background(), |connection| {
                     store::removal_done(connection, removal_id).await
@@ -770,7 +786,7 @@ pub async fn sweep(app: &AppState) -> ApiResult<usize> {
 /// deleted while a backup holds deletions (ADR 0018). Returns the number of entries that
 /// it deleted.
 pub async fn sweep_rescued(app: &AppState) -> ApiResult<usize> {
-    let Some(backend) = app.recordings.backend() else {
+    let Some(backend) = app.recordings.reached() else {
         return Ok(0);
     };
     let now = app.now();
@@ -829,6 +845,9 @@ pub async fn sweep_rescued(app: &AppState) -> ApiResult<usize> {
 pub async fn run_once(app: &AppState) -> ApiResult<usize> {
     sweep(app).await?;
     let (now, worker) = (app.now(), worker(app));
+    if app.recordings.reached().is_none() {
+        return Ok(0);
+    }
     let ids = read!(app.background(), |connection| {
         store::processing(connection, now, worker).await
     })?;

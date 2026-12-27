@@ -771,6 +771,7 @@ mod tests {
         let helpers = role("helpers", 2, &[WorkspacePermission::ManageRoles]);
         let leads = role("leads", 3, &[WorkspacePermission::ManageChannel]);
         let snapshot = Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: StreamEpoch::generate(),
                 position: 1,

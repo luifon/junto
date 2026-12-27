@@ -17,6 +17,10 @@
 # While the data is replaced, the database "junto" does not exist, so a server does not
 # start on data that is replaced in part. A run that was interrupted is followed by a
 # second run, which restores everything again.
+#
+# With main-host.yaml the recordings and the spool are on the recordings host. This script
+# does not touch them, whether that host is on or off, and does not restore recordings of a
+# backup (docs/install.md, "Recordings on a second host").
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -106,13 +110,23 @@ case "$(sed -n 's/^JUNTO_POSTGRES_PASSWORD=//p' "$settings" | tail -n 1)" in
 esac
 
 # PostgreSQL starts init as a dependency. The temporary server and recorder containers
-# start without dependencies. Check all four services before even the schema container.
+# start without dependencies. Check these services before even the schema container.
 configuration=$(compose config)
 service_image() {
     printf '%s\n' "$configuration" | sed -n "/^  $1:/,/^  [^ ]/s/^    image: //p" | tr -d "\"'"
 }
 image=$(service_image server)
-for service in init postgres server recorder; do
+# The volumes that hold files of a backup, and the services of this form that this script
+# needs and that it stops.
+volumes="attachments recordings"
+needed="init postgres server recorder"
+stopped="server worker recorder"
+if printf '%s\n' "$configuration" | grep -q '^      JUNTO_RECORDINGS_REMOTE: "true"$'; then
+    volumes=attachments
+    needed="init postgres server"
+    stopped=server
+fi
+for service in $needed; do
     required=$(service_image "$service")
     if [ -z "$required" ]; then
         echo "restore: $form names no image for $service. Nothing was changed." >&2
@@ -166,7 +180,8 @@ fi
 # The comment that the server gives a copy of this database before a migration (ADR 0018).
 copy_comment='junto: copy of the database junto before a migration'
 
-compose stop server worker recorder
+# shellcheck disable=SC2086
+compose stop $stopped
 compose up -d --wait --no-build --pull never postgres
 # A run of this script that was ended by force can have left a container that still
 # unpacks or replaces files. The containers of this script have a label; one that still
@@ -186,8 +201,9 @@ sql() {
     compose exec -T postgres psql -U junto -d postgres -v ON_ERROR_STOP=1 -q -A -t
 }
 remove_staging() {
+    # shellcheck disable=SC2086
     once --entrypoint sh server -c \
-        'rm -rf /var/lib/junto/attachments/.restore /var/lib/junto/recordings/.restore' < /dev/null || true
+        'cd /var/lib/junto && for volume; do rm -rf "$volume/.restore"; done' sh $volumes < /dev/null || true
     compose exec -T postgres dropdb -U junto --maintenance-db=postgres --if-exists --force junto_restore < /dev/null || true
 }
 replacing=""
@@ -244,19 +260,20 @@ if ! once --entrypoint bash server -c '
     echo "restore: the server of this checkout did not accept the database of the backup; its message is above. A backup is restored with the checkout of the release that wrote it; upgrade afterwards." >&2
     exit 1
 fi
+# shellcheck disable=SC2086
 once --entrypoint sh server -c '
     set -eu
     cd /var/lib/junto
-    mkdir attachments/.restore recordings/.restore
+    for volume; do mkdir "$volume/.restore"; done
     # The names of the files and of hard links get the staging directory, not the targets
     # of symbolic links.
     tar --numeric-owner -xpf - \
         --transform "s,^attachments\(/\|\$\),attachments/.restore\1,rSh" \
-        --transform "s,^recordings\(/\|\$\),recordings/.restore\1,rSh"
-' < "$backup/files.tar"
+        --transform "s,^recordings\(/\|\$\),recordings/.restore\1,rSh" "$@"
+' sh $volumes < "$backup/files.tar"
 # The replacement empties the temporary directory of the recorder in a container of the
 # recorder. That container must be able to start before anything is replaced.
-if ! once --entrypoint sh recorder -c 'test -w /home/egress/tmp' < /dev/null; then
+if [ "$volumes" != attachments ] && ! once --entrypoint sh recorder -c 'test -w /home/egress/tmp' < /dev/null; then
     echo "restore: a container of the recorder cannot be started, or cannot write its temporary directory" >&2
     exit 1
 fi
@@ -278,16 +295,20 @@ for database in $left; do
 done
 compose exec -T postgres dropdb -U junto --maintenance-db=postgres --if-exists --force junto < /dev/null
 replacing=1
+# shellcheck disable=SC2086
 once --entrypoint sh server -c '
     set -eu
-    for volume in /var/lib/junto/attachments /var/lib/junto/recordings; do
+    cd /var/lib/junto
+    for volume; do
         find "$volume" -mindepth 1 -maxdepth 1 ! -name .restore -exec rm -rf {} +
         find "$volume/.restore" -mindepth 1 -maxdepth 1 -exec mv -t "$volume" {} +
         rmdir "$volume/.restore"
     done
-    find /var/lib/junto/exports /var/lib/junto/spool -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-' < /dev/null
-once --entrypoint sh recorder -c 'find /home/egress/tmp -mindepth 1 -delete' < /dev/null
+    find exports spool -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+' sh $volumes < /dev/null
+if [ "$volumes" != attachments ]; then
+    once --entrypoint sh recorder -c 'find /home/egress/tmp -mindepth 1 -delete' < /dev/null
+fi
 copies=$(printf "select datname from pg_database d where datname ~ '^junto_(before|making)_[0-9]+\$' and shobj_description(d.oid, 'pg_database') = '%s';\n" "$copy_comment" | sql)
 for copy in $copies; do
     compose exec -T postgres dropdb -U junto --maintenance-db=postgres --if-exists --force "$copy" < /dev/null

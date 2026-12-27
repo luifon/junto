@@ -56,6 +56,7 @@ impl Disk for Directory {
 /// A disk whose free space a test sets.
 pub struct FakeDisk {
     free: AtomicU64,
+    hangs: std::sync::atomic::AtomicBool,
 }
 
 impl FakeDisk {
@@ -65,11 +66,18 @@ impl FakeDisk {
     pub fn new(free: u64) -> Self {
         Self {
             free: AtomicU64::new(free),
+            hangs: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn set_free(&self, free: u64) {
         self.free.store(free, Ordering::SeqCst);
+    }
+
+    /// With `true`, a read of the free space does not return, as on a network file system
+    /// whose host is gone.
+    pub fn set_hangs(&self, hangs: bool) {
+        self.hangs.store(hangs, Ordering::SeqCst);
     }
 
     pub fn set_unreadable(&self) {
@@ -79,6 +87,9 @@ impl FakeDisk {
 
 impl Disk for FakeDisk {
     fn free_bytes(&self) -> std::io::Result<u64> {
+        while self.hangs.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         match self.free.load(Ordering::SeqCst) {
             Self::UNREADABLE => Err(std::io::Error::other("the fake disk cannot be read")),
             free => Ok(free),

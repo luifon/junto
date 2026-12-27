@@ -23,8 +23,8 @@ use crate::assets::Icon;
 use crate::state::RecordedFile;
 use crate::state::feed::RecordingRow;
 use crate::state::recorded::{
-    CardDetail, CardState, FileKind, FileRow, LineFrom, LineRow, RecordingCard, TranscriptRequest,
-    TranscriptShown, When, line_row,
+    CardDetail, CardState, FileKind, FileRow, JobShown, LineFrom, LineRow, RecordingCard,
+    TranscriptRequest, TranscriptShown, When, line_row,
 };
 use crate::state::transcript_work::TranscriptChange;
 use crate::state::view::{TranscriptPanel, TranscriptPanelState};
@@ -372,6 +372,7 @@ impl Shell {
                             FileKind::ShareSound => Icon::Screen,
                         })
                         .trailing(text::file_size(file.bytes))
+                        .disabled(detail.away)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.save_recorded(
                                 &held,
@@ -1308,7 +1309,7 @@ impl Shell {
             ));
         }
         let length = detail.length.map(text::media_length);
-        let open_video = detail.video.map(|video| {
+        let open_video = detail.video.filter(|_| !detail.away).map(|video| {
             let stem = detail
                 .files
                 .iter()
@@ -1434,6 +1435,30 @@ impl Shell {
                     })
                     .child(line(text::recording_files(detail)))
                     .children(job)
+                    .when(detail.away, |column| {
+                        column.child(
+                            div()
+                                .id("recording-files-away")
+                                .debug_selector(|| "recording-files-away".to_owned())
+                                .flex()
+                                .items_start()
+                                .gap(u(6.0))
+                                .mt(u(2.0))
+                                .text_size(u(13.5))
+                                .line_height(u(20.0))
+                                .ink(colors.ink_2)
+                                .child(div().mt(u(3.0)).child(icon(
+                                    Icon::Warning,
+                                    14.0,
+                                    colors.bronze,
+                                )))
+                                .child(if detail.job == JobShown::Processing {
+                                    text::RECORDING_WAITS
+                                } else {
+                                    text::RECORDING_FILES_AWAY
+                                }),
+                        )
+                    })
                     .children(detail.video_late.map(|late| {
                         div()
                             .id("recording-video-late")

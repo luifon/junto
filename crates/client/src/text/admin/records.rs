@@ -644,6 +644,9 @@ const fn stop_reason(reason: RecordingStopReason) -> &'static str {
         RecordingStopReason::SegmentLimit => {
             "the recording has as many parts as a recording can have"
         }
+        RecordingStopReason::HostUnreachable => {
+            "the storage of the recordings could not be reached"
+        }
         RecordingStopReason::RecorderLost => "the recorder of the server did not work any more",
         RecordingStopReason::Unknown => "the reason is one that this version does not know",
     }

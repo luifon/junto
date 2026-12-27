@@ -1,0 +1,20 @@
+# A server without recordings and transcripts, on a host that has no room for the recorder
+# and the worker (ADR 0015). Name this file after the file of the form, with
+# JUNTO_MODELS_DIR=/var/empty in .env, because the form asks for a directory:
+#
+#   docker compose -f one-host.yaml -f without-recorder.yaml up -d
+#
+# The server refuses to start a recording and states that it has no recorder. Remove the
+# recordings before the change: their rows stay, and their files are not served.
+
+services:
+  server:
+    environment:
+      # Empty is the same as not set.
+      JUNTO_RECORDINGS_DIR: ""
+      JUNTO_RECORDER_LAYOUT_URL: ""
+      JUNTO_TRANSCRIBE_COMMAND: ""
+  recorder:
+    profiles: [recordings]
+  worker:
+    profiles: [recordings]

@@ -70,6 +70,7 @@ mod processing;
 mod profile_cards;
 mod profiles;
 mod reaction_people;
+mod recording_host;
 mod recordings;
 mod recordings_control;
 mod recordings_support;

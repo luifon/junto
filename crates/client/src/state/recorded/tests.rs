@@ -30,6 +30,7 @@ struct Scene {
     segments: Vec<RecordingSegment>,
     downloads: HashMap<(ServerId, RecordingSegmentId), DownloadProgress>,
     texts: HashMap<(ServerId, RecordingId), DownloadProgress>,
+    service: Option<RecordingService>,
 }
 
 fn file(media_type: &str, bytes: u64, picture: Option<(u32, u32)>) -> SegmentFile {
@@ -100,6 +101,7 @@ fn scene() -> Scene {
         ],
         downloads: HashMap::new(),
         texts: HashMap::new(),
+        service: None,
     }
 }
 
@@ -230,6 +232,7 @@ impl Scene {
             removing: false,
             requesting: false,
             refused: None,
+            service: self.service,
         })
     }
 
@@ -355,6 +358,34 @@ fn a_card_states_each_state_of_the_job_and_what_was_not_saved() {
 }
 
 #[test]
+fn a_card_states_that_its_files_are_away_and_keeps_the_rest() {
+    let mut scene = scene();
+    let open = scene.open(RecordingState::Ready, TranscriptState::Ready);
+    // A server that does not state it, and a value of a later server, offer the files.
+    for service in [
+        None,
+        Some(RecordingService::Available),
+        Some(RecordingService::Unknown),
+    ] {
+        scene.service = service;
+        assert!(!scene.detail(&open).away);
+    }
+    let shown = scene.detail(&open);
+    for service in [RecordingService::Unavailable, RecordingService::NoRecorder] {
+        scene.service = Some(service);
+        let away = scene.detail(&open);
+        assert!(away.away);
+        assert_eq!(
+            CardDetail {
+                away: false,
+                ..away
+            },
+            shown
+        );
+    }
+}
+
+#[test]
 fn a_card_tells_a_recording_that_is_read_gone_or_not_readable() {
     let scene = scene();
     assert_eq!(scene.card(None, false).state, CardState::Reading);
@@ -388,6 +419,7 @@ fn a_card_tells_a_recording_that_is_read_gone_or_not_readable() {
         removing: true,
         requesting: false,
         refused: Some("Not allowed."),
+        service: None,
     });
     assert!(removing.removing);
     assert_eq!(removing.refused.as_deref(), Some("Not allowed."));

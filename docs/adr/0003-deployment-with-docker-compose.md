@@ -1,4 +1,4 @@
-# 0003. Deployment with Docker Compose in two forms
+# 0003. Deployment with Docker Compose in three forms
 
 ## Status
 
@@ -37,9 +37,10 @@ Redis:
 
 Forms:
 
-- Two forms are documented, each with its own Compose file:
+- Three forms are documented, each with its own Compose files:
   1. **One host with a public address.** This is the default form. All components run on that host.
   2. **Two hosts.** The data host runs the server, PostgreSQL, the file storage, the recorder and the transcription worker. The public host runs the LiveKit server, Redis and the public entry on port 443. A private network link joins the two hosts.
+  3. **A main host with a recordings host.** The main host has a public address and runs everything except the recorder, the transcription worker and the files of the recordings, which are on the other host. That host can be off (ADR 0617). Its link is the one of the two-host form: the recordings host has the place of the data host.
 - In the two-host form, the public host accepts HTTPS for the server and forwards it over the private link. The server listens on a local port.
 - In the two-host form, LiveKit is configured with its public address.
 

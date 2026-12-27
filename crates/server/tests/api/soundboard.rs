@@ -445,6 +445,7 @@ async fn a_sound_whose_commit_postgresql_refuses_keeps_its_directory_until_unnam
     let roots = junto_server::backup::Roots {
         attachments: Some(board.directory.0.clone()),
         recordings: None,
+        recordings_elsewhere: false,
         exports: None,
     };
     let later = time::OffsetDateTime::now_utc()

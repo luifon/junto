@@ -31,6 +31,7 @@ Backup, `deploy/backup.sh`:
 - The backup is `database.dump`, `files.tar`, `env`, `left-out`, `schema` and `SHA256SUMS`, readable for its owner only.
 - A recording that runs does not prevent a backup. Its directory is a `skip` line.
 - Not in the backup: the exports, the spool of transcription jobs, the certificates of the entry, the keys of the link, and the copy of the database from before a migration.
+- With a recordings host (ADR 0617) the files of the recordings are not in the backup of the main host. `left-out` names them with `on_another_host`, the backup is complete without them, and a restore with `main-host.yaml` replaces the database and the attachments only.
 
 Restore, `deploy/restore.sh`:
 

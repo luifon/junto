@@ -20,7 +20,7 @@ use junto_protocol::ids::{
     AccountId, AttachmentId, ExportId, MessageId, RecordingId, WorkspaceRoleId,
 };
 use junto_protocol::message::MessagePlace;
-use junto_protocol::recording::RecordingDetail;
+use junto_protocol::recording::{RecordingDetail, RecordingService};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -73,6 +73,17 @@ pub const NEXT_QUERY: &str = "select id, attempts from exports
      where removed_at is null
        and (state = 'waiting' or (state = 'running' and heartbeat_at <= $1))
      order by id limit 1 for update";
+
+/// Like [`NEXT_QUERY`], while the files of the recordings are away: an export that has a
+/// recording waits until they are reached (ADR 0617).
+pub const NEXT_WITHOUT_RECORDINGS_QUERY: &str = "select id, attempts from exports e
+     where removed_at is null
+       and (state = 'waiting' or (state = 'running' and heartbeat_at <= $1))
+       and not exists (
+           select 1 from recordings r
+           where r.channel_id = e.place_id and r.id <= e.id
+             and r.state in ('ready', 'partly_failed'))
+     order by id limit 1 for update of e";
 
 /// Whether a process writes an export now: its lease was renewed after `$1`.
 pub const BUSY_QUERY: &str = "select exists (
@@ -454,7 +465,12 @@ impl Job {
             if busy {
                 return Ok(None);
             }
-            let next: Option<(ExportId, i32)> = sqlx::query_as(NEXT_QUERY)
+            let query = if app.recordings.service() == RecordingService::Unavailable {
+                NEXT_WITHOUT_RECORDINGS_QUERY
+            } else {
+                NEXT_QUERY
+            };
+            let next: Option<(ExportId, i32)> = sqlx::query_as(query)
                 .bind(stale)
                 .fetch_optional(&mut *connection)
                 .await?;
@@ -525,6 +541,9 @@ impl Job {
             }
             Err(Stop::Failed(failure)) => {
                 self.discard(app).await;
+                if failure == ExportFailure::Failed && self.waits_for_the_host(app).await? {
+                    return Ok(Progress::Finished);
+                }
                 let now = app.now();
                 let instance = Some(app.exports.instance());
                 let id = self.id;
@@ -538,6 +557,37 @@ impl Job {
                 Err(error)
             }
         }
+    }
+
+    /// Puts the export back when the files of the recordings are away: the attempt does not
+    /// count, and the export waits (ADR 0617).
+    async fn waits_for_the_host(&self, app: &AppState) -> ApiResult<bool> {
+        if app.recordings.backend().is_none() || app.recordings.look().await {
+            return Ok(false);
+        }
+        let now = app.now();
+        let (id, instance) = (self.id, app.exports.instance());
+        transact!(app.background(), |connection| {
+            let put_back = sqlx::query(
+                "update exports
+                 set state = 'waiting', attempts = attempts - 1, claimed_by = null,
+                     heartbeat_at = null
+                 where id = $1 and claimed_by = $2 and state = 'running'
+                   and removed_at is null",
+            )
+            .bind(id)
+            .bind(instance)
+            .execute(&mut *connection)
+            .await?;
+            if put_back.rows_affected() == 0 {
+                return Ok(false);
+            }
+            storage::release(&mut *connection, id.as_uuid()).await?;
+            if let Some(stored) = super::export(&mut *connection, id, false).await? {
+                super::announce(&mut *connection, now, &stored).await?;
+            }
+            Ok(true)
+        })
     }
 
     /// Deletes the files of this attempt.

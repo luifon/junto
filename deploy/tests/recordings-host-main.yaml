@@ -1,0 +1,9 @@
+# For deploy/tests/recordings-host.sh: the main host without the entry, so without TLS. The
+# participants and the recorder reach the media server at the address of the machine.
+services:
+  server:
+    environment:
+      JUNTO_PUBLIC_ORIGINS: http://127.0.0.1:${JUNTO_LOCAL_PORT:-18080}
+      JUNTO_LIVEKIT_URL: ws://${JUNTO_BACKEND_GATEWAY}:7880
+    ports:
+      - 127.0.0.1:${JUNTO_LOCAL_PORT:-18080}:8080

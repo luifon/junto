@@ -60,7 +60,8 @@ use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::events::{Cursor, EVENT_REVISION};
 use junto_client_core::protocol::ids::{AccountId, ChannelId, WorkspaceId};
 use junto_client_core::protocol::recording::{
-    Recording, RecordingFailure, RecordingState, RecordingStop, RecordingStopReason,
+    Recording, RecordingFailure, RecordingService, RecordingState, RecordingStop,
+    RecordingStopReason,
 };
 use junto_client_core::protocol::roles::WorkspaceRole;
 use junto_client_core::protocol::server::ServerInfo;
@@ -406,6 +407,7 @@ fn studio() -> WorkspaceState {
 
 fn snapshot(account: &str, workspaces: Vec<WorkspaceState>) -> Snapshot {
     Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: id(1),
             position: 40,
@@ -2009,6 +2011,15 @@ fn draw_shares(studio: &mut Studio) -> Result<(), String> {
     let with_picture = || show_pictures((carla, desktop_picture(1568, 980)), Vec::new());
     studio.draw(
         recording_screen("recording-none", true, |_| {}),
+        with_picture(),
+    )?;
+    // The host of the recordings is away (ADR 0617).
+    let mut away = acme_with_shares(CARLA, true, |_| {});
+    if let Some(model) = &mut away.model {
+        Arc::make_mut(model).recording_service = Some(RecordingService::Unavailable);
+    }
+    studio.draw(
+        Screen::call("recording-host-away", one()).servers(vec![away, harbor()]),
         with_picture(),
     )?;
     // "Record" opens the languages of the speech (ADR 0616).

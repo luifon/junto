@@ -14,9 +14,11 @@
 #   LINK_ENDPOINT          host:port of the other end, for the end that opens the connection
 #   LINK_KEEPALIVE         seconds between keepalive packets, for the end that opens it
 #   LINK_FORWARDS          forwarders separated by spaces, each
-#                          <listen address>:<listen port>=<target host>:<target port>[/<connections>]
+#                          <listen address>:<listen port>=<target host>:<target port>[/<connections>[/<seconds>]]
 #                          a forwarder without a number of connections shares what the
-#                          others leave of the limit of processes
+#                          others leave of the limit of processes; one with a number of
+#                          seconds ends a connection whose target does not answer for that
+#                          time, so that a new one is made when the link is back (ADR 0617)
 #   LINK_NAME              the name of this end in log lines and notices, such as "data host"
 #   LINK_RESTART_AFTER     seconds without a handshake after which the process ends, so that
 #                          Docker starts the link again; at least 180 (ADR 0003)
@@ -117,7 +119,8 @@ shared=0
 for forward in ${LINK_FORWARDS:-}; do
     case "$forward" in
         */*)
-            connections=${forward##*/}
+            connections=${forward#*/}
+            connections=${connections%%/*}
             case "$connections" in ''|*[!0-9]*|0)
                 echo "link: \"$forward\" states no number of connections after /" >&2
                 kill "$tunnel" 2>/dev/null
@@ -142,6 +145,20 @@ fi
 forwarders=""
 for forward in ${LINK_FORWARDS:-}; do
     bound=$children
+    silent=""
+    case "$forward" in
+        */*/*)
+            seconds=${forward##*/}
+            forward=${forward%/*}
+            case "$seconds" in ''|*[!0-9]*|0)
+                echo "link: \"$forward/$seconds\" states no number of seconds after the second /" >&2
+                kill "$tunnel" 2>/dev/null
+                exit 2 ;;
+            esac
+            # Option 18 of TCP is TCP_USER_TIMEOUT, in milliseconds. It ends a connection
+            # whose data is not acknowledged; the probes do the same for one without data.
+            silent=",keepidle=$seconds,keepintvl=5,keepcnt=2,setsockopt-int=6:18:$((seconds * 1000))" ;;
+    esac
     case "$forward" in
         */*) bound=${forward##*/}; forward=${forward%/*} ;;
     esac
@@ -150,12 +167,12 @@ for forward in ${LINK_FORWARDS:-}; do
     listen_address=${listen%:*}
     listen_port=${listen##*:}
     if [ "$listen" = "$forward" ] || [ -z "$listen_address" ] || [ -z "$listen_port" ] || [ -z "$target" ]; then
-        echo "link: \"$forward\" is not <listen address>:<listen port>=<target host>:<target port>[/<connections>]" >&2
+        echo "link: \"$forward\" is not <listen address>:<listen port>=<target host>:<target port>[/<connections>[/<seconds>]]" >&2
         kill "$tunnel" 2>/dev/null
         exit 2
     fi
     socat "TCP-LISTEN:$listen_port,bind=$listen_address,fork,max-children=$bound,reuseaddr,keepalive,nodelay,su=nobody" \
-        "TCP:$target,connect-timeout=5,keepalive,nodelay" &
+        "TCP:$target,connect-timeout=5,keepalive,nodelay$silent" &
     forwarders="$forwarders $!"
 done
 

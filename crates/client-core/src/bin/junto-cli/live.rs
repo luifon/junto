@@ -20,7 +20,7 @@ use junto_client_core::protocol::ids::{
     AccountId, CallId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId,
 };
 use junto_client_core::protocol::message::MessagePlace;
-use junto_client_core::protocol::recording::Recording;
+use junto_client_core::protocol::recording::{Recording, RecordingService};
 use junto_client_core::protocol::structure::{Channel, ChannelKind, RulePlace, RuleSubject};
 use junto_client_core::{Client, ServerHandle};
 use time::OffsetDateTime;
@@ -1032,6 +1032,15 @@ fn event_details(event: &Event) -> String {
         Event::AttachmentLimitsChanged { limits } => format!(
             "bytes_per_file={} files_per_message={}",
             limits.bytes_per_file, limits.files_per_message
+        ),
+        Event::RecordingServiceChanged { service } => format!(
+            "service={}",
+            match service {
+                RecordingService::Available => "available",
+                RecordingService::Unavailable => "unavailable",
+                RecordingService::NoRecorder => "no_recorder",
+                RecordingService::Unknown => "unknown",
+            }
         ),
         Event::MessageMentioned {
             channel_id,

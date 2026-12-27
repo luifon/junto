@@ -42,6 +42,7 @@ Warning:
 
 - The server writes a log record of the level `warn` when the free space reaches the reserve, and one of the level `info` when it is above it again. It does this for each directory that the storage guard reads: the recordings, the attachments and the exports. The controller of recordings asks at each pass, and the maintenance pass and the health route ask for all three, so a server without a recorder warns about its attachments and its exports as well.
 - The health route (ADR 0012) states `storage_low`: true when one of the three directories is at or below the reserve, false when none is and one could be read, and `null` on a server without such a directory or when no free space can be read. The first version read the directory of the recordings only.
+- The free space of a recordings host is read by the look of ADR 0617 and not by a request.
 
 Values:
 

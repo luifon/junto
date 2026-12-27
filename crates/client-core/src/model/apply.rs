@@ -940,6 +940,9 @@ impl ServerModel {
             Event::AttachmentLimitsChanged { limits } => {
                 self.attachment_limits = Some(limits.clone());
             }
+            Event::RecordingServiceChanged { service } => {
+                self.recording_service = Some(*service);
+            }
             Event::ServerLogoChanged { logo } => {
                 self.logo = LogoState::Stated(logo.clone());
             }

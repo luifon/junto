@@ -65,6 +65,11 @@ pub struct Health {
     /// such a directory, and when no free space can be read.
     #[serde(default)]
     pub storage_low: Option<bool>,
+    /// Whether the server reads the files of its recordings (ADR 0617). False while they are
+    /// on another host that the server does not reach: everything except the recordings
+    /// works. Absent on a server without a recorder.
+    #[serde(default)]
+    pub recordings_reachable: Option<bool>,
 }
 
 #[cfg(test)]

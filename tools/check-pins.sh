@@ -32,6 +32,11 @@ image_rust=$(argument "$server" RUST_IMAGE | sed -n 's/^rust:\([0-9.]*\)-.*/\1/p
 same "Rust version of rust-toolchain.toml and of the server image" "$toolchain" "$image_rust"
 same "Rust version of rust-toolchain.toml and of the Linux build image" "$toolchain" \
     "$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' "$linux")"
+share=deploy/images/share/Dockerfile
+same "Debian image of the server image and of the share image" \
+    "$(argument "$server" DEBIAN_IMAGE)" "$(argument "$share" DEBIAN_IMAGE)"
+same "Debian snapshot of the server image and of the share image" \
+    "$(argument "$server" DEBIAN_SNAPSHOT)" "$(argument "$share" DEBIAN_SNAPSHOT)"
 same "FFmpeg version of the server image and of the worker image" \
     "$(argument "$server" FFMPEG_VERSION)" "$(argument "$worker" FFMPEG_VERSION)"
 same "FFmpeg checksum of the server image and of the worker image" \
@@ -179,14 +184,14 @@ if [ -d .github/workflows ]; then
     fi
 fi
 
-unpinned=$(grep -n '^ *image:' deploy/*.yaml | grep -v -F -e 'image: ${JUNTO_SERVER_IMAGE:' -e 'image: ${JUNTO_INIT_IMAGE:' | grep -v "$digest" || true)
+unpinned=$(grep -n '^ *image:' deploy/*.yaml | grep -v -F -e 'image: ${JUNTO_SERVER_IMAGE:' -e 'image: ${JUNTO_INIT_IMAGE:' -e 'image: !reset null' | grep -v "$digest" || true)
 if [ -n "$unpinned" ]; then
     echo "$unpinned"
     fail "a Compose file names an image without a digest"
 else
     echo "ok    every external image of the Compose files has a digest"
 fi
-for file in "$server" "$worker" "$speech" deploy/images/link/Dockerfile; do
+for file in "$server" "$worker" "$speech" "$share" deploy/images/link/Dockerfile; do
     unpinned=$(grep -n -e '^ARG [A-Z_]*_IMAGE=' -e '^# syntax=' "$file" | grep -v "$digest" || true)
     literal=$(grep -n '^FROM ' "$file" | grep -v -e '\${[A-Z_]*_IMAGE}' -e ' AS [a-z-]*$' | grep -v "$digest" || true)
     stages=$(grep -n '^FROM [a-z][a-z0-9.-]*[:/]' "$file" | grep -v "$digest" || true)
@@ -209,7 +214,7 @@ same "Debian snapshot of the server image and of the speech image" \
     "$(argument "$server" DEBIAN_SNAPSHOT)" "$(argument "$speech" DEBIAN_SNAPSHOT)"
 same "Debian snapshot of the server image and of the worker image" \
     "$(argument "$server" DEBIAN_SNAPSHOT)" "$(argument "$worker" DEBIAN_SNAPSHOT)"
-for file in "$server" "$speech" "$worker"; do
+for file in "$server" "$speech" "$worker" "$share"; do
     unpinned=$(awk '
         { instruction = instruction $0 }
         /\\$/ { sub(/\\$/, "", instruction); next }

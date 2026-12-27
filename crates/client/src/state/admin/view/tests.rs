@@ -97,6 +97,7 @@ fn scene() -> Scene {
         logo: None,
     };
     let snapshot = Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: StreamEpoch::generate(),
             position: 1,

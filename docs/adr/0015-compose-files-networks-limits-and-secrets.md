@@ -56,6 +56,7 @@ Networks of the two-host form:
 - That HTTP port listens in a network of its own, `inbound`, whose only container is the link. The server trusts the forwarded client address of every request that arrives through the link, so only the programs on the network of the host, which are the entry and the media server, may reach the port. Redis is in `backend` and cannot.
 - On the data host the link listens on its `backend` address for Redis and for the API of the media server, and on its link address for the HTTP port, which it forwards to the server. `JUNTO_TRUSTED_PROXIES` is the `backend` address of the link.
 - The link of the public host publishes its UDP port. No other container of either host publishes a port.
+- The form with a recordings host (ADR 0617) has the two files `main-host.yaml` and `recordings-host.yaml`. The network `share` has the link, and on the recordings host the server of the file system. On the main host the container `share` is the one container with `SYS_ADMIN` and without the AppArmor profile of Docker; `deploy/tests/check_rendered.py` permits both for no other container.
 - The data host publishes nothing and needs no inbound connection.
 
 The entry:

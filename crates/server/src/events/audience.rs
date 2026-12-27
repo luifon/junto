@@ -90,6 +90,7 @@ impl Class {
             | Event::NotificationSettingsChanged { .. }
             | Event::ServerLogoChanged { .. }
             | Event::AttachmentLimitsChanged { .. }
+            | Event::RecordingServiceChanged { .. }
             | Event::WorkspaceDeleted { .. }
             | Event::ExportUpdated { .. }
             | Event::ExportRemoved { .. }
@@ -717,9 +718,9 @@ impl Audience {
                 low_account_id: conversation.low_account_id,
                 high_account_id: conversation.high_account_id,
             }),
-            Event::ServerLogoChanged { .. } | Event::AttachmentLimitsChanged { .. } => {
-                Some(Self::ActiveAccounts)
-            }
+            Event::ServerLogoChanged { .. }
+            | Event::AttachmentLimitsChanged { .. }
+            | Event::RecordingServiceChanged { .. } => Some(Self::ActiveAccounts),
             // Its writer states the stored list and the moderators (ADR 0121).
             Event::AccountDepartureChanged { .. } | Event::ConversationVisibilityChanged { .. } => {
                 None

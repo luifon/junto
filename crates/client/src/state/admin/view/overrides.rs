@@ -786,6 +786,7 @@ mod tests {
             member(cara, "Cara", vec![leads.id]),
         ];
         let snapshot = Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: StreamEpoch::generate(),
                 position: 1,

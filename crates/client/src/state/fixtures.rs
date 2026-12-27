@@ -83,6 +83,7 @@ pub fn model_with(position: u64, workspaces: Vec<WorkspaceState>) -> ServerModel
     static EPOCH: std::sync::LazyLock<StreamEpoch> =
         std::sync::LazyLock::new(StreamEpoch::generate);
     ServerModel::from_snapshot(Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: *EPOCH,
             position,

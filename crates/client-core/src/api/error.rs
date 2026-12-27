@@ -106,6 +106,7 @@ pub const fn category(code: ErrorCode, status: u16) -> ErrorCategory {
         ErrorCode::Unavailable
         | ErrorCode::MediaUnavailable
         | ErrorCode::RecorderUnavailable
+        | ErrorCode::RecordingsUnavailable
         | ErrorCode::Internal => ErrorCategory::ServerFault,
         ErrorCode::Unknown => match status {
             401 | 403 => ErrorCategory::NotAllowed,
@@ -412,6 +413,7 @@ mod tests {
             (ErrorCode::Unavailable, C::ServerFault),
             (ErrorCode::MediaUnavailable, C::ServerFault),
             (ErrorCode::RecorderUnavailable, C::ServerFault),
+            (ErrorCode::RecordingsUnavailable, C::ServerFault),
             (ErrorCode::Internal, C::ServerFault),
         ];
         assert_eq!(cases.len(), ErrorCode::ALL.len());

@@ -17,6 +17,7 @@ use junto_client_core::protocol::account::{AccountSummary, Avatar};
 use junto_client_core::protocol::audit::{AuditEntry, AuditEvent, AuditFilterQuery, AuditPage};
 use junto_client_core::protocol::call::UpdateCallSettings;
 use junto_client_core::protocol::discovery::Retention;
+use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::export::Export;
 use junto_client_core::protocol::ids::{
     AccessTokenId, AccountId, CategoryId, ChannelId, ConversationId, ExportId, InviteId,
@@ -35,7 +36,7 @@ use junto_client_core::protocol::structure::{
 use junto_client_core::protocol::{ServerPermission, WorkspacePermission};
 use time::OffsetDateTime;
 
-use crate::{Arguments, Client, Failure, end_session, failed, logged_in, shown, usage};
+use crate::{Arguments, Client, Failure, confirmed, end_session, failed, logged_in, shown, usage};
 
 enum Action {
     Workspaces,
@@ -1566,6 +1567,30 @@ async fn redeem(client: &Client, arguments: &Arguments) -> Result<(), Failure> {
 }
 
 /// One command of the administration: one action in one process.
+/// A time limit for recordings deletes the older ones at once and for good. States how many
+/// before it is set, and asks (ADR 0617).
+async fn agreed(api: &ServerApi, action: &Action, arguments: &Arguments) -> Result<(), Failure> {
+    let Action::SetRecordingRetention(workspace_id, Retention { days: Some(days) }) = action else {
+        return Ok(());
+    };
+    let deletes = match api.recording_retention_effect(*workspace_id, *days).await {
+        Ok(effect) if effect.recordings == 0 => return Ok(()),
+        Ok(effect) => format!("deletes {} recordings now", effect.recordings),
+        // A server before the route does not know the number.
+        Err(error) if error.code() == Some(ErrorCode::NotFound) => {
+            "deletes every older recording now".to_owned()
+        }
+        Err(error) => return Err(failed(error)),
+    };
+    let question =
+        format!("a limit of {days} days {deletes}, and nobody can restore them. Set it?");
+    if confirmed(arguments, &question)? {
+        Ok(())
+    } else {
+        Err(failed("the time limit was not changed"))
+    }
+}
+
 pub(crate) async fn run(
     client: &Client,
     command: &str,
@@ -1578,7 +1603,10 @@ pub(crate) async fn run(
     // An action that the tool does not know is told before the server is contacted.
     let action = parse(command, words, arguments)?;
     let server = logged_in(client, arguments).await?;
-    let lines = perform(&server.api(), action).await;
+    let lines = match agreed(&server.api(), &action, arguments).await {
+        Ok(()) => perform(&server.api(), action).await,
+        Err(failure) => Err(failure),
+    };
     end_session(&server).await;
     for line in lines? {
         crate::live::say(&line);

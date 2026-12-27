@@ -41,6 +41,7 @@ Other images:
 - The worker image is the definition of ADR 0610, with its frontend pinned by digest and its build packages pinned by the dated Debian snapshot.
 - The entry is the image `livekit/caddyl4`: Caddy with the layer-4 module, the build that the plan of step 0 names. The project builds no entry image.
 - The link image of the two-host form is built from `deploy/images/link/`: Alpine with `wireguard-go`, the `wg` tool, `socat` and `iproute2`, the programs that step 0 ran.
+- The image `share` of the form with a recordings host is built from `deploy/images/share/`: the Debian of the server image with NFS-Ganesha, a separate program under LGPL-3.0, from the same dated snapshot (ADR 0617).
 
 ## Consequences
 

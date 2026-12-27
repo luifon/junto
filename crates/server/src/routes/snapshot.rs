@@ -279,6 +279,7 @@ pub async fn get_snapshot(
                 connection, &access, &allowed,
             )
             .await?,
+            recording_service: Some(app.recordings.service()),
         };
         Ok(SnapshotResponse {
             snapshot,

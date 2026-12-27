@@ -117,6 +117,7 @@ pub(super) fn scene() -> Scene {
         notification_default: None,
     };
     let snapshot = Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: StreamEpoch::generate(),
             position: 1,
@@ -2446,6 +2447,7 @@ pub(super) mod calls {
             RecordingControl {
                 state: RecordingShown::None,
                 may_record: false,
+                service: RecordingService::Available,
                 busy: false,
             }
         );

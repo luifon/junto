@@ -79,6 +79,7 @@ Start and stop:
 - A recording is stopped by a person, by the end of its call, and at the storage reserve (ADR 0605).
 - A recording has at most 2000 segments, which is the bound of a transcription job. When a further segment is needed, the recording is stopped instead.
 - A recording of which no job runs, and for which the server asks for no further job, is stopped with the reason `recorder_lost`. The indicator does not stay while nothing is saved.
+- A recording whose files are on another host is stopped with the reason `host_unreachable` when that host is absent for 60 seconds, and a start is refused with `recordings_unavailable` while it is absent (ADR 0617).
 - The transaction that ends a call asks for the stop of its recording. A deleted channel ends its call at the next admission check (ADR 0509), which does the same. The lock, the user limit, the hidden occupants and meeting mode do not change a recording.
 
 Reading:

@@ -113,6 +113,7 @@ mod presses;
 mod profile_cards;
 mod reaction_people;
 mod reconnect;
+mod recording_host;
 mod recordings;
 mod recovery;
 mod release_notes;

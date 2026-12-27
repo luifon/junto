@@ -17,7 +17,7 @@ use junto_client_core::protocol::ids::{AccountId, RecordingId, RecordingSegmentI
 use junto_client_core::protocol::recording::SegmentFailure;
 use junto_client_core::protocol::recording::{
     FileCheck, FileProblem, Recording, RecordingDetail, RecordingFailure, RecordingSegment,
-    RecordingState, SegmentFile, SegmentSource, SegmentState,
+    RecordingService, RecordingState, SegmentFile, SegmentSource, SegmentState,
 };
 use junto_client_core::protocol::transcript::{
     GlossaryUse, LineSource, SegmentReason, SegmentTranscription, SpeakerSeparation,
@@ -435,6 +435,23 @@ pub(crate) fn draw(studio: &mut Studio) -> Result<(), String> {
     studio.draw(
         Screen::new("recording-gone", acme(Some(gone), |_| {})),
         plain,
+    )?;
+
+    // The host of the recordings is away: the transcript stays, the files do not open
+    // (ADR 0617).
+    let away = |model: &mut ServerModel| {
+        model.recording_service = Some(RecordingService::Unavailable);
+    };
+    studio.draw(
+        Screen::new("recording-files-away", acme(Some(ready()), away)),
+        plain,
+    )?;
+    studio.draw(
+        Screen::new("recording-files-away-list", acme(Some(ready()), away)),
+        |shell, window, cx| {
+            show(shell, |_| {}, cx);
+            shell.open_recording_files(recording_id(), window, cx);
+        },
     )?;
 
     // The list of the files, the downloads, and the removal.

@@ -87,21 +87,21 @@ pub(crate) fn give_everyone(
 }
 
 /// A member window on a server of recordings, with the voice channel "Daily".
-struct Scene {
-    world: World,
-    server: RecordingServer,
-    admin: Admin,
-    window: Window,
-    _directory: tempfile::TempDir,
+pub(crate) struct Scene {
+    pub(crate) world: World,
+    pub(crate) server: RecordingServer,
+    pub(crate) admin: Admin,
+    pub(crate) window: Window,
+    pub(crate) _directory: tempfile::TempDir,
     /// The client of the window.
-    luca: ServerHandle,
-    own: AccountId,
-    ada: AccountId,
-    voice: ChannelId,
-    workspace_id: WorkspaceId,
+    pub(crate) luca: ServerHandle,
+    pub(crate) own: AccountId,
+    pub(crate) ada: AccountId,
+    pub(crate) voice: ChannelId,
+    pub(crate) workspace_id: WorkspaceId,
 }
 
-fn scene(cx: &mut TestAppContext) -> Scene {
+pub(crate) fn scene(cx: &mut TestAppContext) -> Scene {
     let world = World::new();
     let server = world.run(RecordingServer::start("Acme Studio"));
     let address = server.address();
@@ -175,7 +175,7 @@ impl Window {
         })
     }
 
-    fn card_detail(&mut self, recording_id: RecordingId) -> Option<CardDetail> {
+    pub(crate) fn card_detail(&mut self, recording_id: RecordingId) -> Option<CardDetail> {
         match self.recording_card(recording_id)?.state {
             CardState::Shown(detail) => Some(*detail),
             _ => None,
@@ -599,7 +599,12 @@ fn the_parts_of_a_recording_saved_in_part_state_their_time_ranges(cx: &mut TestA
 
 /// The connected call of this device in the voice channel, as the media engine states it,
 /// for the seat that the media server in memory gave the client of the window.
-fn show_own_call(window: &mut Window, seat: &Seat, workspace_id: WorkspaceId, voice: ChannelId) {
+pub(crate) fn show_own_call(
+    window: &mut Window,
+    seat: &Seat,
+    workspace_id: WorkspaceId,
+    voice: ChannelId,
+) {
     use junto_media::engine::{MicrophoneState, OutputState};
     let server_id = window.view().selected.unwrap().id;
     let call = ActiveCall {

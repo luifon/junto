@@ -11282,7 +11282,7 @@
         "tags": [
           "server"
         ],
-        "summary": "Whether the server reaches its database, whether its last admission check reached the\nmedia server, and whether the free disk space of the recordings is at the reserve\n(ADR 0012, ADR 0605). The status follows the database only.",
+        "summary": "Whether the server reaches its database, whether its last admission check reached the\nmedia server, whether the free disk space of the recordings is at the reserve, and\nwhether the files of the recordings are reached (ADR 0012, ADR 0605, ADR 0617). The status follows the database only.",
         "operationId": "get_health",
         "parameters": [
           {
@@ -14396,7 +14396,7 @@
         "tags": [
           "recordings"
         ],
-        "summary": "The file of one segment of a recording: the video of a composite as MP4, or an audio\ntrack as Ogg with Opus. The caller may read the recording. A request with the header\n`Range: bytes=<first>-<last>` gets that part of the file with the status 206; a range\noutside the file gets `range_not_satisfiable`.",
+        "summary": "The file of one segment of a recording: the video of a composite as MP4, or an audio\ntrack as Ogg with Opus. The caller may read the recording. A request with the header\n`Range: bytes=<first>-<last>` gets that part of the file with the status 206; a range\noutside the file gets `range_not_satisfiable`. While the host of the recordings is not\nreached, the answer is `recordings_unavailable`.",
         "operationId": "get_segment_file",
         "parameters": [
           {
@@ -20046,6 +20046,107 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/recording-retention/effect/{days}": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "How many recordings of a workspace a time limit of `days` deletes at once. A client asks\nthis before it sets the limit, and asks the person to confirm the deletion (ADR 0617).",
+        "operationId": "get_recording_effect",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            }
+          },
+          {
+            "name": "days",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Event-Revision",
+            "in": "header",
+            "description": "the event revision that the reader decodes; omitted is 0. Messages are written in the forms of that revision, every list of server permissions leaves out each permission that is newer than it, and a whole list that the request writes keeps the stored value of such a permission",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Group-Conversations",
+            "in": "header",
+            "description": "1 enables group places on existing routes; group-specific routes opt in by their path; omitted readers receive pairs and channels",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "Junto-Group-Names",
+            "in": "header",
+            "description": "optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionEffect"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/recordings": {
       "get": {
         "tags": [
@@ -25364,6 +25465,7 @@
           "seat_ended",
           "media_unavailable",
           "recorder_unavailable",
+          "recordings_unavailable",
           "storage_low",
           "recordings_full",
           "range_not_satisfiable",
@@ -25653,6 +25755,13 @@
               "null"
             ],
             "description": "Whether the last admission check reached the media server. Absent on a server that\nhas no media server configured. While it is false, no call can be joined."
+          },
+          "recordings_reachable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the server reads the files of its recordings (ADR 0617). False while they are\non another host that the server does not reach: everything except the recordings\nworks. Absent on a server without a recorder."
           },
           "storage_low": {
             "type": [
@@ -27635,6 +27744,15 @@
         "type": "string",
         "format": "uuid"
       },
+      "RecordingService": {
+        "type": "string",
+        "description": "Whether the server can start a recording and reads the files of its recordings\n(ADR 0617). A value that this build does not know is read as\n[`RecordingService::Unknown`], which is never written.",
+        "enum": [
+          "available",
+          "unavailable",
+          "no_recorder"
+        ]
+      },
       "RecordingSettings": {
         "type": "object",
         "description": "The settings of the recordings of a server (ADR 0604).",
@@ -27695,7 +27813,8 @@
           "call_ended",
           "storage_reserve",
           "segment_limit",
-          "recorder_lost"
+          "recorder_lost",
+          "host_unreachable"
         ]
       },
       "RecoverAccount": {
@@ -28060,6 +28179,21 @@
           }
         },
         "additionalProperties": false
+      },
+      "RetentionEffect": {
+        "type": "object",
+        "description": "What a time limit of recordings would delete at once (ADR 0617).",
+        "required": [
+          "recordings"
+        ],
+        "properties": {
+          "recordings": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The recordings of the workspace that are older than the limit now.",
+            "minimum": 0
+          }
+        }
       },
       "RoleActions": {
         "type": "object",
@@ -29093,6 +29227,17 @@
               {
                 "$ref": "#/components/schemas/OwnCall",
                 "description": "The call that the account is in."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recording_service": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecordingService",
+                "description": "Whether the server records and reads its recordings now; `recording_service_changed`\nreplaces it (ADR 0617). Absent on a server that predates the field."
               },
               {
                 "type": "null"

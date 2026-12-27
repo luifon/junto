@@ -39,6 +39,7 @@ Permissions:
 
 - The spool belongs to the user of the server, with the group of the loop (10002) and the mode 0750. The loop reads it and cannot create, replace or remove a file in it. The log and the result are files that the hand-over creates and that the group of the loop may write. A job has no access to the spool: it cannot read a request and cannot write a result. The job writes its log through the file that the loop opened for it.
 - The directory of the recordings belongs to the user of the server, with the group of the jobs (10001) and the mode 0750. Before each request the hand-over gives that group read access to the files of the recording that the server's user owns, without write access, and write access to the directory of the run (mode 2770). It follows no link.
+- With a recordings host (ADR 0617) the spool and the recordings are directories of the shared volume, at the same paths on both hosts, and the hand-over and the loop work through the mount as on one host.
 - The server has both groups as additional groups, so it writes the requests and reads and deletes what a job wrote.
 - The loop refuses a request whose paths are not inside the directory of the recordings.
 

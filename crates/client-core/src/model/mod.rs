@@ -51,7 +51,7 @@ use junto_protocol::ids::{
 use junto_protocol::message::{
     AttachmentLimits, Conversation, MessagePlace, MessageState, ThreadState,
 };
-use junto_protocol::recording::Recording;
+use junto_protocol::recording::{Recording, RecordingService};
 use junto_protocol::roles::WorkspaceRole;
 use junto_protocol::snapshot::{Snapshot, WorkspaceState};
 use junto_protocol::structure::{
@@ -393,6 +393,9 @@ pub struct ServerModel {
     /// The limits of the server for the files of a message. They are read when a reader
     /// opens the messages of a place.
     pub attachment_limits: Option<AttachmentLimits>,
+    /// Whether the server records and reads its recordings now (ADR 0617). Absent for a
+    /// server that does not state it.
+    pub recording_service: Option<RecordingService>,
     /// The messages of the places that a reader has open.
     pub timelines: Vec<Arc<Timeline>>,
     /// The messages that the person sent and that the server has not confirmed.
@@ -543,6 +546,7 @@ impl ServerModel {
             group_conversations,
             hidden_conversations: snapshot.hidden_conversations.into_iter().collect(),
             attachment_limits: None,
+            recording_service: snapshot.recording_service,
             timelines: Vec::new(),
             outbox: Vec::new(),
             sent_ids: Vec::new(),

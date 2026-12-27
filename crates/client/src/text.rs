@@ -992,6 +992,13 @@ pub fn recording_details(
                  {range}{after}{again}"
             ),
         ),
+        RecordingFault::HostUnreachable => (
+            format!("The recording stopped{at}: its storage can't be reached."),
+            format!(
+                "{range} The call goes on. What was recorded is processed when the storage is \
+                 back."
+            ),
+        ),
         RecordingFault::RecorderUnavailable => (
             "No recorder was available.".to_owned(),
             format!(" Nothing was recorded.{again}"),
@@ -1013,6 +1020,12 @@ pub fn recording_details(
         ),
     }
 }
+
+/// The files of the recordings are on a host that the server does not reach now (ADR 0617).
+pub const RECORDINGS_AWAY: &str = "Recordings aren't available right now. Everything else works.";
+pub const RECORDING_FILES_AWAY: &str =
+    "The files aren't available right now. They can be opened again when their storage is back.";
+pub const RECORDING_WAITS: &str = "The files are processed when their storage is available again.";
 
 /// The notice about a request for a recording that the server did not take.
 pub fn recording_request_failed(reason: &str) -> String {
@@ -2085,6 +2098,8 @@ pub fn refusal(code: ErrorCode) -> String {
         ErrorCode::MediaUnavailable => {
             "The media server of this server cannot be reached now. Try again in a moment."
         }
+        ErrorCode::RecordingsUnavailable => RECORDINGS_AWAY,
+        ErrorCode::RecorderUnavailable => "This server has no recorder.",
         ErrorCode::PermissionReplaced => {
             "Another permission took the place of this one on the server. Open the page again."
         }
