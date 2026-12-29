@@ -287,7 +287,7 @@ fn a_sound_is_added_renamed_given_an_emoji_and_removed_and_an_outdated_change_re
         listed(&world, &admin)[0].emoji.as_deref() == Some("🥁")
     });
     window.until("the row is back", |window| {
-        window.shows(of("emoji", &fanfare))
+        !window.shows("soundboard-emoji-form")
     });
     click_in_page(&mut window, of("emoji", &fanfare));
     click_in_page(&mut window, "soundboard-no-emoji");
@@ -298,7 +298,7 @@ fn a_sound_is_added_renamed_given_an_emoji_and_removed_and_an_outdated_change_re
     // Another person renames the sound; this page still shows the old name, and its change
     // names that old name: the server refuses it, the page states why and reads the list.
     window.until("the row is back", |window| {
-        window.shows(of("rename", &fanfare))
+        !window.shows("soundboard-emoji-form")
     });
     world
         .run(admin.handle.api().change_server_sound(
