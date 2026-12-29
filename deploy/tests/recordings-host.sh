@@ -15,12 +15,17 @@
 # spikes/test-participant), the recorder and the worker start too, and
 # recordings_host_driver.py records calls while the other host goes away and returns. That
 # part needs six processors and 13 GiB of free disk space, as deploy/tests/recording.sh.
+# It runs on Linux only: Docker on another system shares no mount with its host.
 #
 #   deploy/tests/recordings-host.sh [<name prefix of the two projects>]
 #
 # JUNTO_RECORDINGS_HOST_TEST_KEEP=1  leaves both projects running at the end, for a look or a
 #                                    measurement, and prints the directory of their settings.
 set -eu
+if [ "$(uname -s)" != Linux ]; then
+    echo "not run: the file share needs a mount that the host and its containers share, which Docker has only on Linux"
+    exit 0
+fi
 prefix=${1:-junto-recordings-host}
 deploy=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/$prefix.XXXXXX")

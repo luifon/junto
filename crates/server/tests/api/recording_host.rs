@@ -5,12 +5,15 @@ use junto_protocol::events::Event;
 use junto_protocol::recording::{Recording, RecordingService, RecordingState, RecordingStopReason};
 use junto_protocol::server::Health;
 use junto_protocol::snapshot::Snapshot;
+#[cfg(unix)]
 use junto_protocol::transcript::TranscriptState;
 use junto_server::recordings::reach::{self, MARKER};
 use reqwest::StatusCode;
 use time::Duration;
 
-use crate::recordings_support::{FakeWorker, Said, Studio, parts, transcript_of};
+use crate::recordings_support::{FakeWorker, Studio, parts};
+#[cfg(unix)]
+use crate::recordings_support::{Said, transcript_of};
 #[cfg(unix)]
 use crate::support::Scratch;
 use crate::support::{Member, TestServer};
