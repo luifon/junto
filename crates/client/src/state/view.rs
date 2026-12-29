@@ -30,7 +30,7 @@ use junto_client_core::protocol::ids::{
 };
 use junto_client_core::protocol::message::MessagePlace;
 use junto_client_core::protocol::recording::{
-    Recording, RecordingFailure, RecordingState, RecordingStopReason,
+    Recording, RecordingFailure, RecordingService, RecordingState, RecordingStopReason,
 };
 use junto_client_core::protocol::structure::ChannelKind;
 use junto_client_core::transfers::{DownloadProgress, UploadProgress};
@@ -1253,6 +1253,8 @@ pub enum RecordingFault {
     SegmentLimit,
     /// No recorder took the recording. Nothing was recorded.
     RecorderUnavailable,
+    /// The server did not reach the host of its recordings any more.
+    HostUnreachable,
     /// Nothing of the recording was saved.
     NothingSaved,
     /// A part of the recording was saved, and a part was not.
@@ -1296,6 +1298,9 @@ pub struct RecordingControl {
     /// The roles of the person in the workspace allow "record calls". The server decides
     /// each request: an override of the channel can differ (ADR 0719).
     pub may_record: bool,
+    /// Whether the server records now. A server that does not state it is taken to
+    /// (ADR 0617).
+    pub service: RecordingService,
     /// A request of this device that starts or stops a recording is on its way.
     pub busy: bool,
 }
@@ -3843,6 +3848,7 @@ fn recording_problem(recording: &Recording) -> Option<RecordingProblem> {
         (_, Some(RecordingStopReason::RecorderLost), _) => RecordingFault::RecorderLost,
         (_, Some(RecordingStopReason::StorageReserve), _) => RecordingFault::StorageReserve,
         (_, Some(RecordingStopReason::SegmentLimit), _) => RecordingFault::SegmentLimit,
+        (_, Some(RecordingStopReason::HostUnreachable), _) => RecordingFault::HostUnreachable,
         (_, Some(RecordingStopReason::Unknown), _) => RecordingFault::Other,
         (RecordingState::PartlyFailed, _, _) => RecordingFault::PartlySaved,
         // A person stopped it, or the call ended, and nothing failed.
@@ -3871,6 +3877,7 @@ fn recording_control(
     call_id: Option<CallId>,
     running: Option<&Recording>,
     may_record: bool,
+    service: Option<RecordingService>,
     known: &Known,
 ) -> RecordingControl {
     let state = match running {
@@ -3892,6 +3899,7 @@ fn recording_control(
     RecordingControl {
         state,
         may_record,
+        service: service.unwrap_or(RecordingService::Available),
         busy: known.recording_busy,
     }
 }
@@ -3970,6 +3978,7 @@ fn call_panel(
             call.map(|call| call.id),
             call.and_then(|call| call.recording.as_ref()),
             row.allowed.record,
+            model.recording_service,
             known,
         ),
         room: room_view(

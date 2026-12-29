@@ -3,7 +3,7 @@
 //! A play is announced by `call_sound_started`, and its end by `call_sound_ended` when the
 //! stop route, the timer of the play or the sweep of a later play removes its row.
 
-use junto_authz::{Request, ServerPermission};
+use junto_authz::{Request, WorkspacePermission};
 use junto_protocol::events::Event;
 use junto_protocol::ids::{AccountId, CallId, SoundPlayId};
 use junto_protocol::soundboard::{PlayingSound, SoundKind};
@@ -11,18 +11,46 @@ use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 
 use crate::access::Access;
+use crate::calls::admission::Standing;
 use crate::calls::store::{self, By, CallRow};
 use crate::error::{ApiError, ApiResult};
 use crate::events;
 use crate::media::{Publishing, TrackSource};
 
 /// Adds the source `unknown`, the track of the soundboard, to what a member that may send the
-/// microphone may publish, when its access holds `use_soundboard` (ADR 0524).
-pub fn add_soundboard(wanted: &mut Publishing, access: &Access) {
-    let soundboard = Request::Server(ServerPermission::UseSoundboard);
-    if wanted.sources.contains(&TrackSource::Microphone) && access.allows(soundboard) {
+/// microphone may publish, when it may play sounds at the place of its call (ADR 0524).
+pub async fn add_soundboard(
+    connection: &mut PgConnection,
+    wanted: &mut Publishing,
+    access: &Access,
+    standing: &Standing,
+) -> ApiResult<()> {
+    if wanted.sources.contains(&TrackSource::Microphone)
+        && access.allows(play_request(connection, access, standing).await?)
+    {
         wanted.sources.insert(TrackSource::Unknown);
     }
+    Ok(())
+}
+
+/// The request that the permission function decides for a sound that the account of `access`
+/// plays in a call where it has `standing`: `play_sounds` in the channel of the call, without
+/// a statement of its own, and in any workspace or voice channel for a direct or group call
+/// (ADR 0312).
+pub async fn play_request<'a>(
+    connection: &mut PgConnection,
+    access: &Access,
+    standing: &'a Standing,
+) -> ApiResult<Request<'a>> {
+    Ok(match standing {
+        Standing::InChannel(scope) => Request::Channel {
+            scope,
+            permission: WorkspacePermission::PlaySounds,
+        },
+        Standing::OutsideChannel => {
+            Request::PlaySoundsOutsideChannel(access.plays_sounds(connection).await?)
+        }
+    })
 }
 
 /// The time after the end of a sound at which the server ends its play, for the frames that

@@ -58,6 +58,7 @@ pub const fn group_of(permission: WorkspacePermission) -> Option<PermissionGroup
         | W::Video
         | W::ShareScreen
         | W::UseVoiceActivity
+        | W::PlaySounds
         | W::SetCallUserLimit
         | W::SetVoiceChannelStatus
         | W::LockRoom
@@ -79,6 +80,17 @@ pub fn applies(permission: WorkspacePermission, kind: Option<ChannelKind>) -> bo
             PermissionGroup::Calls | PermissionGroup::Moderation | PermissionGroup::Recordings,
         ) => kind != Some(ChannelKind::Text),
         Some(PermissionGroup::General | PermissionGroup::Messages) => true,
+    }
+}
+
+impl RuleList {
+    /// Leaves out the permissions that a server of this event revision does not know.
+    pub(super) fn keep_known(&mut self, revision: u32) {
+        for subject in &mut self.subjects {
+            subject
+                .permissions
+                .retain(|line| line.permission.revision() <= revision);
+        }
     }
 }
 
@@ -774,6 +786,7 @@ mod tests {
             member(cara, "Cara", vec![leads.id]),
         ];
         let snapshot = Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: StreamEpoch::generate(),
                 position: 1,

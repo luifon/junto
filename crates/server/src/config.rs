@@ -129,6 +129,8 @@ pub struct RecorderSettings {
     /// The directory of the recordings as the server sees it. The storage guard reads its
     /// free space.
     pub directory: PathBuf,
+    /// The directory is a file system of another host, which can be away (ADR 0617).
+    pub remote: bool,
     /// The same directory as the recorder sees it.
     pub recorder_directory: String,
     /// The address at which the recorder loads the layout page (ADR 0602).
@@ -232,6 +234,8 @@ pub struct RecordingLimits {
     pub process_interval: Duration,
     /// The time that one run of `ffprobe` or `ffmpeg` may take.
     pub tool_time_limit: Duration,
+    /// The same for the files of another host.
+    pub remote_tool_time_limit: Duration,
     /// The attempts to process the files of one recording.
     pub processing_attempts: u32,
     /// The wait before the next attempt.
@@ -243,6 +247,13 @@ pub struct RecordingLimits {
     pub processing_lease: Duration,
     /// The wait before a directory that could not be deleted is tried again.
     pub removal_retry: Duration,
+    /// The interval at which the server looks whether it reaches files on another host
+    /// (ADR 0617).
+    pub reach_interval: Duration,
+    /// The time in which that file system answers a look.
+    pub reach_time_limit: Duration,
+    /// The recordings that run are stopped when their files are away for this long.
+    pub away_stop_after: Duration,
     pub transcription: TranscriptionLimits,
     /// The downloads of files that the server sends at one time.
     pub most_downloads: u32,
@@ -281,11 +292,15 @@ impl Default for RecordingLimits {
             reservation_bytes: 8 * GIB,
             process_interval: Duration::seconds(2),
             tool_time_limit: Duration::hours(1),
+            remote_tool_time_limit: Duration::hours(6),
             processing_attempts: 3,
             processing_retry: Duration::seconds(30),
             processing_heartbeat: Duration::seconds(15),
             processing_lease: Duration::seconds(90),
             removal_retry: Duration::minutes(5),
+            reach_interval: Duration::seconds(5),
+            reach_time_limit: Duration::seconds(5),
+            away_stop_after: Duration::seconds(60),
             transcription: TranscriptionLimits::default(),
             most_downloads: 32,
             downloads_per_account: 4,
@@ -314,6 +329,10 @@ pub struct Config {
     pub media: Option<MediaSettings>,
     /// Absent: the server has no recorder and no recording starts.
     pub recorder: Option<RecorderSettings>,
+    /// The files of the recordings are not on this host. Without a recorder, the server and
+    /// its commands then know that the recordings of the database have no directory here
+    /// (ADR 0617).
+    pub recordings_elsewhere: bool,
     pub attachments_directory: Option<PathBuf>,
     /// The directory of the files of exports. Without it the server makes no export
     /// (ADR 0411).
@@ -705,6 +724,8 @@ impl Config {
     pub const LIVEKIT_API_KEY: &'static str = "JUNTO_LIVEKIT_API_KEY";
     pub const LIVEKIT_API_SECRET: &'static str = "JUNTO_LIVEKIT_API_SECRET";
     pub const RECORDINGS_DIR: &'static str = "JUNTO_RECORDINGS_DIR";
+    /// `true`: the directory of the recordings is a file system of another host (ADR 0617).
+    pub const RECORDINGS_REMOTE: &'static str = "JUNTO_RECORDINGS_REMOTE";
     pub const RECORDER_DIR: &'static str = "JUNTO_RECORDER_DIR";
     pub const RECORDER_LAYOUT_URL: &'static str = "JUNTO_RECORDER_LAYOUT_URL";
     pub const RECORDER_LAYOUT_DIR: &'static str = "JUNTO_RECORDER_LAYOUT_DIR";
@@ -933,6 +954,16 @@ impl Config {
             }
             None => None,
         };
+        let recordings_elsewhere = match trimmed(Self::RECORDINGS_REMOTE).as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => {
+                return Err(invalid(
+                    Self::RECORDINGS_REMOTE,
+                    "expected \"true\" or \"false\"".to_owned(),
+                ));
+            }
+        };
         let recorder = match (
             trimmed(Self::RECORDINGS_DIR),
             trimmed(Self::RECORDER_LAYOUT_URL),
@@ -988,6 +1019,7 @@ impl Config {
                 };
                 Some(RecorderSettings {
                     directory: PathBuf::from(directory),
+                    remote: recordings_elsewhere,
                     recorder_directory: recorder_directory.trim_end_matches('/').to_owned(),
                     layout_url,
                     ffmpeg: program(Self::FFMPEG, "ffmpeg"),
@@ -1121,6 +1153,7 @@ impl Config {
             otel_endpoint,
             media,
             recorder,
+            recordings_elsewhere,
             limits,
         })
     }
@@ -1533,7 +1566,21 @@ mod tests {
             ("JUNTO_RECORDER_LAYOUT_URL", "http://server:8080/layout/"),
         ])
         .unwrap();
-        assert_eq!(config.recorder.unwrap().recorder_directory, "/out");
+        let recorder = config.recorder.unwrap();
+        assert_eq!(recorder.recorder_directory, "/out");
+        assert!(!recorder.remote);
+
+        let config = with(&[
+            ("JUNTO_RECORDINGS_DIR", "/srv/junto/recordings"),
+            ("JUNTO_RECORDINGS_REMOTE", "true"),
+            ("JUNTO_RECORDER_LAYOUT_URL", "http://server:8080/layout/"),
+        ])
+        .unwrap();
+        assert!(config.recorder.unwrap().remote);
+
+        // The recordings of the database are elsewhere, and the server has no recorder.
+        let config = with(&[("JUNTO_RECORDINGS_REMOTE", "true")]).unwrap();
+        assert!(config.recordings_elsewhere && config.recorder.is_none());
 
         for size in ["0", "65", "+2", "2.0", "two"] {
             let refused = Config::from_lookup(move |name| match name {
@@ -1552,8 +1599,9 @@ mod tests {
             assert_eq!(name, "JUNTO_TRANSCRIBE_BATCH_SIZE");
         }
 
-        let refused: [&'static [(&str, &str)]; 9] = [
+        let refused: [&'static [(&str, &str)]; 10] = [
             &[("JUNTO_RECORDINGS_DIR", "/srv/junto/recordings")],
+            &[("JUNTO_RECORDINGS_REMOTE", "yes")],
             &[("JUNTO_RECORDER_LAYOUT_URL", "http://server:8080/layout/")],
             &[("JUNTO_RECORDER_DIR", "/out")],
             &[("JUNTO_FFMPEG", "/opt/ffmpeg/bin/ffmpeg")],

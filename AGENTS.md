@@ -56,13 +56,13 @@ Outside the workspace:
 
 ## `deploy/`
 
-The files that install a server with Docker Compose. `deploy/README.md` lists each file; the decisions are in ADR 0003, 0004, 0014, 0015, 0016, 0018, 0021 and 0022.
+The files that install a server with Docker Compose. `deploy/README.md` lists each file; the decisions are in ADR 0003, 0004, 0014, 0015, 0016, 0018, 0021, 0022 and 0617.
 
 - `livekit-common.yaml`: the settings of the media server that do not depend on the host. Every form repeats them, and every test server of `tools/` adds the file (ADR 0904).
-- Compose files: `base.yaml` (each service, not used alone), `one-host.yaml`, `two-hosts-data.yaml` with `two-hosts-public.yaml`, `local.yaml` (one machine without DNS names and TLS, for a trial and for the tests), `worker-gpu.yaml`, `restore-images.yaml`.
+- Compose files: `base.yaml` (each service, not used alone), `one-host.yaml`, `two-hosts-data.yaml` with `two-hosts-public.yaml`, `main-host.yaml` with `recordings-host.yaml` (recordings on a host that can be off), `without-recorder.yaml` (addition to `one-host.yaml`: no recordings), `local.yaml` (one machine without DNS names and TLS, for a trial and for the tests), `worker-gpu.yaml`, `restore-images.yaml`.
 - `env.example`: every setting. A deployment copies it to `.env`, which is not tracked.
 - Scripts: `generate-secrets.sh`, `check-limits.sh`, `backup.sh`, `restore.sh`, `upgrade-undo.sh`, `database-user.sh`.
-- `images/`: the images of the server, the worker, the recorder, the link and PostgreSQL. `entry/Caddyfile`: the entry on port 443.
+- `images/`: the images of the server, the worker, the recorder, the link, the files of the recordings between two hosts and PostgreSQL. `entry/Caddyfile`: the entry on port 443.
 - `tests/`: the deployment tests. They need Docker; the commands are in `deploy/README.md`.
 
 ## `packaging/`

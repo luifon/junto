@@ -37,8 +37,10 @@ pub struct Capabilities {
     /// (`GET /api/v1/workspaces/{workspace_id}/threads`, ADR 0413).
     #[serde(default)]
     pub workspace_threads: bool,
-    /// The server has a soundboard: the server permissions `use_soundboard` and
-    /// `manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524).
+    /// The server has a soundboard: the permission to play its sounds, the server permission
+    /// `manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524). Up to event
+    /// revision 29 the server permission `use_soundboard` plays; from revision 30 the
+    /// workspace permission `play_sounds` does (ADR 0312).
     #[serde(default)]
     pub soundboard: bool,
 }
@@ -63,6 +65,11 @@ pub struct Health {
     /// such a directory, and when no free space can be read.
     #[serde(default)]
     pub storage_low: Option<bool>,
+    /// Whether the server reaches the files of its recordings on another host (ADR 0617).
+    /// While it is false, everything except the recordings works. Absent when the files are
+    /// on the host of the server, and on a server without a recorder.
+    #[serde(default)]
+    pub recordings_reachable: Option<bool>,
 }
 
 #[cfg(test)]

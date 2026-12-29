@@ -1057,6 +1057,7 @@ pub(crate) mod tests {
 
     pub(crate) fn server(server_id: ServerId, account_id: AccountId, name: &str) -> ServerSnapshot {
         let snapshot = Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: uuid(1),
                 position: 1,

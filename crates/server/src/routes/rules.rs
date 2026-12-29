@@ -22,6 +22,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::events;
 use crate::events::log::Affected;
 use crate::extract::{ApiJson, ApiPath, Bearer};
+use crate::permission_names::workspace_written_over;
 use crate::routes::server_roles::require_active_account;
 use crate::state::AppState;
 use crate::{read, transact};
@@ -29,6 +30,8 @@ use crate::{read, transact};
 /// A change of one rule: both sets, or one permission.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Change {
+    /// A whole-list write: a permission that the writer does not know keeps its value
+    /// (ADR 0216).
     Set(Override),
     One(WorkspacePermission, OverrideState),
 }
@@ -48,7 +51,11 @@ impl Change {
 
     pub(crate) fn applied_to(self, previous: Override) -> ApiResult<Override> {
         match self {
-            Self::Set(next) => Ok(next),
+            Self::Set(next) => Override::new(
+                workspace_written_over(previous.allow(), next.allow()),
+                workspace_written_over(previous.deny(), next.deny()),
+            )
+            .map_err(|error| ApiError::internal(&error)),
             Self::One(permission, state) => {
                 let changed = WorkspacePermissions::from(permission);
                 let mut allow = previous.allow().difference(changed);

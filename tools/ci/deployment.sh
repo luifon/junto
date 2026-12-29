@@ -1,6 +1,6 @@
 #!/bin/sh
 # The job "Images and the Compose deployment" (ADR 0905). Needs Docker with Compose, and a
-# clone with the whole history: deploy/tests/upgrade.sh reads the files of an earlier commit.
+# clone with the whole history: deploy/tests/upgrade.sh reads the files of two earlier commits.
 # The server refuses new files while its disk has 5 GiB or less of free space (ADR 0605),
 # and the images of this job take several GB.
 set -eu
@@ -9,12 +9,12 @@ cd "$(dirname "$0")/../.."
 
 step() { printf '\n=== %s\n' "$1"; }
 
-# Each Compose CPU limit variable of deploy/base.yaml gets at most the processor count of
+# Each Compose CPU limit variable of the deployment gets at most the processor count of
 # the Docker host, so that a recorder or worker default larger than the host does not make
 # container creation fail. The deployment defaults stay as they are.
 step "Fit Compose CPU limits to the Docker host"
 cpus=$(docker info --format '{{.NCPU}}')
-settings=$(sed -n 's/^[[:space:]]*cpus: ${\(JUNTO_[A-Z_]*_CPUS\):-\([0-9][0-9]*\)}/\1 \2/p' deploy/base.yaml)
+settings=$(sed -n 's/^[[:space:]]*cpus: ${\(JUNTO_[A-Z_]*_CPUS\):-\([0-9][0-9]*\)}/\1 \2/p' deploy/base.yaml deploy/recordings-host.yaml)
 while read -r setting limit; do
     [ -n "$setting" ] || continue
     if [ "$limit" -gt "$cpus" ]; then limit=$cpus; fi
@@ -58,10 +58,10 @@ docker run --rm --network none -v "$PWD:/repository:ro" -w /repository "$JUNTO_C
     deploy/database-user.sh deploy/check-limits.sh \
     deploy/images/server/junto-transcribe-handover \
     deploy/images/server/junto-volumes deploy/images/worker/junto-worker-loop \
-    deploy/images/recorder/start.sh deploy/images/link/entrypoint.sh \
+    deploy/images/recorder/start.sh deploy/images/link/entrypoint.sh deploy/images/share/entrypoint.sh \
     deploy/tests/compose-config.sh deploy/tests/smoke.sh deploy/tests/entry.sh \
     deploy/tests/one-host.sh deploy/tests/two-hosts.sh deploy/tests/link-recovery.sh deploy/tests/link-entrypoint.sh deploy/tests/backup-restore.sh \
-    deploy/tests/upgrade.sh \
+    deploy/tests/upgrade.sh deploy/tests/recordings-host.sh \
     deploy/tests/recorder-start.sh deploy/tests/recording.sh deploy/tests/recording-prepare.sh \
     deploy/tests/transcribe-handover.sh deploy/tests/transcribe-handover-inside.sh
 step "Compose files of every form"
@@ -84,12 +84,16 @@ step "The local form starts, with the worker image"
 deploy/tests/smoke.sh junto-ci
 step "Backup of a running server, and restore into an empty deployment"
 deploy/tests/backup-restore.sh junto-ci-backup
-step "Upgrade from an earlier release, and the way back"
+step "Upgrade from a release without the database role of the server, and the way back"
 deploy/tests/upgrade.sh junto-ci-upgrade
+step "Upgrade from the previous release, and the way back"
+JUNTO_UPGRADE_FROM="$JUNTO_CI_PREVIOUS_RELEASE" deploy/tests/upgrade.sh junto-ci-upgrade-release
 step "The one-host form starts behind the entry"
 deploy/tests/one-host.sh junto-ci-one
 step "The two-host form starts as two projects joined by the link"
 deploy/tests/two-hosts.sh junto-ci-two
+step "The main host goes on while the recordings host is absent"
+deploy/tests/recordings-host.sh junto-ci-rechost
 step "The start script of the link decides from the reads of wg that answer"
 deploy/tests/link-entrypoint.sh junto-ci-link-entry
 step "Each end of the link starts again without a handshake, and sends its notices"

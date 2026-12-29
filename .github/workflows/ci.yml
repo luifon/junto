@@ -213,7 +213,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # deploy/tests/upgrade.sh reads the files of an earlier commit.
+          # deploy/tests/upgrade.sh reads the files of two earlier commits.
           fetch-depth: 0
       # The server refuses new files while its disk has 5 GiB or less of free space
       # (ADR 0605), and the images of this job fill several GB of the disk of the runner.

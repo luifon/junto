@@ -143,6 +143,9 @@ macro_rules! permission_set {
 
 permission_set! {
     /// A permission that acts on the whole server. The number is the bit of the stored set.
+    /// `use_soundboard` is stored nowhere since event revision 30, when the workspace
+    /// permission `play_sounds` replaced it: a server of that revision states it only in the
+    /// permissions of an account of its own that plays sounds somewhere (ADR 0312).
     permission ServerPermission;
     /// A set of server permissions.
     set ServerPermissions;
@@ -192,6 +195,20 @@ permission_set! {
     UseVoiceActivity = 28 => "use_voice_activity" since 0,
     SetCallUserLimit = 29 => "set_call_user_limit" since 0,
     SetVoiceChannelStatus = 30 => "set_voice_channel_status" since 0,
+    PlaySounds = 31 => "play_sounds" since 30,
+}
+
+impl ServerPermission {
+    /// Whether a server role or a rule of one account of a server of the event revision
+    /// `revision` can hold the permission.
+    pub const fn is_given_at(self, revision: u32) -> bool {
+        match self {
+            Self::UseSoundboard => {
+                self.revision() <= revision && revision < WorkspacePermission::PlaySounds.revision()
+            }
+            _ => self.revision() <= revision,
+        }
+    }
 }
 
 impl WorkspacePermissions {
@@ -232,11 +249,12 @@ mod tests {
             .filter(|(_, revision)| *revision != 0)
             .collect();
         assert_eq!(since, [("use_soundboard", 27), ("manage_soundboard", 27)]);
-        assert!(
-            WorkspacePermission::ALL
-                .iter()
-                .all(|permission| permission.revision() == 0)
-        );
+        let since: Vec<(&str, u32)> = WorkspacePermission::ALL
+            .iter()
+            .map(|permission| (permission.name(), permission.revision()))
+            .filter(|(_, revision)| *revision != 0)
+            .collect();
+        assert_eq!(since, [("play_sounds", 30)]);
         let soundboard = ServerPermissions::from_iter([
             ServerPermission::UseSoundboard,
             ServerPermission::ManageSoundboard,
@@ -250,7 +268,14 @@ mod tests {
             ServerPermissions::known_at(26)
         );
         assert_eq!(ServerPermissions::known_at(27), ServerPermissions::ALL);
-        assert_eq!(WorkspacePermissions::known_at(0), WorkspacePermissions::ALL);
+        let play: WorkspacePermissions = WorkspacePermission::PlaySounds.into();
+        let without_play = WorkspacePermissions::ALL.difference(play);
+        assert_eq!(WorkspacePermissions::known_at(0), without_play);
+        assert_eq!(WorkspacePermissions::known_at(29), without_play);
+        assert_eq!(
+            WorkspacePermissions::known_at(30),
+            WorkspacePermissions::ALL
+        );
         let held = soundboard.with(ServerPermission::CreateInvites);
         assert_eq!(held.seen_at(26), ServerPermission::CreateInvites.into());
         assert_eq!(held.seen_at(27), held);
@@ -260,6 +285,23 @@ mod tests {
             soundboard.with(ServerPermission::BanMembers)
         );
         assert_eq!(held.written_at(written, 27), written);
+    }
+
+    /// The server permission to play sounds is given up to revision 29, and the workspace
+    /// permission replaces it from revision 30.
+    #[test]
+    fn use_soundboard_is_given_only_before_play_sounds() {
+        let given = |revision| {
+            ServerPermission::ALL
+                .iter()
+                .filter(|permission| permission.is_given_at(revision))
+                .count()
+        };
+        for (revision, count) in [(0, 6), (26, 6), (27, 8), (29, 8), (30, 7), (31, 7)] {
+            assert_eq!(given(revision), count, "{revision}");
+        }
+        assert!(ServerPermission::UseSoundboard.is_given_at(29));
+        assert!(!ServerPermission::UseSoundboard.is_given_at(30));
     }
 
     #[test]
@@ -329,6 +371,7 @@ mod tests {
                 (1 << 28, "use_voice_activity"),
                 (1 << 29, "set_call_user_limit"),
                 (1 << 30, "set_voice_channel_status"),
+                (1 << 31, "play_sounds"),
             ]
         );
     }
@@ -345,10 +388,10 @@ mod tests {
         );
         assert_eq!(ServerPermissions::from_bits(256), None);
         assert_eq!(
-            WorkspacePermissions::from_bits(0x7FFF_FFFF),
+            WorkspacePermissions::from_bits(0xFFFF_FFFF),
             Some(WorkspacePermissions::ALL)
         );
-        assert_eq!(WorkspacePermissions::from_bits(0x8000_0000), None);
+        assert_eq!(WorkspacePermissions::from_bits(0x1_0000_0000), None);
     }
 
     #[test]

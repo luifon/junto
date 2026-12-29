@@ -5,7 +5,7 @@
 use junto_protocol::access_token::{
     AccessTokenCreated, AccessTokenPage, AccessTokenQuery, CreateAccessToken,
 };
-use junto_protocol::discovery::Retention;
+use junto_protocol::discovery::{Retention, RetentionEffect};
 use junto_protocol::export::Export;
 use junto_protocol::ids::{
     AccessTokenId, CategoryId, ChannelId, ConversationId, ExportId, ServerRoleId, WorkspaceId,
@@ -121,6 +121,18 @@ impl ServerApi {
     ) -> Result<Retention, ApiError> {
         self.get(format!("/workspaces/{workspace_id}/recording-retention"))
             .await
+    }
+
+    /// How many recordings a time limit of `days` deletes at once (ADR 0617).
+    pub async fn recording_retention_effect(
+        &self,
+        workspace_id: WorkspaceId,
+        days: u32,
+    ) -> Result<RetentionEffect, ApiError> {
+        self.get(format!(
+            "/workspaces/{workspace_id}/recording-retention/effect/{days}"
+        ))
+        .await
     }
 
     pub async fn set_recording_retention(

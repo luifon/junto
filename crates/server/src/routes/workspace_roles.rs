@@ -193,7 +193,10 @@ pub async fn create_workspace_role(
     ApiPath(workspace_id): ApiPath<WorkspaceId>,
     ApiJson(body): ApiJson<CreateWorkspaceRole>,
 ) -> ApiResult<(StatusCode, Json<WorkspaceRole>)> {
-    let permissions: WorkspacePermissions = body.permissions.iter().copied().collect();
+    let permissions = crate::permission_names::workspace_written_over(
+        WorkspacePermissions::EMPTY,
+        body.permissions.iter().copied().collect(),
+    );
     let role = WorkspaceRole {
         color: body.color,
         hoist: body.hoist,
@@ -348,7 +351,9 @@ pub(crate) async fn update(
         access.rank(connection, Some(workspace_id)).await?,
         junto_authz::RoleRank::Workspace(stored.position),
     )?;
-    let permissions = new_permissions.unwrap_or(stored.permissions);
+    let permissions = new_permissions.map_or(stored.permissions, |written| {
+        crate::permission_names::workspace_written_over(stored.permissions, written)
+    });
     access.require(Request::ManageWorkspaceRoles {
         scope: &scope,
         granting: permissions.difference(stored.permissions),

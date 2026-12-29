@@ -1,0 +1,154 @@
+# Form 3 of ADR 0003, the recordings host: the recorder, the transcription worker, the files
+# of the recordings with the server that shares them, and one end of the private link. The
+# host needs no inbound connection and publishes no port, and it can be off (ADR 0617). The
+# rest of the deployment is main-host.yaml on the other host.
+#
+#   cd deploy && docker compose -f recordings-host.yaml run --rm --no-deps link genkey
+#   cd deploy && docker compose -f recordings-host.yaml up -d --build
+#
+# The volume "files" holds the directories "recordings" and "spool". Every container has
+# them at the paths that the server on the main host has, because the server names files to
+# the recorder and to the worker by their paths.
+
+name: junto-recordings
+
+services:
+  # Creates the two directories of the volume, and sets owner and mode as init of base.yaml.
+  init:
+    extends:
+      file: base.yaml
+      service: init
+    image: !reset null
+    build: !override
+      context: images/share
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /files/recordings /files/spool
+        exec /usr/local/bin/junto-volumes /files:0:0:0755 /files/recordings:1001:10001:0750 /files/spool:1001:10002:0750 /home/egress/tmp:1001:0:0700
+    volumes:
+      - ./images/server/junto-volumes:/usr/local/bin/junto-volumes:ro
+      - files:/files
+      - recorder-work:/home/egress/tmp
+
+  # The server of the file system, for one client: the link of this host. It sets the user
+  # and the groups of each request and opens files by their handles, which its capabilities
+  # allow.
+  share:
+    extends:
+      file: base.yaml
+      service: share
+    command: [serve]
+    cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE, CHOWN, FOWNER, FSETID, SETUID, SETGID]
+    environment:
+      SHARE_CLIENT: ${JUNTO_SHARE_LINK:-172.31.243.12}
+    volumes:
+      - files:/files
+    networks:
+      share:
+        ipv4_address: ${JUNTO_SHARE_SERVER:-172.31.243.10}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/2049"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+    mem_limit: ${JUNTO_SHARE_MEMORY:-512m}
+    cpus: ${JUNTO_SHARE_CPUS:-2}
+    pids_limit: 512
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
+  recorder:
+    extends:
+      file: base.yaml
+      service: recorder
+    environment:
+      JUNTO_RECORDER_DIR: /var/lib/junto/recordings-host/files/recordings
+      EGRESS_CONFIG_BODY: |
+        api_key: ${JUNTO_LIVEKIT_API_KEY:?set JUNTO_LIVEKIT_API_KEY in deploy/.env (deploy/generate-secrets.sh)}
+        api_secret: ${JUNTO_LIVEKIT_API_SECRET:?set JUNTO_LIVEKIT_API_SECRET in deploy/.env (deploy/generate-secrets.sh)}
+        ws_url: wss://${JUNTO_LIVEKIT_HOST:?set JUNTO_LIVEKIT_HOST in deploy/.env}
+        health_port: 9090
+        redis:
+          address: ${JUNTO_BACKEND_LINK:-172.31.240.12}:6379
+          password: ${JUNTO_REDIS_PASSWORD:?set JUNTO_REDIS_PASSWORD in deploy/.env (deploy/generate-secrets.sh)}
+        logging:
+          level: info
+        cpu_cost:
+          max_cpu_utilization: 0.8
+          room_composite_cpu_cost: 3.0
+          track_composite_cpu_cost: 0.5
+          track_cpu_cost: 0.1
+    # The recorder has the recordings and not the spool.
+    volumes: !override
+      - ./images/recorder/start.sh:/usr/local/bin/junto-recorder-start:ro
+      - type: volume
+        source: files
+        target: /var/lib/junto/recordings-host/files/recordings
+        volume:
+          subpath: recordings
+      - recorder-work:/home/egress/tmp
+    networks: [backend]
+    depends_on:
+      link:
+        condition: service_started
+
+  worker:
+    extends:
+      file: base.yaml
+      service: worker
+    environment:
+      JUNTO_WORKER_SPOOL: /var/lib/junto/recordings-host/files/spool
+      JUNTO_WORKER_RECORDINGS: /var/lib/junto/recordings-host/files/recordings
+    volumes: !override
+      - ./images/worker/junto-worker-loop:/usr/local/bin/junto-worker-loop:ro
+      - files:/var/lib/junto/recordings-host/files
+      - ${JUNTO_MODELS_DIR:?set JUNTO_MODELS_DIR in deploy/.env to the directory of the transcription models}:/models:ro
+
+  link:
+    extends:
+      file: base.yaml
+      service: link
+    environment:
+      LINK_ADDRESS: ${JUNTO_LINK_DATA_ADDRESS:-10.99.0.2}
+      LINK_PEER_ADDRESS: ${JUNTO_LINK_PUBLIC_ADDRESS:-10.99.0.1}
+      # Not required here: "link genkey" runs before the key of the other host exists. The
+      # link container stops with a message while it is missing.
+      LINK_PEER_PUBLIC_KEY: ${JUNTO_LINK_PUBLIC_PUBLIC_KEY:-}
+      LINK_PEER_PUBLIC_KEY_SETTING: JUNTO_LINK_PUBLIC_PUBLIC_KEY
+      LINK_ENDPOINT: ${JUNTO_PUBLIC_IP:?set JUNTO_PUBLIC_IP in deploy/.env}:${JUNTO_LINK_PORT:-51820}
+      LINK_KEEPALIVE: "25"
+      LINK_NAME: recordings host
+      LINK_RESTART_AFTER: ${JUNTO_LINK_RESTART_AFTER:-300}
+      LINK_NOTICE_URL: ${JUNTO_LINK_NOTICE_URL:-}
+      LINK_FORWARDS: >-
+        ${JUNTO_BACKEND_LINK:-172.31.240.12}:6379=${JUNTO_LINK_PUBLIC_ADDRESS:-10.99.0.1}:6379/256
+        ${JUNTO_BACKEND_LINK:-172.31.240.12}:8080=${JUNTO_LINK_PUBLIC_ADDRESS:-10.99.0.1}:8080/64
+        ${JUNTO_LINK_DATA_ADDRESS:-10.99.0.2}:2049=${JUNTO_SHARE_SERVER:-172.31.243.10}:2049/16
+        ${JUNTO_LINK_DATA_ADDRESS:-10.99.0.2}:20048=${JUNTO_SHARE_SERVER:-172.31.243.10}:20048/4
+    networks:
+      backend:
+        ipv4_address: ${JUNTO_BACKEND_LINK:-172.31.240.12}
+      share:
+        ipv4_address: ${JUNTO_SHARE_LINK:-172.31.243.12}
+
+volumes:
+  files:
+  recorder-work:
+  link-keys:
+
+networks:
+  backend:
+    ipam:
+      config:
+        - subnet: ${JUNTO_BACKEND_SUBNET:-172.31.240.0/24}
+          gateway: ${JUNTO_BACKEND_GATEWAY:-172.31.240.1}
+  share:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${JUNTO_SHARE_SUBNET:-172.31.243.0/24}
+          gateway: ${JUNTO_SHARE_GATEWAY:-172.31.243.1}

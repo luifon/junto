@@ -343,7 +343,7 @@ impl super::AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use gpui::{AppContext as _, Entity, TestAppContext};
@@ -364,7 +364,7 @@ mod tests {
     }
 
     /// The state and a window of a client on a new data directory.
-    fn open(
+    pub(in crate::state) fn open(
         cx: &mut TestAppContext,
     ) -> (tempfile::TempDir, Entity<AppState>, SoundboardSettingsStore) {
         cx.executor().allow_parking();

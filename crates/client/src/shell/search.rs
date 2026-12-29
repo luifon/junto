@@ -1170,6 +1170,16 @@ impl Shell {
             }
         };
         let mut rows: Vec<AnyElement> = Vec::new();
+        if detail.away {
+            rows.push(
+                div()
+                    .typeface(theme.types.small, theme)
+                    .ink(colors.ink_2)
+                    .debug_selector(|| "channel-recording-files-away".to_owned())
+                    .child(text::RECORDING_FILES_AWAY)
+                    .into_any_element(),
+            );
+        }
         for (position, file) in detail.files.iter().enumerate() {
             let (segment_id, stem) = (file.segment_id, file.stem.clone());
             let title = super::recorded::file_title(file);
@@ -1187,6 +1197,7 @@ impl Shell {
                                 FileKind::ShareSound => Icon::Screen,
                             })
                             .label(format!("{title} · {}", text::file_size(file.bytes)))
+                            .disabled(detail.away)
                             .when_some(file.problem.clone(), |button, problem| {
                                 button.tooltip(problem)
                             })

@@ -23,6 +23,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::extract::{ApiJson, ApiPath, ApiQuery, Bearer};
 use crate::proof;
 use crate::recordings::files::{self, Place};
+use crate::recordings::host_unreachable;
 use crate::recordings::store::{self, NewRecording, Of, RecordingRow};
 use crate::routes::calls::{Voice, inside, voice};
 use crate::state::AppState;
@@ -477,7 +478,8 @@ impl utoipa::ToSchema for FileBytes {}
 /// The file of one segment of a recording: the video of a composite as MP4, or an audio
 /// track as Ogg with Opus. The caller may read the recording. A request with the header
 /// `Range: bytes=<first>-<last>` gets that part of the file with the status 206; a range
-/// outside the file gets `range_not_satisfiable`.
+/// outside the file gets `range_not_satisfiable`. While the host of the recordings is not
+/// reached, the answer is `recordings_unavailable`.
 #[utoipa::path(
     get,
     path = "/api/v1/recordings/{recording_id}/segments/{segment_id}/file",
@@ -512,7 +514,8 @@ pub async fn get_segment_file(
         let is_track = file_of(connection, &access, recording_id, segment_id).await?;
         Ok((access.account_id, is_track))
     })?;
-    let backend = app.recordings.backend().ok_or_else(ApiError::not_found)?;
+    app.recordings.backend().ok_or_else(ApiError::not_found)?;
+    let backend = app.recordings.recording()?;
     let place = app.recordings.download(account_id).ok_or_else(|| {
         ApiError::new(
             ErrorCode::Busy,
@@ -526,17 +529,22 @@ pub async fn get_segment_file(
         (Place::video(recording_id, segment_id), "video/mp4", "mp4")
     };
     let root = backend.settings.directory.clone();
+    let losses = app.recordings.losses();
     let opened = tokio::task::spawn_blocking(move || files::open(&root, &file_place))
         .await
         .map_err(|error| ApiError::internal(&error))?;
     // A file that is gone, a link in its place and a file that cannot be opened give the
     // same answer: no file of the recording is at that place.
-    let file = opened.map_err(|error| {
-        if !files::is_absent(&error) {
-            tracing::warn!(%error, segment = %segment_id, "a file of a recording cannot be opened");
+    let file = match opened {
+        Ok(file) => file,
+        Err(_) if !app.recordings.held_since(losses).await => return Err(host_unreachable()),
+        Err(error) => {
+            if !files::is_absent(&error) {
+                tracing::warn!(%error, segment = %segment_id, "a file of a recording cannot be opened");
+            }
+            return Err(ApiError::not_found());
         }
-        ApiError::not_found()
-    })?;
+    };
     let file_name = format!("{segment_id}.{extension}");
     let described = Described {
         media_type,

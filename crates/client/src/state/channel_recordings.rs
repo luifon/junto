@@ -166,6 +166,7 @@ impl AppState {
                 .recording_refused
                 .get(&(server_id, recording_id))
                 .map(String::as_str),
+            service: model.recording_service,
         }))
     }
 

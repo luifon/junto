@@ -97,6 +97,7 @@ fn scene() -> Scene {
         logo: None,
     };
     let snapshot = Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: StreamEpoch::generate(),
             position: 1,
@@ -1659,4 +1660,72 @@ fn a_server_before_revision_20_gets_the_positions_of_release_0_1_0() {
     // The page draws the channel and its neighbours at their indices after the move.
     assert_eq!(planned.drawn[0].0, x);
     assert_eq!(planned.drawn[0].1.position, 1);
+}
+
+/// "Play sounds" is a permission of a role of a workspace from event revision 30, and "use
+/// soundboard" one of a server role before it (ADR 0312).
+#[test]
+fn the_editors_offer_the_permission_to_play_that_the_server_gives() {
+    let scene = scene();
+    let page = roles::derive(&scene.model(), RoleLevel::Workspace(scene.studio)).unwrap();
+    let whole = Scope::Server {
+        selected: AdminPage::Roles,
+        page: ServerPage::Roles(page),
+    };
+    let offered = |scope: &Scope, asked: RolePermission| match scope {
+        Scope::Server {
+            page: ServerPage::Roles(page),
+            ..
+        } => page
+            .roles
+            .loaded()
+            .unwrap()
+            .iter()
+            .all(|row| row.permissions.iter().any(|line| line.permission == asked)),
+        _ => panic!("the page of the roles"),
+    };
+    let play = RolePermission::Workspace(WorkspacePermission::PlaySounds);
+    let speak = RolePermission::Workspace(WorkspacePermission::Speak);
+    for (revision, expected) in [(0, false), (29, false), (30, true)] {
+        let mut scope = whole.clone();
+        keep_given(&mut scope, revision);
+        assert_eq!(offered(&scope, play), expected, "{revision}");
+        assert!(offered(&scope, speak));
+    }
+
+    let line = |permission| overrides::PermissionLine {
+        permission,
+        current: overrides::Choice::Neutral,
+        held: true,
+        owner_denies: false,
+    };
+    let account = |revision| {
+        let mut scope = Scope::Person(Box::new(person::PersonSettings {
+            account_id: scene.own,
+            name: "Luca".to_owned(),
+            pages: vec![PersonPage::Server],
+            selected: PersonPage::Server,
+            page: person::PersonPageView::Server(person::ServerPermissionsPage {
+                lines: Listed::Loaded(ServerPermission::ALL.iter().copied().map(line).collect()),
+                locked: None,
+            }),
+        }));
+        keep_given(&mut scope, revision);
+        match scope {
+            Scope::Person(settings) => match settings.page {
+                person::PersonPageView::Server(page) => page
+                    .lines
+                    .loaded()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.permission)
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    };
+    assert!(account(29).contains(&ServerPermission::UseSoundboard));
+    assert!(!account(30).contains(&ServerPermission::UseSoundboard));
+    assert!(account(30).contains(&ServerPermission::ManageSoundboard));
 }

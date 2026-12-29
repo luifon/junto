@@ -18,6 +18,7 @@ use crate::database::Database;
 use crate::error::ApiResult;
 use crate::owner::{self, HostCommandError};
 use crate::recordings::files;
+use crate::recordings::reach::MARKER;
 use crate::{bootstrap, read, transact};
 
 /// A backup that did not report its end holds deletions back for this long.
@@ -91,6 +92,9 @@ pub async fn begin(database: &Database, now: OffsetDateTime) -> Result<Begun, Ho
 pub struct Roots {
     pub attachments: Option<PathBuf>,
     pub recordings: Option<PathBuf>,
+    /// The recordings are on another host, which keeps its own copy of them: the list
+    /// leaves them out, and the backup does not wait for that host (ADR 0617).
+    pub recordings_elsewhere: bool,
     pub exports: Option<PathBuf>,
 }
 
@@ -148,7 +152,7 @@ pub async fn list(
     if attachments && !seen(&roots.attachments) {
         return Ok(Listed::NoDirectory("JUNTO_ATTACHMENTS_DIR"));
     }
-    if recordings && !seen(&roots.recordings) {
+    if recordings && !roots.recordings_elsewhere && !seen(&roots.recordings) {
         return Ok(Listed::NoDirectory("JUNTO_RECORDINGS_DIR"));
     }
     let mut after = Uuid::nil();
@@ -231,9 +235,13 @@ pub async fn list(
                 "processing" => Line::LeftOut(path, "files_are_processed"),
                 // A failed recording has no file (ADR 0606).
                 "failed" => continue,
+                _ if roots.recordings_elsewhere => Line::LeftOut(path, "on_another_host"),
                 _ => Line::Needed(path),
             });
         }
+    }
+    if roots.recordings_elsewhere {
+        return Ok(Listed::Done);
     }
     // What was removed while the backup runs waits in the queue of removals.
     let mut after = Uuid::nil();
@@ -549,6 +557,10 @@ async fn blocking<T: Send + 'static>(
 /// names of a directory are read first and the rows afterwards, so a directory that the
 /// server writes is named by a row that this reads. Each directory is read whole, and the
 /// rows are read in pages. Nothing is removed while a backup holds deletions back.
+///
+/// Recordings on another host are listed and never removed. A restore of the database does
+/// not replace them, so a recording that is newer than the backup has its only copy there
+/// (ADR 0617). While that host is away, one line states that they were not read.
 pub async fn unnamed(
     database: &Database,
     now: OffsetDateTime,
@@ -565,6 +577,10 @@ pub async fn unnamed(
         let Some(root) = root else {
             continue;
         };
+        if kind == Kind::Recordings && roots.recordings_elsewhere {
+            places.push((kind, root.clone(), root.clone()));
+            continue;
+        }
         let real = std::fs::canonicalize(root)
             .map_err(|error| UnnamedError::Unreadable(root.display().to_string(), error))?;
         if let Some((other, ..)) = places.iter().find(|(_, _, taken)| *taken == real) {
@@ -582,10 +598,25 @@ pub async fn unnamed(
     let mut not_removed = None;
     for (kind, root, _) in places {
         let unreadable = |error| UnnamedError::Unreadable(root.display().to_string(), error);
+        let elsewhere = kind == Kind::Recordings && roots.recordings_elsewhere;
         let listed = root.clone();
-        let found = blocking(move || identifiers(&listed))
-            .await
-            .map_err(unreadable)?;
+        let found = blocking(move || {
+            if elsewhere {
+                std::fs::symlink_metadata(listed.join(MARKER))?;
+            }
+            identifiers(&listed)
+        })
+        .await;
+        let found = match found {
+            Err(_) if elsewhere => {
+                line(UnnamedLine::Kept(
+                    kind.label().to_owned(),
+                    "host_not_reached",
+                ));
+                continue;
+            }
+            found => found.map_err(unreadable)?,
+        };
         for page in found.chunks(PAGE as usize) {
             let (held, unnamed) = unnamed_of(database, now, kind, page).await?;
             if remove && held {
@@ -593,6 +624,10 @@ pub async fn unnamed(
             }
             for id in unnamed {
                 let path = format!("{}/{id}", kind.label());
+                if remove && elsewhere {
+                    line(UnnamedLine::Kept(path, "on_another_host"));
+                    continue;
+                }
                 let Some(changed) = changed_at(&root, id).map_err(unreadable)? else {
                     continue;
                 };

@@ -67,6 +67,9 @@ pub enum ErrorCode {
     MediaUnavailable,
     /// The server has no recorder, or no recorder took the request. No recording starts.
     RecorderUnavailable,
+    /// The files of the recordings are on another host, and the server does not reach it now.
+    /// The request can be repeated later (ADR 0617).
+    RecordingsUnavailable,
     /// The free disk space of the server is below what a new recording needs (ADR 0006).
     StorageLow,
     /// As many recordings run as the server allows at one time (ADR 0006).
@@ -80,6 +83,9 @@ pub enum ErrorCode {
     /// The forward names a message of another server as its origin. A message is forwarded
     /// only to a place on its own server (ADR 0408).
     ForwardFromOtherServer,
+    /// The request gives a permission that another one replaced, and the message names it. A
+    /// client that predates the code shows that message (ADR 0209, ADR 0312).
+    PermissionReplaced,
     Timeout,
     Busy,
     Unavailable,
@@ -135,12 +141,14 @@ impl ErrorCode {
         Self::SeatEnded,
         Self::MediaUnavailable,
         Self::RecorderUnavailable,
+        Self::RecordingsUnavailable,
         Self::StorageLow,
         Self::RecordingsFull,
         Self::RangeNotSatisfiable,
         Self::MethodNotAllowed,
         Self::Retired,
         Self::ForwardFromOtherServer,
+        Self::PermissionReplaced,
         Self::Timeout,
         Self::Busy,
         Self::Unavailable,
@@ -151,7 +159,7 @@ impl ErrorCode {
     /// status of such an error from the response.
     pub const fn http_status(self) -> u16 {
         match self {
-            Self::InvalidRequest | Self::ForwardFromOtherServer => 400,
+            Self::InvalidRequest | Self::ForwardFromOtherServer | Self::PermissionReplaced => 400,
             Self::Unauthenticated
             | Self::ChallengeInvalid
             | Self::ChallengeExpired
@@ -198,6 +206,7 @@ impl ErrorCode {
             | Self::Unavailable
             | Self::MediaUnavailable
             | Self::RecorderUnavailable
+            | Self::RecordingsUnavailable
             | Self::StorageLow => 503,
             Self::Internal | Self::Unknown => 500,
         }

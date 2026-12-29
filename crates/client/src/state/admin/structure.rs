@@ -5,6 +5,7 @@ use gpui::Context;
 use junto_client_core::api::{ApiError, ErrorCategory, ServerApi};
 use junto_client_core::protocol::call::UpdateCallSettings;
 use junto_client_core::protocol::discovery::Retention;
+use junto_client_core::protocol::error::ErrorCode;
 use junto_client_core::protocol::ids::{
     CategoryId, ChannelId, ConversationId, ServerId, WorkspaceId,
 };
@@ -630,6 +631,41 @@ impl AppState {
         );
     }
 
+    /// Sets a time limit of recordings that deletes none now. Otherwise the page asks the
+    /// person first (ADR 0617).
+    pub fn ask_recording_retention(
+        &mut self,
+        server_id: ServerId,
+        workspace_id: WorkspaceId,
+        days: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.admin_ask(
+            server_id,
+            AskKind::RecordingRetention,
+            |api| async move {
+                let count = match api.recording_retention_effect(workspace_id, days).await {
+                    Ok(effect) => Some(effect.recordings),
+                    // A server before the route does not know it.
+                    Err(error) if error.code() == Some(ErrorCode::NotFound) => None,
+                    Err(error) => return Err(error),
+                };
+                if count == Some(0) {
+                    api.set_recording_retention(workspace_id, &Retention { days: Some(days) })
+                        .await?;
+                    return Ok(None);
+                }
+                Ok(Some(Made::RecordingsToDelete { days, count }))
+            },
+            |this, question, _| {
+                if let Some(question) = question {
+                    this.admin.make(question);
+                }
+            },
+            cx,
+        );
+    }
+
     pub fn set_recording_retention(
         &mut self,
         server_id: ServerId,
@@ -644,7 +680,7 @@ impl AppState {
                 api.set_recording_retention(workspace_id, &Retention { days })
                     .await
             },
-            |_, _, _| {},
+            |this, _, _| this.admin.put_away(AskKind::RecordingRetention),
             cx,
         );
     }

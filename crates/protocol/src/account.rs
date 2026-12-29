@@ -142,7 +142,11 @@ pub struct OwnAccount {
     pub avatar: Option<Avatar>,
     pub is_owner: bool,
     pub server_role_ids: Vec<ServerRoleId>,
-    /// The union of the permissions of the account's server roles.
+    /// The permissions of the account's server roles after the rule of the account. A server
+    /// of event revision 30 or later adds `use_soundboard`, which no role or rule holds there,
+    /// for an account that is no administrator and holds the workspace permission
+    /// `play_sounds` in a workspace or in one of its voice channels: such an account reads the
+    /// sounds of the server and plays sounds in direct and group calls (ADR 0312).
     pub server_permissions: Vec<ServerPermission>,
     pub workspace_ids: Vec<WorkspaceId>,
 }

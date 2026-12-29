@@ -98,6 +98,7 @@ pub const fn category(code: ErrorCode, status: u16) -> ErrorCategory {
         ErrorCode::InvalidRequest
         | ErrorCode::Retired
         | ErrorCode::ForwardFromOtherServer
+        | ErrorCode::PermissionReplaced
         | ErrorCode::MethodNotAllowed
         | ErrorCode::ImageTooLarge
         | ErrorCode::ImageUnsupported
@@ -105,6 +106,7 @@ pub const fn category(code: ErrorCode, status: u16) -> ErrorCategory {
         ErrorCode::Unavailable
         | ErrorCode::MediaUnavailable
         | ErrorCode::RecorderUnavailable
+        | ErrorCode::RecordingsUnavailable
         | ErrorCode::Internal => ErrorCategory::ServerFault,
         ErrorCode::Unknown => match status {
             401 | 403 => ErrorCategory::NotAllowed,
@@ -404,12 +406,14 @@ mod tests {
             (ErrorCode::MethodNotAllowed, C::ClientFault),
             (ErrorCode::Retired, C::ClientFault),
             (ErrorCode::ForwardFromOtherServer, C::ClientFault),
+            (ErrorCode::PermissionReplaced, C::ClientFault),
             (ErrorCode::ImageTooLarge, C::ClientFault),
             (ErrorCode::ImageUnsupported, C::ClientFault),
             (ErrorCode::RangeNotSatisfiable, C::ClientFault),
             (ErrorCode::Unavailable, C::ServerFault),
             (ErrorCode::MediaUnavailable, C::ServerFault),
             (ErrorCode::RecorderUnavailable, C::ServerFault),
+            (ErrorCode::RecordingsUnavailable, C::ServerFault),
             (ErrorCode::Internal, C::ServerFault),
         ];
         assert_eq!(cases.len(), ErrorCode::ALL.len());

@@ -3,16 +3,14 @@
 //! play, the permission and the keyboard.
 
 use super::*;
+use crate::play_role::TestRole;
 use crate::support::TestServer;
 use junto_client::state::soundboard::{BoardCommand, FetchEnds, HandledNotices, SoundList};
 use junto_client::text::soundboard as words;
 use junto_client_core::live::StreamStatus;
 use junto_client_core::paths::DataDir;
 use junto_client_core::protocol::ServerPermission;
-use junto_client_core::protocol::ids::{
-    AccountId, CallId, ServerId, ServerRoleId, SoundId, SoundPlayId,
-};
-use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::protocol::ids::{AccountId, CallId, ServerId, SoundId, SoundPlayId};
 use junto_client_core::protocol::soundboard::{
     PlaySound, PlayingSound, ServerSound, SoundKind, encode,
 };
@@ -24,13 +22,17 @@ const TONE_HZ: f32 = 660.0;
 
 /// A sound of `millis` milliseconds that the test makes: a tone of 660 Hz.
 fn tone(millis: u32) -> Vec<u8> {
-    let samples: Vec<i16> = (0..48 * millis)
+    encode(&tone_samples(millis, TONE_HZ))
+}
+
+/// The samples of a tone of `hz` of the level of [`tone`], at 48 kHz.
+fn tone_samples(millis: u32, hz: f32) -> std::sync::Arc<[i16]> {
+    (0..48 * millis)
         .map(|index| {
-            let phase = index as f32 * std::f32::consts::TAU * TONE_HZ / 48_000.0;
+            let phase = index as f32 * std::f32::consts::TAU * hz / 48_000.0;
             (phase.sin() * 6_000.0) as i16
         })
-        .collect();
-    encode(&samples)
+        .collect()
 }
 
 fn data_dir(window: &mut Window) -> DataDir {
@@ -113,7 +115,7 @@ fn own_account(window: &mut Window) -> AccountId {
 
 /// A server with a media server, its administrator in the call of the voice channel, and the
 /// window of a member who joins that call. With `players`, the member holds
-/// "use soundboard" by a server role.
+/// "play sounds" by a role of the workspace.
 struct Scene {
     world: World,
     _server: TestServer,
@@ -125,7 +127,7 @@ struct Scene {
     /// The proxy in front of the server that the window reaches, when the scene has one.
     proxy: Option<crate::support::FaultProxy>,
     /// The roles of the member, by the permission that each gives.
-    roles: Vec<(ServerPermission, ServerRoleId)>,
+    roles: Vec<(ServerPermission, TestRole)>,
     /// When the member pressed Join.
     joined_at: std::time::Instant,
 }
@@ -151,6 +153,20 @@ fn scene_with(
 /// `permissions` by a role of its own.
 fn proxied_scene(cx: &mut TestAppContext, permissions: &[ServerPermission]) -> Scene {
     scene_of(cx, permissions, true, |_| {})
+}
+
+/// The time limit of a request of the window in [`proxied_scene_with_long_requests`].
+const LONG_REQUEST: Duration = Duration::from_secs(600);
+
+/// As [`proxied_scene`], with a limit of 10 minutes for each request of the window, for a test
+/// that holds an answer at the proxy over steps that took more than the 40 s of the client on a
+/// busy machine (ADR 0714).
+fn proxied_scene_with_long_requests(
+    cx: &mut TestAppContext,
+    permissions: &[ServerPermission],
+) -> Scene {
+    let _limit = junto_client_core::api::ReqwestTransport::request_limit_for_test(LONG_REQUEST);
+    proxied_scene(cx, permissions)
 }
 
 /// The Soundboard button is greyed with the reason of a person without "use soundboard".
@@ -247,18 +263,9 @@ fn scene_before_join(
     let member_id = own_account(&mut window);
     let mut roles = Vec::new();
     for (index, permission) in permissions.iter().enumerate() {
-        let role = world
-            .run(admin.handle.api().create_server_role(&CreateServerRole {
-                color: None,
-                hoist: false,
-                name: format!("Players {index}"),
-                permissions: vec![*permission],
-            }))
-            .unwrap();
-        world
-            .run(admin.handle.api().assign_server_role(member_id, role.id))
-            .unwrap();
-        roles.push((*permission, role.id));
+        let role = TestRole::new(&world, &admin, &format!("Players {index}"), *permission);
+        world.run(role.set(&admin, member_id, true)).unwrap();
+        roles.push((*permission, role));
         let permission = *permission;
         window.until("the member holds the permission", |window| {
             holds(window, &admin, permission)
@@ -328,12 +335,7 @@ impl Scene {
             .map(|(_, role)| *role)
             .unwrap();
         self.world
-            .run(
-                self.admin
-                    .handle
-                    .api()
-                    .unassign_server_role(member_id, role),
-            )
+            .run(role.set(&self.admin, member_id, false))
             .unwrap();
         let admin = &self.admin;
         self.window
@@ -352,7 +354,7 @@ impl Scene {
             .map(|(_, role)| *role)
             .unwrap();
         self.world
-            .run(self.admin.handle.api().assign_server_role(member_id, role))
+            .run(role.set(&self.admin, member_id, true))
             .unwrap();
         let admin = &self.admin;
         self.window
@@ -1059,13 +1061,9 @@ impl Scene {
             .find(|(held, _)| *held == permission)
             .map(|(_, role)| *role)
             .unwrap();
-        let api = self.admin.handle.api();
-        let changed = if given {
-            self.world.run(api.assign_server_role(member_id, role))
-        } else {
-            self.world.run(api.unassign_server_role(member_id, role))
-        };
-        changed.unwrap();
+        self.world
+            .run(role.set(&self.admin, member_id, given))
+            .unwrap();
     }
 }
 
@@ -1279,21 +1277,12 @@ impl Scene {
             .find(|(held, _)| *held == permission)
             .map(|(_, role)| *role)
             .unwrap();
-        let api = self.admin.handle.api();
-        let changed = if given {
-            step.run(
-                &self.world,
-                "the change of the role",
-                api.assign_server_role(member_id, role),
-            )
-        } else {
-            step.run(
-                &self.world,
-                "the change of the role",
-                api.unassign_server_role(member_id, role),
-            )
-        };
-        changed.unwrap();
+        step.run(
+            &self.world,
+            "the change of the role",
+            role.set(&self.admin, member_id, given),
+        )
+        .unwrap();
     }
 
     /// As [`Scene::revoke`] or [`Scene::grant`], within the step.
@@ -1319,9 +1308,9 @@ fn stream_status(window: &mut Window, admin: &Admin) -> Option<StreamStatus> {
     })
 }
 
-/// The time limit of a request of the client (`REQUEST_TIMEOUT` of `api::transport`), 40 s
-/// from before the proxy sees the request, less a margin for the time before it arrives.
-const OUTSTANDING: Duration = Duration::from_secs(35);
+/// The time limit of a request of [`proxied_scene_with_long_requests`], which runs from before
+/// the proxy sees the request, less a margin for the time before it arrives.
+const OUTSTANDING: Duration = LONG_REQUEST.saturating_sub(Duration::from_secs(60));
 
 /// The one list request of the window waits at the proxy unanswered, the window has handled
 /// no end of its fetch, and the request is younger than the time limit of the client: the
@@ -1364,12 +1353,12 @@ fn first_list_pending_at_the_revoke(window: &mut Window, admin: &Admin, request:
 
 /// The permission "use soundboard" is taken while the first read of the list waits at
 /// the proxy, and given again with the panel still open. The revoke is handled while that
-/// request is still out, in the client and at the proxy. The grant reads the list exactly
-/// once.
+/// request is still out, in the client and at the proxy: the steps before it can take longer
+/// than the 40 s limit of a request of the client. The grant reads the list exactly once.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 600);
     quiet_after_adds(&mut scene.window, &scene.admin, 1);
     let step = Step::begin();
@@ -1385,7 +1374,25 @@ fn a_grant_after_a_revoke_during_the_first_list_read_reads_the_list_once(cx: &mu
     let request = crate::support::held_by_proxies()[0];
     let held = Step::begin();
     let before = handled(&mut scene.window, &scene.admin);
-    scene.change_role_in(ServerPermission::UseSoundboard, false, held);
+    // The state that the notice loads waits at the proxy until the window has handled the
+    // notice: otherwise a slow window can take the new state first, which ends the fetch
+    // before the notice does.
+    scene.proxy().hold_answer_ending("GET", "/snapshot");
+    scene.change_role_by(ServerPermission::UseSoundboard, false, held);
+    let admin = &scene.admin;
+    within(
+        &mut scene.window,
+        held,
+        "the window handled the notice of the revoke",
+        |window| handled(window, admin).permissions > before.permissions,
+    );
+    scene.proxy().release_answers();
+    within(
+        &mut scene.window,
+        held,
+        "the window holds the new permissions",
+        |window| !holds(window, admin, ServerPermission::UseSoundboard),
+    );
     first_list_pending_at_the_revoke(&mut scene.window, &scene.admin, request);
     first_list_outstanding(
         &mut scene.window,
@@ -1928,11 +1935,10 @@ fn denied_before_the_notice(scene: &mut Scene, step: Step) {
     scene.proxy().hold_request("GET", "/server/sounds");
     let member_id = own_account(&mut scene.window);
     let role = scene.roles[0].1;
-    let api = scene.admin.handle.api();
     step.run(
         &scene.world,
         "the revoke",
-        api.unassign_server_role(member_id, role),
+        role.set(&scene.admin, member_id, false),
     )
     .unwrap();
     let admin = &scene.admin;
@@ -2376,24 +2382,47 @@ fn a_person_at_the_permission_prompt_sees_the_soundboard_enabled_and_a_press_sen
 }
 
 /// A press sends one play request, and after its answer the samples of the sound
-/// play on the own track once. The answer is held for less than the length of the sound.
+/// play on the own track once. The start event of the play reaches the window while the answer
+/// is held, and plays nothing, also when the clock of the window then moves 2 s. The server stores the end of the play an hour late, and the
+/// clocks of the own play and of the window are held from the press, so that neither the end
+/// event, nor the time of the own play, nor the end of its mark puts the play away before Stop
+/// is checked.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), 4_000);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     open_panel(window);
     ready(window, &fanfare);
     let proxy = scene.proxy.as_ref().unwrap();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    window.hold_clock();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&fanfare));
-    window.until("the play request waits for its answer", |_| {
-        proxy.answers_waiting() == 1
-    });
+    window.until(
+        "the start event of the play reached the window while its answer waits",
+        |window| proxy.answers_waiting() == 1 && own_listed(window).is_some(),
+    );
+    // A timer of the window that played the sound some time after the start event runs out
+    // here, within the length of the sound, which no timer of the play reaches.
+    window.cx.executor().advance_clock(Duration::from_secs(2));
+    window.park();
     window.pass(Duration::from_millis(300));
-    assert!(plays(window).is_empty(), "a sound played before the answer");
-    proxy.release();
+    assert!(
+        plays(window).is_empty(),
+        "a sound played before the answer, after the start event"
+    );
+    let listed = own_listed(window);
+    proxy.release_answers();
     window.until("the sound plays", |window| !plays(window).is_empty());
     window.pass(Duration::from_millis(300));
     assert_eq!(plays(window), vec![48 * 4_000]);
@@ -2401,8 +2430,13 @@ fn a_press_sends_one_play_and_plays_the_sound_after_its_answer(cx: &mut TestAppC
     let request = play_requests(proxy).remove(0);
     assert_eq!(request.call_id, call_id(window, &scene.target));
     assert_eq!(request.kind, SoundKind::Server);
+    assert_eq!(listed, Some(the_answered_play(window, proxy)));
     window.until("the button shows the progress and Stop", |window| {
         window.shows("soundboard-stop")
+    });
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
     });
     scene.leave();
 }
@@ -2492,7 +2526,9 @@ fn a_refused_press_plays_nothing_and_states_the_reason(cx: &mut TestAppContext) 
     scene.leave();
 }
 
-/// Stop ends the play on the server and stops the own track.
+/// Stop ends the play on the server and stops the own track. The events and the clock of the
+/// own play are held from the press, so that neither the server's end of the play nor its time
+/// puts the play away before Stop is pressed.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContext) {
@@ -2501,6 +2537,10 @@ fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContex
     let window = &mut scene.window;
     open_panel(window);
     ready(window, &fanfare);
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    scene.proxy.as_ref().unwrap().hold_events();
     window.click(server_key(&fanfare));
     window.until("the button shows Stop", |window| {
         window.shows("soundboard-stop")
@@ -2518,6 +2558,10 @@ fn stop_sends_the_end_of_the_play_and_stops_the_own_track(cx: &mut TestAppContex
     });
     assert_eq!(commands(window).last(), Some(&BoardCommand::Stop));
     assert!(!window.shows("soundboard-stop"));
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
@@ -2561,6 +2605,7 @@ fn a_play_of_the_own_call_reaches_the_engine_and_one_of_another_call_does_not(
     });
     let before = commands(&mut scene.window).len();
     let other = Notice::Event {
+        epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
         id: 0,
         at: time::OffsetDateTime::now_utc(),
         event: std::sync::Arc::new(Event::CallSoundStarted {
@@ -2709,6 +2754,100 @@ fn the_own_tile_shows_the_own_play_and_a_sound_without_an_emoji_shows_the_sound_
 /// tones of the two microphones.
 const BOARD_TONE_HZ: f32 = 1_000.0;
 
+/// A place in what a sink played since `record_played`. It holds while the sink is not opened
+/// again: an open forgets what the sink played before.
+#[derive(Debug, Clone, Copy)]
+struct Played {
+    opens: usize,
+    at: usize,
+}
+
+/// Forgets what the sink played and keeps all that it plays from now on: the start of that.
+fn record(sound: &junto_media::audio::synthetic::SyntheticHost) -> Played {
+    Played {
+        opens: sound.record_played_counted(),
+        at: 0,
+    }
+}
+
+/// What the sink played from `from` on, with its rate, and the place where that ends. Fails
+/// when the sink was opened again since `from`.
+#[track_caller]
+fn played_from(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    from: Played,
+) -> (Vec<f32>, u32, Played) {
+    let (mut played, rate, opens) = sound.played_since_clear_counted();
+    assert_eq!(
+        opens, from.opens,
+        "the sink was opened again, which forgot what it played before"
+    );
+    assert!(
+        played.len() >= from.at,
+        "the sink played {} samples, fewer than at the place {from:?}",
+        played.len()
+    );
+    let end = Played {
+        opens,
+        at: played.len(),
+    };
+    played.drain(..from.at);
+    (played, rate, end)
+}
+
+/// The loudest level of a tone in a half second of what the sink played from `from` on, the
+/// last half second included.
+#[track_caller]
+fn loudest_heard(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: Played,
+) -> f32 {
+    let (played, rate, _) = played_from(sound, from);
+    let span = rate as usize / 2;
+    let step = (rate as usize / 4).max(1);
+    let level = |samples: &[f32]| junto_media::audio::synthetic::tone_level(samples, rate, hz);
+    let Some(last) = played.len().checked_sub(span) else {
+        return level(&played);
+    };
+    (0..=last)
+        .step_by(step)
+        .chain(std::iter::once(last))
+        .map(|start| level(&played[start..start + span]))
+        .fold(f32::MIN, f32::max)
+}
+
+/// The level of a tone in the last half second of what the sink played from `from` on, or in
+/// all of it when that is shorter.
+#[track_caller]
+fn recently_heard(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: Played,
+) -> f32 {
+    let (played, rate, _) = played_from(sound, from);
+    let last = played.len().saturating_sub(rate as usize / 2);
+    junto_media::audio::synthetic::tone_level(&played[last..], rate, hz)
+}
+
+/// How long a tone was heard in what the sink played from `from` on, by blocks of 20 ms; a
+/// last shorter block counts by its length.
+#[track_caller]
+fn heard_for(
+    sound: &junto_media::audio::synthetic::SyntheticHost,
+    hz: f32,
+    from: Played,
+) -> Duration {
+    let (played, rate, _) = played_from(sound, from);
+    let block = (rate as usize / 50).max(1);
+    let samples: usize = played
+        .chunks(block)
+        .filter(|samples| junto_media::audio::synthetic::tone_level(samples, rate, hz) > HEARD_DBFS)
+        .map(<[f32]>::len)
+        .sum();
+    Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)))
+}
+
 /// A tone whose amplitude rises from a quarter to the whole over its length, so that the
 /// level of the first part that arrives tells how far into the sound it is.
 fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
@@ -2722,51 +2861,62 @@ fn rising_tone(millis: u32) -> std::sync::Arc<[i16]> {
         .collect()
 }
 
-/// The administrator plays a server sound as a client does: the request, then the samples
-/// into the second track of its call.
-fn admin_plays_samples(
-    scene: &mut Scene,
-    sound: &ServerSound,
-    samples: std::sync::Arc<[i16]>,
-) -> SoundPlayId {
-    let play_id = admin_plays(scene, sound);
-    scene.caller.calls.soundboard_play(samples);
-    play_id
-}
-
 /// The administrator plays a server sound; the window hears it on the
 /// second track of the administrator and marks the tile until the end. A stop ends the mark
-/// at once. After the window mutes the sounds of the administrator, a play is marked and not
-/// heard.
+/// within 3 s and the sound. After the window mutes the sounds of the administrator, a play is
+/// marked and not heard while its sound reaches the window, and the same sound is heard in the
+/// next play once the window unmutes the administrator. The
+/// server stores the end of each play an hour late, and the samples are sent once the window
+/// has handled the start event, so that no play ends before its sound is sent; the clock of the
+/// window is held from the second play on, so that no mark ends by the time of the window.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppContext) {
+    use sqlx::Connection;
     const LENGTH: u32 = 3_000;
     let mut scene = scene(cx, true);
-    let fanfare = add_server_sound(&scene.world, &scene.admin, "Fanfare", Some("🎺"), LENGTH);
-    let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 8_000);
+    let long = add_server_sound(&scene.world, &scene.admin, "Rain", None, 10_000);
     let admin_id = scene.admin.handle.account().unwrap();
     let server_id = scene.target.server_id;
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
+    let mut notices = server_notices(&scene);
+    let sender = scene.caller.calls.view().call.unwrap().identity;
+    // A sound that outlasts every step of the test: only a stop ends it.
+    let endless = || tone_samples(PATIENCE.as_millis() as u32 * 4, BOARD_TONE_HZ);
 
-    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    let start = record(&scene.window.sound);
+    admin_plays(&mut scene, &long);
     scene.window.until("the tile shows the mark", |window| {
         tile_mark(window, admin_id)
     });
+    scene.caller.calls.soundboard_play(rising_tone(LENGTH));
     scene.window.until("the window hears the sound", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+        loudest_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
     });
     scene.window.until("the mark ends with the play", |window| {
         !tile_mark(window, admin_id)
     });
     scene.window.until("the sound ends", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+        recently_heard(&window.sound, BOARD_TONE_HZ, start) < ABSENT_DBFS
     });
 
-    let play_id = admin_plays_samples(&mut scene, &long, rising_tone(8_000));
+    let start = record(&scene.window.sound);
+    scene.window.hold_clock();
+    let play_id = admin_plays(&mut scene, &long);
     scene
         .window
         .until("the tile shows the mark of the long play", |window| {
-            tile_mark(window, admin_id) && heard(&window.sound, BOARD_TONE_HZ) > HEARD_DBFS
+            tile_mark(window, admin_id)
+        });
+    scene.caller.calls.soundboard_play(endless());
+    scene
+        .window
+        .until("the window hears the long play", |window| {
+            recently_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
         });
     let stopped = std::time::Instant::now();
     scene
@@ -2774,16 +2924,25 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         .run(scene.admin.handle.api().stop_sound(play_id))
         .unwrap();
     scene.caller.calls.soundboard_stop();
+    assert!(
+        next_end_event(&scene.world, &mut notices, play_id).is_some(),
+        "the server sent no end event of the play"
+    );
+    assert!(
+        stopped.elapsed() < Duration::from_secs(3),
+        "the end event of the stopped play came {:?} after the stop",
+        stopped.elapsed()
+    );
     scene.window.until("the stop ends the mark", |window| {
         !tile_mark(window, admin_id)
     });
-    assert!(
-        stopped.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        stopped.elapsed()
+    let world = &scene.world;
+    scene.window.until(
+        "the window receives the track of the sounds muted",
+        |window| board_track_muted(world, window, &sender) == Some(true),
     );
     scene.window.until("the sound stops", |window| {
-        heard(&window.sound, BOARD_TONE_HZ) < ABSENT_DBFS
+        recently_heard(&window.sound, BOARD_TONE_HZ, start) < ABSENT_DBFS
     });
 
     scene
@@ -2792,23 +2951,60 @@ fn a_sound_of_another_person_is_heard_marked_stopped_and_muted(cx: &mut TestAppC
         .update(&mut scene.window.cx, |state, cx| {
             state.set_person_sounds_muted(server_id, admin_id, true, cx);
         });
-    scene.window.sound.record_played();
-    admin_plays_samples(&mut scene, &fanfare, rising_tone(LENGTH));
+    let start = record(&scene.window.sound);
+    admin_plays(&mut scene, &long);
     scene.window.until("the muted play is marked", |window| {
         tile_mark(window, admin_id)
     });
-    let mut loudest = f32::MIN;
-    while tile_mark(&mut scene.window, admin_id) {
-        loudest = loudest.max(heard(&scene.window.sound, BOARD_TONE_HZ));
-        scene
-            .world
-            .run(async { tokio::time::sleep(Duration::from_millis(50)).await });
-    }
-    assert!(loudest < ABSENT_DBFS, "{loudest}");
-    let (played, rate) = scene.window.sound.played_since_clear();
+    scene.caller.calls.soundboard_play(endless());
+    let world = &scene.world;
+    scene.window.until(
+        "the window receives the track of the sounds unmuted",
+        |window| board_track_muted(world, window, &sender) == Some(false),
+    );
+    // A second of what the sink played while the sound reached the window: the same sound is
+    // heard once the window unmutes the person and a next play opens the gate again.
+    let (_, rate, received) = played_from(&scene.window.sound, start);
+    scene
+        .window
+        .until("the sink played a second more", |window| {
+            played_from(&window.sound, received).0.len() >= rate as usize
+        });
+    let (played, rate, unmuted) = played_from(&scene.window.sound, received);
     let level = junto_media::audio::synthetic::tone_level(&played, rate, BOARD_TONE_HZ);
-    assert!(level < ABSENT_DBFS, "{level}");
+    assert!(level < ABSENT_DBFS, "the muted sound was heard: {level}");
+    assert!(tile_mark(&mut scene.window, admin_id));
+    scene
+        .window
+        .state
+        .update(&mut scene.window.cx, |state, cx| {
+            state.set_person_sounds_muted(server_id, admin_id, false, cx);
+        });
+    let play_id = admin_plays(&mut scene, &long);
+    scene.window.until("the unmuted sound is heard", |window| {
+        recently_heard(&window.sound, BOARD_TONE_HZ, unmuted) > HEARD_DBFS
+    });
+    scene
+        .world
+        .run(scene.admin.handle.api().stop_sound(play_id))
+        .unwrap();
+    scene.caller.calls.soundboard_stop();
+    scene.window.release_clock();
     scene.leave();
+}
+
+/// The window's view of the soundboard track of the participant `identity`: whether it is
+/// muted, while the window receives it.
+fn board_track_muted(world: &World, window: &mut Window, identity: &str) -> Option<bool> {
+    let calls = window
+        .state
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let check = world.run(calls.sound_check())?;
+    check
+        .remote_tracks
+        .iter()
+        .find(|(of, source, subscribed, _)| of == identity && source == "Unknown" && *subscribed)
+        .map(|(_, _, _, muted)| *muted)
 }
 
 /// After Escape puts the panel away, a later change of the server sounds reads
@@ -3018,13 +3214,41 @@ fn ended_on_the_server(
     pressed: time::OffsetDateTime,
     length: Duration,
 ) {
-    use junto_client_core::live::Notice;
-    use junto_client_core::protocol::events::Event;
+    let ended_at = end_event_time(window, world, proxy, notices, play_id);
+    let after = ended_at - pressed;
+    assert!(
+        after < length,
+        "the server ended the play {after} after its press, by its time"
+    );
+}
+
+/// The window waits until the end of `play_id` succeeded on the server, and the time that the
+/// server's end event of that play states.
+#[track_caller]
+fn end_event_time(
+    window: &mut Window,
+    world: &World,
+    proxy: &crate::support::FaultProxy,
+    notices: &mut junto_client_core::live::Notices,
+    play_id: SoundPlayId,
+) -> time::OffsetDateTime {
     window.until("the end of the play succeeded on the server", |_| {
         ends_of(proxy, play_id) == [Some(204)]
     });
-    let ended_at = world.run(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    next_end_event(world, notices, play_id).expect("the server sent no end event of the play")
+}
+
+/// The time that the next end event of `play_id` among `notices` states, read as soon as it
+/// arrives; nothing when none comes within [`PATIENCE`].
+fn next_end_event(
+    world: &World,
+    notices: &mut junto_client_core::live::Notices,
+    play_id: SoundPlayId,
+) -> Option<time::OffsetDateTime> {
+    use junto_client_core::live::Notice;
+    use junto_client_core::protocol::events::Event;
+    world.run(async {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 match notices.next().await {
                     Some(Ok(Notice::Event { at, event, .. })) => {
@@ -3041,13 +3265,7 @@ fn ended_on_the_server(
         .await
         .ok()
         .flatten()
-    });
-    let ended_at = ended_at.expect("the server sent no end event of the play");
-    let after = ended_at - pressed;
-    assert!(
-        after < length,
-        "the server ended the play {after} after its press, by its time"
-    );
+    })
 }
 
 /// The answer of a
@@ -3174,32 +3392,44 @@ fn a_press_that_waited_asks_for_no_play_once_the_grant_is_taken(cx: &mut TestApp
 /// While a sound plays, the
 /// request of A waits for its answer; Stop ends the shown play on the server and stops the own
 /// track, then a press on B. The server took A, and the request of B fails. The end of A
-/// succeeds on the server, and the server's end event of A states a time before the length of
-/// A after its press.
+/// succeeds on the server, and the server's end event of A states a time before the end that
+/// the server stored for A. The server stores the end of each play an hour later than its
+/// length, and the clocks of the own play and of the window are held from the first press, so
+/// that neither the timer of the server, nor the time of the own play, nor the end of its mark
+/// ends the first sound or A while the steps of the test run.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fails(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    let length = Duration::from_secs(10);
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000), ("A", 10_000), ("B", 3_000)]);
     let mut notices = server_notices(&scene);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    window.hold_clock();
     window.click(server_key(&sounds[0]));
     window.until("the first sound plays", |window| {
         window.shows("soundboard-stop") && own_listed(window).is_some()
     });
     let rain = own_listed(window).unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
-    let pressed = time::OffsetDateTime::now_utc();
     window.press_as_drawn(server_key(&sounds[1]));
     window.until("the start event names the play of A", |window| {
         own_listed(window).is_some_and(|play| play != rain)
     });
     let taken = own_listed(window).unwrap();
     window.until("the answer of A waits", |_| proxy.answers_waiting() == 1);
+    let stored_end = scene.world.run(stored_end_of(&mut database, taken));
     let sent = commands(window).len();
     window.press_as_drawn("soundboard-stop");
     window.until("Stop ends the shown play on the server", |_| {
@@ -3213,17 +3443,17 @@ fn a_play_taken_before_stop_and_a_newer_press_is_ended_when_the_newer_request_fa
         window.shows("soundboard-refused")
     });
     assert_eq!(answered_plays(proxy)[1], taken);
-    ended_on_the_server(
-        window,
-        &scene.world,
-        proxy,
-        &mut notices,
-        taken,
-        pressed,
-        length,
+    let ended_at = end_event_time(window, &scene.world, proxy, &mut notices, taken);
+    assert!(
+        ended_at < stored_end,
+        "the server ended the play at {ended_at}, its stored end {stored_end}: by its time"
     );
     assert_eq!(play_requests(proxy).len(), 3);
     assert_eq!(plays(window), [48 * 8_000]);
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     scene.leave();
 }
 
@@ -3306,25 +3536,61 @@ fn an_answer_after_the_end_event_of_its_play_plays_nothing(cx: &mut TestAppConte
 
 /// The server ends the play by its time,
 /// and the start and end events reach the window before the answer: no progress and no Stop
-/// are shown.
+/// are shown. The server stores the end of the play an hour late, so that its timer does not
+/// end it; once the window lists the play, the test gives the play back the end that the
+/// server gave it, waits until that time has passed and has the administrator play a sound in
+/// the call, which ends the plays of the call whose time has passed.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn an_answer_after_the_start_and_end_events_shows_no_progress(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
-    // Long enough that the start is seen before the end under load.
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_answer_ending("POST", "/call/sound");
     window.press_as_drawn(server_key(&sounds[0]));
-    window.until("the start event names the play", |window| {
-        own_listed(window).is_some()
+    window.until("the answer of the play waits", |_| {
+        proxy.answers_waiting() == 1
     });
+    let stored = scene.world.run(async {
+        sqlx::query_scalar::<_, String>("select play_id::text from call_sound_plays")
+            .fetch_one(&mut database)
+            .await
+            .unwrap()
+    });
+    let window = &mut scene.window;
+    window.until("the start event names the play", |window| {
+        own_listed(window).is_some_and(|play| play.to_string() == stored)
+    });
+    let ends_at: time::OffsetDateTime = scene.world.run(async {
+        sqlx::query_scalar(
+            "update call_sound_plays set ends_at = ends_at - interval '1 hour' \
+             where play_id::text = $1 returning ends_at",
+        )
+        .bind(&stored)
+        .fetch_one(&mut database)
+        .await
+        .unwrap()
+    });
+    while time::OffsetDateTime::now_utc() <= ends_at {
+        scene.window.pass(Duration::from_millis(20));
+    }
+    admin_plays(&mut scene, &sounds[0]);
+    let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
     window.until("the end event reached the window", |window| {
-        own_listed(window).is_none()
+        !own_ended(window).is_empty() && own_listed(window).is_none()
     });
     proxy.release();
-    the_answered_play(window, proxy);
+    let play_id = the_answered_play(window, proxy);
+    assert_eq!(play_id.to_string(), stored);
+    assert_eq!(own_ended(window), [play_id]);
     plays_nothing(window);
     scene.leave();
 }
@@ -3402,6 +3668,35 @@ async fn hold_the_stored_play(database: &mut sqlx::PgConnection) -> String {
     }
 }
 
+/// From now on the server stores the end of each play that it takes an hour later than the
+/// length of its sound and its margin, so that its timer does not end the play while the test
+/// runs, however long its steps take. The events of the play state the length of the sound.
+async fn plays_end_an_hour_late(database: &mut sqlx::PgConnection) {
+    for statement in [
+        "create function end_an_hour_late() returns trigger language plpgsql as \
+         $$ begin new.ends_at := new.ends_at + interval '1 hour'; return new; end $$",
+        "create trigger end_an_hour_late before insert on call_sound_plays \
+         for each row execute function end_an_hour_late()",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *database)
+            .await
+            .unwrap();
+    }
+}
+
+/// The end of `play_id` that the server stored, at which its timer ends the play.
+async fn stored_end_of(
+    database: &mut sqlx::PgConnection,
+    play_id: SoundPlayId,
+) -> time::OffsetDateTime {
+    sqlx::query_scalar("select ends_at from call_sound_plays where play_id::text = $1")
+        .bind(play_id.to_string())
+        .fetch_one(database)
+        .await
+        .unwrap()
+}
+
 /// While the own track plays a sound, an end event of an older own
 /// play stops nothing; the end event of the play that the track plays stops the track.
 #[gpui::test]
@@ -3431,6 +3726,7 @@ fn the_end_event_of_the_own_play_stops_the_own_track_and_an_older_one_does_not(
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let ended = Notice::Event {
+        epoch: junto_client_core::protocol::ids::StreamEpoch::generate(),
         id: 0,
         at: time::OffsetDateTime::now_utc(),
         event: std::sync::Arc::new(Event::CallSoundEnded {
@@ -3473,28 +3769,42 @@ fn the_end_event_after_the_length_of_the_own_play_stops_the_posted_sound(cx: &mu
     let sounds = ready_sounds(&mut scene, &[("Click", 3_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    // The window puts the own play away by its time, and at the end of its mark: the clock of
+    // the own play is held from the press, and the clock of the window from the release of
+    // the events, so that only the end event can put the play away.
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
     proxy.hold_events();
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 3_000]);
     let sent = commands(window).len();
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
-    let (play_id, started) = own_play(window)
-        .map(|play| (play.play_id, play.started))
+    let play_id = own_play(window).unwrap().play_id;
+    let play = commands(window)
+        .iter()
+        .rposition(|command| matches!(command, BoardCommand::Play(_)))
         .unwrap();
+    let played_at = command_times(window)[play];
     // The server took the request before its answer and ends the play 3,370 ms after that.
-    while started.elapsed() < length + Duration::from_millis(500) {
+    while played_at.elapsed() < length + Duration::from_millis(500) {
         window.pass(Duration::from_millis(20));
     }
     assert_eq!(own_play(window).map(|play| play.play_id), Some(play_id));
+    window.hold_clock();
     proxy.release_events();
     window.until("the end event puts the play away", |window| {
         own_play(window).is_none()
     });
-    let elapsed = started.elapsed();
+    window.pass(Duration::from_millis(500));
     assert!(
-        elapsed < length + Duration::from_secs(3),
-        "the play was put away {elapsed:?} after its Play command: by its time, not by the event"
+        !own_ended(window).contains(&play_id),
+        "the play was put away before its end event"
     );
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     assert_eq!(the_answered_play(window, proxy), play_id);
     assert_eq!(commands(window)[sent..], stop_play);
     scene.leave();
@@ -3628,14 +3938,20 @@ fn a_listen_goes_on_when_the_server_ends_the_own_play(cx: &mut TestAppContext) {
 /// A stop of the own play is taken only by the media
 /// session of the identity that it names. A stop for the identity of an ended session of the
 /// device leaves the posted sound of the newer session playing; one for the identity of that
-/// session stops it.
+/// session stops it. The events and the clock of the own play are held from the press, so
+/// that the window itself stops nothing. Once the sound of the press is heard, the test posts
+/// through the calls of the window a sound longer than the waits of the test, so that neither
+/// its end nor the cut of the engine at its length comes before the stop. After each stop the
+/// test asks the engine for its soundboard, which it answers once it has taken the commands
+/// given before: the play runs on after the first stop and is heard from then on, and it has
+/// ended after the second, while the sink goes on playing.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = scene(cx, true);
-    let length = Duration::from_millis(8_000);
+    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    let length = PATIENCE * 4;
     let first = seat(&mut scene.window).unwrap();
     scene.window.click("own-leave");
     scene
@@ -3651,11 +3967,16 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     });
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
     let window = &mut scene.window;
+    let proxy = scene.proxy.as_ref().unwrap();
     let current = seat(window).unwrap();
-    let pressed = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
+    let start = record(&window.sound);
     window.click(server_key(&sounds[0]));
     window.until("the posted sound is heard", |window| {
-        heard(&window.sound, TONE_HZ) > HEARD_DBFS
+        heard_for(&window.sound, TONE_HZ, start) >= Duration::from_millis(300)
     });
     assert_eq!(
         own_play(window).map(|play| play.identity),
@@ -3664,21 +3985,54 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
     let calls = window
         .state
         .read_with(&window.cx, |state, _| state.calls().clone());
+    let playing = |world: &World| {
+        world
+            .run(calls.soundboard_check())
+            .expect("the engine of the call answers")
+            .playing
+    };
+    let posted = std::time::Instant::now();
+    calls.soundboard_play(tone_samples(length.as_millis() as u32, BOARD_TONE_HZ));
+    window.until(
+        "the long sound is heard in place of the sound of the press",
+        |window| {
+            recently_heard(&window.sound, BOARD_TONE_HZ, start) > HEARD_DBFS
+                && recently_heard(&window.sound, TONE_HZ, start) < ABSENT_DBFS
+        },
+    );
     calls.soundboard_stop_play(&first);
-    window.pass(Duration::from_millis(800));
     assert!(
-        heard(&window.sound, TONE_HZ) > HEARD_DBFS,
-        "a stop for the ended session stopped the posted sound: {}",
-        heard(&window.sound, TONE_HZ)
+        playing(&scene.world),
+        "the engine took the stop for the ended session"
+    );
+    let window = &mut scene.window;
+    let (_, _, after_the_first) = played_from(&window.sound, start);
+    window.until(
+        "the posted sound is heard after the stop of the first seat",
+        |window| {
+            heard_for(&window.sound, BOARD_TONE_HZ, after_the_first) >= Duration::from_millis(300)
+        },
+    );
+    assert!(
+        recently_heard(&window.sound, BOARD_TONE_HZ, after_the_first) > HEARD_DBFS,
+        "the posted sound is not heard right before the stop of the current seat"
     );
     calls.soundboard_stop_play(&current);
+    assert!(
+        !playing(&scene.world),
+        "the engine plays on after the stop for the current session"
+    );
+    let window = &mut scene.window;
+    let (_, rate, stopped) = played_from(&window.sound, start);
     window.until("the posted sound is gone", |window| {
-        heard(&window.sound, TONE_HZ) < ABSENT_DBFS
+        let (played, _, _) = played_from(&window.sound, stopped);
+        played.len() >= rate as usize / 2
+            && recently_heard(&window.sound, BOARD_TONE_HZ, stopped) < ABSENT_DBFS
     });
     assert!(
-        pressed.elapsed() < length,
+        posted.elapsed() < length,
         "the posted sound ended by its length: {:?}",
-        pressed.elapsed()
+        posted.elapsed()
     );
     assert!(
         !commands(window)
@@ -3687,6 +4041,10 @@ fn a_stop_of_the_play_of_an_ended_session_leaves_the_play_of_the_newer_session(
         "{:?}",
         commands(window)
     );
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
@@ -3766,30 +4124,51 @@ fn without_the_events_of_the_own_play_its_time_stops_the_posted_sound_once(
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
     proxy.hold_events();
+    // The window puts the play away at a timer of its clock and reads the time of the device
+    // then. The clock of the window is held from before the press, so that it stands at the
+    // Play command where it stood at the press; from the Play command on, the test keeps it
+    // level with real time since that command, in steps that draw no frame, and never moves
+    // it past the length and the margin since that command, so a later timer cannot run out
+    // inside a step and an earlier one runs out before the clock reaches that point.
+    window.hold_clock();
+    let clock = window.cx.executor().now();
     window.press_as_drawn(server_key(&sounds[0]));
     window.until("the sound plays", |window| plays(window) == [48 * 1_000]);
-    // The window puts the play away at a timer of its clock and reads the time of the device
-    // then: from the Play command on, the test keeps the clock of the window level with real
-    // time, and its steps draw no frame.
-    let (real, clock) = (std::time::Instant::now(), window.cx.executor().now());
-    let sent = commands(window).len();
+    assert_eq!(window.cx.executor().now(), clock);
+    let play = commands(window)
+        .iter()
+        .rposition(|command| matches!(command, BoardCommand::Play(_)))
+        .unwrap();
+    let sent = play + 1;
     let stop_play = [BoardCommand::StopPlay(seat(window).unwrap())];
     let started = own_play(window).unwrap().started;
+    let played_at = command_times(window)[play].max(started);
     let by_time = length + END_GRACE;
     while stops_of_the_play(&commands(window)[sent..]) == 0 {
+        let moved = window.cx.executor().now().duration_since(clock);
         assert!(
-            started.elapsed() < by_time + Duration::from_secs(10),
-            "no stop of the play: {:?}",
+            moved < by_time,
+            "no stop of the play when the clock of the window had moved {moved:?} since the \
+             Play command, {:?} of real time after it: {:?}",
+            played_at.elapsed(),
             commands(window)
         );
+        assert!(
+            played_at.elapsed() < PATIENCE,
+            "the clock of the window moved {moved:?} in {PATIENCE:?}"
+        );
         window.pass(Duration::from_millis(20));
-        let moved = window.cx.executor().now().duration_since(clock);
-        window
-            .cx
-            .executor()
-            .advance_clock(real.elapsed().saturating_sub(moved));
+        let step = played_at.elapsed().min(by_time).saturating_sub(moved);
+        window.cx.executor().advance_clock(step);
         window.park();
     }
+    let moved = window.cx.executor().now().duration_since(clock);
+    window.release_clock();
+    assert_eq!(
+        moved, by_time,
+        "the stop of the play came when the clock of the window had moved {moved:?} since the \
+         Play command"
+    );
     assert!(own_play(window).is_none());
     let sent_after = command_times(window)[sent].duration_since(started);
     assert!(
@@ -3866,6 +4245,12 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     let sounds = ready_sounds(&mut scene, &[("Rain", 8_000)]);
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    // Neither the server's end of the play nor its time puts the play away while the cut
+    // ends run: the events and the clock of the own play are held from the press.
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
+    });
+    proxy.hold_events();
     window.click(server_key(&sounds[0]));
     window.until("the button shows Stop", |window| {
         window.shows("soundboard-stop")
@@ -3886,6 +4271,10 @@ fn a_failed_stop_states_the_reason_and_keeps_stop_for_the_play(cx: &mut TestAppC
     window.until("Stop and the reason are gone", |window| {
         !window.shows("soundboard-stop") && !window.shows("soundboard-refused")
     });
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
+    proxy.release_events();
     scene.leave();
 }
 
@@ -4301,6 +4690,28 @@ fn stop_restores(window: &mut Window) -> Vec<SoundPlayId> {
     })
 }
 
+/// The names of what every drawing of the panel since [`junto_client::ui::record_controls`]
+/// had of a play that is stopped: Stop and the reason of a refusal, in their order, also one
+/// that a later drawing did not have. The last drawing is made here and must have the button
+/// of `sound`, so that a record without drawings of the panel fails.
+#[track_caller]
+fn stops_drawn(window: &mut Window, sound: &ServerSound) -> Vec<String> {
+    window.cx.update(|window, _| window.refresh());
+    window.settle();
+    let drawn = junto_client::ui::take_controls();
+    assert!(
+        drawn
+            .iter()
+            .any(|control| control.name == server_key(sound)),
+        "no drawing of the panel was recorded: {drawn:?}"
+    );
+    drawn
+        .into_iter()
+        .map(|control| control.name.to_string())
+        .filter(|name| ["soundboard-stop", "soundboard-refused"].contains(&name.as_str()))
+        .collect()
+}
+
 /// The refused end of `play_id`, a play of 10 seconds that started at `started`, reached the
 /// window before the end of its time, and the window shows Stop for that play with the
 /// reason.
@@ -4360,14 +4771,17 @@ fn a_failed_stop_after_the_start_event_of_an_earlier_play_shows_stop(cx: &mut Te
 /// The answer of A, pressed in an earlier call, waits while the
 /// person is moved to another call, where B plays. After the Stop of B the answer of A
 /// arrives and its play is ended; then the end of B is refused: Stop and the reason are shown
-/// for B. From before the press of B the clock of the own play is held, and from its start
-/// event the events and the clock of the window, so that B is still current at the refusal
-/// however long the steps take: neither its time nor its end event nor the end of its mark
-/// has come.
+/// for B. From before the press of B the clock of the own play and the clock of the window are
+/// held, the server stores the end of B an hour late, and from the start event of B the events
+/// wait, so that B is still current at the refusal however long the steps take: neither its
+/// time nor its end event nor the end of its mark has come.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut TestAppContext) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    use sqlx::Connection;
+    // The answer of A waits from its press to after the Stop of B, which took more than the
+    // 40 s limit of a request of the client on a loaded machine.
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let focus = second_room(&scene.world, &scene.admin, &mut scene.window, "Focus");
     let sounds = ready_sounds(&mut scene, &[("A", 4_000), ("B", 10_000)]);
     let proxy = scene.proxy.as_ref().unwrap();
@@ -4403,11 +4817,17 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
         });
     open_panel(&mut scene.window);
     ready(&mut scene.window, &sounds[1]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let held_at = std::time::Instant::now();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(Some(held_at));
     });
+    window.hold_clock();
     window.click(server_key(&sounds[1]));
     window.until("B plays and its start event is handled", |window| {
         window.shows("soundboard-stop")
@@ -4415,7 +4835,6 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
             && own_listed(window) == own_play(window).map(|play| play.play_id)
     });
     proxy.hold_events();
-    window.hold_clock();
     let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.release_answers_except(usize::MAX);
@@ -4461,16 +4880,29 @@ fn a_failed_stop_after_a_late_answer_of_an_earlier_call_shows_stop(cx: &mut Test
 
 /// As below, with B not yet seen when it is stopped: the events wait until the request of C
 /// reached the server. Only the start event of C, which no kept answer names, keeps the
-/// refused Stop of B from being restored.
+/// refused Stop of B from being restored. The server stores the end of each play an hour late,
+/// so that its end of C comes neither with the start event of C nor before the answer of C, and
+/// the clock of the window is held from the press of C to the checks, so that the mark of C does
+/// not end before them.
 #[gpui::test]
 #[ignore = "needs PostgreSQL and LiveKit"]
 fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_no_stop(
     cx: &mut TestAppContext,
 ) {
-    let mut scene = proxied_scene(cx, &[ServerPermission::UseSoundboard]);
+    use sqlx::Connection;
+    let mut scene = proxied_scene_with_long_requests(cx, &[ServerPermission::UseSoundboard]);
     let sounds = ready_sounds(&mut scene, &[("B", 10_000), ("C", 3_000)]);
+    let mut database = scene
+        .world
+        .run(sqlx::PgConnection::connect(scene._server.database_url()))
+        .unwrap();
+    scene.world.run(plays_end_an_hour_late(&mut database));
     let window = &mut scene.window;
     let proxy = scene.proxy.as_ref().unwrap();
+    let held_at = std::time::Instant::now();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(Some(held_at));
+    });
     proxy.hold_events();
     window.click(server_key(&sounds[0]));
     window.until("B plays, not seen", |window| {
@@ -4479,20 +4911,34 @@ fn a_failed_stop_of_an_unseen_play_after_the_start_event_of_a_newer_press_shows_
     let second = own_play(window).unwrap().play_id;
     stop_with_a_held_refusal(window, proxy, second);
     proxy.hold_answer_ending("POST", "/call/sound");
+    window.hold_clock();
     window.press_as_drawn(server_key(&sounds[1]));
     window.until("the answer of C waits", |_| proxy.answers_waiting() == 1);
     proxy.release_events();
     window.until("the start event of C reached the window", |window| {
         own_listed(window).is_some_and(|play| play != second)
     });
+    junto_client::ui::record_controls();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
     });
+    window.until("the window handled the refusal of the end of B", |window| {
+        stop_failures(window).contains(&second)
+    });
     window.pass(Duration::from_millis(500));
+    let drawn = stops_drawn(window, &sounds[0]);
+    assert!(
+        drawn.is_empty(),
+        "a drawing had Stop or the reason for B after the refusal of its end: {drawn:?}"
+    );
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
     assert_eq!(own_play(window), None);
+    window.release_clock();
+    window.state.update(&mut window.cx, |state, _| {
+        state.hold_own_play_clock_for_test(None);
+    });
     proxy.release();
     window.until("C plays", |window| {
         plays(window).last() == Some(&(48 * 3_000))
@@ -4531,6 +4977,7 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     });
     // The server ends C by its time; its end event before the answer would play nothing.
     proxy.hold_events();
+    junto_client::ui::record_controls();
     proxy.release_requests();
     window.until("the end of B failed", |_| {
         ends_of(proxy, second) == [Some(400)]
@@ -4547,6 +4994,11 @@ fn a_failed_stop_after_the_start_event_of_a_newer_press_shows_no_stop(cx: &mut T
     assert!(
         elapsed < Duration::from_secs(10),
         "B is {elapsed:?} into its 10 s on the held clock"
+    );
+    let drawn = stops_drawn(window, &sounds[0]);
+    assert!(
+        drawn.is_empty(),
+        "a drawing had Stop or the reason for B after the refusal of its end: {drawn:?}"
     );
     assert!(!window.shows("soundboard-stop"), "Stop is shown for B");
     assert!(!window.shows("soundboard-refused"), "the reason is shown");
@@ -4913,6 +5365,36 @@ fn prepared_once(window: &mut Window) {
     assert!(prepares == 1 && plays(window).is_empty(), "{sent:?}");
 }
 
+/// When the other person received the soundboard track of `member` unmuted for the play whose
+/// unmute the engine of the member gave at `given.0`; nothing while the track is not received
+/// unmuted, or only for an earlier unmute, as the one of a priming. When the track was unmuted
+/// already (`given.1`), no further mute event comes: then it is unmuted for the play from the
+/// start of the play.
+fn unmuted_for(
+    received: &junto_media::engine::soundboard::SoundboardCheck,
+    member: AccountId,
+    given: (tokio::time::Instant, bool),
+) -> Option<std::time::Instant> {
+    let (given_at, already) = given;
+    received
+        .received_tracks
+        .iter()
+        .filter(|(person, sid)| {
+            *person == member && received.remote_muted.contains(&(sid.clone(), false))
+        })
+        .find_map(|(_, sid)| {
+            let last = received.remote_mutes.iter().rfind(|(of, ..)| of == sid);
+            match last {
+                Some((_, false, at)) if *at >= given_at => Some(*at),
+                Some((_, false, _)) if already => Some(given_at),
+                Some(_) => None,
+                // The track was published to this person unmuted: no event of it came.
+                None => (received.at >= given_at).then_some(received.at),
+            }
+        })
+        .map(tokio::time::Instant::into_std)
+}
+
 /// The member presses `sound` in the open panel, and the administrator hears it. The server
 /// ends the play by its length after it took the request, and the other person hears the sound
 /// only while its announce holds the gate open, while a press, a drawing or the media of a
@@ -4921,20 +5403,26 @@ fn prepared_once(window: &mut Window) {
 /// person receives the soundboard track of the member unmuted, and the events of the server
 /// and the clock of the own play are held until the other person hears it: neither the end
 /// event nor the time of the play puts the play away before Stop is drawn. The other person
-/// receives the track unmuted within `GRANT_OF_A_LISTENER` of when the window gave the play
-/// to the engine: a listener whose announce came with that play would have closed its gate
-/// by then.
+/// receives the track unmuted for this play ([`unmuted_for`]) within `GRANT_OF_A_LISTENER` of
+/// when the window gave the play to the engine: a listener whose announce came with that play
+/// would have closed its gate by then. Both times are those of the engines and the window, so
+/// a late step of the test does not move them; a step so late that the sound of 3 s is over
+/// before its announce still fails, at the hearing.
 fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
     let proxy = scene.proxy.as_ref().unwrap();
     let window = &mut scene.window;
     ready(window, sound);
     let call = call_id(window, &scene.target);
     let member = own_account(window);
-    let identity = window
+    let sender = window
         .state
-        .read_with(&window.cx, |state, _| state.calls().view().call)
-        .unwrap()
-        .identity;
+        .read_with(&window.cx, |state, _| state.calls().clone());
+    let started = scene
+        .world
+        .run(sender.soundboard_check())
+        .expect("the engine of the member answers")
+        .play_unmutes
+        .len();
     let given = plays(window).len();
     window.state.update(&mut window.cx, |state, _| {
         state.hold_own_play_clock_for_test(Some(std::time::Instant::now()));
@@ -4958,22 +5446,41 @@ fn sound_heard(scene: &mut Scene, sound: &ServerSound) {
         .unwrap();
     let play_id = own_play(window).unwrap().play_id;
     loop {
-        let check = scene.world.run(scene.caller.calls.sound_check());
-        let seen_at = std::time::Instant::now();
-        let tracks = check.map(|check| check.remote_tracks).unwrap_or_default();
+        let sent = scene
+            .world
+            .run(sender.soundboard_check())
+            .expect("the engine of the member answers");
+        let received = scene
+            .world
+            .run(scene.caller.calls.soundboard_check())
+            .expect("the engine of the other person answers");
+        let unmuted = sent
+            .play_unmutes
+            .get(started)
+            .and_then(|given| unmuted_for(&received, member, *given));
+        let after = |at: std::time::Instant| at.saturating_duration_since(given_at);
+        let seen = after(unmuted.unwrap_or(received.at.into_std()));
         assert!(
-            seen_at - given_at < GRANT_OF_A_LISTENER,
-            "{:?} after the play the other person does not receive the soundboard track of the \
-             member unmuted by an answer within the bound: {tracks:?}",
-            seen_at - given_at
+            seen < GRANT_OF_A_LISTENER,
+            "{seen:?} after the play the other person {} the soundboard track of the member \
+             unmuted for that play: the own unmutes of the member {:?}, the received tracks \
+             {:?}, muted {:?}, their mute events {:?}, read at {:?}, the play given at \
+             {given_at:?}",
+            if unmuted.is_some() {
+                "received"
+            } else {
+                "does not receive"
+            },
+            &sent.play_unmutes[started..],
+            received.received_tracks,
+            received.remote_muted,
+            received.remote_mutes,
+            received.at
         );
-        if tracks.iter().any(|(of, source, subscribed, muted)| {
-            *of == identity && source == "Unknown" && *subscribed && !*muted
-        }) {
+        if unmuted.is_some() {
             eprintln!(
-                "the other person receives the soundboard track of the member unmuted {:?} \
-                 after the play",
-                seen_at - given_at
+                "the other person receives the soundboard track of the member unmuted {seen:?} \
+                 after the play"
             );
             break;
         }

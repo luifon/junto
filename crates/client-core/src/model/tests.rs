@@ -81,6 +81,7 @@ pub(crate) fn scene() -> Scene {
     let mut hidden = channel(workspace_id, ChannelKind::Voice, "HR", 2);
     hidden.hides_occupants = true;
     let snapshot = Snapshot {
+        recording_service: None,
         cursor: Cursor {
             epoch: StreamEpoch::generate(),
             position: 40,

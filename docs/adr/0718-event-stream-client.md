@@ -86,6 +86,13 @@ Ended session:
 - The waits belong to the server and not to the account: they stay when the next login gives another account. The level `off` ends them, because it follows an act of the user or the end of the access, after which the client logs in by no act of its own.
 - The recovery notices of a device come from its login (ADR 0118, ADR 0712). `ended` with a recovery and the event `account_recovered` are told to readers as notices and change no list of recoveries.
 
+Events of a replaced history (a server gives its event stream another epoch after a restore, ADR 0010):
+
+- The stream client applies an event only under a live subscription, whose cursor is the one of the state. A frame of the old history that arrives after the new state changes nothing.
+- Notices wait in the queue of each reader, so a reader can hold events of the old history when it already sees the state of the new one. An event notice therefore carries the epoch of its number, and a reader of the notices (`Notices::next`) is given no event and no reload of another epoch than the one of the last state that was shown. The rule is in the reader that every consumer uses, so it holds for the window, for the calls and for `junto-cli`; a consumer needs no rule of its own for its sounds, its lists, its ringing calls or its call. The notices without a position (typing, presence, the end of a session) are given as before. The reload of the new history is given, or the reader is told that it missed notices.
+- A reader that takes a position from another source than the state also compares the epoch: the calls, whose answers of the server can be ahead of the stream (ADR 0785), and `junto-cli watch`, which leaves out the notices up to the state that it printed.
+- Test: `stream::tests::no_reader_gets_an_event_of_a_replaced_history_after_the_new_state`.
+
 ## Consequences
 
 - TLS, the trusted certificates and the refusal of redirects are configured in one library for requests and for the event stream.

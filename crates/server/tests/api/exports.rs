@@ -2278,3 +2278,86 @@ async fn rule_e24_a_raised_reservation_needs_the_space_of_what_is_written_later(
     assert!(messages_of(&found).len() >= usize::try_from(page).unwrap() + 2);
     assert!(page_of(&found).contains("longest longest"));
 }
+
+/// The export of a channel with recordings waits while their host is away (ADR 0617), and
+/// does not hold the export of another place back.
+#[tokio::test]
+async fn an_export_with_a_recording_waits_for_the_host_of_the_recordings() {
+    let (attachments, exports) = (Scratch::new(), Scratch::new());
+    let directories = with_directories(&attachments, &exports);
+    let server = TestServer::start_for_calls_with(|config| {
+        config.recorder.as_mut().unwrap().remote = true;
+        directories(config);
+    })
+    .await;
+    use_fake_disks(&server);
+    let root = server.recordings_dir();
+    let marker = root.join(junto_server::recordings::reach::MARKER);
+    std::fs::write(&marker, b"").unwrap();
+    assert!(server.state.recordings.look().await);
+    let studio = Studio::on(server).await;
+    studio.finished().await;
+    let scene = &studio.scene;
+    let (server, owner) = (&scene.server, &scene.owner);
+    let aside = root.with_extension("host");
+    std::fs::rename(&root, &aside).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    let waiting = requested(server, owner, scene.voice.id).await;
+    let rules: Channel = server
+        .post(
+            owner,
+            &format!("/api/v1/workspaces/{}/channels", scene.workspace_id),
+            &json!({ "name": "rules", "kind": "text" }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let other = requested(server, owner, rules.id).await;
+    // A place without a recording, whose file is damaged: this is no matter of the host.
+    let damaged: Channel = server
+        .post(
+            owner,
+            &format!("/api/v1/workspaces/{}/channels", scene.workspace_id),
+            &json!({ "name": "damaged", "kind": "text" }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let upload = crate::messages_support::upload(
+        server,
+        owner,
+        json!({ "channel_id": damaged.id }),
+        b"kept",
+    )
+    .await;
+    let _: Value = server
+        .post(
+            owner,
+            &format!("/api/v1/channels/{}/messages", damaged.id),
+            &json!({ "document": { "blocks": [] }, "attachments": [upload.id] }),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    std::fs::remove_dir_all(attachments.0.join(upload.id.to_string())).unwrap();
+    let failing = requested(server, owner, damaged.id).await;
+    // The first build finds the files away and gives its attempt back.
+    build(server).await;
+    let state = export_of(server, owner, failing.id).await.state;
+    assert_eq!(state, ExportState::Failed);
+    let state = export_of(server, owner, waiting.id).await.state;
+    assert_eq!(state, ExportState::Waiting);
+    assert_eq!(
+        export_of(server, owner, other.id).await.state,
+        ExportState::Ready
+    );
+    assert_eq!(
+        rows(server, "select sum(attempts)::bigint from exports").await,
+        2
+    );
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&aside, &root).unwrap();
+    assert!(server.state.recordings.look().await);
+    build(server).await;
+    let state = export_of(server, owner, waiting.id).await.state;
+    assert_eq!(state, ExportState::Ready);
+}

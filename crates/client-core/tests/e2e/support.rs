@@ -652,7 +652,7 @@ struct ProxyState {
     /// The event revision that the `hello` of the event stream states in place of the one of
     /// the server, as a server of an older release states it.
     stated_revision: Option<u32>,
-    /// How many connections ended before a whole request arrived.
+    /// How many connections ended or failed before a whole request arrived.
     unfinished: usize,
     /// The errors of the connections that the proxy served, with their time.
     failures: Vec<(std::time::Instant, String)>,
@@ -951,7 +951,7 @@ impl FaultProxy {
         self.state.lock().unwrap().seen.clone()
     }
 
-    /// How many connections ended before a whole request arrived.
+    /// How many connections ended or failed before a whole request arrived.
     #[allow(dead_code)]
     pub fn unfinished(&self) -> usize {
         self.state.lock().unwrap().unfinished
@@ -1008,7 +1008,10 @@ async fn serve(
     let mut request = Vec::new();
     let mut buffer = [0u8; 4096];
     let (head_end, length) = loop {
-        let count = client.read(&mut buffer).await?;
+        let count = client
+            .read(&mut buffer)
+            .await
+            .inspect_err(|_| state.lock().unwrap().unfinished += 1)?;
         if count == 0 {
             state.lock().unwrap().unfinished += 1;
             return Ok(());
@@ -1025,7 +1028,10 @@ async fn serve(
         }
     };
     while request.len() < head_end + length {
-        let count = client.read(&mut buffer).await?;
+        let count = client
+            .read(&mut buffer)
+            .await
+            .inspect_err(|_| state.lock().unwrap().unfinished += 1)?;
         if count == 0 {
             state.lock().unwrap().unfinished += 1;
             return Ok(());

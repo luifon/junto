@@ -31,6 +31,8 @@ rotation and renewal.
 ## Choose and verify the commit
 
 1. Change the workspace version in `Cargo.toml` and update its lock file if necessary.
+   Set `JUNTO_CI_PREVIOUS_RELEASE` in `tools/ci/pins.sh` to the commit of the release
+   before it: the deployment job tests the upgrade from that release (ADR 0911).
    Keep the server, clients, release tool and recovery program on the same commit.
 2. Run the checks of [AGENTS.md](../AGENTS.md#before-a-commit), then commit. Run CI on that
    exact commit on Linux, macOS and Windows. `tools/ci/ci.sh status <commit>` must report

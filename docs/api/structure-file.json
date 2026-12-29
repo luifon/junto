@@ -271,7 +271,7 @@
         "type": "object"
       },
       "ServerPermission": {
-        "description": "A permission that acts on the whole server. The number is the bit of the stored set.",
+        "description": "A permission that acts on the whole server. The number is the bit of the stored set.\n`use_soundboard` is stored nowhere since event revision 30, when the workspace\npermission `play_sounds` replaced it: a server of that revision states it only in the\npermissions of an account of its own that plays sounds somewhere (ADR 0312).",
         "enum": [
           "administrator",
           "create_workspace",
@@ -462,7 +462,8 @@
           "share_screen",
           "use_voice_activity",
           "set_call_user_limit",
-          "set_voice_channel_status"
+          "set_voice_channel_status",
+          "play_sounds"
         ],
         "type": "string"
       }

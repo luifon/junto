@@ -61,11 +61,18 @@ pub struct LevelCell {
     /// A test: when each frame above [`ONSET_DBFS`] after a frame below it was taken.
     #[cfg(feature = "test-support")]
     onsets: std::sync::Mutex<(bool, Vec<std::time::Instant>)>,
+    /// A test: when each of the last [`LOUD_KEPT`] frames above [`ONSET_DBFS`] was taken.
+    #[cfg(feature = "test-support")]
+    loud_at: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
 }
 
 /// A test: the level of a frame from which [`LevelCell::onsets`] counts a sound as begun.
 #[cfg(feature = "test-support")]
 pub const ONSET_DBFS: f32 = -40.0;
+
+/// A test: the frames whose times [`LevelCell::loud_at`] keeps: 12 seconds.
+#[cfg(feature = "test-support")]
+const LOUD_KEPT: usize = 1_200;
 
 impl Default for LevelCell {
     fn default() -> Self {
@@ -73,6 +80,8 @@ impl Default for LevelCell {
             bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
             #[cfg(feature = "test-support")]
             onsets: std::sync::Mutex::default(),
+            #[cfg(feature = "test-support")]
+            loud_at: std::sync::Mutex::default(),
         }
     }
 }
@@ -108,10 +117,33 @@ impl LevelCell {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let loud = level_dbfs > ONSET_DBFS;
+        let now = std::time::Instant::now();
         if loud && !onsets.0 {
-            onsets.1.push(std::time::Instant::now());
+            onsets.1.push(now);
         }
         onsets.0 = loud;
+        drop(onsets);
+        if loud {
+            let mut loud_at = self
+                .loud_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if loud_at.len() == LOUD_KEPT {
+                loud_at.pop_front();
+            }
+            loud_at.push_back(now);
+        }
+    }
+
+    /// A test: when each of the last frames above [`ONSET_DBFS`] was taken, the oldest first.
+    #[cfg(feature = "test-support")]
+    pub fn loud_at(&self) -> Vec<std::time::Instant> {
+        self.loud_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// A test: when each frame above [`ONSET_DBFS`] that followed a frame below it was taken,

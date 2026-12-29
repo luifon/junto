@@ -20,7 +20,7 @@ use junto_client_core::protocol::ids::{
     AccountId, CallId, CallInvitationId, CallMoveId, ChannelId, EntryRequestId,
 };
 use junto_client_core::protocol::message::MessagePlace;
-use junto_client_core::protocol::recording::Recording;
+use junto_client_core::protocol::recording::{Recording, RecordingService};
 use junto_client_core::protocol::structure::{Channel, ChannelKind, RulePlace, RuleSubject};
 use junto_client_core::{Client, ServerHandle};
 use time::OffsetDateTime;
@@ -1033,6 +1033,15 @@ fn event_details(event: &Event) -> String {
             "bytes_per_file={} files_per_message={}",
             limits.bytes_per_file, limits.files_per_message
         ),
+        Event::RecordingServiceChanged { service } => format!(
+            "service={}",
+            match service {
+                RecordingService::Available => "available",
+                RecordingService::Unavailable => "unavailable",
+                RecordingService::NoRecorder => "no_recorder",
+                RecordingService::Unknown => "unknown",
+            }
+        ),
         Event::MessageMentioned {
             channel_id,
             message_id,
@@ -1317,7 +1326,9 @@ async fn watching(
                     None => return Ok(()),
                 };
                 let covered = match (&notice, printed) {
-                    (Notice::Event { id, .. }, Some(cursor)) => *id <= cursor.position,
+                    (Notice::Event { epoch, id, .. }, Some(cursor)) => {
+                        *epoch == cursor.epoch && *id <= cursor.position
+                    }
                     (Notice::Reloaded { cursor: loaded }, Some(cursor)) => {
                         loaded.epoch == cursor.epoch && loaded.position <= cursor.position
                     }

@@ -10,6 +10,7 @@ use gpui::{
 use std::rc::Rc;
 
 use junto_client_core::protocol::ids::{AccountId, ServerId};
+use junto_client_core::protocol::recording::RecordingService;
 use junto_client_core::protocol::structure::ChannelKind;
 use junto_client_core::settings::Panel;
 
@@ -807,6 +808,8 @@ impl Shell {
         // recordings; the arrow beside it opens the languages for this recording
         // (ADR 0616).
         let offers_record = control.may_record
+            && control.service != RecordingService::Unavailable
+            && control.service != RecordingService::NoRecorder
             && matches!(
                 control.state,
                 RecordingShown::None | RecordingShown::Failed(_)
@@ -869,7 +872,24 @@ impl Shell {
                     .into_any_element(),
             ]
         };
+        let away = || {
+            vec![
+                labelled(Button::new("start-recording"), text::RECORD)
+                    .icon(Icon::Record)
+                    .tooltip(text::RECORDINGS_AWAY)
+                    .accessible_label(text::RECORDINGS_AWAY)
+                    .disabled(true)
+                    .selector("start-recording")
+                    .into_any_element(),
+            ]
+        };
         match &control.state {
+            RecordingShown::None if control.service == RecordingService::NoRecorder => Vec::new(),
+            RecordingShown::None
+                if control.may_record && control.service == RecordingService::Unavailable =>
+            {
+                away()
+            }
             RecordingShown::None if control.may_record => vec![record(text::START_RECORDING, cx)],
             RecordingShown::None => forbidden(),
             // The mark keeps one width while the recording starts and runs, so the button
@@ -1029,8 +1049,13 @@ impl Shell {
                         .into_any_element(),
                     details,
                 ];
-                if control.may_record {
-                    shown.push(record(text::START_NEW_RECORDING, cx));
+                match control.service {
+                    RecordingService::NoRecorder => {}
+                    RecordingService::Unavailable if control.may_record => shown.extend(away()),
+                    _ if control.may_record => {
+                        shown.push(record(text::START_NEW_RECORDING, cx));
+                    }
+                    _ => {}
                 }
                 shown
             }
@@ -2307,6 +2332,10 @@ impl Shell {
             .and_then(|panel| panel.recording())
             .is_some_and(|recording| {
                 recording.may_record
+                    && !matches!(
+                        recording.service,
+                        RecordingService::Unavailable | RecordingService::NoRecorder
+                    )
                     && !recording.busy
                     && matches!(
                         recording.state,

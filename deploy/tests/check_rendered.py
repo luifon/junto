@@ -25,6 +25,8 @@ PUBLISHED = {
     "one-host": [],
     "two-hosts-data": [],
     "two-hosts-public": [("link", 51820, "udp", None)],
+    "main-host": [("link", 51820, "udp", None)],
+    "recordings-host": [],
 }
 # The containers of each network that is not "database" or "backend".
 OTHER_NETWORKS = {
@@ -32,20 +34,26 @@ OTHER_NETWORKS = {
     "one-host": {},
     "two-hosts-data": {},
     "two-hosts-public": {"inbound": {"link"}},
+    "main-host": {"share": {"link"}},
+    "recordings-host": {"share": {"share", "link"}},
 }
 HOST_NETWORK = {
     "local": set(),
     "one-host": {"livekit", "entry"},
     "two-hosts-data": set(),
     "two-hosts-public": {"livekit", "entry"},
+    "main-host": {"livekit", "entry", "share"},
+    "recordings-host": set(),
 }
 SERVICES = {
     "local": {"init", "postgres", "server", "redis", "livekit", "recorder", "worker"},
     "one-host": {"init", "postgres", "server", "redis", "livekit", "recorder", "worker", "entry"},
     "two-hosts-data": {"init", "postgres", "server", "recorder", "worker", "link"},
     "two-hosts-public": {"redis", "livekit", "entry", "link"},
+    "main-host": {"init", "postgres", "server", "redis", "livekit", "entry", "link", "share"},
+    "recordings-host": {"init", "share", "recorder", "worker", "link"},
 }
-BUILT = {"init", "server", "worker", "link"}
+BUILT = {"init", "server", "worker", "link", "share"}
 # Services that run as root, each with the capabilities that it may add.
 ROOT = {
     "init": {"CHOWN", "FOWNER"},
@@ -54,11 +62,21 @@ ROOT = {
     # The loop of the worker container; a job runs as the user 10001 (ADR 0016).
     "worker": {"SETUID", "SETGID", "KILL"},
 }
+# The service "share" by form (ADR 0617): on the main host it mounts the file system of the
+# other host, and on the recordings host it serves that file system.
+SHARE_CAPABILITIES = {
+    "main-host": {"SYS_ADMIN", "DAC_OVERRIDE", "CHOWN", "FOWNER"},
+    "recordings-host": {"DAC_READ_SEARCH", "DAC_OVERRIDE", "CHOWN", "FOWNER", "FSETID", "SETUID", "SETGID"},
+}
+# The mount of the recordings host inside the server of the main host.
+REMOTE = "/var/lib/junto/recordings-host"
 # The server image names its user itself, and that user is not root (ADR 0014).
 USER_OF_IMAGE = {"server"}
 # The browser and the sound server of the recorder write below its root (ADR 0020).
 WRITABLE_ROOT = {"recorder"}
 NO_HEALTH_CHECK = {"init", "worker"}
+# The profile of Docker for AppArmor forbids a mount.
+SECURITY_OPTIONS = {("main-host", "share"): {"apparmor=unconfined"}}
 DATABASE_NETWORK = {"postgres", "server"}
 # The directories of the server that are volumes, by the setting that names each one. The
 # spool has no setting: the hand-over script names it.
@@ -105,6 +123,7 @@ def livekit_problems(configuration: str) -> list[str]:
 def check(form: str, project: dict) -> list[str]:
     problems: list[str] = []
     services = project["services"]
+    roots = ROOT | ({"share": SHARE_CAPABILITIES[form]} if form in SHARE_CAPABILITIES else {})
     if set(services) != SERVICES[form]:
         problems.append(f"services are {sorted(services)}, expected {sorted(SERVICES[form])}")
 
@@ -135,7 +154,9 @@ def check(form: str, project: dict) -> list[str]:
         expected_restart = "no" if name == "init" else "unless-stopped"
         if service.get("restart", "no") != expected_restart:
             problem(f"restart rule is {service.get('restart')!r}")
-        if name not in NO_HEALTH_CHECK and "healthcheck" not in service and name != "server":
+        # A check of the mount would mark the main host unhealthy while the other host is off.
+        mounts_files = (form, name) == ("main-host", "share")
+        if name not in NO_HEALTH_CHECK and not mounts_files and "healthcheck" not in service and name != "server":
             problem("has no health check")
 
         if service.get("privileged"):
@@ -143,16 +164,19 @@ def check(form: str, project: dict) -> list[str]:
         added = set(service.get("cap_add", []))
         if service.get("cap_drop") != ["ALL"]:
             problem("does not drop every capability")
-        if "no-new-privileges:true" not in service.get("security_opt", []):
+        options = set(service.get("security_opt", []))
+        if "no-new-privileges:true" not in options:
             problem("may gain new privileges")
-        if added != ROOT.get(name, set()):
+        if options - {"no-new-privileges:true"} != SECURITY_OPTIONS.get((form, name), set()):
+            problem(f"has the security options {sorted(options)}")
+        if added != roots.get(name, set()):
             problem(f"adds the capabilities {sorted(added)}")
         user = str(service.get("user", ""))
         named = user.split(":")[0].strip()
         is_root = named in ("", "root") or named.lstrip("+-").strip("0") == "" and named.lstrip("+-") != ""
         if name in USER_OF_IMAGE and user == "":
             is_root = False
-        if is_root != (name in ROOT):
+        if is_root != (name in roots):
             problem(f"user is {user!r}")
         if bool(service.get("read_only")) == (name in WRITABLE_ROOT):
             problem("wrong use of a read-only file system")
@@ -176,7 +200,27 @@ def check(form: str, project: dict) -> list[str]:
     if "server" in services:
         server = services["server"]
         mounted = {volume.get("target") for volume in server.get("volumes", []) if volume.get("type") == "volume"}
-        for setting, directory in SERVER_DIRECTORIES.items():
+        directories = dict(SERVER_DIRECTORIES)
+        if form == "main-host":
+            # The recordings are below a mount that can be absent: the server does not wait
+            # for it, gets it when it appears, and knows that it is on another host (ADR 0617).
+            directories.pop("JUNTO_RECORDINGS_DIR")
+            environment = server.get("environment", {})
+            if environment.get("JUNTO_RECORDINGS_DIR") != f"{REMOTE}/files/recordings" or environment.get("JUNTO_RECORDINGS_REMOTE") != "true":
+                problems.append("server: does not have the recordings of the other host")
+            mounts = {
+                name: [
+                    (volume.get("source"), volume.get("target"), volume.get("bind", {}).get("propagation"))
+                    for volume in services[name].get("volumes", []) if volume.get("type") == "bind"
+                ]
+                for name in ("server", "share")
+            }
+            source = mounts["share"][0][0] if mounts["share"] else None
+            if mounts != {"server": [(source, REMOTE, "rslave")], "share": [(source, "/share", "rshared")]}:
+                problems.append(f"server and share: the mounts of the recordings are {mounts}")
+        elif "JUNTO_RECORDINGS_REMOTE" in server.get("environment", {}):
+            problems.append("server: takes the recordings of this host for those of another one")
+        for setting, directory in directories.items():
             if server.get("environment", {}).get(setting) != directory:
                 problems.append(f"server: {setting} is not {directory}")
             if directory not in mounted:
@@ -207,23 +251,32 @@ def check(form: str, project: dict) -> list[str]:
                 problems.append(f"postgres: the access rules for the network are {over_network}")
     # init sets the owner of every directory that a container without root rights gets as
     # a volume: it mounts the same volume at the same place and names that place with an
-    # owner that is not root.
+    # owner that is not root. A container that gets one directory of a volume needs that
+    # directory named, at the place where init has the volume.
     if "init" in services:
         init = services["init"]
         mounted = {(volume.get("source"), volume.get("target")) for volume in init.get("volumes", []) if volume.get("type") == "volume"}
-        prepared = {entry.split(":")[0] for entry in init.get("command") or [] if entry.split(":")[1:2] not in ([], ["0"], ["root"])}
+        words = [word for entry in init.get("command") or [] for word in entry.split()]
+        prepared = {entry.split(":")[0] for entry in words if entry.split(":")[1:2] not in ([], ["0"], ["root"])}
         for name, service in services.items():
-            if name in ROOT:
+            if name in roots:
                 continue
             for volume in service.get("volumes", []):
                 if volume.get("type") != "volume":
                     continue
                 place = (volume.get("source"), volume.get("target"))
-                if place not in mounted or volume.get("target") not in prepared:
+                directory = volume.get("volume", {}).get("subpath")
+                if directory:
+                    named = any(source == place[0] and f"{target}/{directory}" in prepared for source, target in mounted)
+                else:
+                    named = place in mounted and place[1] in prepared
+                if not named:
                     problems.append(f"{name}: init does not prepare the volume {place[0]} at {place[1]}")
 
     if "database" in project.get("networks", {}) and not project["networks"]["database"].get("internal"):
         problems.append("the network of the database is not internal")
+    if "share" in project.get("networks", {}) and not project["networks"]["share"].get("internal"):
+        problems.append("the network of the shared files is not internal")
     if members != OTHER_NETWORKS[form]:
         problems.append(f"other networks have the containers {members}, expected {OTHER_NETWORKS[form]}")
     if sorted(published, key=repr) != sorted(PUBLISHED[form], key=repr):

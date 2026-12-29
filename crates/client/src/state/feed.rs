@@ -1219,6 +1219,7 @@ pub fn derive(source: &Source<'_>) -> Feed {
                             .refused
                             .get(&(source.server_id, recording_id))
                             .map(String::as_str),
+                        service: source.model.recording_service,
                     }),
                 }));
                 group = None;
@@ -1434,6 +1435,7 @@ mod tests {
         let channel_id = ChannelId::generate();
         let role = WorkspaceRoleId::generate();
         let snapshot = Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: StreamEpoch::generate(),
                 position: 1,

@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.5.0"
+    "version": "0.6.0"
   },
   "paths": {
     "/api/server": {
@@ -4909,7 +4909,7 @@
         "tags": [
           "calls"
         ],
-        "summary": "Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of\na session counts toward a bound of the requests. The server then checks, in this order: the\npermission `use_soundboard`; that the calling device is inside the call that the request\nnames; that the microphone of the account may be sent there (no block of a moderator or of\nmeeting mode, and the permission to speak in the channel); the sound; and at most 5 play\nrequests of the account in 10 seconds. A person who reported the microphone muted, or whose\ndevice has no microphone, may play. The play is stored apart from the participant: no read\nor snapshot of the call shows it, and no participant of the call states it. The event\n`call_sound_started` announces it to the people who are told of the participants of the\ncall, and `call_sound_ended` its end when it is stopped or its time ends; a play that\nreplaces another, and the end of a play when the account leaves the call or the server\nstarts, are not announced as an end. The play request also ends, with their events, the\nplays of the call whose time has passed. The answer has no `cursor`. The play lasts until\nit is stopped, its time ends, the account leaves the call or plays another sound. The\nclient sends the sound on its own track only after this answer. A play is not audited, as\nthe other changes of the caller's own state in a call are not.",
+        "summary": "Plays a sound of a soundboard in the call of the caller (ADR 0524). Every play request of\na session counts toward a bound of the requests. The server then checks, in this order: that\nthe calling device is inside the call that the request names; the permission `play_sounds`\nin the channel of the call, or, in a direct or group call, in any workspace or voice\nchannel of the account (ADR 0312); that the microphone of the account may be sent there (no block of a moderator or of\nmeeting mode, and the permission to speak in the channel); the sound; and at most 5 play\nrequests of the account in 10 seconds. A person who reported the microphone muted, or whose\ndevice has no microphone, may play. The play is stored apart from the participant: no read\nor snapshot of the call shows it, and no participant of the call states it. The event\n`call_sound_started` announces it to the people who are told of the participants of the\ncall, and `call_sound_ended` its end when it is stopped or its time ends; a play that\nreplaces another, and the end of a play when the account leaves the call or the server\nstarts, are not announced as an end. The play request also ends, with their events, the\nplays of the call whose time has passed. The answer has no `cursor`. The play lasts until\nit is stopped, its time ends, the account leaves the call or plays another sound. The\nclient sends the sound on its own track only after this answer. A play is not audited, as\nthe other changes of the caller's own state in a call are not.",
         "operationId": "play_sound",
         "parameters": [
           {
@@ -11282,7 +11282,7 @@
         "tags": [
           "server"
         ],
-        "summary": "Whether the server reaches its database, whether its last admission check reached the\nmedia server, and whether the free disk space of the recordings is at the reserve\n(ADR 0012, ADR 0605). The status follows the database only.",
+        "summary": "Whether the server reaches its database, whether its last admission check reached the\nmedia server, whether the free disk space of the recordings is at the reserve, and\nwhether the files of the recordings are reached (ADR 0012, ADR 0605, ADR 0617). The status follows the database only.",
         "operationId": "get_health",
         "parameters": [
           {
@@ -14396,7 +14396,7 @@
         "tags": [
           "recordings"
         ],
-        "summary": "The file of one segment of a recording: the video of a composite as MP4, or an audio\ntrack as Ogg with Opus. The caller may read the recording. A request with the header\n`Range: bytes=<first>-<last>` gets that part of the file with the status 206; a range\noutside the file gets `range_not_satisfiable`.",
+        "summary": "The file of one segment of a recording: the video of a composite as MP4, or an audio\ntrack as Ogg with Opus. The caller may read the recording. A request with the header\n`Range: bytes=<first>-<last>` gets that part of the file with the status 206; a range\noutside the file gets `range_not_satisfiable`. While the host of the recordings is not\nreached, the answer is `recordings_unavailable`.",
         "operationId": "get_segment_file",
         "parameters": [
           {
@@ -15970,7 +15970,7 @@
         "tags": [
           "soundboard"
         ],
-        "summary": "The sounds of the soundboard of the server, oldest first. The caller holds\n`use_soundboard` or `manage_soundboard`.",
+        "summary": "The sounds of the soundboard of the server, oldest first. The caller holds the workspace\npermission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.",
         "operationId": "list_sounds",
         "parameters": [
           {
@@ -16253,7 +16253,7 @@
         "tags": [
           "soundboard"
         ],
-        "summary": "The file of one sound, in the canonical form. The caller holds `use_soundboard` or\n`manage_soundboard`.",
+        "summary": "The file of one sound, in the canonical form. The caller holds the workspace\npermission `play_sounds` in a workspace or a voice channel, or `manage_soundboard`.",
         "operationId": "download_sound",
         "parameters": [
           {
@@ -20024,6 +20024,107 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Retention"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "An error. The field `error.code` states which one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/recording-retention/effect/{days}": {
+      "get": {
+        "tags": [
+          "messages"
+        ],
+        "summary": "How many recordings of a workspace a time limit of `days` deletes at once. A client asks\nthis before it sets the limit, and asks the person to confirm the deletion (ADR 0617).",
+        "operationId": "get_recording_effect",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            }
+          },
+          {
+            "name": "days",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Event-Revision",
+            "in": "header",
+            "description": "the event revision that the reader decodes; omitted is 0. Messages are written in the forms of that revision, every list of server permissions leaves out each permission that is newer than it, and a whole list that the request writes keeps the stored value of such a permission",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Junto-Group-Conversations",
+            "in": "header",
+            "description": "1 enables group places on existing routes; group-specific routes opt in by their path; omitted readers receive pairs and channels",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "Junto-Group-Names",
+            "in": "header",
+            "description": "optional reads a group without a name as it is stored; omitted, a reader of groups gets the names of the other members for such a group",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "junto-event-cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "May be present for verified session credentials on successful mutations, and on reads that commit changes; absent for unauthenticated requests, access tokens, or a failed receipt lookup after commit. Absence states no position and does not mean the change failed: do not repeat the change for that reason; load a fresh snapshot if reconciliation needs a known boundary. JSON Cursor {epoch,position} of the last committed event that the caller may receive at the full level with its current access after the commit, or null when no event was written or none may be received by the caller. Wait for the stream or a snapshot to reach this cursor; the header does not advance the stream cursor."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionEffect"
                 }
               }
             }
@@ -24086,7 +24187,7 @@
           },
           "soundboard": {
             "type": "boolean",
-            "description": "The server has a soundboard: the server permissions `use_soundboard` and\n`manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524)."
+            "description": "The server has a soundboard: the permission to play its sounds, the server permission\n`manage_soundboard` and the routes of `/api/v1/server/sounds` (ADR 0524). Up to event\nrevision 29 the server permission `use_soundboard` plays; from revision 30 the\nworkspace permission `play_sounds` does (ADR 0312)."
           },
           "status_text": {
             "type": "boolean",
@@ -25364,12 +25465,14 @@
           "seat_ended",
           "media_unavailable",
           "recorder_unavailable",
+          "recordings_unavailable",
           "storage_low",
           "recordings_full",
           "range_not_satisfiable",
           "method_not_allowed",
           "retired",
           "forward_from_other_server",
+          "permission_replaced",
           "timeout",
           "busy",
           "unavailable",
@@ -25652,6 +25755,13 @@
               "null"
             ],
             "description": "Whether the last admission check reached the media server. Absent on a server that\nhas no media server configured. While it is false, no call can be joined."
+          },
+          "recordings_reachable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the server reaches the files of its recordings on another host (ADR 0617).\nWhile it is false, everything except the recordings works. Absent when the files are\non the host of the server, and on a server without a recorder."
           },
           "storage_low": {
             "type": [
@@ -26946,7 +27056,7 @@
             "items": {
               "$ref": "#/components/schemas/ServerPermission"
             },
-            "description": "The union of the permissions of the account's server roles."
+            "description": "The permissions of the account's server roles after the rule of the account. A server\nof event revision 30 or later adds `use_soundboard`, which no role or rule holds there,\nfor an account that is no administrator and holds the workspace permission\n`play_sounds` in a workspace or in one of its voice channels: such an account reads the\nsounds of the server and plays sounds in direct and group calls (ADR 0312)."
           },
           "server_role_ids": {
             "type": "array",
@@ -27634,6 +27744,15 @@
         "type": "string",
         "format": "uuid"
       },
+      "RecordingService": {
+        "type": "string",
+        "description": "Whether the server can start a recording and reads the files of its recordings\n(ADR 0617). A value that this build does not know is read as\n[`RecordingService::Unknown`], which is never written.",
+        "enum": [
+          "available",
+          "unavailable",
+          "no_recorder"
+        ]
+      },
       "RecordingSettings": {
         "type": "object",
         "description": "The settings of the recordings of a server (ADR 0604).",
@@ -27694,7 +27813,8 @@
           "call_ended",
           "storage_reserve",
           "segment_limit",
-          "recorder_lost"
+          "recorder_lost",
+          "host_unreachable"
         ]
       },
       "RecoverAccount": {
@@ -28059,6 +28179,21 @@
           }
         },
         "additionalProperties": false
+      },
+      "RetentionEffect": {
+        "type": "object",
+        "description": "What a time limit of recordings would delete at once (ADR 0617).",
+        "required": [
+          "recordings"
+        ],
+        "properties": {
+          "recordings": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The recordings of the workspace that are older than the limit now.",
+            "minimum": 0
+          }
+        }
       },
       "RoleActions": {
         "type": "object",
@@ -28608,7 +28743,7 @@
       },
       "ServerPermission": {
         "type": "string",
-        "description": "A permission that acts on the whole server. The number is the bit of the stored set.",
+        "description": "A permission that acts on the whole server. The number is the bit of the stored set.\n`use_soundboard` is stored nowhere since event revision 30, when the workspace\npermission `play_sounds` replaced it: a server of that revision states it only in the\npermissions of an account of its own that plays sounds somewhere (ADR 0312).",
         "enum": [
           "administrator",
           "create_workspace",
@@ -29092,6 +29227,17 @@
               {
                 "$ref": "#/components/schemas/OwnCall",
                 "description": "The call that the account is in."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recording_service": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecordingService",
+                "description": "Whether the server records and reads its recordings now; `recording_service_changed`\nreplaces it (ADR 0617). Absent on a server that predates the field."
               },
               {
                 "type": "null"
@@ -31063,7 +31209,8 @@
           "share_screen",
           "use_voice_activity",
           "set_call_user_limit",
-          "set_voice_channel_status"
+          "set_voice_channel_status",
+          "play_sounds"
         ]
       },
       "WorkspaceProfileRoles": {

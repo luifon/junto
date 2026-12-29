@@ -22,7 +22,7 @@ use junto_client_core::ServerHandle;
 use junto_client_core::protocol::ids::{AccountId, ChannelId, RecordingId};
 use junto_client_core::protocol::origin::Origin;
 use junto_client_core::protocol::recording::{
-    RecordingDetail, RecordingSegment, RecordingState, SegmentSource,
+    RecordingDetail, RecordingSegment, RecordingService, RecordingState, SegmentSource,
 };
 use junto_server::Tasks;
 use junto_server::calls::admission;
@@ -35,7 +35,7 @@ use junto_server::media::fake::FakeMedia;
 use junto_server::media::{MediaServer, TrackKind, TrackSource};
 use junto_server::recorder::fake::FakeRecorder;
 use junto_server::recorder::samples;
-use junto_server::recordings::{Backend, control, process, transcribe};
+use junto_server::recordings::{Backend, control, process, reach, transcribe};
 use junto_server::state::AppState;
 use junto_server::storage::FakeDisk;
 use serde_json::{Value, json};
@@ -163,6 +163,8 @@ pub struct RecordingServer {
     clock: Arc<TestClock>,
     media: Arc<FakeMedia>,
     recorder: Arc<FakeRecorder>,
+    /// The disk of the recordings.
+    disk: Arc<FakeDisk>,
     /// The directory of the recordings.
     directory: tempfile::TempDir,
     /// The script of the worker, and the transcripts that the tests gave.
@@ -242,6 +244,7 @@ impl RecordingServer {
         std::fs::write(&script, WORKER_SCRIPT).unwrap();
         let recorder_settings = RecorderSettings {
             directory: directory.path().to_path_buf(),
+            remote: false,
             recorder_directory: "/out".to_owned(),
             layout_url: "http://server.example.test/layout/".to_owned(),
             ffmpeg: program("JUNTO_FFMPEG", "ffmpeg"),
@@ -284,6 +287,7 @@ impl RecordingServer {
                 otel_endpoint: None,
                 media: None,
                 recorder: Some(recorder_settings.clone()),
+                recordings_elsewhere: recorder_settings.remote,
                 limits: Limits::default(),
             };
             let limits = &config.limits;
@@ -302,9 +306,10 @@ impl RecordingServer {
                 &recorder_settings.recorder_directory,
                 &recorder_settings.directory,
             );
+            let disk = Arc::new(FakeDisk::new(1 << 40));
             let backend = Backend::new(
                 recorder.clone(),
-                Arc::new(FakeDisk::new(1 << 40)),
+                disk.clone(),
                 recorder_settings,
                 &limits.recordings,
             );
@@ -338,9 +343,9 @@ impl RecordingServer {
                 stop,
                 tasks,
             ));
-            (address, owner_code, state, media, recorder, database)
+            (address, owner_code, state, media, recorder, disk, database)
         });
-        let (address, owner_code, state, media, recorder, database) = started.await;
+        let (address, owner_code, state, media, recorder, disk, database) = started.await;
         Self {
             address,
             proxy: Mutex::new(Some(proxy)),
@@ -349,6 +354,7 @@ impl RecordingServer {
             clock,
             media,
             recorder,
+            disk,
             directory,
             worker,
             _attachments: attachments,
@@ -469,6 +475,19 @@ impl RecordingServer {
     /// job is taken, and a new recording fails (ADR 0604).
     pub fn set_recorder_running(&self, running: bool) {
         self.recorder.set_running(running);
+    }
+
+    /// Fills the disk of the recordings, or empties it: the server refuses to start a
+    /// recording on a full one (ADR 0605).
+    pub fn set_disk_full(&self, full: bool) {
+        self.disk.set_free(if full { 0 } else { 1 << 40 });
+    }
+
+    /// Tells the clients whether the server reaches its recordings, as the server does when
+    /// the host of the files goes away or returns (ADR 0617).
+    pub async fn tell_service(&self, service: RecordingService) {
+        self.on(move |state| async move { reach::tell(&state, service).await.unwrap() })
+            .await;
     }
 
     /// The clock of the server and of the recorder moves forward.

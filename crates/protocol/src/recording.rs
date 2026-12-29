@@ -55,6 +55,8 @@ pub enum RecordingStopReason {
     SegmentLimit,
     /// No job of the recording ran any more, and the requests to start new ones failed.
     RecorderLost,
+    /// The server did not reach the host of the recording files any more (ADR 0617).
+    HostUnreachable,
     #[serde(other, skip_serializing)]
     Unknown,
 }
@@ -292,6 +294,23 @@ pub struct StartRecording {
     /// default language sends it (ADR 0604).
     #[serde(default)]
     pub language: Option<String>,
+}
+
+/// Whether the server can start a recording and reads the files of its recordings
+/// (ADR 0617). A value that this build does not know is read as
+/// [`RecordingService::Unknown`], which is never written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingService {
+    Available,
+    /// The recorder and the files are on another host that the server does not reach now.
+    /// The list of the recordings and their transcripts are read as always.
+    Unavailable,
+    /// The server has no recorder. It starts no recording and sends no file.
+    NoRecorder,
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// The language of [`StartRecording`] that names the default language of the server.

@@ -192,6 +192,7 @@ fn documented_routes() -> OpenApiRouter<AppState> {
     add(&mut router, || {
         routes!(retention::get_recording, retention::set_recording)
     });
+    add(&mut router, || routes!(retention::get_recording_effect));
     add(&mut router, || routes!(attachments::start_upload));
     add(&mut router, || {
         routes!(attachments::get_limits, attachments::set_limits)

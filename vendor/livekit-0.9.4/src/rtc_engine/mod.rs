@@ -13,7 +13,8 @@
 // limitations under the License.
 //
 // Modified: this file differs from the published livekit 0.9.4 by the module
-// `negotiation_queue` and by `begin_close`.
+// `negotiation_queue`, by `begin_close`, and by the publication of a track in one session
+// (`PublishingSession`, `restart_due`).
 
 use libwebrtc::prelude::*;
 use livekit_datatrack::backend as dt;
@@ -29,7 +30,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::sync::{
-    mpsc, oneshot, Notify, RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard,
+    mpsc, oneshot, watch, Notify, RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard,
 };
 use tokio::task::JoinHandle;
 
@@ -119,6 +120,10 @@ pub enum EngineError {
     Connection(Cow<'static, str>), // Connectivity issues (Failed to connect/reconnect)
     #[error("internal error: {0}")]
     Internal(Cow<'static, str>), // Unexpected error, generally we can't recover
+    /// Modified: added. The permission of the participant does not allow the track, and no
+    /// request was made.
+    #[error("the participant is not permitted to publish the track")]
+    NotPermitted,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -293,6 +298,10 @@ struct EngineInner {
     // (This also prevents new reconnection to happens if a read guard is still held)
     reconnecting_lock: AsyncRwLock<()>,
 
+    // Modified: added. A full reconnect was asked for and has not installed its session yet
+    // (`tell_restart_due`).
+    restart_due: watch::Sender<bool>,
+
     // Signalled when a server-requested reconnect wants the next attempt to fire
     // immediately, collapsing the exponential backoff wait between attempts.
     retry_now_notify: Arc<Notify>,
@@ -315,6 +324,26 @@ struct EngineInner {
 
 pub struct RtcEngine {
     inner: Arc<EngineInner>,
+}
+
+/// Modified: added. The session in which a local track is published, from the request to the
+/// entry of its publication in the participant. A reconnection waits until this is dropped, so
+/// the sender is made in the session that answered the request, and a full reconnect finds
+/// the publication when it reads the tracks to publish again.
+pub struct PublishingSession<'a> {
+    session: Arc<RtcSession>,
+    _reconnection: AsyncRwLockReadGuard<'a, ()>,
+}
+
+impl PublishingSession<'_> {
+    pub async fn create_sender(
+        &self,
+        track: LocalTrack,
+        options: TrackPublishOptions,
+        encodings: Vec<RtpEncodingParameters>,
+    ) -> EngineResult<RtpTransceiver> {
+        self.session.create_sender(track, options, encodings).await
+    }
 }
 
 impl Debug for RtcEngine {
@@ -393,12 +422,49 @@ impl RtcEngine {
         Ok(())
     }
 
-    pub async fn add_track(&self, req: proto::AddTrackRequest) -> EngineResult<proto::TrackInfo> {
-        let (session, _r_lock) = {
-            let (handle, _r_lock) = self.inner.wait_reconnection().await?;
-            (handle.session.clone(), _r_lock)
-        };
-        session.add_track(req).await
+    /// Modified: returns the session with the answer. A full reconnect that is asked for while
+    /// the request waits ends the wait: the media server drops the request with the session,
+    /// and the request is made again in the new one. `permitted` is asked before each request,
+    /// when its session is held: the permission can change while this waits, and the media
+    /// server does not answer a request that it does not allow.
+    pub async fn add_track<P: std::future::Future<Output = bool>>(
+        &self,
+        req: proto::AddTrackRequest,
+        permitted: impl Fn() -> P,
+    ) -> EngineResult<(PublishingSession<'_>, proto::TrackInfo)> {
+        let mut restart_due = self.inner.restart_due.subscribe();
+        loop {
+            let _ = restart_due.wait_for(|due| !due).await;
+            let publishing = {
+                let (handle, _reconnection) = self.inner.wait_reconnection().await?;
+                PublishingSession { session: handle.session.clone(), _reconnection }
+            };
+            if *restart_due.borrow() {
+                continue;
+            }
+            if !permitted().await {
+                return Err(EngineError::NotPermitted);
+            }
+            let restart = async {
+                let _ = restart_due.wait_for(|due| *due).await;
+            };
+            tokio::select! {
+                biased;
+                info = publishing.session.add_track(req.clone()) => {
+                    return info.map(|info| (publishing, info));
+                }
+                _ = restart => {
+                    log::info!("a full reconnect ends the request of a track: it is made again");
+                }
+            }
+        }
+    }
+
+    /// Modified: added. The session is not the one that the engine uses, or is being
+    /// reconnected.
+    pub fn is_replaced(&self, session: &Arc<RtcSession>) -> bool {
+        let handle = self.inner.running_handle.read();
+        !handle.closed && (handle.reconnecting || !Arc::ptr_eq(&handle.session, session))
     }
 
     pub fn remove_track(&self, sender: RtpSender) -> EngineResult<()> {
@@ -415,21 +481,6 @@ impl RtcEngine {
             (handle.session.clone(), _r_lock)
         };
         session.mute_track(req).await
-    }
-
-    pub async fn create_sender(
-        &self,
-        track: LocalTrack,
-        options: TrackPublishOptions,
-        encodings: Vec<RtpEncodingParameters>,
-    ) -> EngineResult<RtpTransceiver> {
-        // When creating a new RtpSender, make sure we're always using the latest session
-        let (session, _r_lock) = {
-            let (handle, _r_lock) = self.inner.wait_reconnection().await?;
-            (handle.session.clone(), _r_lock)
-        };
-
-        session.create_sender(track, options, encodings).await
     }
 
     pub fn publisher_negotiation_needed(&self) {
@@ -532,6 +583,7 @@ impl EngineInner {
                         }),
                         options,
                         reconnecting_lock: AsyncRwLock::default(),
+                        restart_due: watch::Sender::new(false),
                         retry_now_notify: Arc::new(Notify::new()),
                         #[cfg(feature = "__lk-e2e-test")]
                         fail_resume_attempts: std::sync::atomic::AtomicU32::new(0),
@@ -853,6 +905,12 @@ impl EngineInner {
         Ok((running_handle, r_lock))
     }
 
+    /// Modified: added. Tells the requests that wait for an answer whether a full reconnect is
+    /// due. `full_reconnect` alone can stay set after a resume that succeeded.
+    fn tell_restart_due(&self, handle: &EngineHandle) {
+        self.restart_due.send_replace(handle.reconnecting && handle.full_reconnect);
+    }
+
     /// Start the reconnect task if not already started
     /// Ask to retry directly if `retry_now` is true
     /// Ask for a full reconnect if `full_reconnect` is true
@@ -882,6 +940,7 @@ impl EngineInner {
             // us back to resuming. It's cleared only once a full reconnect installs a
             // fresh session (see `try_restart_connection`).
             running_handle.full_reconnect = true;
+            self.tell_restart_due(&running_handle);
 
             // Retry as soon as possible when asked, rather than waiting out the backoff.
             if retry_now {
@@ -896,6 +955,7 @@ impl EngineInner {
         // reconnect (a failed/false-successful resume), keep it. Cleared on a successful
         // full reconnect in `try_restart_connection`.
         running_handle.full_reconnect |= full_reconnect;
+        self.tell_restart_due(&running_handle);
         // Remember the cause so a failed reconnection closes with it rather than
         // a generic UnknownReason, and so each attempt can report it to the server.
         running_handle.reconnect_reason = reason;
@@ -920,7 +980,9 @@ impl EngineInner {
                         // must do so itself) to avoid leaving a closed engine stuck
                         // with reconnecting = true.
                         log::debug!("reconnection cancelled");
-                        inner.running_handle.write().reconnecting = false;
+                        let mut running_handle = inner.running_handle.write();
+                        running_handle.reconnecting = false;
+                        inner.tell_restart_due(&running_handle);
                         return;
                     }
                     res = inner.reconnect_task() => {
@@ -948,6 +1010,7 @@ impl EngineInner {
 
                 let mut running_handle = inner.running_handle.write();
                 running_handle.reconnecting = false;
+                inner.tell_restart_due(&running_handle);
 
                 // r_lock is now dropped
             }
@@ -1074,6 +1137,7 @@ impl EngineInner {
                         log::error!("resuming connection failed: {}", err);
                         let mut running_handle = self.running_handle.write();
                         running_handle.full_reconnect = true;
+                        self.tell_restart_due(&running_handle);
                     }
                 }
             }
@@ -1143,6 +1207,7 @@ impl EngineInner {
         let mut handle = self.running_handle.write();
         handle.session = Arc::new(new_session);
         handle.full_reconnect = false;
+        self.tell_restart_due(&handle);
 
         let (close_tx, close_rx) = oneshot::channel();
         let task = tokio::spawn(Self::engine_task(Arc::downgrade(self), session_events, close_rx));

@@ -17,7 +17,7 @@ fn sound_of(sound_id: SoundId) -> String {
 
 impl ServerApi {
     /// Every sound of the soundboard of the server, the oldest first. The caller holds
-    /// "use soundboard" or "manage soundboard".
+    /// "play sounds" or "manage soundboard".
     pub async fn server_sounds(&self) -> Result<Vec<ServerSound>, ApiError> {
         self.get("/server/sounds".to_owned()).await
     }

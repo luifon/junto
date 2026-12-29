@@ -1,4 +1,4 @@
-//! The duration of a room check of a call of people of whom nobody holds `use_soundboard`
+//! The duration of a room check of a call of people of whom nobody holds `play_sounds`
 //! (ADR 0524). It measures and checks nothing; run it on the server with the read of the
 //! soundboard and on one without it, and compare.
 //!

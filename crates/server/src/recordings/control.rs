@@ -341,6 +341,8 @@ async fn decide(
         Some(RecordingStopReason::CallEnded)
     } else if free.is_some_and(|free| storage::at_reserve(free, limits.reserve_bytes)) {
         Some(RecordingStopReason::StorageReserve)
+    } else if app.recordings.stops_for_the_host() {
+        Some(RecordingStopReason::HostUnreachable)
     } else {
         None
     };

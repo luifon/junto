@@ -159,6 +159,7 @@ fn files(
             .recording_refused
             .get(&(server_id, recording.id))
             .map(String::as_str),
+        service: model.recording_service,
     })
 }
 
@@ -322,6 +323,7 @@ mod tests {
             daily: daily.id,
             retro: retro.clone(),
             snapshot: Snapshot {
+                recording_service: None,
                 cursor: Cursor {
                     epoch: StreamEpoch::generate(),
                     position: 1,

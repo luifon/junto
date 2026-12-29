@@ -53,6 +53,7 @@ fn scene() -> Scene {
     let general = channel(ChannelKind::Text, "general", 0);
     let daily = channel(ChannelKind::Voice, "Daily", 1);
     let snapshot = Snapshot {
+        recording_service: None,
         call_moves: Vec::new(),
         entry_requests: Vec::new(),
         sent_call_invitations: Vec::new(),

@@ -956,6 +956,22 @@ impl ServerHandle {
         lock(&self.server.state).access = access;
     }
 
+    /// Takes a turn among the actions of this server and holds it until `ends`, as an
+    /// action whose server answers late does. `began` is told when the turn starts.
+    #[cfg(feature = "test-support")]
+    pub fn hold_turn_for_test(
+        &self,
+        began: tokio::sync::oneshot::Sender<()>,
+        ends: tokio::sync::oneshot::Receiver<()>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let server = self.server.clone();
+        async move {
+            let _gate = server.gate.lock().await;
+            let _ = began.send(());
+            let _ = ends.await;
+        }
+    }
+
     /// The account of the session that this device holds on the server now.
     pub fn account(&self) -> Option<AccountId> {
         lock(&self.server.state)

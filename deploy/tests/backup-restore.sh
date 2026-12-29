@@ -16,7 +16,8 @@
 # - a restore whose listing fails;
 # - a backup that expired, a backup that gets SIGINT in its process group while the server
 #   removes the directories without a row, and a backup that removes what is left and states
-#   the directories that are lost.
+#   the directories that are lost;
+# - a backup and a restore with without-recorder.yaml.
 # Only the database and the server are started. Everything is removed at the end. The test
 # waits three times for the deletion of files by the server and takes about 10 minutes.
 #
@@ -375,7 +376,7 @@ check "and its export is still there" "$(compose exec -T server ls /var/lib/junt
 
 # The second run ends that container, and is ended by force when the files were replaced and
 # the database has not got its name yet.
-in_front "find /var/lib/junto/exports" "        '$real' \"\$@\"
+in_front "find exports spool" "        '$real' \"\$@\"
         kill -KILL \"\$PPID\"
         exit 1"
 status=$(in_background "$work/restore.log" ./restore.sh local.yaml "$work/backup")
@@ -591,6 +592,32 @@ check "that backup removed what the stopped backup left, which is nothing, and s
 check "none of the old directories without a row is on the disk" "$(on_disk | wc -l | tr -d ' ')" "0"
 check "the output of that backup holds no secret" "$(secrets_in "$work/env" "$work/backup.log")" "0"
 check "no backup holds deletions back after it" "$(compose exec -T postgres psql -U junto -d junto -At -c 'select count(*) from backups' < /dev/null)" "0"
+
+# The same deployment without a recorder: a backup leaves the recordings out and names them,
+# and a restore needs no recorder and leaves their directories as they are.
+without() {
+    docker compose --env-file "$work/env" -f local.yaml -f without-recorder.yaml "$@"
+}
+recordings_on_disk() {
+    without run --rm --no-deps -T --entrypoint sh server -c 'ls -1 /var/lib/junto/recordings' < /dev/null 2>/dev/null | LC_ALL=C sort | tr '\n' ' '
+}
+without up -d --wait --wait-timeout 180 server > /dev/null 2>&1 || true
+kept=$(recordings_on_disk)
+status=0
+./backup.sh local.yaml:without-recorder.yaml "$work/without" > "$work/backup.log" 2>&1 || status=$?
+# The code 4 is for the attachment that the test deleted above. No recording counts as lost.
+check "a server without a recorder has a backup, which names the lost attachment only" \
+    "$status $(grep '^absent ' "$work/without/left-out")" "4 absent attachments/$lost"
+check "that backup names each recording that has files as not on this server" \
+    "$(grep -c '^skip recordings/.* on_another_host$' "$work/without/left-out")" \
+    "$(compose exec -T postgres psql -U junto -d junto -At -c "select count(*) from recordings where state in ('ready', 'partly_failed')" < /dev/null)"
+status=0
+JUNTO_RECORDER_IMAGE="$project-unavailable" ./restore.sh local.yaml:without-recorder.yaml "$work/without" > "$work/restore.log" 2>&1 || { status=$?; cat "$work/restore.log"; }
+check "its restore ends without a recorder" "$status" "0"
+check "that restore states the start with both files" "$(grep -c -- '-f local.yaml -f without-recorder.yaml up -d$' "$work/restore.log")" "1"
+check "that restore left the directories of the recordings" "$(recordings_on_disk)" "$kept"
+without up -d --wait --wait-timeout 180 server > /dev/null 2>&1 || true
+check "the server runs after it" "$(without ps --status running --format '{{.Service}}' server)" "server"
 
 if [ "$failures" -eq 0 ]; then
     echo "all checks passed"

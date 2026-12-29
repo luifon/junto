@@ -1,7 +1,7 @@
 use crate::model::{
     Acquaintance, Actor, AuditScope, Authorship, ChannelContent, ChannelGrant, ChannelScope,
     Contact, Decision, Denial, Departing, Membership, MessagePlace, Participation, Permanence,
-    Position, Reach, Request, Target, WorkspaceScope,
+    PlaysSounds, Position, Reach, Request, Target, WorkspaceScope,
 };
 use crate::permissions::{ServerPermission, WorkspacePermission, WorkspacePermissions};
 
@@ -31,7 +31,10 @@ enum Limited<'a> {
 enum Check<'a> {
     Administrator,
     Server(ServerPermission),
-    Either(ServerPermission, ServerPermission),
+    /// `play_sounds`, which the actor holds nowhere, or this server permission instead.
+    PlaySounds {
+        or: Option<ServerPermission>,
+    },
     Admit {
         permission: ServerPermission,
         reach: Reach,
@@ -140,10 +143,14 @@ fn apply_limits<'a>(actor: &Actor, request: &Request<'a>) -> Limited<'a> {
         }
 
         Request::Server(permission) => Limited::Open(Check::Server(permission)),
-        Request::ReadSoundboard => Limited::Open(Check::Either(
-            ServerPermission::UseSoundboard,
-            ServerPermission::ManageSoundboard,
-        )),
+        Request::ReadSoundboard(PlaysSounds::Somewhere)
+        | Request::PlaySoundsOutsideChannel(PlaysSounds::Somewhere) => allow,
+        Request::ReadSoundboard(PlaysSounds::Nowhere) => Limited::Open(Check::PlaySounds {
+            or: Some(ServerPermission::ManageSoundboard),
+        }),
+        Request::PlaySoundsOutsideChannel(PlaysSounds::Nowhere) => {
+            Limited::Open(Check::PlaySounds { or: None })
+        }
         Request::ManageServerRoles { .. } => Limited::Open(Check::Administrator),
         Request::Admit { admission, reach } => Limited::Open(Check::Admit {
             permission: admission.permission(),
@@ -204,7 +211,11 @@ fn apply_roles(actor: &Actor, check: &Check<'_>) -> Option<Denial> {
     match *check {
         Check::Administrator => server(ServerPermission::Administrator),
         Check::Server(permission) => server(permission),
-        Check::Either(first, second) => server(second).and(server(first)),
+        Check::PlaySounds { or } => or
+            .is_none_or(|permission| server(permission).is_some())
+            .then_some(Denial::MissingWorkspacePermission(
+                WorkspacePermission::PlaySounds,
+            )),
         Check::Admit { permission, reach } => server(permission).or(match reach {
             Reach::WithinMemberships => None,
             Reach::BeyondMemberships => Some(Denial::NotMember),

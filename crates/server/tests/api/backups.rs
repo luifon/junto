@@ -321,6 +321,92 @@ async fn a_backup_lists_recordings_and_holds_their_deletion_back() {
     assert!(late.success, "{}", late.stderr);
 }
 
+/// Recordings on another host are copied there (ADR 0617): the list leaves them out, also
+/// while that host is away.
+#[tokio::test]
+async fn a_backup_leaves_out_the_recordings_of_another_host() {
+    let studio = Studio::open().await;
+    let server = &studio.scene.server;
+    let finished = studio.finished().await.recording.id;
+    let mut settings = recorder_settings_of(server);
+    settings.push(("JUNTO_RECORDINGS_REMOTE", "true".to_owned()));
+    std::fs::remove_dir_all(server.recordings_dir()).unwrap();
+    let id = begun(&server.host_command(&["backup-begin"]).await);
+    assert_eq!(
+        listed(server, &id, &settings).await,
+        [format!("skip recordings/{finished} on_another_host")]
+    );
+}
+
+/// A server that gave its recorder up keeps the rows of its recordings. With the setting that
+/// states that their files are elsewhere, a backup is made without them.
+#[tokio::test]
+async fn a_backup_of_a_server_without_a_recorder_leaves_its_recordings_out() {
+    let studio = Studio::open().await;
+    let server = &studio.scene.server;
+    let finished = studio.finished().await.recording.id;
+    let id = begun(&server.host_command(&["backup-begin"]).await);
+    let settings = [("JUNTO_RECORDINGS_REMOTE", "true".to_owned())];
+    assert_eq!(
+        listed(server, &id, &settings).await,
+        [format!("skip recordings/{finished} on_another_host")]
+    );
+}
+
+/// The database does not name a recording that is newer than the backup it was restored
+/// from. Its files on the other host are the only copy, so the removal leaves them, and the
+/// other directories are removed also while that host is away.
+#[tokio::test]
+async fn the_command_never_removes_a_recording_on_another_host() {
+    let attachments = Scratch::new();
+    let studio = Studio::open().await;
+    let server = &studio.scene.server;
+    let mut settings = recorder_settings_of(server);
+    settings.push(("JUNTO_RECORDINGS_REMOTE", "true".to_owned()));
+    settings.push((
+        "JUNTO_ATTACHMENTS_DIR",
+        attachments.0.to_string_lossy().into_owned(),
+    ));
+    let root = server.recordings_dir();
+    std::fs::write(root.join(junto_server::recordings::reach::MARKER), b"").unwrap();
+    let identifier = || uuid::Uuid::now_v7().to_string();
+    let (newer, old) = (identifier(), identifier());
+    let directory = directory_of_age(&root, &newer, OLD);
+    let of_attachment = directory_of_age(&attachments.0, &old, OLD);
+
+    let found = unnamed(server, &[], &settings).await;
+    assert_eq!(
+        sorted_lines(&found),
+        [
+            format!("unnamed attachments/{old}"),
+            format!("unnamed recordings/{newer}")
+        ]
+    );
+    let removed = unnamed(server, &["--remove"], &settings).await;
+    assert_eq!(removed.code, Some(0), "{}", removed.stderr);
+    assert_eq!(
+        sorted_lines(&removed),
+        [
+            format!("removed attachments/{old}"),
+            format!("skip recordings/{newer} on_another_host")
+        ]
+    );
+    assert!(directory.is_dir() && !of_attachment.exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+    let of_attachment = directory_of_age(&attachments.0, &old, OLD);
+    let removed = unnamed(server, &["--remove"], &settings).await;
+    assert_eq!(removed.code, Some(0), "{}", removed.stderr);
+    assert_eq!(
+        sorted_lines(&removed),
+        [
+            format!("removed attachments/{old}"),
+            "skip recordings host_not_reached".to_owned()
+        ]
+    );
+    assert!(!of_attachment.exists());
+}
+
 /// A recording of the state `failed` has no file (ADR 0606): the list names no directory
 /// for it. A recording whose state says that files exist is listed also when its directory
 /// is absent, so that the program that copies reports the loss.

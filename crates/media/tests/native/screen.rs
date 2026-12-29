@@ -130,6 +130,21 @@ fn matches(frame: &PictureFrame, geometry: &Geometry, display: bool, marker: u32
     true
 }
 
+/// Left, top, width and height in pixels of the screen.
+type Place = (u32, u32, u32, u32);
+
+/// The smallest rectangle that holds two places.
+fn around(one: Place, other: Place) -> Place {
+    let (left, top) = (one.0.min(other.0), one.1.min(other.1));
+    let right = (one.0 + one.2).max(other.0 + other.2);
+    let bottom = (one.1 + one.3).max(other.1 + other.3);
+    (left, top, right - left, bottom - top)
+}
+
+fn inside(place: Place, (x, y): (u32, u32)) -> bool {
+    (place.0..place.0 + place.2).contains(&x) && (place.1..place.1 + place.3).contains(&y)
+}
+
 fn diagnostic(frame: &PictureFrame, g: &Geometry) -> String {
     let mut samples = Vec::new();
     for y in [0.05, 0.325, 0.775] {
@@ -164,7 +179,7 @@ pub async fn capture(audio_only: bool) {
         .expect("fixture is a shareable external window");
     let application = window.application.clone();
     assert!(application.bundle_id.ends_with(".A"));
-    // The share of the application of the fixture shows the screen of its window (ADR 0738).
+    // The share of the application of the fixture shows the area of its window (ADR 0738).
     let listed = sources
         .application_pictures
         .iter()
@@ -173,6 +188,10 @@ pub async fn capture(audio_only: bool) {
     assert_eq!(
         (listed.display, listed.windows),
         (fixture.geometry.display, 1)
+    );
+    assert_eq!(
+        (listed.width, listed.height),
+        (fixture.geometry.width, fixture.geometry.height)
     );
     assert!(sources.application_capture);
     let display = sources
@@ -238,9 +257,10 @@ pub async fn capture(audio_only: bool) {
         .into_iter()
         .enumerate()
         {
-            // A share of a screen and of an application has the size of the screen, with the
-            // window of the fixture at its place.
-            let display = index < 2;
+            // A share of a screen has the window of the fixture at its place. A share of the
+            // application shows the area of its windows, so this one window alone (ADR 0738).
+            let display = index == 0;
+            let one_window = matches!(picture, PictureSource::Window(_));
             local.calls.start_share(CaptureRequest {
                 picture,
                 sound: SoundChoice::None,
@@ -295,7 +315,7 @@ pub async fn capture(audio_only: bool) {
                     started.elapsed()
                 );
             }
-            if !display {
+            if one_window {
                 // The shared window becomes half as wide. The stream follows the size of
                 // the window: the native pictures show the whole window at its new size, the
                 // share states that size, and the other side receives it (ADR 0737).
@@ -348,76 +368,64 @@ pub async fn capture(audio_only: bool) {
                 );
             }
             if matches!(picture, PictureSource::Application(_)) {
-                // The share of the application draws no other application: the corner of
-                // the screen farthest from the window of the fixture is black.
-                let g = &fixture.geometry;
-                let far = (
-                    if g.x + g.width / 2 > g.display_width / 2 {
-                        0.02
-                    } else {
-                        0.98
-                    },
-                    if g.y + g.height / 2 > g.display_height / 2 {
-                        0.02
-                    } else {
-                        0.98
-                    },
-                );
-                let frame = native_pictures.borrow().clone().expect("a native picture");
-                let pixel = frame
-                    .pixel(
-                        (far.0 * f64::from(frame.width)) as u32,
-                        (far.1 * f64::from(frame.height)) as u32,
-                    )
-                    .expect("the corner is in the picture");
-                assert!(
-                    pixel.0 < 40 && pixel.1 < 40 && pixel.2 < 40,
-                    "the share of the application shows {pixel:?} outside its window"
-                );
-                // A window that the application opens during the share is shown at its
-                // place, and follows it when it moves (ADR 0738).
+                // The share follows the area of the windows of the application: a window that
+                // the application opens makes it larger, and it follows that window when it
+                // moves. What lies between the windows is black (ADR 0738).
                 let magenta = (204u8, 26u8, 204u8);
-                let (display_width, display_height) = (g.display_width, g.display_height);
-                let at = move |place: (u32, u32, u32, u32), frame: &PictureFrame| {
-                    frame.pixel(
-                        ((f64::from(place.0) + f64::from(place.2) / 2.0) * f64::from(frame.width)
-                            / f64::from(display_width)) as u32,
-                        ((f64::from(place.1) + f64::from(place.3) / 2.0) * f64::from(frame.height)
-                            / f64::from(display_height)) as u32,
-                    )
+                let g = &fixture.geometry;
+                let first = (g.x, g.y, g.width, g.height);
+                let shows = move |second: Place, frame: &PictureFrame| {
+                    let area = around(first, second);
+                    let at = |x: u32, y: u32| {
+                        frame.pixel(
+                            (f64::from(x - area.0) * f64::from(frame.width) / f64::from(area.2))
+                                as u32,
+                            (f64::from(y - area.1) * f64::from(frame.height) / f64::from(area.3))
+                                as u32,
+                        )
+                    };
+                    let proportions = (u64::from(frame.width) * u64::from(area.3))
+                        .abs_diff(u64::from(frame.height) * u64::from(area.2))
+                        <= 4 * u64::from(area.2.max(area.3));
+                    // The two corners of the area that neither window covers.
+                    let empty = [
+                        (area.0 + 4, area.1 + area.3 - 4),
+                        (area.0 + area.2 - 4, area.1 + 4),
+                    ];
+                    proportions
+                        && at(second.0 + second.2 / 2, second.1 + second.3 / 2)
+                            .is_some_and(|pixel| super::colors::matches(pixel, magenta))
+                        && (empty.into_iter())
+                            .filter(|corner| !inside(first, *corner) && !inside(second, *corner))
+                            .all(|corner| {
+                                at(corner.0, corner.1).is_some_and(|pixel| {
+                                    pixel.0 < 40 && pixel.1 < 40 && pixel.2 < 40
+                                })
+                            })
                 };
                 let opened = fixture.open_second();
                 tokio::time::timeout(
                     Duration::from_secs(10),
                     native_pictures.wait_for(|picture| {
-                        picture.as_ref().is_some_and(|frame| {
-                            at(opened, frame)
-                                .is_some_and(|pixel| super::colors::matches(pixel, magenta))
-                        })
+                        (picture.as_ref()).is_some_and(|frame| shows(opened, frame))
                     }),
                 )
                 .await
-                .expect("the window that opened during the share is shown")
+                .expect("the area grows to the window that opened during the share")
                 .unwrap();
                 let moved = fixture.move_second(200, 150);
                 tokio::time::timeout(
                     Duration::from_secs(10),
                     native_pictures.wait_for(|picture| {
-                        picture.as_ref().is_some_and(|frame| {
-                            at(moved, frame)
-                                .is_some_and(|pixel| super::colors::matches(pixel, magenta))
-                                && at(opened, frame).is_some_and(|pixel| {
-                                    pixel.0 < 40 && pixel.1 < 40 && pixel.2 < 40
-                                })
-                        })
+                        (picture.as_ref()).is_some_and(|frame| shows(moved, frame))
                     }),
                 )
                 .await
-                .expect("the moved window is shown at its new place")
+                .expect("the area follows the window that moved")
                 .unwrap();
                 println!("S2 application: a window opened and moved during the share");
             }
-            if display {
+            if !one_window {
                 local.calls.stop_share(None);
             } else {
                 fixture.close();

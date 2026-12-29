@@ -372,6 +372,9 @@ pub enum Ended {
     /// A further run follows after a wait, unless the job has no attempt left; then it
     /// fails with this reason.
     TryAgain(TranscriptFailure),
+    /// The files of the recording were not reached: the run does not count, and the job
+    /// waits until they are reached (ADR 0617).
+    Postponed,
 }
 
 /// Stores that a run of the worker gave no transcript. Returns the state that the job has
@@ -400,10 +403,12 @@ pub async fn ended_without(
     let failure = match ended {
         Ended::Failed(failure) => Some(failure),
         Ended::TryAgain(failure) if used >= attempts => Some(failure),
-        Ended::TryAgain(_) => None,
+        Ended::TryAgain(_) | Ended::Postponed => None,
     };
+    let postponed = ended == Ended::Postponed;
     let (state, retry_at) = match failure {
         Some(_) => (TranscriptState::Failed, None),
+        None if postponed => (TranscriptState::Waiting, None),
         None => (
             TranscriptState::Waiting,
             Some(now + retry_wait * i32::try_from(used).unwrap_or(i32::MAX)),
@@ -412,6 +417,7 @@ pub async fn ended_without(
     sqlx::query(
         "update transcripts
          set state = $2, failure = $3, retry_at = $4, finished_at = $5,
+             attempts = attempts - $6,
              claimed_by = null, claimed_at = null, heartbeat_at = null
          where recording_id = $1",
     )
@@ -420,6 +426,7 @@ pub async fn ended_without(
     .bind(failure.map(StoredText::stored))
     .bind(retry_at)
     .bind(failure.map(|_| now))
+    .bind(i32::from(postponed))
     .execute(connection)
     .await?;
     Ok(Some(state))

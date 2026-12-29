@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use junto_authz::{Request, ServerPermission, WorkspacePermissions};
+use junto_authz::{Request, ServerPermission, WorkspacePermission, WorkspacePermissions};
 use junto_protocol::call::UpdateCallSettings;
 use junto_protocol::ids::{
     CategoryId, ChannelId, ServerRoleId, StructureId, WorkspaceId, WorkspaceRoleId,
@@ -517,10 +517,14 @@ async fn create_role_batch(
                 )));
             }
             let role = match change {
-                StructureChange::CreateServerRole { name, permissions, color, hoist, .. } => Creation::Server(ServerRole {
-                    color: *color, hoist: *hoist, position: 1, id: ServerRoleId::generate(), name: validate::name("name", name)?,
-                    permissions: db::server_list(crate::permission_names::written(permissions.iter().copied().collect())),
-                }),
+                StructureChange::CreateServerRole { name, permissions, color, hoist, .. } => {
+                    let held = crate::permission_names::written(permissions.iter().copied().collect());
+                    crate::permission_names::require_given(held)?;
+                    Creation::Server(ServerRole {
+                        color: *color, hoist: *hoist, position: 1, id: ServerRoleId::generate(), name: validate::name("name", name)?,
+                        permissions: db::server_list(held),
+                    })
+                }
                 StructureChange::CreateWorkspaceRole { workspace: entry, name, permissions, color, hoist, .. } => {
                     let workspace_id = if let Some(workspace) = workspace { workspace } else {
                         let resolved = WorkspaceId::from_uuid(resolve(connection, StructureKind::Workspace, *entry).await?);
@@ -529,7 +533,7 @@ async fn create_role_batch(
                     };
                     Creation::Workspace(WorkspaceRole {
                         color: *color, hoist: *hoist, position: 1, id: WorkspaceRoleId::generate(), workspace_id,
-                        name: validate::name("name", name)?, permissions: db::workspace_list(permissions.iter().copied().collect()), is_everyone: false,
+                        name: validate::name("name", name)?, permissions: db::workspace_list(workspace_written(permissions)), is_everyone: false,
                     })
                 }
                 _ => return Err(ApiError::internal(&"a role batch contains another change")),
@@ -553,6 +557,14 @@ async fn create_role_batch(
             .map_err(|error| error.in_change(offset + index + 1, change.name()))?;
     }
     Ok(())
+}
+
+/// The permissions of a new workspace role that the writer of the running request wrote.
+fn workspace_written(permissions: &[WorkspacePermission]) -> WorkspacePermissions {
+    crate::permission_names::workspace_written_over(
+        WorkspacePermissions::EMPTY,
+        permissions.iter().copied().collect(),
+    )
 }
 
 async fn workspace_of(
@@ -690,7 +702,7 @@ async fn apply_one(
         } => {
             require_unused(&mut *connection, role_kind, *id).await?;
             let workspace_id = resolve(&mut *connection, Workspace, *workspace).await?;
-            let held: WorkspacePermissions = permissions.iter().copied().collect();
+            let held = workspace_written(permissions);
             let role = WorkspaceRole {
                 color: *color,
                 hoist: *hoist,

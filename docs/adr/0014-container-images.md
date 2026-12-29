@@ -17,6 +17,7 @@ The server image:
   Builds use distinct tags to avoid concurrent exports to one name. A restore requires
   both explicit references and never builds them (ADR 0005).
 - The binary is built with `cargo build --locked --release` from `Cargo.lock`, on the official Rust image.
+- The output of cargo stays in a cache of the builder between builds. Cargo takes a crate as unchanged when no file of it is newer than its last build and the version is the same, and `COPY` keeps the time of a file. A second checkout of the same version, whose files are older than a build of the first, then got the program of the first without a message: the upgrade test found an image with the schema 69 from files with the migration 70. The build gives every file of `crates/` and `vendor/` the time of the build, so the crates of the project are compiled in every build whose sources differ from an earlier layer; the crates of the registry stay in the cache.
 - The recording layout page is built in its own stage with `npm ci --ignore-scripts` from `package-lock.json`, and copied to `/usr/share/junto/recording-layout`. The image sets `JUNTO_RECORDER_LAYOUT_DIR` to it.
 - `ffmpeg` and `ffprobe` are compiled in the image from the FFmpeg release and checksum that the worker definition pins. The build is LGPL, static, with every native decoder, reader and filter and no external library, and without the encoders and writers that the server does not call. The build fails when a GPL, version-3 or non-free option is on, and when a component that the server calls is absent.
 - The final stage is the slim Debian image with no package added. It contains the binary, the two programs, the page and two scripts: the hand-over of transcription jobs and the script of `init`.
@@ -40,6 +41,7 @@ Other images:
 - The worker image is the definition of ADR 0610, with its frontend pinned by digest and its build packages pinned by the dated Debian snapshot.
 - The entry is the image `livekit/caddyl4`: Caddy with the layer-4 module, the build that the plan of step 0 names. The project builds no entry image.
 - The link image of the two-host form is built from `deploy/images/link/`: Alpine with `wireguard-go`, the `wg` tool, `socat` and `iproute2`, the programs that step 0 ran.
+- The image `share` of the form with a recordings host is built from `deploy/images/share/`: the Debian of the server image with NFS-Ganesha, a separate program under LGPL-3.0, from the same dated snapshot (ADR 0617).
 
 ## Consequences
 

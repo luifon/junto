@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use junto_client_core::protocol::ServerPermission;
+use junto_client_core::protocol::WorkspacePermission;
 use junto_client_core::protocol::ids::{AccountId, SoundPlayId};
-use junto_client_core::protocol::roles::CreateServerRole;
+use junto_client_core::protocol::roles::CreateWorkspaceRole;
 use junto_client_core::protocol::secret::CallToken;
 use junto_media::audio::synthetic::{SyntheticHost, tone_level};
 use junto_media::calls::{Phase, Withheld};
@@ -64,6 +64,34 @@ fn base64url(bytes: &[u8]) -> String {
         }
     }
     text
+}
+
+/// The sources that a token lets its participant send.
+fn sources_of_token(token: &str) -> Vec<String> {
+    let claims = token.split('.').nth(1).expect("the claims of the token");
+    let (mut bytes, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for letter in claims.bytes().filter(|letter| *letter != b'=') {
+        let value = match letter {
+            b'A'..=b'Z' => letter - b'A',
+            b'a'..=b'z' => letter - b'a' + 26,
+            b'0'..=b'9' => letter - b'0' + 52,
+            b'-' => 62,
+            _ => 63,
+        };
+        held = (held << 6 | u32::from(value)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits & 0xff) as u8);
+        }
+    }
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).expect("the claims");
+    claims["video"]["canPublishSources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|source| source.as_str().map(str::to_lowercase))
+        .collect()
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
@@ -129,7 +157,7 @@ fn signed(identity: &str, video: serde_json::Value) -> String {
 
 /// Sets the sources that a participant may publish, with the call of the API of the media
 /// server that the room check of the server of this repository makes.
-async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
+pub(super) async fn set_sources(room: &str, identity: &str, sources: &[&str]) {
     let body = serde_json::json!({
         "room": room,
         "identity": identity,
@@ -158,7 +186,11 @@ async fn server_allows_unknown(room: &str, identity: &str) -> bool {
 }
 
 /// One call of the room service of the media server, as an administrator of the room.
-async fn room_service(room: &str, method: &str, body: serde_json::Value) -> serde_json::Value {
+pub(super) async fn room_service(
+    room: &str,
+    method: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let api = std::env::var("JUNTO_TEST_LIVEKIT_API_URL").expect("the API of the media server");
     let api = url::Url::parse(&api).unwrap();
@@ -1967,13 +1999,15 @@ struct Heard {
     past_hold_ms: f32,
 }
 
-fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
+/// What the levels of a recording hold of the rising tone; `tracks` states the tracks of the
+/// play for a failure.
+fn heard_of(levels: &[f32], off: &[f32], tracks: &str) -> Heard {
     assert!(
         levels
             .iter()
             .zip(off)
             .any(|(level, off)| *level > BLOCK_DBFS && *level > off + 10.0),
-        "the wanted tone is heard: {levels:?}"
+        "the wanted tone is heard: {levels:?}; {tracks}"
     );
     let loud: Vec<(usize, f32)> = levels
         .iter()
@@ -1981,7 +2015,7 @@ fn heard_of(levels: &[f32], off: &[f32]) -> Heard {
         .enumerate()
         .filter(|(_, level)| *level > BLOCK_DBFS)
         .collect();
-    assert!(loud.len() > 20, "{levels:?}");
+    assert!(loud.len() > 20, "{levels:?}; {tracks}");
     let reference = loud[loud.len() - 10..]
         .iter()
         .map(|(_, level)| *level)
@@ -2101,9 +2135,27 @@ async fn held_play_when(
         .find(|(_, announced, _)| *announced == play)
         .map(|(.., at)| at.into_std())
         .expect("the actor handled the announce");
+    let own = ann.check().await;
+    let tracks = format!(
+        "Ben at the announce: received {:?} with the arrivals {:?} and the gains {:?}, muted {:?}; \
+         at the end: received {:?} with the arrivals {:?}, muted {:?}, the mute events {:?}, not \
+         quiet frames {:?}; Ann: her publications {:?}, the track {:?}",
+        at_announce.received_tracks,
+        at_announce.arrivals,
+        at_announce.received,
+        at_announce.remote_muted,
+        closed.received_tracks,
+        closed.arrivals,
+        closed.remote_muted,
+        closed.remote_mutes,
+        closed.loud_at.iter().map(Vec::len).collect::<Vec<_>>(),
+        own.soundboard,
+        own.track
+    );
     let mut heard = heard_of(
         &block_levels(&played, rate, SOUND_HZ),
         &block_levels(&played, rate, OFF_HZ),
+        &tracks,
     );
     heard.announce_ms = [given, taken].map(|at| at.as_secs_f32() * 1_000.0);
     heard.handled_ms = handled
@@ -2377,6 +2429,65 @@ fn voice_after_hold_began(
         .map(|(_, at)| *at)
 }
 
+/// How long Ben holds the sound of Ann at least before its announce is given: twice the longest
+/// time that the hold keeps a frame.
+const HOLD_CHECKED: Duration = Duration::from_secs(1);
+/// The longest time in a hold without a received frame of the voice, and the longest part of
+/// the output of the listener without the voice.
+const VOICE_GAP: Duration = Duration::from_millis(100);
+
+/// When Ben's task received the first and the last frame of a sound of Ann that is not quiet
+/// at or after `since`.
+fn sound_received(
+    check: &SoundboardCheck,
+    since: tokio::time::Instant,
+) -> Option<(std::time::Instant, std::time::Instant)> {
+    let at = || check.loud_at.iter().flatten().filter(|at| **at >= since);
+    Some((at().min()?.into_std(), at().max()?.into_std()))
+}
+
+/// The longest time between `from` and `to` that holds none of the times `at`, and when it
+/// starts after `from`.
+fn longest_gap(
+    from: std::time::Instant,
+    to: std::time::Instant,
+    at: &[std::time::Instant],
+) -> (Duration, Duration) {
+    let mut last = from;
+    let mut longest = (Duration::ZERO, Duration::ZERO);
+    let inside = at.iter().copied().filter(|at| *at > from && *at < to);
+    for next in inside.chain([to]) {
+        longest = longest.max((next.saturating_duration_since(last), last - from));
+        last = next;
+    }
+    longest
+}
+
+/// The longest part without a tone of the 10 ms blocks that a sink started to fill at or after
+/// `from`, in the time of the output, so that blocks filled late together count in full.
+fn longest_silence(
+    played: &[f32],
+    rate: u32,
+    filled: &[std::time::Instant],
+    from: std::time::Instant,
+    hz: f32,
+) -> Duration {
+    let (mut run, mut longest) = (0, 0);
+    for (tick, _) in played
+        .chunks_exact(rate as usize / 100)
+        .zip(filled)
+        .filter(|(_, at)| **at >= from)
+    {
+        run = if tone_level(tick, rate, hz) > BLOCK_DBFS {
+            0
+        } else {
+            run + 1
+        };
+        longest = longest.max(run);
+    }
+    Duration::from_millis(10) * longest
+}
+
 /// Waits until Ben hears Ann's voice, checking every 10 ms, and returns its delay.
 async fn heard_voice_delay(ann: &App, ben: &App) -> f32 {
     let started = tokio::time::Instant::now();
@@ -2402,9 +2513,12 @@ async fn hushed(ann: &App, ben: &App) {
 /// Ben has heard nothing of the sound, Ben hears the voice: in 10 ms that Ben's sink started
 /// to fill `MIX_QUEUE` or more after Ben's task received the first frame of the sound that is
 /// not quiet, so a voice that Ben received after the hold began, with the hold still keeping
-/// such frames after them. Only then is the announce given. The time from when Ann's microphone gave the first samples of the voice to when Ben's
-/// sink filled the first 10 ms of it is that of the voice without a sound in the same run,
-/// within `VOICE_BOUND_MS`.
+/// such frames after them. Only then, and once the hold has lasted `HOLD_CHECKED`, is the
+/// announce given. From the first held frame to when Ben's actor handled the announce, Ben's
+/// task received frames of the voice with no gap above `VOICE_GAP`, and what Ben's sink played
+/// from that frame to the announce has no longer part without the voice. The time from when
+/// Ann's microphone gave the first samples of the voice to when Ben's sink filled the first
+/// 10 ms of it is that of the voice without a sound in the same run, within `VOICE_BOUND_MS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
@@ -2431,6 +2545,8 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
                     check.held_loud.iter().any(|frames| *frames > 0)
                         && voice_delay(&ann, &ben).is_some()
                         && voice_after_hold_began(&ann, &ben, check, since).is_some()
+                        && sound_received(check, since)
+                            .is_some_and(|(first, last)| last - first >= HOLD_CHECKED)
                 },
             )
             .await;
@@ -2444,6 +2560,7 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
         );
         let with_sound = voice_delay(&ann, &ben).expect("Ben hears the voice before the announce");
         let (played, rate) = ben.host.played_since_clear();
+        let filled = ben.host.filled_since_record();
         let sound_before = tone_level(&played, rate, SOUND_HZ);
         let play = SoundPlayId::generate();
         ben.engine.soundboard(Soundboard::Announce {
@@ -2455,6 +2572,37 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
             sound_before < ABSENT_DBFS,
             "the sound is held: {sound_before}, {:?}",
             holding.held_loud
+        );
+        let after = ben.check().await;
+        let handled = after
+            .announced
+            .iter()
+            .find(|(_, announced, _)| *announced == play)
+            .map(|(.., at)| at.into_std())
+            .expect("the actor handled the announce");
+        let (began, _) = sound_received(&holding, since).expect("Ben holds the sound");
+        let (_, voice) = after
+            .voice_at
+            .iter()
+            .find(|(person, _)| *person == ann.account)
+            .expect("Ben receives Ann's voice");
+        let (gap, at) = longest_gap(began, handled, voice);
+        let silence = longest_silence(&played, rate, &filled, began, ann.hz);
+        println!(
+            "a hold of {:?}: the longest gap of the received voice {gap:?}, {at:?} after its \
+             start; the longest part of the output without it {silence:?}",
+            handled - began
+        );
+        assert!(
+            gap <= VOICE_GAP,
+            "Ben received no voice for {gap:?} from {at:?} after the first held frame on, in a \
+             hold of {:?}",
+            handled - began
+        );
+        assert!(
+            silence <= VOICE_GAP,
+            "Ben's sink played {silence:?} without the voice in a hold of {:?}",
+            handled - began
         );
         assert!(
             (with_sound - alone).abs() <= VOICE_BOUND_MS,
@@ -2471,6 +2619,30 @@ async fn the_voice_of_a_person_whose_sound_is_held_is_not_delayed() {
         });
     })
     .await;
+}
+
+#[test]
+fn a_voice_that_stops_at_the_hold_and_one_with_a_gap_inside_it_have_long_gaps() {
+    let began = std::time::Instant::now();
+    let at = |millis: u64| began + Duration::from_millis(millis);
+    let frames = |from: u64, to: u64| (from..to).step_by(10).map(at).collect::<Vec<_>>();
+    let ms = Duration::from_millis;
+    let whole = frames(0, 1_200);
+    assert_eq!(longest_gap(at(100), at(1_100), &whole).0, ms(10));
+    // Frames received before the hold only.
+    assert_eq!(
+        longest_gap(at(100), at(1_100), &frames(0, 100)),
+        (ms(1_000), ms(0))
+    );
+    // A gap that ends inside the hold.
+    let mut cut = frames(0, 310);
+    cut.extend(frames(800, 1_200));
+    assert_eq!(longest_gap(at(100), at(1_100), &cut), (ms(500), ms(200)));
+    // A voice that ends inside the hold.
+    assert_eq!(
+        longest_gap(at(100), at(1_100), &frames(0, 910)),
+        (ms(200), ms(800))
+    );
 }
 
 /// The picture of a person's camera that a listener sees holds these colours on its left and
@@ -2628,6 +2800,23 @@ async fn as_the_server_states(app: &App, room: &str, identity: &str) -> bool {
     server
 }
 
+/// The token of the next full new connection of the app has exactly these sources. The media
+/// server sends it after the update of the permission, so an app that follows the permission
+/// can still hold the token from before the update, and would join again with the permission
+/// from before it (ADR 0709).
+async fn until_token_has(app: &App, sources: &[&str]) {
+    app.until_check(
+        "the media server sent the token with the new permission",
+        |check| {
+            check
+                .refreshed_tokens
+                .last()
+                .is_some_and(|token| sources_of_token(token) == sources)
+        },
+    )
+    .await;
+}
+
 /// A full new connection of the call library has started and ended.
 async fn reconnected(app: &App) {
     step("the full new connection ends");
@@ -2762,24 +2951,24 @@ async fn the_shown_call_withholds_the_soundboard_until_the_media_server_allows_i
         let ben_id = account(&ben_at);
         let players = ann_at
             .api()
-            .create_server_role(&CreateServerRole {
-                color: None,
-                hoist: false,
-                name: "Players".to_owned(),
-                permissions: vec![ServerPermission::UseSoundboard],
-            })
+            .create_workspace_role(
+                room.workspace_id,
+                &CreateWorkspaceRole {
+                    color: None,
+                    hoist: false,
+                    name: "Players".to_owned(),
+                    permissions: vec![WorkspacePermission::PlaySounds],
+                },
+            )
             .await
             .unwrap();
         ann_at
             .api()
-            .assign_server_role(ben_id, players.id)
+            .assign_workspace_role(room.workspace_id, ben_id, players.id)
             .await
             .unwrap();
-        model_when(&ben_at, "Ben holds use soundboard", |model| {
-            model
-                .account
-                .server_permissions
-                .contains(&ServerPermission::UseSoundboard)
+        model_when(&ben_at, "Ben plays sounds", |model| {
+            model.workspaces[0].holds(WorkspacePermission::PlaySounds)
         })
         .await;
 
@@ -3366,8 +3555,8 @@ async fn the_end_of_a_block_during_the_soundboard_request_keeps_the_voice_and_th
 
 /// A withdrawal whose dead entry is still in the map when a full new connection of the call
 /// library starts while the source is taken (the check of dead entries is held, so the engine
-/// unpublishes nothing): the call library withdraws the entry and publishes the dead object
-/// again, and the media server refuses it, so no entry of the dead object stays and the media
+/// unpublishes nothing): the call library withdraws the entry and does not publish the dead
+/// object again without the permission, so no entry of the dead object stays and the media
 /// server holds no soundboard track. After the return one publication of a new track object is
 /// heard. A full new connection after the return publishes the dead object again; the test after
 /// this one covers that order.
@@ -3388,6 +3577,7 @@ async fn a_dead_entry_over_a_full_new_connection_while_the_source_is_taken_is_no
             check.soundboard == [old.clone()] && check.track.is_none()
         })
         .await;
+        until_token_has(&ann, &["camera"]).await;
         ann.engine.simulate_full_reconnect();
         reconnected(&ann).await;
         tokio::time::sleep(Duration::from_secs(1)).await;

@@ -288,13 +288,65 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .user_agent(concat!("junto-client/", env!("CARGO_PKG_VERSION")))
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static REQUEST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// How many values of [`RequestLimitForTest`] live on the thread.
+    static REQUEST_LIMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A window test: while this value lives, the transports made on its thread give a request
+/// another time limit; its drop, also in a panic, gives them the limit of before. It stays on
+/// the thread that made it, and its drop before that of a newer value of the thread panics.
+#[cfg(feature = "test-support")]
+#[must_use = "the limit holds only while the value lives"]
+#[derive(Debug)]
+pub struct RequestLimitForTest {
+    before: Option<Duration>,
+    depth: usize,
+    thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for RequestLimitForTest {
+    fn drop(&mut self) {
+        let depth = REQUEST_LIMITS.get();
+        assert!(
+            depth == self.depth || std::thread::panicking(),
+            "a request limit of a test was dropped while {depth} lived, before the newer ones"
+        );
+        REQUEST_LIMIT.set(self.before);
+        REQUEST_LIMITS.set(self.depth.saturating_sub(1));
+    }
+}
+
 impl ReqwestTransport {
+    /// A window test: the transports made on this thread while the returned value lives give
+    /// a request this time limit in place of the one of the client.
+    #[cfg(feature = "test-support")]
+    pub fn request_limit_for_test(limit: Duration) -> RequestLimitForTest {
+        let depth = REQUEST_LIMITS.get() + 1;
+        REQUEST_LIMITS.set(depth);
+        RequestLimitForTest {
+            before: REQUEST_LIMIT.replace(Some(limit)),
+            depth,
+            thread: std::marker::PhantomData,
+        }
+    }
+
     pub fn new() -> Result<Self, TransportError> {
         let built = |client: reqwest::Result<reqwest::Client>| {
             client.map_err(|error| {
                 TransportError::new(TransportErrorKind::Connect, error.without_url().to_string())
             })
         };
+        #[cfg(feature = "test-support")]
+        if let Some(limit) = REQUEST_LIMIT.get() {
+            return Ok(Self {
+                client: built(client_builder().timeout(limit).build())?,
+                files: built(client_builder().read_timeout(READ_TIMEOUT).build())?,
+            });
+        }
         Ok(Self {
             client: built(client_builder().timeout(REQUEST_TIMEOUT).build())?,
             files: built(client_builder().read_timeout(READ_TIMEOUT).build())?,
@@ -682,5 +734,41 @@ mod tests {
             headers[junto_protocol::message::GROUP_NAMES_HEADER],
             junto_protocol::message::GROUP_NAMES_OPTIONAL
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_request_limit_of_a_test_gives_the_limit_of_before_at_its_drop_also_in_a_panic() {
+        struct SetupFailed;
+        assert_eq!(REQUEST_LIMIT.get(), None);
+        let outer = ReqwestTransport::request_limit_for_test(Duration::from_secs(600));
+        let at_outer = REQUEST_LIMIT.get();
+        let inside = std::cell::Cell::new(None);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = ReqwestTransport::request_limit_for_test(Duration::from_secs(5));
+            inside.set(REQUEST_LIMIT.get());
+            std::panic::panic_any(SetupFailed);
+        }));
+        let after_inner = REQUEST_LIMIT.get();
+        drop(outer);
+        let after_outer = REQUEST_LIMIT.get();
+        assert!(unwound.is_err_and(|payload| payload.is::<SetupFailed>()));
+        assert_eq!(at_outer, Some(Duration::from_secs(600)));
+        assert_eq!(inside.get(), Some(Duration::from_secs(5)));
+        assert_eq!(after_inner, Some(Duration::from_secs(600)));
+        assert_eq!(after_outer, None);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_request_limit_of_a_test_dropped_before_a_newer_one_panics() {
+        let outer = ReqwestTransport::request_limit_for_test(Duration::from_secs(600));
+        let inner = ReqwestTransport::request_limit_for_test(Duration::from_secs(5));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outer)));
+        let after_outer = REQUEST_LIMIT.get();
+        drop(inner);
+        assert!(unwound.is_err());
+        assert_eq!(after_outer, Some(Duration::from_secs(5)));
+        assert_eq!(REQUEST_LIMIT.get(), Some(Duration::from_secs(600)));
     }
 }

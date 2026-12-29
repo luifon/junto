@@ -1,18 +1,21 @@
-//! The names of server permissions by the event revision of the reader (ADR 0216).
+//! The names of permissions by the event revision of the reader (ADR 0216).
 //!
 //! A reader receives no name of a permission that is newer than its revision: the REST
-//! answer and the text of a message of the event stream leave it out of every list of server
+//! answer and the text of a message of the event stream leave it out of every list of
 //! permissions. A whole-list write of a writer of an earlier revision keeps the stored value
 //! of every permission that the writer does not know. The stored data and the event log hold
 //! every permission.
 
+use junto_authz::{ServerPermission, ServerPermissions, WorkspacePermission, WorkspacePermissions};
+use junto_protocol::error::ErrorCode;
 use junto_protocol::events::EVENT_REVISION;
-use junto_protocol::{ServerPermission, ServerPermissions};
 use serde_json::Value;
 
-/// The fields that hold a list of server permissions in an answer, an event or an audit
-/// entry. A field of one of these names that holds workspace permissions is left as it is,
-/// because no workspace permission has the name of a server permission that a reader can lack.
+use crate::error::{ApiError, ApiResult};
+
+/// The fields that hold a list of server or workspace permissions in an answer, an event or
+/// an audit entry. No workspace permission has the name of a server permission, so a name
+/// that is left out names one permission.
 pub const FIELDS: [&str; 4] = ["permissions", "allow", "deny", "server_permissions"];
 
 tokio::task_local! { static REVISION: u32; }
@@ -40,17 +43,44 @@ pub fn written_over(
     stored.written_at(permissions, revision())
 }
 
-fn newer(revision: u32) -> Vec<&'static str> {
-    ServerPermission::ALL
-        .iter()
-        .filter(|permission| permission.revision() > revision)
-        .map(|permission| permission.name())
-        .collect()
+/// `stored` after a whole-list write of `permissions` of a workspace by the writer of the
+/// running request.
+pub fn workspace_written_over(
+    stored: WorkspacePermissions,
+    permissions: WorkspacePermissions,
+) -> WorkspacePermissions {
+    stored.written_at(permissions, revision())
 }
 
-/// Whether a reader of `revision` lacks a server permission of this build.
+/// Refuses a server role or a rule of one account that would hold `use_soundboard`: the
+/// workspace permission `play_sounds` replaced it, and nothing stores it (ADR 0312).
+pub fn require_given(permissions: ServerPermissions) -> ApiResult<()> {
+    if permissions.contains(ServerPermission::UseSoundboard) {
+        return Err(ApiError::new(
+            ErrorCode::PermissionReplaced,
+            "use_soundboard was replaced by the workspace permission play_sounds. Give \
+             “Play sounds” to a role of a workspace, with an updated Junto.",
+        ));
+    }
+    Ok(())
+}
+
+fn newer(revision: u32) -> Vec<&'static str> {
+    let server = ServerPermission::ALL
+        .iter()
+        .filter(|permission| permission.revision() > revision)
+        .map(|permission| permission.name());
+    let workspace = WorkspacePermission::ALL
+        .iter()
+        .filter(|permission| permission.revision() > revision)
+        .map(|permission| permission.name());
+    server.chain(workspace).collect()
+}
+
+/// Whether a reader of `revision` lacks a permission of this build.
 pub fn lacks_any(revision: u32) -> bool {
     !ServerPermissions::known_at(revision).contains_all(ServerPermissions::ALL)
+        || !WorkspacePermissions::known_at(revision).contains_all(WorkspacePermissions::ALL)
 }
 
 /// The text of a message of the event stream for a reader of `revision`.
@@ -66,7 +96,7 @@ pub fn projected_text(text: String, revision: u32) -> Result<String, serde_json:
     }
 }
 
-/// Leaves the names that a reader of `revision` does not know out of every list of server
+/// Leaves the names that a reader of `revision` does not know out of every list of
 /// permissions in `value`. True when something was left out.
 pub fn project(value: &mut Value, revision: u32) -> bool {
     let newer = newer(revision);
@@ -101,7 +131,6 @@ fn leave_out(value: &mut Value, newer: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use junto_protocol::WorkspacePermission;
     use serde_json::json;
 
     #[test]
@@ -111,9 +140,17 @@ mod tests {
             "event": { "allow": ["manage_soundboard"], "deny": [], "name": "use_soundboard" },
             "list": [{ "server_permissions": ["administrator", "manage_soundboard"] }],
             "other": ["use_soundboard"],
+            "rule": { "allow": ["speak", "play_sounds"], "deny": ["play_sounds"] },
         });
         let unchanged = value.clone();
-        assert!(!project(&mut value.clone(), 27));
+        assert!(!project(&mut value.clone(), 30));
+        let mut of_the_soundboard = value.clone();
+        assert!(project(&mut of_the_soundboard, 29));
+        assert_eq!(
+            of_the_soundboard["rule"],
+            json!({ "allow": ["speak"], "deny": [] })
+        );
+        assert_eq!(of_the_soundboard["permissions"], value["permissions"]);
         assert!(project(&mut value, 26));
         assert_eq!(
             value,
@@ -122,15 +159,16 @@ mod tests {
                 "event": { "allow": [], "deny": [], "name": "use_soundboard" },
                 "list": [{ "server_permissions": ["administrator"] }],
                 "other": ["use_soundboard"],
+                "rule": { "allow": ["speak"], "deny": [] },
             })
         );
         assert_ne!(value, unchanged);
-        assert!(lacks_any(0) && lacks_any(26) && !lacks_any(27));
+        assert!(lacks_any(0) && lacks_any(26) && lacks_any(29) && !lacks_any(30));
     }
 
     #[test]
-    fn no_workspace_permission_has_the_name_of_a_newer_server_permission() {
-        for name in newer(0) {
+    fn no_workspace_permission_has_the_name_of_a_server_permission() {
+        for name in ServerPermission::ALL.iter().map(|held| held.name()) {
             assert!(
                 WorkspacePermission::ALL
                     .iter()

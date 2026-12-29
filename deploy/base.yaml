@@ -1,7 +1,7 @@
 # The services of a Junto deployment, each defined once (ADR 0015). This file is not used
-# alone. one-host.yaml, two-hosts-data.yaml, two-hosts-public.yaml and local.yaml extend
-# these services and add what differs between the forms: networks, published ports and
-# addresses.
+# alone. one-host.yaml, two-hosts-data.yaml, two-hosts-public.yaml, main-host.yaml,
+# recordings-host.yaml and local.yaml extend these services and add what differs between
+# the forms: networks, published ports and addresses.
 #
 # Every setting comes from deploy/.env (see env.example). This file reads only settings that
 # have a default. A setting without a default, such as a secret, is read by the form that
@@ -346,3 +346,16 @@ services:
     mem_limit: ${JUNTO_LINK_MEMORY:-256m}
     cpus: ${JUNTO_LINK_CPUS:-1}
     pids_limit: ${JUNTO_LINK_PIDS:-2048}
+
+  # The files of the recordings between two hosts (ADR 0617). The two forms state the
+  # command, the rights and the network of each end.
+  share:
+    <<: *service
+    build:
+      context: images/share
+    read_only: true
+    tmpfs:
+      - /run
+      - /run/ganesha
+      - /var/lib/nfs
+      - /tmp

@@ -3,7 +3,11 @@
 # recordings and the settings file (docs/install.md, "Backup"; ADR 0018, ADR 0021). The
 # server holds every deletion of a file back from the first step to the last, so the files
 # of the archive are the ones that the copy of the database names. Run it on the host that
-# has the data: with one-host.yaml, two-hosts-data.yaml or local.yaml.
+# has the data: with one-host.yaml, two-hosts-data.yaml, main-host.yaml or local.yaml.
+#
+# With main-host.yaml the files of the recordings are on the recordings host. The backup
+# does not have them, and left-out names them (docs/install.md, "Recordings on a second
+# host").
 #
 #   deploy/backup.sh <form file> <new directory for the backup>
 #
@@ -23,17 +27,27 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 deploy=$(cd "$(dirname "$0")" && pwd)
-form=$(basename "$1")
 settings=${JUNTO_ENV_FILE:-$deploy/.env}
 destination=$2
 cd "$deploy"
 
-if [ ! -f "$form" ] || [ ! -f "$settings" ]; then
-    echo "backup: $deploy/$form or $settings does not exist" >&2
+# The form file, and after a colon the file that changes it: one-host.yaml:without-recorder.yaml.
+form=""
+for file in $(printf '%s' "$1" | tr ':' ' '); do
+    file=$(basename "$file")
+    if [ ! -f "$file" ]; then
+        echo "backup: $deploy/$file does not exist" >&2
+        exit 2
+    fi
+    form="${form:+$form -f }$file"
+done
+if [ -z "$form" ] || [ ! -f "$settings" ]; then
+    echo "backup: no form file is named, or $settings does not exist" >&2
     exit 2
 fi
 compose() {
-    docker compose --env-file "$settings" -f "$form" "$@"
+    # shellcheck disable=SC2086 # each word is an argument
+    docker compose --env-file "$settings" -f $form "$@"
 }
 runs() {
     [ "$(compose ps --status running --format '{{.Service}}' "$1" 2>/dev/null)" = "$1" ]
@@ -218,7 +232,8 @@ fi
 backup=""
 
 cp "$settings" "$destination/env"
-skipped=$(grep -c '^skip ' "$destination/left-out" || true)
+elsewhere=$(grep -c '^skip .* on_another_host$' "$destination/left-out" || true)
+skipped=$(($(grep -c '^skip ' "$destination/left-out" || true) - elsewhere))
 lost=$(grep -c '^absent ' "$destination/left-out" || true)
 (cd "$destination" && checksums database.dump files.tar env left-out schema > SHA256SUMS)
 written=1
@@ -230,6 +245,9 @@ if [ "$removed" -gt 0 ]; then
 fi
 if [ "$skipped" -gt 0 ]; then
     echo "backup: $skipped directories are not in the backup, because an upload or a recording had not ended. The file left-out names them."
+fi
+if [ "$elsewhere" -gt 0 ]; then
+    echo "backup: the files of $elsewhere recordings are not in the backup, because this server does not have them. Back up the recordings host itself (docs/install.md, \"Recordings on a second host\"). The file left-out names them."
 fi
 echo "backup: the file env holds the secrets of the deployment. Store the directory accordingly."
 if [ "$lost" -gt 0 ]; then

@@ -7,16 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use junto_protocol::access_token::{AccessTokenCreated, TokenAction};
 
+use junto_protocol::WorkspacePermission;
 use junto_protocol::auth::ChallengeOperation;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::invite::JoinRequest;
 use junto_protocol::roles::{ServerRole, WorkspaceRole};
 use junto_protocol::structure::{Category, Channel, Workspace};
-use junto_protocol::{ServerPermission, WorkspacePermission};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use crate::support::{DeviceKey, Member, TestServer};
+use crate::support::{DeviceKey, Member, TestServer, given_server_permissions};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Caller {
@@ -96,7 +96,7 @@ async fn world() -> World {
     let removed = server.join(&owner, "Removed").await;
     let administrator = server.join(&owner, "Administrator").await;
     server
-        .grant_server(&owner, &administrator, ServerPermission::ALL)
+        .grant_server(&owner, &administrator, &given_server_permissions())
         .await;
     server
         .grant_workspace(
@@ -1292,7 +1292,7 @@ async fn world() -> World {
             "/api/v1/call/sound",
             &[],
             json!({ "call_id": seat.join.call.id, "kind": "user", "duration_ms": 1000, "emoji": "🔔" }),
-            &forbidden,
+            &outside,
         ),
         operation(
             Method::DELETE,
@@ -1678,6 +1678,13 @@ async fn world() -> World {
             Method::GET,
             "/api/v1/workspaces/{workspace_id}/recording-retention",
             &[&ws],
+            none.clone(),
+            &forbidden,
+        ),
+        operation(
+            Method::GET,
+            "/api/v1/workspaces/{workspace_id}/recording-retention/effect/{days}",
+            &[&ws, &"30"],
             none.clone(),
             &forbidden,
         ),

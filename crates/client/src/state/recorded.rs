@@ -10,8 +10,8 @@ use junto_client_core::protocol::ids::{
     AccountId, ChannelId, RecordingId, RecordingSegmentId, ServerId,
 };
 use junto_client_core::protocol::recording::{
-    FileCheck, RecordingDetail, RecordingFailure, RecordingSegment, RecordingState, SegmentSource,
-    SegmentState,
+    FileCheck, RecordingDetail, RecordingFailure, RecordingSegment, RecordingService,
+    RecordingState, SegmentSource, SegmentState,
 };
 use junto_client_core::protocol::transcript::{
     LineSource, SegmentTranscription, SpeakerSeparation, TranscriptFailure, TranscriptLine,
@@ -237,6 +237,8 @@ pub struct TranscriptSource<'a> {
 /// A recording as its card shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardDetail {
+    /// The server does not reach the files now: none is opened or saved (ADR 0617).
+    pub away: bool,
     /// The name of the voice channel.
     pub channel: String,
     /// The day of the recording in words.
@@ -335,6 +337,8 @@ pub struct CardSource<'a> {
     /// The new request for the transcript is on its way.
     pub requesting: bool,
     pub refused: Option<&'a str>,
+    /// What the server states of its recordings (ADR 0617).
+    pub service: Option<RecordingService>,
 }
 
 fn name_of(account_id: AccountId, names: &HashMap<AccountId, String>) -> String {
@@ -709,6 +713,10 @@ fn shown(source: &CardSource<'_>, open: &OpenRecording, detail: &RecordingDetail
         .and_then(|starts| Duration::try_from(starts - began).ok())
         .filter(|late| *late >= LATE_VIDEO);
     CardDetail {
+        away: matches!(
+            source.service,
+            Some(RecordingService::Unavailable | RecordingService::NoRecorder)
+        ),
         video_late,
         channel: source.channel.to_owned(),
         day: text::day_or_today(local(began).date(), source.today),

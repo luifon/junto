@@ -16,7 +16,10 @@
 // participant sends the mute state of each local track again (`handle_resumed`). The close
 // stops the negotiations of the session before it unpublishes the tracks (`close`). After a
 // new connection of the session the track permissions are sent before the tracks are
-// published again (`handle_restarted`).
+// published again (`handle_restarted`); a track that was unpublished meanwhile or that the
+// participant may not send is not published again, a failed publication is tried again in the
+// session that replaced its own, and the room is connected again only when no session is being
+// restored and no track is being published again (`Recovery`).
 
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
@@ -39,7 +42,7 @@ use livekit_rpc::backend::{
 use livekit_signaling::{
     SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT, SIGNAL_CONNECT_TIMEOUT,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
 use proto::SignalTarget;
 use std::{
@@ -544,6 +547,18 @@ pub(crate) struct RoomSession {
     pub(crate) rpc_client: RpcClientManager,
     pub(crate) rpc_server: RpcServerManager,
     handle: AsyncMutex<Option<Handle>>,
+    // Modified: added.
+    recovery: Mutex<Recovery>,
+}
+
+/// Modified: added. What the room waits for before it is connected again. Full reconnects can
+/// overlap: a later one can start while the tracks of an earlier one are published again.
+#[derive(Default)]
+struct Recovery {
+    /// The session is being resumed or replaced.
+    restoring: bool,
+    /// The full reconnects whose tracks are being published again.
+    republishing: usize,
 }
 
 struct Handle {
@@ -634,7 +649,10 @@ impl Room {
             let e2ee_manager = e2ee_manager.clone();
             move |participant, publication| {
                 log::debug!("local track published: {}", publication.sid());
-                let track = publication.track().unwrap();
+                // Modified: the publication can have been taken since its entry was made.
+                let Some(track) = publication.track() else {
+                    return;
+                };
                 let event = RoomEvent::LocalTrackPublished {
                     participant: participant.clone(),
                     publication: publication.clone(),
@@ -764,6 +782,7 @@ impl Room {
             rpc_client: RpcClientManager::new(),
             rpc_server: RpcServerManager::new(),
             handle: Default::default(),
+            recovery: Default::default(),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
 
@@ -1677,7 +1696,23 @@ impl RoomSession {
         self.dispatcher.dispatch(&RoomEvent::Moved { room: info.clone() });
     }
 
+    /// Modified: added. A part of the recovery has ended. After the last one the room is
+    /// connected again.
+    fn recovered(&self, part: impl FnOnce(&mut Recovery)) {
+        let mut recovery = self.recovery.lock();
+        part(&mut recovery);
+        if recovery.restoring
+            || recovery.republishing > 0
+            || self.info.read().state == ConnectionState::Disconnected
+        {
+            return;
+        }
+        self.update_connection_state(ConnectionState::Connected);
+        self.dispatcher.dispatch(&RoomEvent::Reconnected);
+    }
+
     fn handle_resuming(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        self.recovery.lock().restoring = true; // Modified: added.
         if self.update_connection_state(ConnectionState::Reconnecting) {
             self.dispatcher.dispatch(&RoomEvent::Reconnecting);
         }
@@ -1686,8 +1721,8 @@ impl RoomSession {
     }
 
     fn handle_resumed(self: &Arc<Self>, tx: oneshot::Sender<()>) {
-        self.update_connection_state(ConnectionState::Connected);
-        self.dispatcher.dispatch(&RoomEvent::Reconnected);
+        // Modified: through `recovered`.
+        self.recovered(|recovery| recovery.restoring = false);
 
         // Modified: a mute request written to the lost signal connection is not repeated
         // otherwise, and the media server would hold the state from before it.
@@ -1719,6 +1754,8 @@ impl RoomSession {
     }
 
     fn handle_restarting(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        self.recovery.lock().restoring = true; // Modified: added.
+
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
         for (_, participant) in participants.iter() {
@@ -1733,17 +1770,21 @@ impl RoomSession {
     }
 
     fn handle_restarted(self: &Arc<Self>, tx: oneshot::Sender<()>) {
-        let _ = tx.send(());
+        // Modified: the tracks are read before the answer lets the engine end the
+        // reconnection. No track can be published until then, so each of these belongs to the
+        // session before, and every track that is published later belongs to the new one.
+        let published_tracks = self.local_participant.track_publications();
+        {
+            let mut recovery = self.recovery.lock();
+            recovery.restoring = false;
+            recovery.republishing += 1;
+        }
 
         // Ensure the SFU knows about existing data track publications.
         _ = self.local_dt_input.send(dt::local::InputEvent::RepublishTracks);
 
         // Ensure SFU continues delivering packets for existing data track subscriptions.
         _ = self.remote_dt_input.send(dt::remote::InputEvent::ResendSubscriptionUpdates);
-
-        // Unpublish and republish every track
-        // At this time we know that the RtcSession is successfully restarted
-        let published_tracks = self.local_participant.track_publications();
 
         // we need to update the track subscription permissions after reconnection
         let local_participant = self.local_participant.clone();
@@ -1753,16 +1794,25 @@ impl RoomSession {
         tokio::spawn({
             let session = self.clone();
             async move {
+                #[cfg(feature = "test-support")]
+                local_participant.held(participant::HeldPublication::Installed).await;
+
                 // Modified: the session that connected anew holds no track permissions, and
-                // every participant could receive each track that is published again until
-                // the permissions are sent after the last one. They are also sent before.
+                // every participant could receive each track that is published in it until
+                // the permissions are sent after the last one. They are also sent before the
+                // answer lets the engine end the reconnection: a request of an earlier
+                // reconnect or of the application can wait for that. The send does not wait
+                // for the reconnection, and this task leaves the events of the room free.
                 local_participant.update_track_subscription_permissions().await;
+                let _ = tx.send(());
+
+                #[cfg(feature = "test-support")]
+                local_participant.held(participant::HeldPublication::Again).await;
 
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                // Unpublish and republish every track
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish_session = session.clone();
                     let republish = async move {
@@ -1773,25 +1823,53 @@ impl RoomSession {
                         // it through to the FFI layer / language bindings,
                         // which use it to find the existing publication
                         // object and update it in place.
-                        let previous_sid = publication.sid();
-                        let _ = lp.unpublish_track(&previous_sid).await;
-                        match lp.publish_track(track.clone(), publication.publish_options()).await {
-                            Ok(new_publication) => {
-                                republish_session.dispatcher.dispatch(
-                                    &RoomEvent::LocalTrackRepublished {
-                                        previous_sid,
-                                        publication: new_publication,
-                                        track: track.clone(),
-                                        participant: lp.clone(),
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                log::error!(
-                                    "failed to republish track {} after rtc_engine restarted: {}",
-                                    track.name(),
-                                    err
-                                )
+                        //
+                        // Modified: a track that was unpublished since it was read, by
+                        // the application or by another full reconnect, is left to it.
+                        let Some((publication, track, _)) = lp.take_publication(&previous_sid)
+                        else {
+                            return;
+                        };
+                        let options = publication.publish_options();
+                        loop {
+                            let engine = &republish_session.rtc_engine;
+                            let rtc_session = engine.session();
+                            match lp.publish_track(track.clone(), options.clone()).await {
+                                Ok(new_publication) => {
+                                    republish_session.dispatcher.dispatch(
+                                        &RoomEvent::LocalTrackRepublished {
+                                            previous_sid,
+                                            publication: new_publication,
+                                            track: track.clone(),
+                                            participant: lp.clone(),
+                                        },
+                                    );
+                                    return;
+                                }
+                                // Modified: the application publishes it when it may.
+                                Err(RoomError::Engine(EngineError::NotPermitted)) => {
+                                    log::info!(
+                                        "track {} is not permitted and not published again",
+                                        track.name()
+                                    );
+                                    return;
+                                }
+                                // Modified: the next session gets the track.
+                                Err(err) if engine.is_replaced(&rtc_session) => {
+                                    log::warn!(
+                                        "track {} is published again in the next session: {}",
+                                        track.name(),
+                                        err
+                                    );
+                                }
+                                Err(err) => {
+                                    log::error!(
+                                        "failed to republish track {} after rtc_engine restarted: {}",
+                                        track.name(),
+                                        err
+                                    );
+                                    return;
+                                }
                             }
                         }
                     };
@@ -1804,8 +1882,8 @@ impl RoomSession {
 
                 local_participant.update_track_subscription_permissions().await;
 
-                session.update_connection_state(ConnectionState::Connected);
-                session.dispatcher.dispatch(&RoomEvent::Reconnected);
+                // Modified: through `recovered`.
+                session.recovered(|recovery| recovery.republishing -= 1);
             }
         });
     }

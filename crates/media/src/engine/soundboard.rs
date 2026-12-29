@@ -251,6 +251,9 @@ pub struct SoundboardCheck {
     /// For each received soundboard track, by its identifier: when its task received each
     /// frame that is not quiet.
     pub loud_at: Vec<Vec<Instant>>,
+    /// For each received voice: the person, and when its task received each of the last frames
+    /// that hold sound (`LevelCell::loud_at`).
+    pub voice_at: Vec<(AccountId, Vec<std::time::Instant>)>,
     /// For each answer to a publication of the own track: whether the microphone publication
     /// started after its request, while no microphone publication ran at the request.
     pub microphone_during: Vec<bool>,
@@ -273,6 +276,19 @@ pub struct SoundboardCheck {
     pub mute_changes: Vec<(TrackSid, bool)>,
     /// For each announce that the actor handled: the person, the play and when.
     pub announced: Vec<(AccountId, SoundPlayId, Instant)>,
+    /// For each play that the actor started on the own track, in their order: from when it
+    /// unmuted the track for that play, and whether the track was unmuted already, as by a
+    /// priming that the play cut.
+    pub play_unmutes: Vec<(Instant, bool)>,
+    /// Every mute event of an audio publication of source Unknown of another person: its
+    /// identifier, whether it was a mute (true) or an unmute (false), and when the actor
+    /// handled it.
+    pub remote_mutes: Vec<(TrackSid, bool, Instant)>,
+    /// The tokens that the media server sent in the place of the one of the join, in their
+    /// order: the last one is the token of the next full new connection.
+    pub refreshed_tokens: Vec<String>,
+    /// When the actor read this check.
+    pub at: Instant,
 }
 
 /// A remote audio track of this source is a soundboard track, whatever its name: none
@@ -416,17 +432,12 @@ fn settled(
         && engine == Connection::Connected
 }
 
-/// An entry of a dead object is unpublished now only when a settled read of it holds and the
-/// entry has the identifier of its track; otherwise it waits and is read again.
-fn unpublish_now(
-    entry: &TrackSid,
-    sid_before: &TrackSid,
-    before: ConnectionState,
-    after: ConnectionState,
-    sid_after: &TrackSid,
-    engine: Connection,
-) -> bool {
-    entry == sid_before && settled(sid_before, before, after, sid_after, engine)
+/// An entry of a dead object is unpublished now only when it has the identifier of its track,
+/// before and after the read; otherwise it waits and is read again. The connection does not
+/// count: the call library publishes an entry again after a full new connection only when it
+/// takes the entry itself, so an entry that is unpublished before that does not return.
+fn unpublish_now(entry: &TrackSid, sid_before: &TrackSid, sid_after: &TrackSid) -> bool {
+    entry == sid_before && sid_before == sid_after
 }
 
 /// The own publication is lost only when a settled read finds it absent.
@@ -1779,12 +1790,18 @@ pub(super) struct State {
     mute_rankings: u64,
     #[cfg(feature = "test-support")]
     mute_changes: Vec<(TrackSid, bool)>,
+    #[cfg(feature = "test-support")]
+    pub(super) refreshed_tokens: Vec<String>,
     /// The room event that the actor handles now is a mute event: true for a mute, false for
     /// an unmute.
     #[cfg(feature = "test-support")]
     pub(super) mute_event: Option<bool>,
     #[cfg(feature = "test-support")]
     announced: Vec<(AccountId, SoundPlayId, Instant)>,
+    #[cfg(feature = "test-support")]
+    play_unmutes: Vec<(Instant, bool)>,
+    #[cfg(feature = "test-support")]
+    remote_mutes: Vec<(TrackSid, bool, Instant)>,
 }
 
 impl State {
@@ -1840,9 +1857,15 @@ impl State {
             #[cfg(feature = "test-support")]
             mute_changes: Vec::new(),
             #[cfg(feature = "test-support")]
+            refreshed_tokens: Vec::new(),
+            #[cfg(feature = "test-support")]
             mute_event: None,
             #[cfg(feature = "test-support")]
             announced: Vec::new(),
+            #[cfg(feature = "test-support")]
+            play_unmutes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            remote_mutes: Vec::new(),
         }
     }
 
@@ -2309,10 +2332,17 @@ impl Engine {
         &self,
     ) -> impl Future<Output = Option<SoundboardCheck>> + Send + 'static + use<> {
         let (reply, check) = oneshot::channel();
+        self.soundboard_check_to(reply);
+        async move { check.await.ok() }
+    }
+
+    /// Sends the soundboard of this engine to `reply` once the engine has taken every command
+    /// that was given to it before.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn soundboard_check_to(&self, reply: oneshot::Sender<SoundboardCheck>) {
         let _ = self
             .commands
             .send(Command::Soundboard(Message::Check(reply)));
-        async move { check.await.ok() }
     }
 
     #[cfg(feature = "test-support")]
@@ -2503,12 +2533,10 @@ impl Actor {
         self.arm_soundboard_tick();
     }
 
-    /// Unpublishes every entry of the map whose track is a dead object. Each is read in a
-    /// settled read and unpublished with no wait between the read and
-    /// `LocalParticipant::unpublish_track`, so that a full new connection of the call library
-    /// does not copy the entry while it is unpublished. Returns whether such an entry stays.
+    /// Unpublishes every entry of the map whose track is a dead object, also while the call
+    /// library connects anew, before it publishes the entry again. Returns whether such an
+    /// entry stays.
     fn soundboard_dead(&mut self) -> bool {
-        let engine = self.connection();
         let (Some(room), Some(own)) = (&self.room, &mut self.soundboard.own) else {
             return false;
         };
@@ -2531,10 +2559,8 @@ impl Actor {
         let mut stays = false;
         for track in found {
             let sid_before = track.sid();
-            let before = room.connection_state();
             let entry =
                 our_publication(room, &track.rtc_track().id()).map(|publication| publication.sid());
-            let after = room.connection_state();
             let sid_after = track.sid();
             let Some(entry) = entry else {
                 continue;
@@ -2554,7 +2580,7 @@ impl Actor {
                 stays = true;
                 continue;
             }
-            if !unpublish_now(&entry, &sid_before, before, after, &sid_after, engine) {
+            if !unpublish_now(&entry, &sid_before, &sid_after) {
                 stays = true;
                 continue;
             }
@@ -3132,9 +3158,18 @@ impl Actor {
         }
         let room = self.room.as_ref();
         let mut settled = true;
+        #[cfg(feature = "test-support")]
+        let unmuted = own
+            .track_id()
+            .and_then(|id| our_publication(room?, id))
+            .is_some_and(|publication| !publication.is_muted());
         let started = own.start(self.mixer.add(board.volume), now, |own| {
             settled = set_mute(own, room);
         });
+        #[cfg(feature = "test-support")]
+        if started {
+            board.play_unmutes.push((now, unmuted));
+        }
         self.settle_soundboard_mute(settled);
         started
     }
@@ -3294,6 +3329,14 @@ impl Actor {
         participant: &RemoteParticipant,
         publication: &TrackPublication,
     ) {
+        #[cfg(feature = "test-support")]
+        if publication.kind() == TrackKind::Audio
+            && takes(publication.source())
+            && let Some(muted) = self.soundboard.mute_event
+        {
+            let event = (publication.sid(), muted, Instant::now());
+            self.soundboard.remote_mutes.push(event);
+        }
         let people = self
             .soundboard
             .received
@@ -3475,6 +3518,11 @@ impl Actor {
                         .unwrap_or_default()
                 })
                 .collect(),
+            voice_at: self
+                .remotes
+                .values()
+                .filter_map(|remote| Some((remote.account_id?, remote.level.loud_at())))
+                .collect(),
             microphone_during: self.soundboard.microphone_during.clone(),
             primings: self
                 .soundboard
@@ -3489,6 +3537,10 @@ impl Actor {
             mute_rankings: self.soundboard.mute_rankings,
             mute_changes: self.soundboard.mute_changes.clone(),
             announced: self.soundboard.announced.clone(),
+            play_unmutes: self.soundboard.play_unmutes.clone(),
+            remote_mutes: self.soundboard.remote_mutes.clone(),
+            refreshed_tokens: self.soundboard.refreshed_tokens.clone(),
+            at: Instant::now(),
         }
     }
 }

@@ -15,6 +15,7 @@ ADR 0007 states that a health endpoint reports whether the database and LiveKit 
 - `media_server` is `true` when the last admission check reached the media server, `false` when it did not, and `null` on a server without a media server (ADR 0509). The route sends no request to the media server.
 - `failing_call_rooms` is the number of rooms whose admission check failed 3 times in a row and has not succeeded since (ADR 0509). It is 0 on a server without a media server.
 - The body also has `storage_low`: `true` while the free disk space of the recordings is at or below the reserve, `false` above it, and `null` on a server without a recorder and when the free space cannot be read (ADR 0605).
+- With the recordings on another host the body has `recordings_reachable` (ADR 0617). A server whose recordings host is absent is healthy, and the free space of that host does not count in `storage_low` while it is absent.
 - The status depends on the database only. A server that reaches its database and not its media server answers 200.
 - Otherwise the response is 503 with the error `unavailable` in the error body of ADR 0205, and `Retry-After: 1`.
 - The body states nothing else about the server.

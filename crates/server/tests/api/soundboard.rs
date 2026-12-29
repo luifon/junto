@@ -4,7 +4,7 @@ use junto_protocol::audit::AuditPage;
 use junto_protocol::error::ErrorCode;
 use junto_protocol::roles::ServerRole;
 use junto_protocol::soundboard::{self, MOST_SOUNDS, ServerSound};
-use junto_protocol::{ServerPermission, ServerPermissions};
+use junto_protocol::{ServerPermission, ServerPermissions, WorkspacePermission};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -151,8 +151,14 @@ async fn a_manager_adds_changes_and_removes_sounds_that_a_user_lists_and_downloa
     server
         .grant_server(owner, &manager, &[ServerPermission::ManageSoundboard])
         .await;
+    let workspace_id = server.default_workspace(owner).await.id;
     server
-        .grant_server(owner, &user, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            &user,
+            workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
 
     let bytes = tone(48_000);
@@ -285,7 +291,7 @@ async fn a_manager_adds_changes_and_removes_sounds_that_a_user_lists_and_downloa
         ]
     );
 
-    // The events reach the holders of `use_soundboard`.
+    // The events reach the holders of `play_sounds`.
     let audiences: Vec<(String, Value)> =
         sqlx::query_as("select kind, audience from events where kind like 'server_sound_%'")
             .fetch_all(&server.db)
@@ -293,10 +299,7 @@ async fn a_manager_adds_changes_and_removes_sounds_that_a_user_lists_and_downloa
             .unwrap();
     assert_eq!(audiences.len(), 5);
     for (_, audience) in audiences {
-        assert_eq!(
-            audience,
-            json!({ "to": "server_permission", "permission": "use_soundboard" }),
-        );
+        assert_eq!(audience, json!({ "to": "sound_players" }),);
     }
 }
 
@@ -442,6 +445,7 @@ async fn a_sound_whose_commit_postgresql_refuses_keeps_its_directory_until_unnam
     let roots = junto_server::backup::Roots {
         attachments: Some(board.directory.0.clone()),
         recordings: None,
+        recordings_elsewhere: false,
         exports: None,
     };
     let later = time::OffsetDateTime::now_utc()
@@ -564,7 +568,7 @@ async fn a_name_with_a_control_character_is_refused_when_added_and_when_changed(
 }
 
 #[tokio::test]
-async fn the_sound_events_reach_the_streams_of_the_holders_of_use_soundboard() {
+async fn the_sound_events_reach_the_streams_of_the_holders_of_play_sounds() {
     use junto_protocol::events::{Event, Level};
 
     let board = Board::open().await;
@@ -572,8 +576,14 @@ async fn the_sound_events_reach_the_streams_of_the_holders_of_use_soundboard() {
     let user = server.join(owner, "User").await;
     let manager = server.join(owner, "Manager").await;
     let plain = server.join(owner, "Plain").await;
+    let workspace_id = server.default_workspace(owner).await.id;
     server
-        .grant_server(owner, &user, &[ServerPermission::UseSoundboard])
+        .grant_workspace(
+            owner,
+            &user,
+            workspace_id,
+            &[WorkspacePermission::PlaySounds],
+        )
         .await;
     server
         .grant_server(owner, &manager, &[ServerPermission::ManageSoundboard])

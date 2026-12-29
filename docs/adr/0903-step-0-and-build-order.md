@@ -15,6 +15,7 @@ Step 0:
 - Step 0 is a set of eight technical tests that run before product code. Product code starts after the results of step 0 are recorded in `docs/step-0/README.md` and in the affected ADRs.
 - Each test has a stated result that passes or fails.
 - A failure changes the design or removes a feature from the first version. The results of step 0 can remove a feature from the first version. They do not add to it.
+- The programs of the tests stay in `spikes/` as evidence, with their `Cargo.lock`. A lock file there gets the updates for a security advisory or a yanked version like the one of the workspace, so that no lock file of the repository names a version with a known vulnerability. `spikes/README.md` states the check and the one notice without a fixed version. CI does not check these files.
 - The tests are:
   1. Sound capture on each of the three systems (ADR 0502).
   2. gpui on each system, and one fixed set of dependency revisions (ADR 0701, ADR 0702).

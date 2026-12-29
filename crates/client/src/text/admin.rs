@@ -424,6 +424,28 @@ pub const FILE_RETENTION_HELP: &str = "The server removes the files of messages 
 pub const RECORDING_RETENTION: &str = "Recordings";
 pub const RECORDING_RETENTION_HELP: &str =
     "The server removes the recordings of this workspace after this time. From 1 to 36500 days.";
+pub const DELETE_AND_SAVE: &str = "Delete and save";
+
+/// The question before a time limit that deletes recordings at once (ADR 0617).
+pub fn recordings_to_delete(days: u32, count: Option<u64>) -> String {
+    let limit = if days == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{days} days")
+    };
+    match count {
+        Some(1) => format!(
+            "1 recording is older than {limit}. It is deleted at once, and nobody can restore it."
+        ),
+        Some(count) => format!(
+            "{count} recordings are older than {limit}. They are deleted at once, and nobody \
+             can restore them."
+        ),
+        None => format!(
+            "Every recording older than {limit} is deleted at once, and nobody can restore it."
+        ),
+    }
+}
 pub const DIRECT_RETENTION: &str = "Files of direct messages";
 pub const DIRECT_RETENTION_HELP: &str = "The server removes the files of direct messages of the whole server after this time. \
      From 1 to 36500 days.";

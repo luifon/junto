@@ -345,6 +345,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 changed = appearance.changed(), if self.appearance_enabled => {
                     if changed.is_err() { return End::Close(CloseCode::Stopping); }
                     self.appearance_dirty = true;
+                    self.pending = true;
                 }
                 changed = held.changed() => {
                     if changed.is_err() {
@@ -357,7 +358,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     /// Does the next thing that waits, in this order: a control message, the answer to a
-    /// `subscribe`, the rest of an interrupted write, a batch of events.
+    /// `subscribe`, the rest of an interrupted write, a change of presence, a typing notice, a
+    /// batch of events. The signal of a changed appearance waits until no events wait.
     async fn work(&mut self, held: bool) -> Result<Step, End> {
         if let Some(control) = self.control.front() {
             let frame = text(&control.message, self.revision)?;
@@ -421,14 +423,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             }
             return Ok(Step::Again);
         }
-        if self.appearance_dirty && self.appearance_enabled && self.subscription.is_some() {
-            self.appearance_dirty = false;
-            self.control.push_back(Control {
-                message: ServerMessage::AppearanceChanged {},
-                starts: None,
-            });
-            return Ok(Step::Again);
-        }
         if let Some((place, lifetime_ms)) = self.typing_asked.pop_front() {
             let (app, who, id) = (self.app.clone(), self.who, self.link.id());
             return Ok(
@@ -444,7 +438,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             );
         }
         if self.pending && self.subscription.is_some() && !held {
-            return self.deliver().await;
+            let step = self.deliver().await?;
+            if !matches!(step, Step::Idle) {
+                return Ok(step);
+            }
+        }
+        // The client puts its state away at this signal and skips the events after it until
+        // the next `subscribe`, so the waiting events, which can hold the notice of the same
+        // change, go first (ADR 0309).
+        if self.appearance_dirty
+            && self.appearance_enabled
+            && self.subscription.is_some()
+            && !self.pending
+        {
+            self.appearance_dirty = false;
+            self.control.push_back(Control {
+                message: ServerMessage::AppearanceChanged {},
+                starts: None,
+            });
+            return Ok(Step::Again);
         }
         Ok(Step::Idle)
     }
@@ -941,7 +953,7 @@ mod tests {
                         name: "Players".to_owned(),
                         permissions: vec![
                             ServerPermission::CreateInvites,
-                            ServerPermission::UseSoundboard,
+                            ServerPermission::ManageSoundboard,
                         ],
                     },
                 },
@@ -963,11 +975,11 @@ mod tests {
         .await
         .unwrap_or_default();
         assert!(earlier.contains("create_invites"), "{earlier}");
-        assert!(!earlier.contains("use_soundboard"), "{earlier}");
+        assert!(!earlier.contains("manage_soundboard"), "{earlier}");
         let current = crate::permission_names::with_revision(0, frame(27))
             .await
             .unwrap_or_default();
-        assert!(current.contains("use_soundboard"), "{current}");
+        assert!(current.contains("manage_soundboard"), "{current}");
     }
 
     #[test]

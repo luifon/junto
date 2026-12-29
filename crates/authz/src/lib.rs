@@ -12,8 +12,8 @@ pub use evaluate::authorize;
 pub use model::{
     Acquaintance, Actor, Admission, AuditScope, Authorship, ChannelContent, ChannelGrant,
     ChannelScope, Contact, Decision, Denial, Departing, HeldRole, Membership, MessagePlace,
-    OverlappingOverride, OwnerAction, Participation, Permanence, Position, Reach, Request, RoleKey,
-    RoleOverride, Target, WorkspaceScope,
+    OverlappingOverride, OwnerAction, Participation, Permanence, PlaysSounds, Position, Reach,
+    Request, RoleKey, RoleOverride, Target, WorkspaceScope,
 };
 pub use permissions::{
     ServerPermission, ServerPermissions, WorkspacePermission, WorkspacePermissions,

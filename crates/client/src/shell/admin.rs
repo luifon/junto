@@ -36,7 +36,7 @@ use crate::state::admin::view::person::{PersonPageView, PersonSettings};
 use crate::state::admin::view::{
     AdminView, CategorySettings, ChannelPageView, ChannelSettings, Scope, ServerPage,
 };
-use crate::state::admin::{AdminOpen, AdminPage, AskKind, ChannelPage, PersonPage};
+use crate::state::admin::{AdminOpen, AdminPage, AskKind, ChannelPage, Made, PersonPage};
 use crate::text;
 use crate::theme::{Theme, theme, u};
 use crate::ui::{
@@ -626,6 +626,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.admin.mode = mode;
+        self.state.update(cx, |state, cx| {
+            state.dismiss_admin_made(AskKind::RecordingRetention, cx);
+        });
         self.admin.move_group = None;
         self.admin.invalid = None;
         self.admin.sent = None;
@@ -797,6 +800,15 @@ impl Shell {
                 self.admin.move_group = None;
             }
             Some(crate::state::admin::AskState::Refused(_)) => self.admin.sent = None,
+            // The answer is a question, which takes the place of the form (ADR 0617).
+            None if view
+                .made
+                .iter()
+                .any(|made| matches!(made, Made::RecordingsToDelete { .. }))
+                && what == AskKind::RecordingRetention =>
+            {
+                self.admin.sent = None;
+            }
             None => {
                 self.admin.sent = None;
                 // The answer arrives while the person can be pointing at a control under

@@ -9,8 +9,8 @@ pub mod visibility;
 use std::collections::{HashMap, HashSet};
 
 use junto_authz::{
-    Actor, ChannelScope, Decision, HeldRole, Membership, Override, Position, Reach, Request,
-    RoleKey, RoleOverride, Target, WorkspaceScope, authorize,
+    Actor, ChannelScope, Decision, HeldRole, Membership, Override, PlaysSounds, Position, Reach,
+    Request, RoleKey, RoleOverride, Target, WorkspaceScope, authorize,
 };
 use junto_authz::{ServerPermission, ServerPermissions, WorkspacePermission};
 use junto_protocol::error::ErrorCode;
@@ -458,6 +458,56 @@ impl Access {
                 })
             })
             .collect()
+    }
+
+    /// Whether the caller holds `play_sounds` in a workspace that it is a member of, or in a
+    /// voice channel of one (ADR 0312). An administrator holds it everywhere.
+    pub async fn plays_sounds(&self, connection: &mut PgConnection) -> ApiResult<PlaysSounds> {
+        let permission = WorkspacePermission::PlaySounds;
+        if self.actor.is_administrator() {
+            return Ok(PlaysSounds::Somewhere);
+        }
+        let candidates: Vec<WorkspaceId> = sqlx::query_scalar(
+            "select m.workspace_id from workspace_members m
+             where m.account_id = $1 and (
+                 exists (select 1 from workspace_roles r
+                         where r.workspace_id = m.workspace_id and r.permissions & $2 <> 0
+                           and (r.is_everyone or exists (
+                               select 1 from member_roles h
+                               where h.role_id = r.id and h.account_id = $1)))
+                 or exists (select 1 from effective_channel_overrides o
+                            where o.workspace_id = m.workspace_id and o.allow & $2 <> 0)
+                 or exists (select 1 from effective_channel_person_overrides o
+                            where o.workspace_id = m.workspace_id and o.account_id = $1
+                              and o.allow & $2 <> 0))
+             order by m.workspace_id",
+        )
+        .bind(self.account_id)
+        .bind(db::workspace_bits(permission.into()))
+        .fetch_all(&mut *connection)
+        .await?;
+        for workspace_id in candidates {
+            let scope = self.workspace(&mut *connection, workspace_id).await?;
+            let request = Request::Workspace {
+                scope: &scope,
+                permission,
+            };
+            if self.allows(request) {
+                return Ok(PlaysSounds::Somewhere);
+            }
+            let channels = self
+                .workspace_channels(&mut *connection, workspace_id, &scope)
+                .await?;
+            if channels.iter().any(|(record, scope)| {
+                record.channel.kind == ChannelKind::Voice
+                    && record.deleted_at.is_none()
+                    && record.archived_at.is_none()
+                    && self.allows(Request::Channel { scope, permission })
+            }) {
+                return Ok(PlaysSounds::Somewhere);
+            }
+        }
+        Ok(PlaysSounds::Nowhere)
     }
 
     pub fn target(&self, account_id: AccountId) -> Target {

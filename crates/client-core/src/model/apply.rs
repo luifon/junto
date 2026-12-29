@@ -180,17 +180,24 @@ impl Part {
                 _ => false,
             },
             Self::AttachmentLimits => matches!(event, Event::AttachmentLimitsChanged { .. }),
-            Self::UnreadThreads => matches!(
-                event,
-                Event::MessageChanged {
-                    place: MessagePlace::Channel { .. },
-                    ..
-                } | Event::MessageMarkedUnread { .. }
-                    | Event::ThreadRead { .. }
-                    | Event::NotificationChanged { .. }
-                    | Event::MessageMentioned { .. }
-                    | Event::ThreadFollowChanged { .. }
-            ),
+            // A notice event that states the notice while the lists follow the events
+            // changes only the notices: applied again after this answer, it would put back
+            // a notice that a later event marked read (ADR 0719).
+            Self::UnreadThreads => match event {
+                Event::NotificationChanged { notice, .. } => {
+                    notice.is_none() || !model.lists_follow_events
+                }
+                _ => matches!(
+                    event,
+                    Event::MessageChanged {
+                        place: MessagePlace::Channel { .. },
+                        ..
+                    } | Event::MessageMarkedUnread { .. }
+                        | Event::ThreadRead { .. }
+                        | Event::MessageMentioned { .. }
+                        | Event::ThreadFollowChanged { .. }
+                ),
+            },
             Self::ThreadHead(_) => matches!(
                 event,
                 Event::ChannelCreated { .. } | Event::ChannelDeleted { .. }
@@ -932,6 +939,9 @@ impl ServerModel {
             }
             Event::AttachmentLimitsChanged { limits } => {
                 self.attachment_limits = Some(limits.clone());
+            }
+            Event::RecordingServiceChanged { service } => {
+                self.recording_service = Some(*service);
             }
             Event::ServerLogoChanged { logo } => {
                 self.logo = LogoState::Stated(logo.clone());

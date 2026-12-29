@@ -17,6 +17,9 @@ pub const DIRECT_BATCH_QUERY: &str =
 pub const RECORDING_BATCH_QUERY: &str = "select id from recordings where workspace_id=$3
     and state in ('ready','partly_failed','failed') and requested_at<=$1-make_interval(days=>$4)
     order by requested_at,id limit $2";
+/// The recordings that a time limit of `$3` days deletes at the time `$1`.
+pub const RECORDINGS_OLDER_QUERY: &str = "select count(*) from recordings where workspace_id=$2
+    and state in ('ready','partly_failed','failed') and requested_at<=$1-make_interval(days=>$3)";
 pub const NOTICE_CAP_QUERY: &str = "delete from notifications where account_id=$1 and id in(
     select id from notifications where account_id=$1 order by created_at desc,id desc offset 500 limit $2)";
 

@@ -24,6 +24,8 @@ needed() {
         one-host) echo "JUNTO_POSTGRES_PASSWORD JUNTO_LIVEKIT_API_KEY JUNTO_LIVEKIT_API_SECRET JUNTO_REDIS_PASSWORD JUNTO_MODELS_DIR JUNTO_SERVER_HOST JUNTO_LIVEKIT_HOST JUNTO_TURN_HOST JUNTO_PUBLIC_IP JUNTO_ACME_EMAIL" ;;
         two-hosts-data) echo "JUNTO_POSTGRES_PASSWORD JUNTO_LIVEKIT_API_KEY JUNTO_LIVEKIT_API_SECRET JUNTO_REDIS_PASSWORD JUNTO_MODELS_DIR JUNTO_SERVER_HOST JUNTO_LIVEKIT_HOST JUNTO_PUBLIC_IP" ;;
         two-hosts-public) echo "JUNTO_LIVEKIT_API_KEY JUNTO_LIVEKIT_API_SECRET JUNTO_REDIS_PASSWORD JUNTO_SERVER_HOST JUNTO_LIVEKIT_HOST JUNTO_TURN_HOST JUNTO_PUBLIC_IP JUNTO_ACME_EMAIL" ;;
+        main-host) echo "JUNTO_POSTGRES_PASSWORD JUNTO_LIVEKIT_API_KEY JUNTO_LIVEKIT_API_SECRET JUNTO_REDIS_PASSWORD JUNTO_SERVER_HOST JUNTO_LIVEKIT_HOST JUNTO_TURN_HOST JUNTO_PUBLIC_IP JUNTO_ACME_EMAIL" ;;
+        recordings-host) echo "JUNTO_LIVEKIT_API_KEY JUNTO_LIVEKIT_API_SECRET JUNTO_REDIS_PASSWORD JUNTO_MODELS_DIR JUNTO_LIVEKIT_HOST JUNTO_PUBLIC_IP" ;;
     esac
 }
 # Writes the settings of a form to $work/env, without the variable $2.
@@ -45,7 +47,7 @@ fail() {
     failures=$((failures + 1))
 }
 
-for form in local one-host two-hosts-data two-hosts-public; do
+for form in local one-host two-hosts-data two-hosts-public main-host recordings-host; do
     settings "$form"
     if ! docker compose --env-file "$work/env" -f "$form.yaml" config --format json > "$work/$form.json" 2> "$work/errors"; then
         cat "$work/errors"
@@ -81,6 +83,14 @@ else
     fail "worker-gpu.yaml is not valid"
 fi
 
+services=$(docker compose --env-file "$work/env" -f one-host.yaml -f without-recorder.yaml config --services 2> "$work/errors") || services=""
+if [ -n "$services" ] && ! printf '%s\n' "$services" | grep -q -x -e recorder -e worker; then
+    echo "ok    without-recorder.yaml is valid with one-host.yaml and starts no recorder and no worker"
+else
+    cat "$work/errors"
+    fail "without-recorder.yaml is not valid, or starts the recorder or the worker"
+fi
+
 if grep -E '^[A-Z_]+=' env.example | grep -E '(PASSWORD|SECRET|API_KEY)='; then
     fail "env.example sets a secret"
 else
@@ -103,11 +113,13 @@ for setting in $(env | sed -n 's/^\(JUNTO_[A-Z]*_CPUS\)=.*/\1/p'); do
     unset "$setting"
 done
 host_cpus=$(docker info --format '{{.NCPU}}')
-for form in local one-host two-hosts-data two-hosts-public; do
+for form in local one-host two-hosts-data two-hosts-public main-host recordings-host; do
     settings "$form"
     services=$(docker compose --env-file "$work/env" -f "$form.yaml" config --services)
     expected=$(sed -n 's/^#\(JUNTO_\([A-Z]*\)_CPUS\)=\([0-9.]*\)$/\1 \2 \3/p' env.example | while read -r setting service limit; do
         service=$(printf '%s' "$service" | tr '[:upper:]' '[:lower:]')
+        # The container that mounts on the main host has a fixed limit.
+        [ "$form $service" != "main-host share" ] || continue
         if printf '%s\n' "$services" | grep -q -x "$service" && awk -v limit="$limit" 'BEGIN { exit !(limit > 1) }'; then
             echo "$setting"
         fi

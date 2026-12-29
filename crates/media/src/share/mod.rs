@@ -5,6 +5,8 @@
 //! product implements it with the capture of the operating system; the tests implement it
 //! with a picture and a tone that the program makes. The engine knows no system.
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod area;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) mod delivery;
 pub(crate) mod life;
@@ -85,16 +87,17 @@ pub struct ApplicationSource {
 }
 
 /// An application whose windows can be shared together: every window that it shows on one
-/// screen, drawn at its place on that screen (ADR 0738).
+/// screen, drawn at its place (ADR 0738).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationPicture {
     pub application: ApplicationId,
     pub name: String,
-    /// The screen whose area the share shows: the screen that shows the largest part of the
+    /// The screen of the share: the screen that shows the largest part of the
     /// windows of the application when the list was read, the first listed of equal ones
     /// (`listing::application_pictures`).
     pub display: u32,
-    /// The size of the picture in pixels: the size of that screen.
+    /// The size of the picture in pixels when the list was read: on macOS the size of the area
+    /// that holds the windows of the application, on Windows the size of that screen.
     pub width: u32,
     pub height: u32,
     /// The windows of the application on that screen when the list was read.

@@ -259,6 +259,74 @@ async fn appearance_invalidations_are_opt_in_and_cover_the_snapshot_subscribe_ga
     );
 }
 
+/// A role given to an account writes the notice of its changed permissions and the signal of a
+/// changed appearance. The client skips the events after that signal until it subscribes
+/// again, so the notice comes first: for a change before the subscription, which the server
+/// finds behind the cursor, and for one that waits on a live subscription.
+#[tokio::test]
+async fn the_notice_of_changed_permissions_comes_before_the_appearance_signal_of_its_change() {
+    use crate::stream_support::Frame;
+    use junto_protocol::events::{ClientMessage, Event, Level, ServerMessage};
+    let server = TestServer::start().await;
+    let owner = server.owner().await;
+    let viewer = server.join(&owner, "Viewer").await;
+    let role: Value = server
+        .post(
+            &owner,
+            "/api/v1/server-roles",
+            &json!({"name":"Guides","permissions":["manage_soundboard"]}),
+        )
+        .await
+        .ok(StatusCode::CREATED);
+    let path = format!(
+        "/api/v1/accounts/{}/server-roles/{}",
+        viewer.account_id,
+        role["id"].as_str().unwrap()
+    );
+    let cursor = server.snapshot(&viewer).await.cursor;
+    server
+        .put_empty(&owner, &path)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    let mut stream = server.stream(&viewer).await;
+    stream
+        .send(&ClientMessage::Subscribe {
+            level: Level::Full,
+            cursor: Some(cursor),
+            presence: false,
+            appearance: true,
+        })
+        .await;
+    assert!(matches!(
+        stream.next().await,
+        Frame::Message(ServerMessage::Subscribed { .. })
+    ));
+    let (_, event) = stream.event().await;
+    assert_eq!(event, Event::PermissionsChanged { workspace_id: None });
+    assert_eq!(
+        stream.next().await,
+        Frame::Message(ServerMessage::AppearanceChanged {})
+    );
+
+    server.state.streams.hold();
+    server
+        .delete(&owner, &path)
+        .await
+        .empty(StatusCode::NO_CONTENT);
+    assert_eq!(
+        stream.within(std::time::Duration::from_millis(500)).await,
+        None,
+        "a signal came before the waiting notice"
+    );
+    server.state.streams.release();
+    let (_, event) = stream.event().await;
+    assert_eq!(event, Event::PermissionsChanged { workspace_id: None });
+    assert_eq!(
+        stream.next().await,
+        Frame::Message(ServerMessage::AppearanceChanged {})
+    );
+}
+
 #[tokio::test]
 async fn reordered_role_events_keep_the_stored_colour_and_group_at_both_levels() {
     use junto_protocol::events::{Event, Level};

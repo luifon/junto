@@ -85,6 +85,7 @@ mod tests {
     /// The state of a server without a workspace for this account.
     fn model(account: OwnAccount) -> ServerModel {
         ServerModel::from_snapshot(Snapshot {
+            recording_service: None,
             cursor: Cursor {
                 epoch: StreamEpoch::generate(),
                 position: 1,

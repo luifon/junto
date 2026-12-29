@@ -59,6 +59,7 @@ stored!(RecordingStopReason {
     StorageReserve => "storage_reserve",
     SegmentLimit => "segment_limit",
     RecorderLost => "recorder_lost",
+    HostUnreachable => "host_unreachable",
 });
 
 stored!(RecordingFailure {
@@ -1276,6 +1277,26 @@ pub async fn holds_processing(
     .bind(instance)
     .fetch_one(connection)
     .await?)
+}
+
+/// Gives an attempt back that could not reach the files of the recording: it does not count,
+/// and the recording waits until they are reached (ADR 0617).
+pub async fn postpone_processing(
+    connection: &mut PgConnection,
+    id: RecordingId,
+    instance: Uuid,
+) -> ApiResult<()> {
+    sqlx::query(
+        "update recordings
+         set processing_attempts = greatest(processing_attempts - 1, 0),
+             processing_by = null, processing_heartbeat_at = null
+         where id = $1 and state = 'processing' and processing_by = $2",
+    )
+    .bind(id)
+    .bind(instance)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 /// The attempt of `instance` did not end; the next one starts at `at`.

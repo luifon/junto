@@ -1827,6 +1827,25 @@
       ],
       "type": "object"
     },
+    "recording_service_changed": {
+      "description": "The server reaches the host of its recordings again, or does not reach it any more\n(ADR 0617). Every start of a server sends it once.",
+      "properties": {
+        "service": {
+          "$ref": "#/components/schemas/RecordingService"
+        },
+        "type": {
+          "enum": [
+            "recording_service_changed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "service",
+        "type"
+      ],
+      "type": "object"
+    },
     "recording_started": {
       "description": "A recording of the call of a voice channel was asked for. The event carries the\nrecording without its segments.",
       "properties": {
@@ -4973,6 +4992,25 @@
             "type": "object"
           },
           {
+            "description": "The server reaches the host of its recordings again, or does not reach it any more\n(ADR 0617). Every start of a server sends it once.",
+            "properties": {
+              "service": {
+                "$ref": "#/components/schemas/RecordingService"
+              },
+              "type": {
+                "enum": [
+                  "recording_service_changed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "service",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "channel_id": {
                 "$ref": "#/components/schemas/ChannelId"
@@ -6490,6 +6528,15 @@
         "format": "uuid",
         "type": "string"
       },
+      "RecordingService": {
+        "description": "Whether the server can start a recording and reads the files of its recordings\n(ADR 0617). A value that this build does not know is read as\n[`RecordingService::Unknown`], which is never written.",
+        "enum": [
+          "available",
+          "unavailable",
+          "no_recorder"
+        ],
+        "type": "string"
+      },
       "RecordingState": {
         "description": "The state of a recording. The states follow each other in this order; the last three are\nfinal.",
         "enum": [
@@ -6536,7 +6583,8 @@
           "call_ended",
           "storage_reserve",
           "segment_limit",
-          "recorder_lost"
+          "recorder_lost",
+          "host_unreachable"
         ],
         "type": "string"
       },
@@ -6965,7 +7013,7 @@
         ]
       },
       "ServerPermission": {
-        "description": "A permission that acts on the whole server. The number is the bit of the stored set.",
+        "description": "A permission that acts on the whole server. The number is the bit of the stored set.\n`use_soundboard` is stored nowhere since event revision 30, when the workspace\npermission `play_sounds` replaced it: a server of that revision states it only in the\npermissions of an account of its own that plays sounds somewhere (ADR 0312).",
         "enum": [
           "administrator",
           "create_workspace",
@@ -7448,7 +7496,8 @@
           "share_screen",
           "use_voice_activity",
           "set_call_user_limit",
-          "set_voice_channel_status"
+          "set_voice_channel_status",
+          "play_sounds"
         ],
         "type": "string"
       },

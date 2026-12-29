@@ -292,7 +292,7 @@ impl CloseCode {
 /// document of each revision, and the generator of the documents refuses a changed document
 /// under a revision that has a digest. A server states it in `hello`, so that a client of an
 /// older build knows that the server sends what the client does not read.
-pub const EVENT_REVISION: u32 = 29;
+pub const EVENT_REVISION: u32 = 31;
 
 /// One change of the state of a server. New events are added; the fields of an existing event
 /// are not changed or removed within one API version (ADR 0206).
@@ -653,6 +653,11 @@ pub enum Event {
     AttachmentLimitsChanged {
         limits: crate::message::AttachmentLimits,
     },
+    /// The server reaches the host of its recordings again, or does not reach it any more
+    /// (ADR 0617). Every start of a server sends it once.
+    RecordingServiceChanged {
+        service: crate::recording::RecordingService,
+    },
     MessageMentioned {
         workspace_id: WorkspaceId,
         channel_id: ChannelId,
@@ -915,6 +920,7 @@ impl Event {
         "conversation_opened",
         "server_logo_changed",
         "attachment_limits_changed",
+        "recording_service_changed",
         "notification_changed",
         "notification_settings_changed",
         "retention_changed",
@@ -1030,6 +1036,7 @@ impl Event {
             Self::ConversationOpened { .. } => "conversation_opened",
             Self::ServerLogoChanged { .. } => "server_logo_changed",
             Self::AttachmentLimitsChanged { .. } => "attachment_limits_changed",
+            Self::RecordingServiceChanged { .. } => "recording_service_changed",
             Self::ChannelArchived { .. } => "channel_archived",
             Self::ChannelRestored { .. } => "channel_restored",
             Self::ChannelDeletionDue { .. } => "channel_deletion_due",
@@ -1652,6 +1659,9 @@ mod tests {
                     files_per_message: 10,
                 },
             },
+            Event::RecordingServiceChanged {
+                service: crate::recording::RecordingService::Unavailable,
+            },
             Event::NotificationChanged {
                 message_id: crate::ids::MessageId::generate(),
                 notice: None,
@@ -2042,7 +2052,7 @@ mod tests {
 
     #[test]
     fn the_events_of_a_play_round_trip_with_their_names_and_every_field() {
-        assert_eq!(EVENT_REVISION, 29);
+        assert_eq!(EVENT_REVISION, 31);
         let call_id = CallId::generate();
         let account_id = AccountId::generate();
         let workspace_id = WorkspaceId::generate();

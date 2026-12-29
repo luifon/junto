@@ -607,8 +607,8 @@ pub const SOUND_OF_JUNTO_NOT_SHARED: &str = "Junto does not share its own sound,
 /// itself (ADR 0738).
 pub const SHARE_SHOWS_JUNTO: &str =
     "Your share shows Junto, so it is not drawn here. Others see it.";
-/// The line under an application in the dialog of a share: its windows and the screen whose
-/// area is shared.
+/// The line under an application in the dialog of a share: its windows, their screen, and
+/// the size of the picture.
 pub fn application_picture_detail(windows: usize, screen: usize, size: (u32, u32)) -> String {
     let windows = match windows {
         1 => "1 window".to_owned(),
@@ -992,6 +992,13 @@ pub fn recording_details(
                  {range}{after}{again}"
             ),
         ),
+        RecordingFault::HostUnreachable => (
+            format!("The recording stopped{at}: its storage can't be reached."),
+            format!(
+                "{range} The call goes on. What was recorded is processed when the storage is \
+                 back."
+            ),
+        ),
         RecordingFault::RecorderUnavailable => (
             "No recorder was available.".to_owned(),
             format!(" Nothing was recorded.{again}"),
@@ -1013,6 +1020,12 @@ pub fn recording_details(
         ),
     }
 }
+
+/// The files of the recordings are on a host that the server does not reach now (ADR 0617).
+pub const RECORDINGS_AWAY: &str = "Recordings aren't available right now. Everything else works.";
+pub const RECORDING_FILES_AWAY: &str =
+    "The files aren't available right now. They can be opened again when their storage is back.";
+pub const RECORDING_WAITS: &str = "The files are processed when their storage is available again.";
 
 /// The notice about a request for a recording that the server did not take.
 pub fn recording_request_failed(reason: &str) -> String {
@@ -2085,6 +2098,11 @@ pub fn refusal(code: ErrorCode) -> String {
         ErrorCode::MediaUnavailable => {
             "The media server of this server cannot be reached now. Try again in a moment."
         }
+        ErrorCode::RecordingsUnavailable => RECORDINGS_AWAY,
+        ErrorCode::RecorderUnavailable => "This server has no recorder.",
+        ErrorCode::PermissionReplaced => {
+            "Another permission took the place of this one on the server. Open the page again."
+        }
         ErrorCode::ChallengeInvalid | ErrorCode::ChallengeExpired | ErrorCode::InvalidSignature => {
             "The server did not accept the proof of the device key. Try again."
         }
@@ -2648,6 +2666,7 @@ pub const fn not_permitted(permission: WorkspacePermission) -> &'static str {
         WorkspacePermission::SetCallUserLimit => {
             "You cannot change the user limit of this channel."
         }
+        WorkspacePermission::PlaySounds => "You cannot play sounds in this channel.",
         _ => "You do not have the permission for this in this channel.",
     }
 }

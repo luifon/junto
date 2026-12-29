@@ -19,8 +19,8 @@ async fn database_answers(app: &AppState) -> ApiResult<()> {
 }
 
 /// Whether the server reaches its database, whether its last admission check reached the
-/// media server, and whether the free disk space of the recordings is at the reserve
-/// (ADR 0012, ADR 0605). The status follows the database only.
+/// media server, whether the free disk space of the recordings is at the reserve, and
+/// whether the files of the recordings are reached (ADR 0012, ADR 0605, ADR 0617). The status follows the database only.
 #[utoipa::path(
     get,
     path = "/api/v1/health",
@@ -34,6 +34,10 @@ pub async fn get_health(State(app): State<AppState>) -> ApiResult<Json<Health>> 
             media_server: app.calls.reachable(),
             failing_call_rooms: app.calls.failing_rooms(),
             storage_low: crate::maintenance::storage_low(&app).await,
+            recordings_reachable: app
+                .recordings
+                .is_remote()
+                .then(|| app.recordings.reached().is_some()),
         })),
         Ok(Err(_)) | Err(_) => Err(ApiError::new(
             ErrorCode::Unavailable,

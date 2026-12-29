@@ -231,6 +231,9 @@ pub async fn serve_with(
         running.spawn(calls::admission::run(state.clone()));
         running.spawn(recordings::control::run(state.clone()));
     }
+    if tasks.calls {
+        running.spawn(recordings::reach::run(state.clone()));
+    }
     if tasks.calls && state.recordings.backend().is_some() {
         running.spawn(recordings::process::run(state.clone()));
         running.spawn(recordings::transcribe::run(state.clone()));

@@ -353,6 +353,7 @@ async fn examine(
     recording: &RecordingRow,
     segments: &[SegmentRow],
     drift_every: Duration,
+    remote: bool,
 ) -> Examined {
     let root = &backend.settings.directory;
     let tools = &backend.tools;
@@ -382,7 +383,13 @@ async fn examine(
                 }
                 measured.push(Some(file));
             }
-            Ok(None) => measured.push(None),
+            Ok(None) => {
+                // After a power loss of the host of the recordings, the server can reach the
+                // files before the start script of the recorder has saved the audio of the
+                // lost jobs. The next attempts look again (ADR 0617).
+                incomplete |= remote && segment.is_track() && segment.started_at.is_some();
+                measured.push(None);
+            }
             Err(Unfinished) => {
                 incomplete = true;
                 measured.push(None);
@@ -591,6 +598,11 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
     let Some(backend) = app.recordings.backend() else {
         return Ok(());
     };
+    let losses = app.recordings.losses();
+    // Nothing is joined into a directory without its file system (ADR 0617).
+    if !app.recordings.look().await {
+        return Ok(());
+    }
     let limits = &app.config.limits.recordings;
     let worker = worker(app);
     let now = app.now();
@@ -645,6 +657,7 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             &recording,
             &segments,
             app.config.limits.recordings.drift_every,
+            app.recordings.is_remote(),
         );
         tokio::pin!(examining);
         let mut heartbeat = tokio::time::interval(limits.processing_heartbeat.unsigned_abs());
@@ -664,16 +677,23 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
             }
         }
     };
+    if incomplete && last_attempt {
+        unchecked(backend, id, &segments, &mut files).await;
+    }
+    // What was not found or not read counts only when the files were reached for the whole
+    // attempt: a directory without its file system is empty, and a file whose host went away
+    // ends early (ADR 0617).
+    if !app.recordings.held_since(losses).await {
+        return transact!(app.background(), |connection| {
+            store::postpone_processing(connection, id, worker.instance).await
+        });
+    }
     if incomplete && !last_attempt {
         let again = app.now() + limits.processing_retry;
         return transact!(app.background(), |connection| {
             store::retry_processing(connection, id, worker.instance, again).await
         });
     }
-    if incomplete {
-        unchecked(backend, id, &segments, &mut files).await;
-    }
-
     // The pieces of a composite are deleted when its video passed the check (ADR 0602).
     for (segment, file) in segments.iter().zip(&files) {
         let passed = file.as_ref().is_some_and(|file| file.problems.is_empty());
@@ -724,7 +744,7 @@ pub async fn process(app: &AppState, id: RecordingId) -> ApiResult<()> {
 /// cannot be deleted stays in the queue and is tried again after a wait. Returns the number
 /// of directories that it deleted.
 pub async fn sweep(app: &AppState) -> ApiResult<usize> {
-    let Some(backend) = app.recordings.backend() else {
+    let Some(backend) = app.recordings.reached() else {
         return Ok(0);
     };
     let now = app.now();
@@ -743,7 +763,13 @@ pub async fn sweep(app: &AppState) -> ApiResult<usize> {
             ));
         };
         let root = backend.settings.directory.clone();
-        match blocking(move || files::remove(&root, &place)).await {
+        let losses = app.recordings.losses();
+        let removed = blocking(move || files::remove(&root, &place)).await;
+        // A directory is absent also when its file system is (ADR 0617).
+        if !app.recordings.held_since(losses).await {
+            break;
+        }
+        match removed {
             Ok(()) => {
                 transact!(app.background(), |connection| {
                     store::removal_done(connection, removal_id).await
@@ -770,7 +796,7 @@ pub async fn sweep(app: &AppState) -> ApiResult<usize> {
 /// deleted while a backup holds deletions (ADR 0018). Returns the number of entries that
 /// it deleted.
 pub async fn sweep_rescued(app: &AppState) -> ApiResult<usize> {
-    let Some(backend) = app.recordings.backend() else {
+    let Some(backend) = app.recordings.reached() else {
         return Ok(0);
     };
     let now = app.now();
@@ -829,6 +855,9 @@ pub async fn sweep_rescued(app: &AppState) -> ApiResult<usize> {
 pub async fn run_once(app: &AppState) -> ApiResult<usize> {
     sweep(app).await?;
     let (now, worker) = (app.now(), worker(app));
+    if app.recordings.reached().is_none() {
+        return Ok(0);
+    }
     let ids = read!(app.background(), |connection| {
         store::processing(connection, now, worker).await
     })?;

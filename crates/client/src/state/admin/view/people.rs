@@ -893,6 +893,7 @@ mod tests {
             studio,
             lab,
             snapshot: Snapshot {
+                recording_service: None,
                 cursor: Cursor {
                     epoch: StreamEpoch::generate(),
                     position: 1,
