@@ -30,6 +30,7 @@ WINDOW_TESTS = "cargo test --no-fail-fast --locked --workspace --test app --"
 RECORDING_SKIPS = [
     'recordings::',
     'transcripts::',
+    'recording_host::',
     'admin_pages::exports_actions::a_saved_channel_export_contains_messages_threads_files_recordings_and_transcripts',
     'system_lines::the_end_of_a_transcript_is_a_line_that_states_whether_it_is_ready_or_failed',
 ]

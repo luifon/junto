@@ -188,9 +188,10 @@ def check_controls(frame, expect):
 
     # The window draws the strip after its first frame; until then gpui answers no area.
     points = answering(HTCLOSE, "the window answers the hit test of its close button")
+    # The window can still handle the pointer event of the point before, whose position gpui then
+    # answers for once.
     for area, point in points.items():
-        answer = frame.hit_test(point)
-        expect(answer == area, f"the hit test at {point} answers {answer}, not {area}")
+        until(f"the hit test at {point} answers {area}", lambda: frame.hit_test(point) == area, 10)
     # A window that is not maximized resizes from the top rows of the strip, as from the top
     # border of the frame of the system, and from the borders of the frame on the other sides.
     width = frame.client_width()

@@ -78,7 +78,7 @@ finish() {
 # recordings. The GitHub-hosted macOS runner has no FFmpeg, and its workflow sets
 # JUNTO_CI_FFMPEG=absent; the Linux job runs these tests (ADR 0905). Windows uses the pinned
 # FFmpeg build of tools/with_native_ffmpeg.py.
-without_ffmpeg=(--skip recordings:: --skip transcripts::
+without_ffmpeg=(--skip recordings:: --skip transcripts:: --skip recording_host::
     --skip admin_pages::exports_actions::a_saved_channel_export_contains_messages_threads_files_recordings_and_transcripts
     --skip system_lines::the_end_of_a_transcript_is_a_line_that_states_whether_it_is_ready_or_failed)
 case "$(uname -s)" in
