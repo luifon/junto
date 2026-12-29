@@ -34,6 +34,8 @@ RECORDING_SKIPS = [
     'system_lines::the_end_of_a_transcript_is_a_line_that_states_whether_it_is_ready_or_failed',
 ]
 DATABASE = {"macos": "python3 tools/with_native_postgres.py", "windows": "python3 tools/windows/with_test_postgres.py"}
+LIVE_TESTS = (f"{DATABASE['windows']} python3 tools/with_native_livekit.py "
+              "cargo test --no-fail-fast --locked --workspace --test app")
 
 
 @unittest.skipIf(os.name == "nt", "the job runs with programs written as shell scripts")
@@ -192,23 +194,30 @@ class JobSteps(unittest.TestCase):
         self.assertEqual(without, [f"{WINDOW_TESTS} updates::"])
         with_ffmpeg = f"{DATABASE['windows']} python3 tools/with_native_ffmpeg.py {WINDOW_TESTS} --skip updates::"
         self.assertIn(with_ffmpeg, commands)
-        self.assertEqual([c for c in commands if "--skip" in c], [with_ffmpeg])
+        live = f"{LIVE_TESTS} live:: -- --ignored --skip live::soundboard::"
+        self.assertCountEqual([c for c in commands if "--skip" in c], [with_ffmpeg, live])
         self.assertLess(commands.index("python3 tools/with_native_ffmpeg.py --fetch"), commands.index(with_ffmpeg))
         self.assertNotIn("python3 tools/with_native_postgres.py --fetch", commands)
         self.assertIn("python3 packaging/check_windows.py", commands)
         self.assertFalse(any("packaging/check_start.py" in c or "packaging/bundle.py" in c for c in commands))
 
     def test_windows_runs_the_live_window_tests_with_native_livekit_and_keeps_their_failure(self):
-        live = (f"{DATABASE['windows']} python3 tools/with_native_livekit.py "
-                "cargo test --no-fail-fast --locked --workspace --test app live:: -- --ignored")
+        # The second step runs what the first one skips, one test at a time.
+        steps = {
+            f"{LIVE_TESTS} live:: -- --ignored --skip live::soundboard::":
+                "Window tests with PostgreSQL and LiveKit",
+            f"{LIVE_TESTS} live::soundboard:: -- --ignored --test-threads=1":
+                "Soundboard tests with PostgreSQL and LiveKit, one at a time",
+        }
         status, commands, output = self.run_job("windows")
         self.assertEqual(status, 0, output)
-        self.assertIn(live, commands)
-        self.assertLess(commands.index("python3 tools/with_native_livekit.py --fetch"), commands.index(live))
-        self.assertLess(commands.index("python3 tools/test_native_programs.py"), commands.index(live))
-        status, _, output = self.run_job("windows", fail_on="live:: -- --ignored")
-        self.assertEqual(status, 1)
-        self.assertIn("Window tests with PostgreSQL and LiveKit (exit 1)", output)
+        for live, name in steps.items():
+            self.assertIn(live, commands)
+            self.assertLess(commands.index("python3 tools/with_native_livekit.py --fetch"), commands.index(live))
+            self.assertLess(commands.index("python3 tools/test_native_programs.py"), commands.index(live))
+            status, _, output = self.run_job("windows", fail_on=live.split("--test app ")[1])
+            self.assertEqual(status, 1)
+            self.assertIn(f"{name} (exit 1)", output)
 
     def test_windows_tests_the_panic_reports_of_a_release_build_with_line_tables(self):
         release = "cargo test --no-fail-fast --locked --release -p junto-client --lib panics::"

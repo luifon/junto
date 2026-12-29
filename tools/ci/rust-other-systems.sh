@@ -268,9 +268,13 @@ plan=$(mktemp)
         # the image of the other jobs, its signalling on the loopback address and its UDP port also on
         # the private addresses of the machine, which a firewall rule blocks from other machines
         # (tools/with_native_livekit.py). The share of a window of the fixture program carries
-        # the tone that the fixture plays.
+        # the tone that the fixture plays. The soundboard tests measure sounds of some seconds in
+        # real time, so they run one at a time (ADR 0905).
+        live="$database python3 tools/with_native_livekit.py cargo test --no-fail-fast --locked --workspace --test app"
         printf '%s\n' "lane live memory 4g" "step Window tests with PostgreSQL and LiveKit" \
-            "$database python3 tools/with_native_livekit.py cargo test --no-fail-fast --locked --workspace --test app live:: -- --ignored"
+            "$live live:: -- --ignored --skip live::soundboard::" \
+            "step Soundboard tests with PostgreSQL and LiveKit, one at a time" \
+            "$live live::soundboard:: -- --ignored --test-threads=1"
     fi
     printf '%s\n' "lane checks memory 2g" "step Tests that need no database" \
         "cargo test --no-fail-fast --locked -p junto-authz -p junto-protocol" \
