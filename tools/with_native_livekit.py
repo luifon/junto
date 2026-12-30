@@ -52,12 +52,12 @@ import native_downloads  # noqa: E402
 
 # The version of JUNTO_TEST_LIVEKIT_IMAGE in tools/ci/pins.sh; tools/check-pins.sh compares
 # them. The SHA-256 values are those of checksums.txt of the release.
-VERSION = "1.13.9"
+VERSION = "1.14.1"
 RELEASES = {
     "win32": (f"livekit_{VERSION}_windows_amd64.zip", "livekit-server.exe",
-              "d5b5e44c197f613fdd6bdb2ae53e9d086d848156d43f614c688c6b595cd3f25e"),
+              "e97e314cde8907ed0a99aebca43f569f9e1ddb0a04e995c37bd04c4acf202734"),
     "linux": (f"livekit_{VERSION}_linux_amd64.tar.gz", "livekit-server",
-              "0b7fa208b662d09cfdeae8c06cf4c481aead0556086558b48250501e2e2d6e20"),
+              "29343c0fec9fd0ef87e68fd339eb7aae4b8c9c22217db7b5695bb0290f91eb54"),
 }
 URL = f"https://github.com/livekit/livekit/releases/download/v{VERSION}/"
 # 120 tries, 0.5 s apart, as tools/with-test-livekit.sh.

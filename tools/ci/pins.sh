@@ -5,15 +5,15 @@
 
 # The images that tools/with-test-postgres.sh and tools/with-test-livekit.sh start: the
 # images of deploy/base.yaml.
-: "${JUNTO_TEST_POSTGRES_IMAGE:=postgres:17.11-alpine3.24@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24}"
-: "${JUNTO_TEST_LIVEKIT_IMAGE:=livekit/livekit-server:v1.13.9@sha256:d0c04791bf63ca8dcea123571827d56ba9504bd57c8d5de60ee03b5408cc3154}"
+: "${JUNTO_TEST_POSTGRES_IMAGE:=postgres:17.12-alpine3.24@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7}"
+: "${JUNTO_TEST_LIVEKIT_IMAGE:=livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c}"
 export JUNTO_TEST_POSTGRES_IMAGE JUNTO_TEST_LIVEKIT_IMAGE
 
 # The PostgreSQL build of EnterpriseDB that tools/with_native_postgres.py starts for the
 # window tests on macOS (ADR 0916): the version of JUNTO_TEST_POSTGRES_IMAGE with the build
 # number of EnterpriseDB, and the SHA-256 of the ZIP.
-JUNTO_CI_POSTGRES_BUILD=17.11-1
-JUNTO_CI_POSTGRES_MACOS_SHA256=a540ac46eea5a2c612a8e097fd9aa75e41ac3f3b49bf10ffd75ecf5b1efc2997
+JUNTO_CI_POSTGRES_BUILD=17.12-2
+JUNTO_CI_POSTGRES_MACOS_SHA256=4b7e66ece32a349efc2bb3f72d0596694486f4fea779520665091b4a45b1f034
 
 # The linters of the deployment job.
 JUNTO_CI_ACTIONLINT_IMAGE=rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
@@ -21,10 +21,10 @@ JUNTO_CI_ACTIONLINT_IMAGE=rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e
 JUNTO_CI_BUILDKIT_IMAGE=moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368
 JUNTO_CI_SHELLCHECK_IMAGE=koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 
-# The commit of the release before the workspace version, here v0.5.0: the deployment job
+# The commit of the release before the workspace version, here v0.6.0: the deployment job
 # upgrades from it (deploy/tests/upgrade.sh, ADR 0911). A commit and not a tag, because the
 # checkout of tools/ci/run-jobs.sh has no tags.
-JUNTO_CI_PREVIOUS_RELEASE=f7c750262704a58d1161ca891df86cc32acfb78c
+JUNTO_CI_PREVIOUS_RELEASE=8bca6b2c2006a756cb40dcb67e00adf8ec8021df
 
 # The tool versions that the jobs install when the runner does not provide them.
 JUNTO_CI_CARGO_DENY_VERSION=0.20.2

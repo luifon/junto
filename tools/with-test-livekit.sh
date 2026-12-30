@@ -27,7 +27,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 name="${JUNTO_TEST_LIVEKIT_CONTAINER:-junto-dev-livekit}"
-image="${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.9}"
+image="${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.14.1}"
 port="${JUNTO_TEST_LIVEKIT_PORT:-17880}"
 tcp_port="${JUNTO_TEST_LIVEKIT_TCP_PORT:-17881}"
 udp_port="${JUNTO_TEST_LIVEKIT_UDP_PORT:-17882}"

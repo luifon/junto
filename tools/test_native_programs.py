@@ -125,7 +125,7 @@ class LiveKit(unittest.TestCase):
         self.assertNotIn("node_ip", text)
 
     def test_livekit_starts_only_while_the_firewall_keeps_other_machines_from_its_program(self):
-        program = r"C:\Users\ci\.cache\junto-livekit\livekit-1.13.9\livekit-server.exe"
+        program = r"C:\Users\ci\.cache\junto-livekit\livekit-1.14.1\livekit-server.exe"
 
         def profile(name, **changed):
             # As the Windows machine of the project reports them (2026-11-06).
@@ -204,7 +204,7 @@ class LiveKit(unittest.TestCase):
         missing = rule()
         del missing["interface_alias"]
         self.assertIn("interface_alias is None", unprotected(state([missing]), program))
-        self.assertIsNotNone(unprotected(state([rule(program=program.replace("1.13.9", "1.13.8"))]), program))
+        self.assertIsNotNone(unprotected(state([rule(program=program.replace("1.14.1", "1.13.8"))]), program))
         self.assertIsNotNone(unprotected(state([]), program))
         for broken in [[], {"networks": ["Private"]}, {"networks": [1], "profiles": on, "rules": [rule()]},
                        {"networks": ["Private"], "profiles": ["Private"], "rules": [rule()]},

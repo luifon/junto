@@ -30,9 +30,9 @@ import zipfile
 
 # The version is that of JUNTO_TEST_POSTGRES_IMAGE in tools/ci/pins.sh; tools/check-pins.sh
 # and a unit test compare them.
-VERSION = "17.11-1"
+VERSION = "17.12-2"
 URL = f"https://get.enterprisedb.com/postgresql/postgresql-{VERSION}-windows-x64-binaries.zip"
-SHA256 = "6eabdf00d2893713b75db4336a23c3fdf505f056e217ec6e2e95d901750cfea3"
+SHA256 = "520c8c6f19abb3b31fa83ec5e486e2f769eedd7593d94e60a7cda8a5bfb4df91"
 # The settings of tools/with-test-postgres.sh, in its order; a unit test compares them.
 SERVER_SETTINGS = [
     "max_connections=400",

@@ -49,7 +49,7 @@ services:
 
   postgres:
     <<: *service
-    image: postgres:17.11-alpine3.24@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    image: postgres:17.12-alpine3.24@sha256:b1a82bbd00d3a590fa07ae000cf6043af30b41589fe4d1bfc758239d5ea610d7
     user: "70:70"
     read_only: true
     # "junto" is the first user of the data directory. It has every right and connects
@@ -144,7 +144,7 @@ services:
   # that outlives a restart, so it has no volume.
   redis:
     <<: *service
-    image: redis:7.2.16-alpine3.21@sha256:29e8589c3f9ba699b5f7aa4b3c7733c58852a3626439e619aa0ee78de08c6ca0
+    image: redis:7.2.17-alpine3.21@sha256:3d2b46efa3280299fe6e117a33fccdfeb495c39098f95d076fadd12a88005b0a
     user: "999:1000"
     read_only: true
     entrypoint: ["/bin/sh", "-c"]
@@ -177,7 +177,7 @@ services:
   # The media server. Its configuration is the variable LIVEKIT_CONFIG of each form.
   livekit:
     <<: *service
-    image: livekit/livekit-server:v1.13.9@sha256:d0c04791bf63ca8dcea123571827d56ba9504bd57c8d5de60ee03b5408cc3154
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
     user: "65532:65532"
     read_only: true
     # The key, the secret and the Redis password are written into YAML bodies (ADR 0015).
