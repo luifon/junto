@@ -439,9 +439,6 @@ async fn every_track_arrives(ann: &Device, ben: &Device) {
     assert_eq!(ann.at_the_server().await, EVERY);
 }
 
-/// The microphone and the soundboard are given back, the media server has answered both
-/// publications, and the session connects anew before the tracks have a sender. Both are
-/// heard afterwards.
 /// The media server stops to answer the requests of Ann while her connection stays open. Her
 /// engine gives the connection up, and after a new token Ben hears her.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -475,6 +472,9 @@ async fn a_media_server_that_answers_no_request_gets_a_new_connection() {
     .await;
 }
 
+/// The microphone and the soundboard are given back, the media server has answered both
+/// publications, and the session connects anew before the tracks have a sender. Both are
+/// heard afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_microphone_given_back_during_a_reconnect_is_heard_with_the_soundboard() {

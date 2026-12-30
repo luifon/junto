@@ -1026,6 +1026,12 @@ struct Silence {
 }
 
 impl Silence {
+    /// The connection was interrupted or ended: the requests before it tell nothing about the
+    /// next one.
+    fn interrupted(&mut self) {
+        self.unanswered = 0;
+    }
+
     /// Counts a failed publication, and states whether to make a new connection.
     fn after(&mut self, no_answer: bool) -> bool {
         self.unanswered = if no_answer { self.unanswered + 1 } else { 0 };
@@ -1507,6 +1513,7 @@ impl Actor {
         }
         match event {
             RoomEvent::Reconnecting => {
+                self.silence.interrupted();
                 self.change(|state| state.connection = Connection::Reconnecting);
             }
             RoomEvent::Reconnected => {
@@ -1745,6 +1752,7 @@ impl Actor {
         tracing::info!(attempt = self.attempt, "the media connection is closing");
         self.connected_at = None;
         self.attempt += 1;
+        self.silence.interrupted();
         self.permissions = None;
         self.permissions_told = None;
         self.arriving.clear();
@@ -2761,7 +2769,11 @@ mod tests {
         // An answer, also a refusal, begins the count again.
         assert!(!silence.after(false));
         assert!(!silence.after(true));
+        // So does an interrupted connection.
+        silence.interrupted();
+        assert!(!silence.after(true));
         assert!(silence.after(true));
+        silence.interrupted();
         for _ in 0..5 {
             assert!(!silence.after(true), "no second new connection");
         }
