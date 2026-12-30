@@ -327,7 +327,8 @@ linux_container() {
 # PostgreSQL download, the Cargo registry and the target directory stay in the CI directory
 # from one run to the next; the temporary directory is emptied before and after the job.
 # Runs a script of the Windows runner with the tools of the setup: rust-other-systems.sh for
-# the job rust-windows, rust-windows-measure.sh for the optional measurements.
+# the job rust-windows, rust-windows-measure.sh for the optional measurements,
+# rust-windows-release.sh for the optional check before a release.
 rust_windows() {
     script=$1
     tools=$(cygpath -u "$directory")
@@ -396,6 +397,8 @@ job() {
             rust_windows tools/ci/rust-other-systems.sh ;;
         windows:rust-windows-measure)
             rust_windows tools/ci/rust-windows-measure.sh ;;
+        windows:rust-windows-release)
+            rust_windows tools/ci/rust-windows-release.sh ;;
         *)
             echo "no job $1 on the $runner runner" >&2
             return 2 ;;

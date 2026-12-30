@@ -41,7 +41,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 # "ci.sh run" names it, and does not decide whether a commit passed.
 linux_jobs="rust-linux licences transcription-worker layout-page"
 linux_optional_jobs="rust-linux-devices"
-windows_optional_jobs="rust-windows-measure"
+windows_optional_jobs="rust-windows-measure rust-windows-release"
 macos_jobs="rust-macos deployment"
 windows_jobs="rust-windows"
 runners="linux macos windows"

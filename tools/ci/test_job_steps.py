@@ -113,17 +113,16 @@ class JobSteps(unittest.TestCase):
         self.assertFalse([c for c in commands if "-p junto-server --lib" in c or "--test api" in c], commands)
         self.assertIn("the tests of the server run in the Linux job", output)
 
-    def test_both_systems_run_the_library_and_the_api_tests_of_the_server_with_postgresql(self):
-        wrapped = {"macos": DATABASE["macos"],
-                   "windows": f"{DATABASE['windows']} python3 tools/with_native_ffmpeg.py"}
+    def test_only_macos_runs_the_library_and_the_api_tests_of_the_server_with_postgresql(self):
         for system in SYSTEMS:
             status, commands, output = self.run_job(system)
             self.assertEqual(status, 0, output)
-            library = f"{wrapped[system]} cargo test --no-fail-fast --locked -p junto-server --lib"
-            api = f"{wrapped[system]} cargo test --no-fail-fast --locked --workspace --test api"
-            self.assertIn(library, commands, system)
-            self.assertIn(api, commands, system)
-            self.assertFalse([c for c in commands if "-p junto-server --lib" in c and c != library], system)
+            tests = [f"{DATABASE[system]} cargo test --no-fail-fast --locked -p junto-server --lib",
+                     f"{DATABASE[system]} cargo test --no-fail-fast --locked --workspace --test api"]
+            found = [c for c in commands if "-p junto-server --lib" in c or "--test api" in c]
+            self.assertEqual(found, tests if system == "macos" else [], system)
+            if system == "windows":
+                continue
             status, _, output = self.run_job(system, fail_on="--workspace --test api")
             self.assertEqual(status, 1, system)
             self.assertIn("Server tests with PostgreSQL (exit 1)", output, system)
@@ -220,50 +219,32 @@ class JobSteps(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertIn(f"{name} (exit 1)", output)
 
-    def test_windows_tests_the_panic_reports_of_a_release_build_with_line_tables(self):
-        release = "cargo test --no-fail-fast --locked --release -p junto-client --lib panics::"
+    def test_the_panic_reports_of_a_release_build_have_line_tables_and_a_job_of_their_own(self):
         for system in SYSTEMS:
             status, commands, output = self.run_job(system)
             self.assertEqual(status, 0, output)
-            self.assertEqual(release in commands, system == "windows", system)
-        script = JOB.read_text()
-        self.assertIn(f"env CARGO_PROFILE_RELEASE_DEBUG=line-tables-only {release}", script)
-        status, _, output = self.run_job("windows", fail_on="--release -p junto-client")
-        self.assertEqual(status, 1)
-        self.assertIn("Panic reports of a release build (exit 1)", output)
-        # A change that touches neither the client, gpui nor a Cargo file: no release build.
-        status, commands, output = self.run_job("windows", parts="base+server+live+crates")
-        self.assertEqual(status, 0, output)
-        self.assertNotIn(release, commands)
-        self.assertIn("python3 tools/with_native_livekit.py --fetch", commands)
+            self.assertFalse([c for c in commands if "--release" in c], system)
+        script = JOB.with_name("rust-windows-release.sh").read_text().replace("\\\n    ", "")
+        self.assertIn("CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo test --no-fail-fast --locked --release "
+                      "-p junto-client --lib panics::", script)
 
-    def test_windows_runs_only_the_parts_that_a_change_selects_and_every_part_in_a_full_run(self):
-        server = "-p junto-server --lib"
+    def test_windows_runs_the_window_tests_of_calls_for_a_change_that_needs_them_and_in_a_full_run(self):
         live = "--test app live:: -- --ignored"
-        release = "--release -p junto-client --lib panics::"
-        crates = "tools/ci/each_crate.py clippy"
-        everything = (server, live, release, crates)
-        for parts, expected in [("", everything), ("base", ()), ("base+server", (server,)),
-                                ("base+release+live", (release, live)), ("base+crates", (crates,))]:
+        for parts, expected in [("", True), ("base", False), ("base+live", True)]:
             with self.subTest(parts=parts):
                 status, commands, output = self.run_job("windows", parts=parts)
                 self.assertEqual(status, 0, output)
-                for part in everything:
-                    self.assertEqual(any(part in c for c in commands), part in expected, part)
-                # Every part runs the base: the window tests, the package and the tests without a database.
+                self.assertEqual(any(live in c for c in commands), expected)
+                # Every run has the base: the window tests, the package and the tests without a database.
                 self.assertIn(f"{DATABASE['windows']} python3 tools/with_native_ffmpeg.py {WINDOW_TESTS} --skip updates::",
                               commands)
                 self.assertIn("python3 packaging/check_windows.py", commands)
                 self.assertIn("cargo test --no-fail-fast --locked -p junto-authz -p junto-protocol", commands)
-        # The parts are for Windows: the macOS job runs its server tests and the lint of each crate.
-        status, commands, output = self.run_job("macos")
-        self.assertEqual(status, 0, output)
-        self.assertTrue(any(server in c for c in commands) and any(crates in c for c in commands))
 
     def test_windows_runs_the_tests_after_the_desktop_steps_in_lanes_with_the_output_of_each_step(self):
         status, commands, output = self.run_job("windows")
         self.assertEqual(status, 0, output)
-        self.assertIn("Lanes: server, window, release, live, checks, each when its memory fits", output)
+        self.assertIn("Lanes: window, live, checks, each when its memory fits", output)
         desktop = [commands.index(c) for c in ("python3 packaging/check_windows.py",
                                                "cargo test --no-fail-fast --locked --workspace --test native_panics")]
         lanes = [commands.index(c) for c in commands if c.startswith(("cargo test --no-fail-fast --locked -p junto-authz",
@@ -271,8 +252,8 @@ class JobSteps(unittest.TestCase):
                  and "--fetch" not in c]
         self.assertTrue(lanes)
         self.assertLess(max(desktop), min(lanes))
-        for step in ("Server tests with PostgreSQL", "Window tests without a database", "Window tests with PostgreSQL",
-                     "Panic reports of a release build", "Window tests with PostgreSQL and LiveKit",
+        for step in ("Window tests without a database", "Window tests with PostgreSQL",
+                     "Window tests with PostgreSQL and LiveKit",
                      "Tests that need no database", "Packaging unit tests", "Windows tool unit tests",
                      "Emoji of the fonts of the system"):
             self.assertRegex(output, rf"=== {step}  lane [a-z]+  \S+Z to \S+Z", step)
@@ -297,16 +278,16 @@ class JobSteps(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertFalse(any("dialogs.py" in c for c in commands))
 
-    def test_both_systems_lint_each_crate_alone_and_keep_its_failure(self):
+    def test_only_macos_lints_each_crate_alone_and_keeps_its_failure(self):
         for system in SYSTEMS:
             status, commands, output = self.run_job(system)
             self.assertEqual(status, 0, output)
             for targets in ("", "--all-targets "):
                 command = f"python3 tools/ci/each_crate.py clippy --locked {targets}--keep-going -- -D warnings"
-                self.assertEqual(commands.count(command), 1, system)
-            status, _, output = self.run_job(system, fail_on="each_crate.py clippy --locked --all-targets")
-            self.assertEqual(status, 1, system)
-            self.assertIn("Lint each crate alone (exit 1)", output, system)
+                self.assertEqual(commands.count(command), 1 if system == "macos" else 0, system)
+        status, _, output = self.run_job("macos", fail_on="each_crate.py clippy --locked --all-targets")
+        self.assertEqual(status, 1)
+        self.assertIn("Lint each crate alone (exit 1)", output)
 
     def test_the_hosted_windows_job_creates_the_firewall_rule_before_the_job_checks_it(self):
         workflow = (REPOSITORY / ".github" / "workflows" / "ci.yml").read_text()

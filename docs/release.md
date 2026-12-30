@@ -36,7 +36,9 @@ rotation and renewal.
    Keep the server, clients, release tool and recovery program on the same commit.
 2. Run the checks of [AGENTS.md](../AGENTS.md#before-a-commit), then commit. Run CI on that
    exact commit on Linux, macOS and Windows. `tools/ci/ci.sh status <commit>` must report
-   `passed`; a job on another commit is not evidence for this release.
+   `passed`; a job on another commit is not evidence for this release. Also run
+   `tools/ci/ci.sh run <commit> rust-windows-release` and read its result: it is an optional
+   job, which the status of the commit does not count (ADR 0905).
 3. Run the real-system checks of [ADR 0902](adr/0902-testing-strategy.md), including
    packaged installation, update and recovery, and the device checks on the supported
    systems. CI uses synthetic media and does not establish real capture or permissions.
