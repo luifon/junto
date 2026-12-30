@@ -72,6 +72,9 @@ static NEXT_ENGINE: AtomicU64 = AtomicU64::new(1);
 const PUBLISH_RETRY: Duration = Duration::from_secs(1);
 /// How long one publication may take.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(10);
+/// After this many publications of the microphone in a row without an answer, the media
+/// server counts as deaf to this participant, and the engine makes a new connection.
+const UNANSWERED_LIMIT: u32 = 2;
 /// The number of the microphone among the track sources in the protocol of the media
 /// server (`TrackSource.MICROPHONE`). A permission lists the sources that a participant may
 /// send by these numbers; an empty list allows every source.
@@ -296,6 +299,9 @@ enum Command {
     /// itself after some interruptions.
     #[cfg(feature = "test-support")]
     SimulateFullReconnect,
+    /// The publications of the microphone get no answer, or get one again, for a test.
+    #[cfg(feature = "test-support")]
+    LoseRequests(bool),
     #[cfg(feature = "test-support")]
     SimulateConnectionLoss,
     #[cfg(feature = "test-support")]
@@ -335,7 +341,7 @@ enum Internal {
     Permission(MicrophoneAccess),
     InputFailed(u64, AudioError),
     OutputFailed(u64, AudioError),
-    Published(u64, Result<LocalTrackPublication, String>),
+    Published(u64, Result<LocalTrackPublication, Unpublished>),
     PublishRetry(u64),
     /// The capture of a share has answered. The share holds the answer.
     ShareStarted(u64),
@@ -563,6 +569,9 @@ impl Engine {
             playout_recovered: None,
             publication: Publication::None,
             publish_generation: 0,
+            silence: Silence::default(),
+            #[cfg(feature = "test-support")]
+            requests_lost: false,
             microphone_returns: None,
             remotes: HashMap::new(),
             own_shares: BTreeMap::new(),
@@ -699,6 +708,13 @@ impl Engine {
 
     pub fn set_view_size(&self, width: u32, height: u32) {
         let _ = self.commands.send(Command::ViewSize(width, height));
+    }
+
+    /// The publications of the microphone get no answer, as from a media server that has
+    /// stopped to read the requests of this participant, or get one again, for a test.
+    #[cfg(feature = "test-support")]
+    pub fn lose_requests(&self, lost: bool) {
+        let _ = self.commands.send(Command::LoseRequests(lost));
     }
 
     /// Makes the call library connect anew and publish its tracks again, for a test.
@@ -917,6 +933,9 @@ struct Actor {
     playout_recovered: Option<Instant>,
     publication: Publication,
     publish_generation: u64,
+    silence: Silence,
+    #[cfg(feature = "test-support")]
+    requests_lost: bool,
     /// The identifier of the microphone track that the call library withdrew and
     /// publishes again.
     microphone_returns: Option<TrackSid>,
@@ -973,6 +992,49 @@ async fn close_room(room: Room) {
         Some(Err(_)) | None => {
             tracing::warn!("the media server did not confirm that the room was left");
         }
+    }
+}
+
+/// Why a publication of the microphone failed.
+#[derive(Debug, PartialEq, Eq)]
+enum Unpublished {
+    NoAnswer,
+    Refused(String),
+}
+
+impl Unpublished {
+    /// The call library ends a request without an answer itself, with an error of this text.
+    fn of(error: String) -> Self {
+        if error.contains("no response received from the server") {
+            Self::NoAnswer
+        } else {
+            Self::Refused(error)
+        }
+    }
+}
+
+/// The publications of the microphone in a row that got no answer. LiveKit can stop to read
+/// the requests of a participant while the connection stays open; only a new connection
+/// helps (ADR 0733).
+#[derive(Debug, Default)]
+struct Silence {
+    unanswered: u32,
+    /// A new connection was made for this silence. A publication without an answer can also
+    /// come from a permission that the media server took away, so no second one follows
+    /// before a publication succeeds.
+    connected_anew: bool,
+}
+
+impl Silence {
+    /// Counts a failed publication, and states whether to make a new connection.
+    fn after(&mut self, no_answer: bool) -> bool {
+        self.unanswered = if no_answer { self.unanswered + 1 } else { 0 };
+        if self.unanswered < UNANSWERED_LIMIT || self.connected_anew {
+            return false;
+        }
+        self.unanswered = 0;
+        self.connected_anew = true;
+        true
     }
 }
 
@@ -1247,6 +1309,8 @@ impl Actor {
                     }
                 }
             }
+            #[cfg(feature = "test-support")]
+            Command::LoseRequests(lost) => self.requests_lost = lost,
             // The loop takes this command itself.
             Command::Close(_) => {}
         }
@@ -1342,7 +1406,12 @@ impl Actor {
                     }
                 }
             }
-            Internal::Published(generation, result) => self.published(generation, result),
+            Internal::Published(generation, result) => {
+                if self.published(generation, result) {
+                    tracing::warn!("the media server answers no request of this participant");
+                    self.lost(Lost::Failed, events).await;
+                }
+            }
             Internal::PublishRetry(generation) => {
                 if generation == self.publish_generation {
                     self.sync_publication();
@@ -1970,18 +2039,33 @@ impl Actor {
             ..TrackPublishOptions::default()
         };
         let (participant, internal) = (room.local_participant(), self.internal.clone());
+        #[cfg(feature = "test-support")]
+        let requests_lost = self.requests_lost;
         self.runtime.spawn(async move {
-            let publishing = participant.publish_track(LocalTrack::Audio(track), options);
+            let publishing = async {
+                #[cfg(feature = "test-support")]
+                if requests_lost {
+                    std::future::pending::<()>().await;
+                }
+                participant
+                    .publish_track(LocalTrack::Audio(track), options)
+                    .await
+            };
             let result = match tokio::time::timeout(PUBLISH_LIMIT, publishing).await {
                 Ok(Ok(publication)) => Ok(publication),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("no answer of the media server".to_owned()),
+                Ok(Err(error)) => Err(Unpublished::of(error.to_string())),
+                Err(_) => Err(Unpublished::NoAnswer),
             };
             let _ = internal.send(Internal::Published(generation, result));
         });
     }
 
-    fn published(&mut self, generation: u64, result: Result<LocalTrackPublication, String>) {
+    /// Takes the end of a publication, and states whether the connection has to be made anew.
+    fn published(
+        &mut self,
+        generation: u64,
+        result: Result<LocalTrackPublication, Unpublished>,
+    ) -> bool {
         let current = generation == self.publish_generation
             && matches!(self.publication, Publication::Publishing);
         match result {
@@ -1989,18 +2073,25 @@ impl Actor {
                 tracing::info!(track = %publication.sid(), generation,
                     "the microphone track was published");
                 self.publication = Publication::Published(publication);
+                self.silence = Silence::default();
                 self.change(|state| state.published = true);
                 self.sync_gate();
             }
             // The microphone was closed or blocked while the track was published.
             Ok(publication) => self.withdraw(publication),
             Err(error) if current => {
-                tracing::info!(%error, "the microphone track was not published");
+                tracing::info!(?error, "the microphone track was not published");
                 self.forget_publication();
+                if self.connection() == Connection::Connected
+                    && self.silence.after(error == Unpublished::NoAnswer)
+                {
+                    return true;
+                }
                 self.retry_publication_later();
             }
             Err(_) => {}
         }
+        false
     }
 
     fn retry_publication_later(&self) {
@@ -2661,5 +2752,28 @@ mod tests {
         // The sender keeps what it wanted to send, and can end it itself.
         assert_eq!(sender.send(3).map_err(|unsent| unsent.0), Err(3));
         assert_eq!(ended(&mut queue), [0; 0]);
+    }
+
+    #[test]
+    fn two_requests_without_an_answer_make_one_new_connection() {
+        let mut silence = Silence::default();
+        assert!(!silence.after(true));
+        // An answer, also a refusal, begins the count again.
+        assert!(!silence.after(false));
+        assert!(!silence.after(true));
+        assert!(silence.after(true));
+        for _ in 0..5 {
+            assert!(!silence.after(true), "no second new connection");
+        }
+        assert_eq!(
+            Unpublished::of(
+                "engine: internal error: track publication timed out, no response received from the server".to_owned()
+            ),
+            Unpublished::NoAnswer
+        );
+        assert_eq!(
+            Unpublished::of("refused".to_owned()),
+            Unpublished::Refused("refused".to_owned())
+        );
     }
 }

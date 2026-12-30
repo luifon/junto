@@ -13,7 +13,7 @@ use junto_media::camera::CameraState;
 use junto_media::camera::synthetic::SyntheticCamera;
 use junto_media::engine::soundboard::Soundboard;
 use junto_media::engine::{
-    Connection, Controls, Engine, EngineOptions, EngineState, MediaJoin, Person, ShareId,
+    Connection, Controls, Engine, EngineOptions, EngineState, Lost, MediaJoin, Person, ShareId,
     ShareState, Watching,
 };
 use junto_media::permission::FixedPermission;
@@ -42,6 +42,8 @@ const OVERTAKES: Duration = Duration::from_secs(4);
 /// A track that the media server does not let the device send does not hold the reconnect up
 /// for the 10 seconds after which a request without an answer ends.
 const WITHOUT_A_REFUSED_REQUEST: Duration = Duration::from_secs(6);
+/// Two requests of 10 seconds without an answer, the second between them, and a margin.
+const GIVEN_UP: Duration = Duration::from_secs(30);
 /// The sound of a share arrives at half its level on each channel.
 const SHARE_HEARD_DBFS: f32 = -26.0;
 
@@ -440,6 +442,39 @@ async fn every_track_arrives(ann: &Device, ben: &Device) {
 /// The microphone and the soundboard are given back, the media server has answered both
 /// publications, and the session connects anew before the tracks have a sender. Both are
 /// heard afterwards.
+/// The media server stops to answer the requests of Ann while her connection stays open. Her
+/// engine gives the connection up, and after a new token Ben hears her.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
+async fn a_media_server_that_answers_no_request_gets_a_new_connection() {
+    limited(async {
+        let _media = media_server_shared().await;
+        let (ann, ben) = two().await;
+        ann.engine.lose_requests(true);
+        ann.engine.set_controls(BLOCK);
+        ann.until("the microphone is withdrawn", |state| !state.published)
+            .await;
+        ann.engine.set_controls(Controls::default());
+        step("the connection without answers is given up");
+        let mut state = ann.engine.state();
+        let given_up = state.wait_for(|state| state.connection == Connection::Lost(Lost::Failed));
+        tokio::time::timeout(GIVEN_UP, given_up)
+            .await
+            .expect("the engine keeps a connection without answers")
+            .expect("the engine runs");
+        ann.engine.lose_requests(false);
+        ann.engine.reconnect(MediaJoin {
+            url: std::env::var("JUNTO_TEST_LIVEKIT_URL").expect("the media server"),
+            token: token(&ann.room, &identity(ann.account)),
+            shares: 3,
+        });
+        ann.until("the microphone is published", |state| state.published)
+            .await;
+        ben.hears_voice(&ann).await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a LiveKit server: run through tools/with-test-livekit.sh"]
 async fn a_microphone_given_back_during_a_reconnect_is_heard_with_the_soundboard() {

@@ -3934,6 +3934,8 @@ fn bare_actor() -> super::super::Actor {
         playout_recovered: None,
         publication: engine::Publication::None,
         publish_generation: 0,
+        silence: engine::Silence::default(),
+        requests_lost: false,
         microphone_returns: None,
         remotes: HashMap::new(),
         own_shares: std::collections::BTreeMap::new(),
