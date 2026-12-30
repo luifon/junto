@@ -56,9 +56,15 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.jobs_of(commands, "windows"), [["rust-windows"]])
         self.assertNotIn("rust-windows-measure", commands)
+        self.assertNotIn("rust-windows-release", commands)
+
+    def test_the_job_before_a_release_is_sent_to_the_windows_runner(self):
+        result, commands = self.dispatch("rust-windows-release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.jobs_of(commands, "windows"), [["rust-windows-release"]])
 
     def run_job(self, job):
-        """run-jobs.sh in its mode of one job, on a checkout whose two Windows scripts record
+        """run-jobs.sh in its mode of one job, on a checkout whose Windows scripts record
         that they ran, with stand-ins for the tools of Git for Windows and rustup."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -68,6 +74,7 @@ esac''')
             shutil.copy(ROOT / "tools/ci/pins.sh", checkout / "tools/ci")
             (checkout / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
             program(checkout / "tools/ci/rust-windows-measure.sh", 'echo "measure" >>"$RECORD"')
+            program(checkout / "tools/ci/rust-windows-release.sh", 'echo "release" >>"$RECORD"')
             program(checkout / "tools/ci/rust-other-systems.sh", 'echo "default" >>"$RECORD"')
             (root / "ci" / "runs" / "run").mkdir(parents=True)
             (root / "ci" / "runs" / "run" / "commit").write_text("1" * 40 + "\n")
@@ -87,7 +94,8 @@ esac''')
             return result, record.read_text().splitlines() if record.exists() else []
 
     def test_run_jobs_runs_the_script_of_each_windows_job_with_its_toolchain(self):
-        for job, script in (("rust-windows-measure", "measure"), ("rust-windows", "default")):
+        for job, script in (("rust-windows-measure", "measure"), ("rust-windows-release", "release"),
+                            ("rust-windows", "default")):
             with self.subTest(job=job):
                 result, steps = self.run_job(job)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

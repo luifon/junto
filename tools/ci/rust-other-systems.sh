@@ -56,9 +56,9 @@ $current (exit $status): tools/ci/lanes.py"
     fi
     rm -f "$failures"
 }
-# part <name>: whether the job runs its part <name>: release, server, live or crates. A change
-# selects the parts that it needs (tools/ci/changes.py, JUNTO_CI_PARTS=base+<part>+...); a run
-# of every job, of named jobs and the run of each night run every part.
+# part <name>: whether the Windows job runs its part <name>: live. A change selects it
+# (tools/ci/changes.py, JUNTO_CI_PARTS=base or base+live); a run of every job, of named jobs and
+# the run of each night run it.
 part() {
     case "${JUNTO_CI_PARTS:-}" in
         base*) case "+$JUNTO_CI_PARTS+" in *"+$1+"*) return 0 ;; *) return 1 ;; esac ;;
@@ -112,8 +112,8 @@ step "Lint the device checks of the media crate"
 run cargo clippy --locked -p junto-media --features native-device-tests --all-targets --keep-going -- -D warnings
 # Each package alone, with only the features that it and its dependencies ask for: its library
 # and programs, then every target (tools/ci/each_crate.py, ADR 0905).
-# On Windows only for a change that can make a crate alone differ there (tools/ci/changes.py).
-if part crates; then
+# Not on Windows, for its time: the Linux job runs it on every change (ADR 0905).
+if [ "$system" = macos ]; then
     step "Lint each crate alone"
     run python3 tools/ci/each_crate.py clippy --locked --keep-going -- -D warnings
     run python3 tools/ci/each_crate.py clippy --locked --all-targets --keep-going -- -D warnings
@@ -236,18 +236,13 @@ run python3 tools/test_native_programs.py
 # the desktop, so they ran before; of the lanes only the window tests of calls show a window, of
 # the fixture program. Each lane that needs PostgreSQL starts its own (tools/windows/
 # with_test_postgres.py, on a free port). The output of each step of a lane is kept apart and
-# printed in the order of the plan. The server tests, the window tests of calls and the release
-# build run for the changes that need them (tools/ci/changes.py) and in every full run.
+# printed in the order of the plan. The window tests of calls run for the changes that need them
+# (tools/ci/changes.py) and in every full run. The tests of the server run on Linux and macOS,
+# and the release build in the optional job rust-windows-release (ADR 0905).
 step "Tests in lanes"
 plan=$(mktemp)
 {
     database="python3 tools/windows/with_test_postgres.py"
-    if part server; then
-        # The library and the API tests of the server against PostgreSQL and FFmpeg.
-        printf '%s\n' "lane server memory 3g" "step Server tests with PostgreSQL" \
-            "$database python3 tools/with_native_ffmpeg.py cargo test --no-fail-fast --locked -p junto-server --lib" \
-            "$database python3 tools/with_native_ffmpeg.py cargo test --no-fail-fast --locked --workspace --test api"
-    fi
     # The window tests of crates/client/tests/app on the test platform of gpui (ADR 0912):
     # updates:: without a database, then the others against PostgreSQL, the Windows file store
     # and FFmpeg; the stand-in of the transcription worker runs in the sh of Git for Windows.
@@ -256,13 +251,6 @@ plan=$(mktemp)
         "cargo test --no-fail-fast --locked --workspace --test app -- updates::" \
         "step Window tests with PostgreSQL" \
         "$database python3 tools/with_native_ffmpeg.py cargo test --no-fail-fast --locked --workspace --test app -- --skip updates::"
-    if part release; then
-        # The client in release form with the line tables of a release package
-        # (packaging/README.md): the backtrace of a panic report names the functions of the
-        # program (ADR 0757).
-        printf '%s\n' "lane release share 2 memory 6g" "step Panic reports of a release build" \
-            "env CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo test --no-fail-fast --locked --release -p junto-client --lib panics::"
-    fi
     if part live; then
         # The window tests of calls against the LiveKit release for Windows of the version of
         # the image of the other jobs, its signalling on the loopback address and its UDP port also on

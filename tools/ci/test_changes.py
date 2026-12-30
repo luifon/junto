@@ -14,8 +14,7 @@ LINUX = ["rust-linux", "licences", "transcription-worker", "layout-page"]
 
 
 def decisions(paths, cargo=(), code=()):
-    rust = code if all(path.endswith(".rs") for path in paths) else ()
-    return {job: decision for job, (decision, _) in changes.select(paths, cargo, code, rust).items()}
+    return {job: decision for job, (decision, _) in changes.select(paths, cargo, code).items()}
 
 
 class Select(unittest.TestCase):
@@ -38,10 +37,7 @@ class Select(unittest.TestCase):
                      "crates/media/Cargo.toml", "rust-toolchain.toml"]:
             with self.subTest(path=path):
                 self.assertEqual(set(decisions([path]).values()), {"run"})
-        # A copy other than those of gpui: the Windows job without its release build.
-        chosen = decisions(["vendor/cpal/src/lib.rs"])
-        self.assertEqual(chosen.pop("rust-windows"), "base+server+live+crates")
-        self.assertEqual(set(chosen.values()), {"run"})
+        self.assertEqual(set(decisions(["vendor/cpal/src/lib.rs"]).values()), {"run"})
 
     def test_unknown_paths_run_every_job_but_windows_by_its_rules(self):
         for path in ["tools/linux/Dockerfile", "deploy/livekit-common.yaml", "a/new/file.txt"]:
@@ -65,9 +61,8 @@ class Select(unittest.TestCase):
     def test_windows_runs_only_for_a_change_that_can_behave_differently_there(self):
         server = ["crates/server/src/routes/messages.rs"]
         self.assertEqual(decisions(server)["rust-windows"], "skip")
-        self.assertEqual(decisions(server, code=["    std::fs::write(&path, data)?;"])["rust-windows"],
-                         "base+server+live")
-        self.assertEqual(decisions(server, code=['#[cfg(windows)]'])["rust-windows"], "base+server+live+crates")
+        for line in ["    std::fs::write(&path, data)?;", "#[cfg(windows)]"]:
+            self.assertEqual(decisions(server, code=[line])["rust-windows"], "run")
         self.assertEqual(decisions(["crates/client/Cargo.toml"], cargo=['+[target.\'cfg(windows)\'.dependencies]'])
                          ["rust-windows"], "run")
         for path in ["tools/windows/lock.py", "packaging/windows.py", "crates/media/build.rs",
@@ -75,55 +70,35 @@ class Select(unittest.TestCase):
                      "tools/with_native_livekit.py", "tools/with_native_ffmpeg.py", "tools/native_downloads.py"]:
             with self.subTest(path=path):
                 decision = decisions([path])["rust-windows"]
-                self.assertTrue(decision == "run" or decision.startswith("base"), decision)
+                self.assertTrue(decision in ("run", "base"), decision)
 
-    def test_windows_builds_the_client_in_release_form_only_for_a_change_of_the_client_gpui_or_cargo(self):
-        self.assertEqual(decisions(["crates/client/src/panics.rs"], code=["#[cfg(windows)]"])["rust-windows"],
-                         "base+release+live+crates")
-        for path in ["vendor/gpui-pre-0.3.8/src/window.rs", "Cargo.lock", "crates/media/Cargo.toml",
-                     ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-other-systems.sh"]:
-            with self.subTest(path=path):
-                self.assertEqual(decisions([path], code=["#[cfg(windows)]"])["rust-windows"], "run")
-        for path in ["tools/windows/lock.py", "crates/server/src/storage/free.rs", "packaging/windows.py"]:
-            with self.subTest(path=path):
-                self.assertNotIn("release", decisions([path])["rust-windows"])
-
-    def test_the_server_tests_the_calls_and_the_lint_of_each_crate_run_on_windows_for_their_code(self):
+    def test_the_window_tests_of_calls_run_on_windows_for_their_code(self):
         def windows(paths, code=("    std::fs::write(&path, data)?;",)):
             return decisions(paths, code=list(code))["rust-windows"]
-        self.assertEqual(windows(["crates/server/src/routes/messages.rs"]), "base+server+live")
-        self.assertEqual(windows(["crates/setup/src/apply.rs"]), "base+server")
-        self.assertEqual(windows(["crates/media/src/audio/devices.rs"]), "base+live")
-        self.assertEqual(windows(["crates/client-core/src/transfers.rs"]), "base+live")
-        self.assertEqual(windows(["crates/client/src/state/account.rs"]), "base+release+live")
-        self.assertEqual(windows(["crates/icon/src/main.rs"]), "base")
-        self.assertEqual(windows(["packaging/windows.py"], code=()), "base")
-        self.assertEqual(windows(["tools/windows/lock.py"], code=()), "base+server+live")
-        self.assertEqual(windows(["tools/with_native_ffmpeg.py"], code=()), "base+server")
-        self.assertEqual(windows(["tools/with_native_livekit.py"], code=()), "base+live")
-        # A Windows source file, and a line of Rust with a cfg of the system or of a feature.
-        self.assertEqual(windows(["crates/media/src/audio/windows_devices.rs"], code=()), "base+live+crates")
-        self.assertEqual(windows(["crates/icon/src/main.rs"], code=['#[cfg(feature = "png")]', "std::fs::write(a, b)"]),
-                         "base+crates")
-        self.assertEqual(windows(["crates/icon/src/main.rs"], code=["#[cfg(not(unix))]"]), "base+crates")
-        # Each part runs for tools/ci and the Cargo files, so they run the whole job.
-        self.assertEqual(windows(["tools/ci/lanes.py"], code=()), "run")
-        self.assertEqual(changes.PARTS, ["release", "server", "live", "crates"])
-        reason = changes.select(["crates/setup/src/apply.rs"], (), ["std::fs::write(a, b)"])["rust-windows"][1]
-        self.assertIn("parts server: crates/setup/src/apply.rs", reason)
+        for path in ["crates/server/src/routes/messages.rs", "crates/media/src/audio/devices.rs",
+                     "crates/client-core/src/transfers.rs", "crates/client/src/state/account.rs"]:
+            with self.subTest(path=path):
+                self.assertEqual(windows([path]), "run")
+        for path in ["tools/windows/lock.py", "tools/with_native_livekit.py", "tools/ci/lanes.py", "Cargo.lock",
+                     ".cargo/config.toml", "crates/media/src/audio/windows_devices.rs"]:
+            with self.subTest(path=path):
+                self.assertEqual(windows([path], code=()), "run")
+        for path in ["crates/setup/src/apply.rs", "crates/icon/src/main.rs"]:
+            with self.subTest(path=path):
+                self.assertEqual(windows([path]), "base")
+        for path in ["packaging/windows.py", "tools/with_native_ffmpeg.py"]:
+            with self.subTest(path=path):
+                self.assertEqual(windows([path], code=()), "base")
+        self.assertEqual(changes.PARTS, ["live"])
 
-    def test_an_edit_inside_existing_windows_code_runs_windows_and_the_lint_of_each_crate(self):
+    def test_an_edit_inside_existing_windows_code_runs_windows(self):
         # The line names no cfg: the file holds code under one.
         path = "crates/media/src/share/mod.rs"
-        line = ["        let size = std::fs::metadata(&path)?.len();"]
-        self.assertEqual(changes.select([path], (), line, line)["rust-windows"][0], "base+live")
-        chosen = changes.select([path], (), line, line, [path])["rust-windows"]
-        self.assertEqual(chosen[0], "base+live+crates")
-        self.assertIn(f"code under a cfg of the system in {path}", chosen[1])
-        # Also when nothing else of the change can differ on Windows.
         quiet = ["        let total = first + second;"]
-        self.assertEqual(changes.select([path], (), quiet, quiet)["rust-windows"][0], "skip")
-        self.assertEqual(changes.select([path], (), quiet, quiet, [path])["rust-windows"][0], "base+live+crates")
+        self.assertEqual(changes.select([path], (), quiet)["rust-windows"][0], "skip")
+        chosen = changes.select([path], (), quiet, [path])["rust-windows"]
+        self.assertEqual(chosen[0], "run")
+        self.assertIn(f"code under a cfg of the system in {path}", chosen[1])
 
     def test_the_files_with_code_under_a_cfg_of_the_system_come_from_both_ends_of_the_change(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -175,7 +150,7 @@ class Select(unittest.TestCase):
             # A word in a comment counts too; a longer word that holds one does not.
             self.assertEqual(found, [f"crates/media/src/share/{name}.rs" for name in
                                      ["alone", "attribute", "commented", "gone", "listed", "mod", "nested", "spread"]])
-            self.assertEqual(chosen["rust-windows"][0], "base+live+crates")
+            self.assertEqual(chosen["rust-windows"][0], "run")
 
     def test_the_lines_and_paths_of_a_commit_range_come_from_git(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -199,7 +174,7 @@ class Select(unittest.TestCase):
             finally:
                 os.chdir(here)
             self.assertEqual(chosen["rust-linux"][0], "run")
-            self.assertEqual(chosen["rust-windows"][0], "base+server+live")
+            self.assertEqual(chosen["rust-windows"][0], "run")
             self.assertIn("std::process::", chosen["rust-windows"][1])
 
 
