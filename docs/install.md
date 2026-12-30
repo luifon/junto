@@ -10,7 +10,7 @@ The project publishes no built image. Every image is built on the host from this
 |---|---|---|
 | `server` | The Junto server, with `ffmpeg`, `ffprobe` and the recording layout page | built from `deploy/images/server/` |
 | `postgres` | PostgreSQL 17, with the access rules and the role of the server from `deploy/images/postgres/` | pulled |
-| `livekit` | The media server, LiveKit 1.13.9 | pulled |
+| `livekit` | The media server, LiveKit 1.14.1 | pulled |
 | `redis` | Redis 7.2, which the media server and the recorder need | pulled |
 | `recorder` | The recorder, LiveKit Egress 1.15.0 | pulled |
 | `worker` | The transcription worker, and the loop that takes its jobs | built from `workers/transcription/` |

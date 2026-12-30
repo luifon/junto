@@ -4000,11 +4000,11 @@ dependencies = [
 
 [[package]]
 name = "junto-alloc-count"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "junto-authz"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "junto-client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ashpd",
  "backtrace",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "junto-client-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "junto-icon"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "resvg",
  "thiserror 2.0.21",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "junto-media"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "junto-protocol"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.23.1",
  "emojis",
@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "junto-server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4238,7 +4238,7 @@ dependencies = [
 
 [[package]]
 name = "junto-setup"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "junto-protocol",
  "reqwest 0.12.28",
@@ -10691,9 +10691,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.1"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -10751,9 +10751,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.1"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -11009,9 +11009,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.0"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1d34c27cc6cdd1f458427519dd6b8612f7b7e3f7b9a0b2355d041dda9869147"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -11038,9 +11038,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

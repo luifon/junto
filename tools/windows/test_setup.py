@@ -68,7 +68,7 @@ class LiveKitRule(unittest.TestCase):
 
     def test_the_rule_of_an_earlier_version_is_replaced_by_a_rule_that_blocks_the_program(self):
         result = self.invoke(0)
-        program = "C:\\Users\\ci\\.cache\\junto-livekit\\livekit-1.13.9\\livekit-server.exe"
+        program = "C:\\Users\\ci\\.cache\\junto-livekit\\livekit-1.14.1\\livekit-server.exe"
         self.assertEqual(result.stdout.splitlines(), [
             "advfirewall|firewall|delete|rule|name=junto-test-livekit",
             f"advfirewall|firewall|add|rule|name=junto-test-livekit|dir=in|action=block|program={program}"

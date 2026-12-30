@@ -17,7 +17,7 @@ postgres_image=${JUNTO_TEST_POSTGRES_IMAGE:-postgres:17-alpine}
 livekit=$names-livekit
 # The settings of every form of the deployment that do not depend on the host (ADR 0904).
 livekit_common=$(cat "$root/deploy/livekit-common.yaml")
-livekit_image=${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.13.9@sha256:d0c04791bf63ca8dcea123571827d56ba9504bd57c8d5de60ee03b5408cc3154}
+livekit_image=${JUNTO_TEST_LIVEKIT_IMAGE:-livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c}
 proxy=$names-control
 cargo_volume=$prefix-cargo
 target_volume=$prefix-target

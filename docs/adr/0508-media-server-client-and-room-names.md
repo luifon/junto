@@ -60,7 +60,7 @@ Notifications:
 
 - A token of an earlier call names a room that no later call uses. A person who was removed can return only for as long as the same call lasts.
 - A token of an ended call can still create its old room on the media server. The admission check removes every participant of a room of this server that belongs to no call (ADR 0509).
-- A change of the LiveKit API is found by the tests against a real LiveKit server (ADR 0902), not by a compiler. Those tests ran against LiveKit 1.13.9.
+- A change of the LiveKit API is found by the tests against a real LiveKit server (ADR 0902), not by a compiler. Those tests ran against LiveKit 1.14.1.
 - In the two-host form (ADR 0003) the requests to the LiveKit API pass through the private link. No check runs while the link is down, which is the limit that ADR 0506 states.
 - A deployment whose only path to the LiveKit API needs TLS cannot be built until the server has a TLS client. That needs a choice of a TLS library that passes the licence check (ADR 0801).
 - An operator who puts the API of the media server on a network that others can read exposes the signed tokens of the requests, each valid for a short time, and the names of rooms and identities. The deployment documents state that the address must be private.

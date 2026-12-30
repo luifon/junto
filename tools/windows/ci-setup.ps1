@@ -49,7 +49,7 @@ $BuildToolsComponents = @(
 # its UDP port is also on the private addresses of the machine. An inbound rule of the firewall
 # blocks its program from other machines and keeps Windows from asking about it. The job runs
 # without elevation and only checks the rule. The version is that of the wrapper.
-$LiveKitVersion = '1.13.9'
+$LiveKitVersion = '1.14.1'
 $LiveKitRule = 'junto-test-livekit'
 
 $Tools = Join-Path $Directory 'tools'

@@ -84,8 +84,8 @@ class Pin(unittest.TestCase):
 
     def test_a_missing_or_malformed_pin_is_refused(self):
         with self.assertRaisesRegex(postgres.Failure, "JUNTO_CI_POSTGRES_MACOS_SHA256"):
-            postgres.build_of(postgres.read_pins("JUNTO_CI_POSTGRES_BUILD=17.11-1\n"), "macos")
-        malformed = postgres.read_pins("JUNTO_CI_POSTGRES_BUILD=17.11-1\nJUNTO_CI_POSTGRES_MACOS_SHA256=abc\n")
+            postgres.build_of(postgres.read_pins("JUNTO_CI_POSTGRES_BUILD=17.12-2\n"), "macos")
+        malformed = postgres.read_pins("JUNTO_CI_POSTGRES_BUILD=17.12-2\nJUNTO_CI_POSTGRES_MACOS_SHA256=abc\n")
         with self.assertRaisesRegex(postgres.Failure, "no valid PostgreSQL build for macos"):
             postgres.build_of(malformed, "macos")
 
@@ -101,7 +101,7 @@ class Fetch(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.downloads = pathlib.Path(self.temporary.name)
         self.data = archive_bytes({"pgsql/bin/postgres.exe": b"program"})
-        self.url = "https://example.test/postgresql-17.11-1-osx-binaries.zip"
+        self.url = "https://example.test/postgresql-17.12-2-osx-binaries.zip"
         self.sum = hashlib.sha256(self.data).hexdigest()
         self.requests = 0
 
@@ -125,7 +125,7 @@ class Fetch(unittest.TestCase):
         self.assertEqual(list(self.downloads.iterdir()), [])
 
     def test_a_kept_file_with_another_sum_is_downloaded_again(self):
-        (self.downloads / "postgresql-17.11-1-osx-binaries.zip").write_bytes(b"cut")
+        (self.downloads / "postgresql-17.12-2-osx-binaries.zip").write_bytes(b"cut")
         path = postgres.fetch(self.downloads, self.url, self.sum, self.download)
         self.assertEqual(path.read_bytes(), self.data)
         self.assertEqual(self.requests, 1)
