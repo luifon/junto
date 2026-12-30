@@ -24,7 +24,7 @@ JUNTO_CI_SHELLCHECK_IMAGE=koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484e
 # The commit of the release before the workspace version, here v0.6.0: the deployment job
 # upgrades from it (deploy/tests/upgrade.sh, ADR 0911). A commit and not a tag, because the
 # checkout of tools/ci/run-jobs.sh has no tags.
-JUNTO_CI_PREVIOUS_RELEASE=8bca6b2c2006a756cb40dcb67e00adf8ec8021df
+JUNTO_CI_PREVIOUS_RELEASE=a04cbcee929c0981cc40dcc43369ec3ad4a43db1
 
 # The tool versions that the jobs install when the runner does not provide them.
 JUNTO_CI_CARGO_DENY_VERSION=0.20.2
