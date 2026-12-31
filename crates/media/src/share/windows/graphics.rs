@@ -56,7 +56,9 @@ type SizedTexture = (ID3D11Texture2D, (u32, u32));
 ///
 /// The system can call the handler of the pictures while it holds the lock of the device,
 /// which every call of Direct3D takes. A lock that the handler takes is therefore never
-/// held during a call of Direct3D, the release of a texture included (ADR 0706).
+/// held during a call of Direct3D, the release of a texture included (ADR 0706). The one
+/// exception is the lock of `Arrival`, which only the handler takes: the system runs one
+/// handler of a pool at a time.
 pub(super) struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -549,9 +551,17 @@ mod tests {
                 // SAFETY: `Leave` follows on the same thread.
                 unsafe { device.Enter() };
                 entered.send(()).unwrap();
-                // The read reaches its first call of Direct3D and waits for the device.
-                std::thread::sleep(Duration::from_millis(300));
-                let result = handler.keep(&source, size);
+                // The read holds its texture and waits for the device.
+                let started = std::time::Instant::now();
+                let mut reads = false;
+                while !reads && started.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(5));
+                    reads = matches!(
+                        handler.staging.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                }
+                let result = handler.keep(&source, size).map(|()| reads);
                 // SAFETY: this thread entered above.
                 unsafe { device.Leave() };
                 let _ = kept.send(result);
@@ -560,8 +570,8 @@ mod tests {
             let reader = gpu.clone();
             std::thread::spawn(move || given.send(reader.read()));
             assert_eq!(
-                arrived.recv_timeout(LIMIT),
-                Ok(Ok(())),
+                arrived.recv_timeout(LIMIT * 2),
+                Ok(Ok(true)),
                 "the handler waits for the read"
             );
             let frame = read
@@ -570,6 +580,7 @@ mod tests {
             assert!(matches!(frame, Ok(Some(_))));
         }
         assert_eq!(gpu.newest().map(|(_, size)| size), Some(NEXT));
+        assert!(matches!(gpu.read(), Ok(Some(_))));
     }
 
     #[test]
