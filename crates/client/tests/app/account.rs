@@ -728,6 +728,8 @@ fn a_read_of_the_devices_that_failed_is_read_again_with_try_again(cx: &mut TestA
         AccessState::LoggedIn { device_id, .. } => device_id,
         other => panic!("the phone is not logged in: {other:?}"),
     };
+    // A read that passed the proxy before the faults could still bring the new name.
+    window.until_answered();
     proxy.fail(devices, std::iter::repeat_n(Fault::Cut, 64));
     world
         .run(phone.api().rename_device(phone_id, "Tablet".to_owned()))

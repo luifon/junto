@@ -13,7 +13,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -48,27 +48,66 @@ fn failed(error: windows::core::Error) -> CaptureError {
     CaptureError::Failed(error.message())
 }
 
-struct Textures {
+/// A texture with its size.
+type SizedTexture = (ID3D11Texture2D, (u32, u32));
+
+/// The textures of one share, used by the threads of the system that give the pictures and
+/// by the delivery thread.
+///
+/// The system can call the handler of the pictures while it holds the lock of the device,
+/// which every call of Direct3D takes. A lock that the handler takes is therefore never
+/// held during a call of Direct3D, the release of a texture included (ADR 0706). The one
+/// exception is the lock of `Arrival`, which only the handler takes: the system runs one
+/// handler of a pool at a time.
+pub(super) struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    /// The newest picture, copied out of the buffer of the capture, with its size.
-    latest: Option<(ID3D11Texture2D, (u32, u32))>,
-    /// The texture from which the processor reads a picture.
-    staging: Option<(ID3D11Texture2D, (u32, u32))>,
+    /// The newest picture, copied out of the buffer of the capture. The handler takes this
+    /// lock: it is held only to take or to replace the value.
+    latest: Mutex<Option<SizedTexture>>,
+    /// The texture from which the processor reads a picture. A reader holds this lock while
+    /// it reads; the handler never takes it.
+    staging: Mutex<Option<SizedTexture>>,
     /// A screen has no transparent pixels; a window has some at its rounded corners.
     format: Format,
 }
 
-/// The textures of one share, used by the threads of the system that give the pictures and
-/// by the delivery thread.
-pub(super) struct Gpu(Mutex<Textures>);
-
-// SAFETY: a Direct3D 11 device may be used from any thread. Its immediate context may not be
-// used by two threads at once: every use of it is inside the lock of `Gpu`, and the context
-// is also protected by the device's own lock (`SetMultithreadProtected`).
+// SAFETY: a Direct3D 11 device may be used from any thread. Its immediate context may be
+// used from several threads because `protected_device` turned on the lock of the device
+// (`SetMultithreadProtected`), which the context takes in each call.
 unsafe impl Send for Gpu {}
-// SAFETY: as above; the textures are reached only through the lock.
+// SAFETY: as above; the textures are reached only through their locks.
 unsafe impl Sync for Gpu {}
+
+/// A device with its immediate context, whose calls take the lock of the device.
+fn protected_device(
+    driver: D3D_DRIVER_TYPE,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), CaptureError> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: the call writes the device and its immediate context into the values.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(failed)?;
+    let (Some(device), Some(context)) = (device, context) else {
+        return Err(CaptureError::Failed("no Direct3D device".to_owned()));
+    };
+    let protected: ID3D11Multithread = context.cast().map_err(failed)?;
+    // SAFETY: the call changes a setting of the device.
+    let _ = unsafe { protected.SetMultithreadProtected(true) };
+    Ok((device, context))
+}
 
 fn texture(
     device: &ID3D11Device,
@@ -105,15 +144,30 @@ fn texture(
 }
 
 impl Gpu {
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext, format: Format) -> Self {
+        Self {
+            device,
+            context,
+            latest: Mutex::new(None),
+            staging: Mutex::new(None),
+            format,
+        }
+    }
+
+    fn newest(&self) -> Option<SizedTexture> {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Copies the visible part of a picture of the capture into the texture of the newest
     /// picture.
     fn keep(&self, source: &ID3D11Texture2D, size: (u32, u32)) -> Result<(), CaptureError> {
-        let mut textures = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if textures.latest.as_ref().map(|latest| latest.1) != Some(size) {
-            textures.latest = Some((texture(&textures.device, size, false)?, size));
-        }
-        let Some((latest, _)) = &textures.latest else {
-            return Ok(());
+        let held = self.newest().filter(|(_, held)| *held == size);
+        let (latest, new) = match held {
+            Some((latest, _)) => (latest, false),
+            None => (texture(&self.device, size, false)?, true),
         };
         let region = D3D11_BOX {
             left: 0,
@@ -127,9 +181,17 @@ impl Gpu {
         // format; the region lies inside both, because the size is at most the size of the
         // source and is the size of the destination.
         unsafe {
-            textures
-                .context
-                .CopySubresourceRegion(latest, 0, 0, 0, 0, source, 0, Some(&region));
+            self.context
+                .CopySubresourceRegion(&latest, 0, 0, 0, 0, source, 0, Some(&region));
+        }
+        if new {
+            let before = self
+                .latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace((latest, size));
+            // Released after the lock: the release calls Direct3D.
+            drop(before);
         }
         Ok(())
     }
@@ -145,24 +207,25 @@ impl Gpu {
     }
 
     fn read_now(&self) -> Result<Option<Frame>, CaptureError> {
-        let mut textures = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((latest, size)) = textures.latest.clone() else {
+        let Some((latest, size)) = self.newest() else {
             return Ok(None);
         };
-        if textures.staging.as_ref().map(|staging| staging.1) != Some(size) {
-            textures.staging = Some((texture(&textures.device, size, true)?, size));
-        }
-        let Some((staging, _)) = textures.staging.clone() else {
-            return Ok(None);
+        let mut held = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+        let staging = match held.as_ref().filter(|(_, held)| *held == size) {
+            Some((staging, _)) => staging.clone(),
+            None => {
+                let staging = texture(&self.device, size, true)?;
+                *held = Some((staging.clone(), size));
+                staging
+            }
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: both textures belong to the device of the context and have one size and
         // one format. The mapped memory holds `RowPitch` bytes for each of the `size.1` rows
         // and is read before `Unmap`.
         unsafe {
-            textures.context.CopyResource(&staging, &latest);
-            textures
-                .context
+            self.context.CopyResource(&staging, &latest);
+            self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(failed)?;
             let pitch = mapped.RowPitch as usize;
@@ -173,9 +236,9 @@ impl Gpu {
                 size,
                 i32::try_from(pitch).unwrap_or(i32::MAX),
                 None,
-                textures.format,
+                self.format,
             );
-            textures.context.Unmap(&staging, 0);
+            self.context.Unmap(&staging, 0);
             frame.map(Some)
         }
     }
@@ -276,29 +339,7 @@ impl Session {
         life: Arc<Life>,
         pictures: Arc<Latest<()>>,
     ) -> Result<Self, CaptureError> {
-        let mut device = None;
-        let mut context = None;
-        // SAFETY: the call writes the device and its immediate context into the values.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .map_err(failed)?;
-        let (Some(device), Some(context)) = (device, context) else {
-            return Err(CaptureError::Failed("no Direct3D device".to_owned()));
-        };
-        let protected: ID3D11Multithread = context.cast().map_err(failed)?;
-        // SAFETY: the call changes a setting of the device.
-        let _ = unsafe { protected.SetMultithreadProtected(true) };
+        let (device, context) = protected_device(D3D_DRIVER_TYPE_HARDWARE)?;
         let dxgi: IDXGIDevice = device.cast().map_err(failed)?;
         // SAFETY: the DXGI device belongs to a Direct3D 11 device.
         let inspectable: IInspectable =
@@ -330,16 +371,11 @@ impl Session {
         let session = pool.CreateCaptureSession(&item).map_err(failed)?;
         session.SetIsCursorCaptureEnabled(true).map_err(failed)?;
 
-        let gpu = Arc::new(Gpu(Mutex::new(Textures {
-            device,
-            context,
-            latest: None,
-            staging: None,
-            format: match target {
-                Target::Monitor(_) => Format::Bgrx,
-                Target::Window(_) => Format::Bgra,
-            },
-        })));
+        let format = match target {
+            Target::Monitor(_) => Format::Bgrx,
+            Target::Window(_) => Format::Bgra,
+        };
+        let gpu = Arc::new(Gpu::new(device, context, format));
         // The stop of the life wakes the threads that wait.
         let closed = item
             .Closed(&TypedEventHandler::new({
@@ -483,7 +519,69 @@ pub(super) fn memory_in_use() -> Result<u64, CaptureError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
     use super::*;
+
+    /// The capture of Windows 10 calls the handler of the pictures while it holds the lock of
+    /// the device. A read that runs at that moment must not hold what the handler waits for.
+    #[test]
+    fn a_picture_arrives_under_the_lock_of_the_device_during_a_read() {
+        const LIMIT: Duration = Duration::from_secs(20);
+        const SIZE: (u32, u32) = (64, 32);
+        const NEXT: (u32, u32) = (32, 16);
+        let (device, context) = protected_device(D3D_DRIVER_TYPE_WARP).unwrap();
+        let gpu = Arc::new(Gpu::new(device, context, Format::Bgrx));
+        let source = texture(&gpu.device, SIZE, false).unwrap();
+        gpu.keep(&source, SIZE).unwrap();
+        drop(source);
+
+        // The second picture has another size, so that the handler also replaces the texture.
+        for size in [SIZE, NEXT] {
+            let (entered, inside) = mpsc::channel();
+            let (kept, arrived) = mpsc::channel();
+            let (given, read) = mpsc::channel();
+            let handler = gpu.clone();
+            std::thread::spawn(move || {
+                let device: ID3D11Multithread = handler.context.cast().unwrap();
+                let source = texture(&handler.device, size, false).unwrap();
+                // SAFETY: `Leave` follows on the same thread.
+                unsafe { device.Enter() };
+                entered.send(()).unwrap();
+                // The read holds its texture and waits for the device.
+                let started = std::time::Instant::now();
+                let mut reads = false;
+                while !reads && started.elapsed() < LIMIT {
+                    std::thread::sleep(Duration::from_millis(5));
+                    reads = matches!(
+                        handler.staging.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                }
+                let result = handler.keep(&source, size).map(|()| reads);
+                // SAFETY: this thread entered above.
+                unsafe { device.Leave() };
+                let _ = kept.send(result);
+            });
+            inside.recv_timeout(LIMIT).unwrap();
+            let reader = gpu.clone();
+            std::thread::spawn(move || given.send(reader.read()));
+            assert_eq!(
+                arrived.recv_timeout(LIMIT * 2),
+                Ok(Ok(true)),
+                "the handler waits for the read"
+            );
+            let frame = read
+                .recv_timeout(LIMIT)
+                .expect("the read waits for the handler");
+            assert!(matches!(frame, Ok(Some(_))));
+        }
+        assert_eq!(gpu.newest().map(|(_, size)| size), Some(NEXT));
+        assert!(matches!(gpu.read(), Ok(Some(_))));
+    }
 
     #[test]
     fn no_waiting_picture_is_no_failure() {
